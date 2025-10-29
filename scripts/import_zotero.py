@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Import a personal library from a closed Zotero data directory into the NAS library."""
+import argparse
+import base64
+import binascii
+import contextlib
+import hashlib
+import json
+import mimetypes
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import stat
+import sys
+import tempfile
+from urllib import error, parse, request
+import zipfile
+
+
+class ImportProblem(ValueError):
+    pass
+
+
+def key_of(key):
+    if not isinstance(key, str) or not re.fullmatch(r'[A-Z0-9]{8}', key):
+        raise ImportProblem('unexpected Zotero item or collection key')
+    return key
+
+
+def safe_name(name):
+    parts = name.split('/')
+    if (not name or any(p in ('', '.', '..') for p in parts) or '\\' in name
+            or re.match(r'^[A-Za-z]:', name) or any(ord(c) < 32 for c in name)):
+        raise ImportProblem('unsafe attachment path')
+    return name
+
+
+def confined(root, relative):
+    path = root / safe_name(relative)
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ImportProblem('attachment points outside the mounted source')
+    return path
+
+
+class NoRedirects(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ImportProblem('WebDAV redirected the request; use its final HTTPS URL')
+
+
+def dav_headers(url):
+    if not url:
+        return {}
+    parsed = parse.urlsplit(url)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment):
+        raise ImportProblem('supply a clean HTTPS WebDAV collection URL; put credentials in WEBDAV_USERNAME and WEBDAV_PASSWORD')
+    user, password = os.getenv('WEBDAV_USERNAME'), os.getenv('WEBDAV_PASSWORD')
+    if user is None and password is None:
+        return {}
+    if user is None or password is None or ':' in user:
+        raise ImportProblem('set both WEBDAV_USERNAME and WEBDAV_PASSWORD, with no colon in the username')
+    auth = base64.b64encode(f'{user}:{password}'.encode()).decode()
+    return {'Authorization': f'Basic {auth}'}
+
+
+def bounded_copy(reader, writer, limit):
+    size = 0
+    while chunk := reader.read(1024 * 1024):
+        size += len(chunk)
+        if size > limit:
+            raise ImportProblem('attachment exceeds --max-file-mib')
+        writer.write(chunk)
+    return size
+
+
+@contextlib.contextmanager
+def dav_archive(options, key):
+    if options.webdav_dir:
+        archive = confined(options.webdav_dir, f'{key}.zip')
+        if archive.is_file() and archive.stat().st_size > options.limit:
+            raise ImportProblem('WebDAV archive exceeds --max-file-mib')
+        yield archive if archive.is_file() else None
+    elif options.webdav_url:
+        url = f"{options.webdav_url.rstrip('/')}/{key}.zip"
+        req = request.Request(url, headers=options.headers)
+        try:
+            response = request.build_opener(NoRedirects()).open(req, timeout=45)
+        except error.HTTPError as exc:
+            if exc.code != 404:
+                raise ImportProblem(f'WebDAV returned HTTP {exc.code} for {key}') from exc
+            yield None
+            return
+        with response, tempfile.TemporaryFile() as buf:
+            bounded_copy(response, buf, options.limit)
+            buf.seek(0)
+            yield buf
+    else:
+        yield None
+
+
+def zip_members(archive):
+    names = {}
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        name = info.filename
+        if name.endswith('%ZB64'):
+            try:
+                name = base64.b64decode(name[:-5], validate=True).decode('utf8')
+            except (ValueError, binascii.Error) as exc:
+                raise ImportProblem('invalid encoded WebDAV filename') from exc
+        safe_name(name)
+        if any(p.startswith('.') for p in PurePosixPath(name).parts):
+            continue
+        if stat.S_ISLNK(info.external_attr >> 16) or name in names:
+            raise ImportProblem('archive contains a symbolic link or duplicate path')
+        names[name] = info
+    return names
+
+
+def snapshot_zip(entries, open_file, writer, limit):
+    size = 0
+    with zipfile.ZipFile(writer, 'w', zipfile.ZIP_DEFLATED) as out:
+        for name, source in entries.items():
+            with open_file(source) as reader, out.open(name, 'w') as dest:
+                size += bounded_copy(reader, dest, limit - size)
+
+
+def file_bytes(options, key, relative, mime, writer):
+    """Return the display name and mime, preserving multi-file snapshots as ZIPs."""
+    base = confined(options.source, f'storage/{key}')
+    primary = confined(base, relative)
+    name = PurePosixPath(relative).name
+    html = mime in ('text/html', 'application/xhtml+xml') or name.lower().endswith(('.html', '.htm', '.xhtml'))
+    if primary.is_file():
+        if html:
+            entries = {}
+            for entry in base.rglob('*'):
+                path = entry.relative_to(base)
+                if any(part.startswith('.') for part in path.parts):
+                    continue
+                if entry.is_symlink():
+                    raise ImportProblem('snapshot contains a symbolic link')
+                if entry.is_file():
+                    entries[safe_name(path.as_posix())] = entry
+            if len(entries) > 1:
+                snapshot_zip(entries, lambda p: p.open('rb'), writer, options.limit)
+                return f'{name}.zip', 'application/zip'
+        with primary.open('rb') as src:
+            bounded_copy(src, writer, options.limit)
+        return name, mime
+    with dav_archive(options, key) as archive:
+        if archive is None:
+            raise FileNotFoundError('file absent from storage and WebDAV')
+        with zipfile.ZipFile(archive) as source:
+            entries = zip_members(source)
+            main = entries.get(relative)
+            if main is None and len(entries) == 1:
+                main = next(iter(entries.values()))
+            if main is None:
+                raise ImportProblem('primary file not found in WebDAV archive')
+            if html and len(entries) > 1:
+                snapshot_zip(entries, source.open, writer, options.limit)
+                return f'{name}.zip', 'application/zip'
+            with source.open(main) as src:
+                bounded_copy(src, writer, options.limit)
+            return name, mime
+
+
+def metadata(src, item, has_annotations):
+    item_id = item['itemID']
+    fields = dict(src.execute('''SELECT COALESCE(fc.fieldName, f.fieldName), v.value
+        FROM itemData d JOIN itemDataValues v USING(valueID)
+        LEFT JOIN fieldsCombined fc USING(fieldID) LEFT JOIN fields f USING(fieldID)
+        WHERE itemID=? AND COALESCE(fc.fieldName, f.fieldName) IS NOT NULL''', (item_id,)))
+    # Zotero stores a sorting prefix alongside the original human-readable date.
+    if re.match(r'^\d{4}-\d{2}-\d{2} .+', str(fields.get('date', ''))):
+        fields['date'] = fields['date'][11:]
+    creators = []
+    for role, first, last, corporate in src.execute('''SELECT creatorType, firstName, lastName, fieldMode
+        FROM itemCreators JOIN creators USING(creatorID) JOIN creatorTypes USING(creatorTypeID)
+        WHERE itemID=? ORDER BY orderIndex''', (item_id,)):
+        person = {'name': last or ''} if corporate else {'firstName': first or '', 'lastName': last or ''}
+        creators.append({'creatorType': role, **person})
+    tags = [{'tag': tag, 'type': kind} for tag, kind in src.execute('''SELECT name, type FROM itemTags
+        JOIN tags USING(tagID) WHERE itemID=? ORDER BY name''', (item_id,))]
+    notes = [dict(n) for n in src.execute('''SELECT i.key, n.note, n.title FROM itemNotes n
+        JOIN items i USING(itemID) WHERE parentItemID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)''', (item_id,))]
+    if item['itemType'] == 'note' and (n := src.execute('SELECT note, title FROM itemNotes WHERE itemID=?', (item_id,)).fetchone()):
+        fields.update(n)
+    fields.update(key=item['key'], itemType=item['itemType'], creators=creators, tags=tags,
+                  dateAdded=item['dateAdded'].replace(' ', 'T') + 'Z', dateModified=item['dateModified'].replace(' ', 'T') + 'Z')
+    fields.setdefault('title', fields.get('caseName') or fields.get('nameOfAct') or fields.get('subject') or item['key'])
+    if notes:
+        fields['notes'] = notes
+    if has_annotations:
+        annotations = src.execute('''SELECT i.key, p.key AS parentItem, an.type AS annotationType,
+            an.text AS annotationText, an.comment AS annotationComment, an.color AS annotationColor,
+            an.pageLabel AS annotationPageLabel, an.sortIndex AS annotationSortIndex,
+            an.position AS annotationPosition, an.authorName AS annotationAuthorName
+            FROM itemAnnotations an JOIN items i USING(itemID) JOIN items p ON p.itemID=an.parentItemID
+            JOIN itemAttachments a ON a.itemID=p.itemID WHERE COALESCE(a.parentItemID,a.itemID)=?
+            AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+            AND p.itemID NOT IN (SELECT itemID FROM deletedItems)''', (item_id,))
+        types = {1:'highlight', 2:'note', 3:'image', 4:'ink', 5:'underline', 6:'text'}
+        for row in annotations:
+            annotation = dict(row)
+            annotation['annotationType'] = types.get(row['annotationType'], row['annotationType'])
+            fields.setdefault('annotations', []).append(annotation)
+    return fields
+
+
+def imported(dst, kind, key):
+    return dst.execute('SELECT 1 FROM zotero_imported WHERE kind=? AND id=?', (kind, key)).fetchone() is not None
+
+
+def mark(dst, kind, key):
+    dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
+
+
+def copy_metadata(src, dst, library, counts):
+    table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
+    # Traverse roots first, ignoring descendants of trashed collections as Zotero does.
+    collections = src.execute(f'''WITH RECURSIVE live AS (SELECT * FROM collections {visible}),
+        tree(id, key, name, parent) AS (
+        SELECT collectionID,key,collectionName,NULL FROM live WHERE libraryID=? AND parentCollectionID IS NULL
+        UNION ALL SELECT c.collectionID,c.key,c.collectionName,p.key FROM live c JOIN tree p ON p.id=c.parentCollectionID WHERE c.libraryID=?)
+        SELECT key,name,parent FROM tree''', (library, library))
+    for key, name, parent in collections:
+        key_of(key)
+        if imported(dst, 'collection', key) or dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
+            continue
+        if parent and not imported(dst, 'collection', parent):
+            continue
+        dst.execute('INSERT INTO collections(id,name,parent_id) VALUES(?,?,(SELECT id FROM collections WHERE id=?))', (key, name, parent))
+        mark(dst, 'collection', key)
+        counts['collections'] += 1
+
+    records = src.execute('''SELECT i.*, COALESCE(tc.typeName,t.typeName) AS itemType FROM items i
+        LEFT JOIN itemTypesCombined tc USING(itemTypeID) LEFT JOIN itemTypes t USING(itemTypeID)
+        LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID)
+        WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems) AND
+        COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL''', (library,))
+    for item in records:
+        key = key_of(item['key'])
+        if imported(dst, 'item', key) or dst.execute('SELECT 1 FROM items WHERE id=?', (key,)).fetchone():
+            continue
+        fields = metadata(src, item, 'itemAnnotations' in table_names)
+        dst.execute('INSERT INTO items(id,data,updated,version) VALUES(?,?,?,1)', (key, json.dumps(fields, ensure_ascii=False), fields['dateModified']))
+        mark(dst, 'item', key)
+        for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
+            if imported(dst, 'collection', c):
+                dst.execute('INSERT INTO memberships(item_id,collection_id) SELECT ?,id FROM collections WHERE id=?', (key, c))
+        counts['items'] += 1
+
+
+def copy_files(options, src, dst, library, counts):
+    records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
+        FROM itemAttachments a JOIN items i USING(itemID) LEFT JOIN items p ON p.itemID=a.parentItemID
+        WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+        AND COALESCE(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)''', (library,))
+    for key, parent, path, mode, mime in records:
+        key_of(key)
+        if not imported(dst, 'item', parent) or not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
+            continue
+        if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
+            continue
+        if mode not in (0, 1) or not (path or '').startswith('storage:'):
+            counts['linked_or_unstored'] += 1
+            continue
+        try:
+            relative = safe_name(path[8:])
+            mime = mime or mimetypes.guess_type(relative)[0] or 'application/octet-stream'
+            with tempfile.NamedTemporaryFile(dir=options.files, delete=False) as tmp:
+                staged = Path(tmp.name)
+            try:
+                with staged.open('wb') as f:
+                    name, mime = file_bytes(options, key, relative, mime, f)
+                # Address by content so an interrupted import can safely reuse its file.
+                digest = hashlib.sha256()
+                with staged.open('rb') as f:
+                    while chunk := f.read(1024 * 1024):
+                        digest.update(chunk)
+                filename = f'import-{key}-{digest.hexdigest()}'
+                with dst:
+                    dst.execute('BEGIN IMMEDIATE')
+                    if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
+                        continue
+                    if not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
+                        continue
+                    os.replace(staged, options.files / filename)
+                    dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, 'files/' + filename))
+                    mark(dst, 'attachment', key)
+                    counts['attachments'] += 1
+            finally:
+                staged.unlink(missing_ok=True)
+        except FileNotFoundError:
+            counts['missing_files'] += 1
+            print(f'{key}: stored attachment unavailable', file=sys.stderr)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
+            counts['attachment_errors'] += 1
+            print(f'{key}: {exc}', file=sys.stderr)
+
+
+def run(opts):
+    opts.source = opts.source.resolve()
+    opts.data = opts.data.resolve()
+    if opts.source.is_relative_to(opts.data) or opts.data.is_relative_to(opts.source):
+        raise ImportProblem('source and application data must be separate directories')
+    if opts.webdav_dir:
+        opts.webdav_dir = opts.webdav_dir.resolve(strict=True)
+        if opts.webdav_dir.is_relative_to(opts.data) or opts.data.is_relative_to(opts.webdav_dir):
+            raise ImportProblem('WebDAV and application data must be separate directories')
+    opts.headers = dav_headers(opts.webdav_url)
+    if opts.max_file_mib < 1:
+        raise ImportProblem('--max-file-mib must be positive')
+    opts.limit = opts.max_file_mib * 1024 * 1024
+    source_db = confined(opts.source, 'zotero.sqlite')
+    if not source_db.is_file():
+        raise ImportProblem('source must contain zotero.sqlite from a closed library')
+    for suffix in ('-wal', '-journal'):
+        journal = source_db.with_name(source_db.name + suffix)
+        if journal.exists() and journal.stat().st_size:
+            raise ImportProblem('source has a non-empty SQLite journal; close Zotero and recopy its data directory')
+    app_db = confined(opts.data, 'library.sqlite')
+    if not app_db.is_file() or app_db.samefile(source_db):
+        raise ImportProblem('start the application once to initialize library.sqlite in a separate data directory')
+    with contextlib.closing(sqlite3.connect(source_db.as_uri() + '?mode=ro&immutable=1', uri=True)) as src, \
+            contextlib.closing(sqlite3.connect(app_db.as_uri() + '?mode=rw', uri=True, timeout=30)) as dst:
+        src.row_factory = sqlite3.Row
+        src.execute('PRAGMA trusted_schema=OFF')
+        dst.execute('PRAGMA foreign_keys=ON')
+        required = {'collections', 'memberships', 'items', 'attachments'}
+        if not required.issubset({r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table'")}):
+            raise ImportProblem('destination does not contain an initialized NAS library schema')
+        library = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchone()
+        if not library:
+            raise ImportProblem('source has no personal library')
+        opts.files = confined(opts.data, 'files')
+        opts.files.mkdir(exist_ok=True)
+        counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
+        with dst:
+            dst.execute('BEGIN IMMEDIATE')
+            dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
+            copy_metadata(src, dst, library[0], counts)
+        copy_files(opts, src, dst, library[0], counts)
+        return counts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, required=True, help='read-only copy containing zotero.sqlite and storage/')
+    parser.add_argument('--data', type=Path, default=Path(os.getenv('APP_DATA', '/data')), help='initialized application data directory')
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument('--webdav-dir', type=Path, help='directory containing Zotero <key>.zip files')
+    location.add_argument('--webdav-url', help='HTTPS WebDAV collection containing <key>.zip files')
+    parser.add_argument('--max-file-mib', type=int, default=1024, help='maximum input and uncompressed payload per attachment (default 1024 MiB)')
+    try:
+        counts = run(parser.parse_args())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        parser.exit(2, f'Import failed: {exc}\n')
+    print(json.dumps(counts))
+    return 1 if counts['attachment_errors'] or counts['missing_files'] else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
