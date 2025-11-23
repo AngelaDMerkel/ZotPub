@@ -1,0 +1,315 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+
+import {key as newKey} from './library.ts';
+
+type Fields = Record<string, unknown>;
+type Collection = { id: string; name: string; parent_id: string | null };
+type Session = { id: string; fingerprint: string; target: string; tags: string; note: string };
+type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string };
+type Target = { id: string; name: string; level: number; filesEditable: boolean };
+const version = { 'X-Zotero-Version': 'NAS-1', 'X-Zotero-Connector-API-Version': '3', 'Cache-Control': 'no-store' };
+const rootTarget = 'L1';
+const initialized = new WeakSet<DatabaseSync>();
+const MAX_FILE = 128 * 1024 * 1024;
+
+class BadRequest extends Error {
+  status: number;
+  constructor(message: string, status = 400) { super(message); this.status = status; }
+}
+
+function json(value: unknown, status = 200) {
+  return Response.json(value, { status, headers: version });
+}
+
+function object(value: unknown): Fields {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BadRequest('OBJECT_REQUIRED');
+  return value as Fields;
+}
+
+function textField(value: unknown, label: string, max = 4096): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) throw new BadRequest(label);
+  return value;
+}
+
+function parse(value: string): unknown {
+  try { return JSON.parse(value); } catch { throw new BadRequest('INVALID_JSON'); }
+}
+
+function transaction<T>(db: DatabaseSync, operation: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = operation();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function init(db: DatabaseSync) {
+  if (initialized.has(db)) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS connector_sessions (
+      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, target TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
+      note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE TABLE IF NOT EXISTS connector_items (
+      session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
+      item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, added_tags TEXT NOT NULL DEFAULT '[]',
+      added_note TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id, source)
+    );
+    CREATE TABLE IF NOT EXISTS connector_uploads (
+      session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
+      digest TEXT NOT NULL, attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+      PRIMARY KEY(session_id, source)
+    );
+    CREATE TABLE IF NOT EXISTS connector_settings (id INTEGER PRIMARY KEY CHECK(id = 1), target TEXT NOT NULL);
+    INSERT OR IGNORE INTO connector_settings VALUES (1, 'L1');
+  `);
+  initialized.add(db);
+}
+
+function target(db: DatabaseSync) {
+  const value = db.prepare('SELECT target FROM connector_settings WHERE id=1').get()!.target as string;
+  return value !== rootTarget && !db.prepare('SELECT 1 FROM collections WHERE id=?').get(value.slice(1)) ? rootTarget : value;
+}
+
+function selected(db: DatabaseSync) {
+  const selectedId = target(db);
+  const rows = db.prepare('SELECT id,name,parent_id FROM collections ORDER BY name COLLATE NOCASE, id').all() as Collection[];
+  const children = new Map<string | null, Collection[]>();
+  for (const row of rows) {
+    const list = children.get(row.parent_id) || [];
+    if (!list.length) children.set(row.parent_id, list);
+    list.push(row);
+  }
+  const targets: Target[] = [{ id: rootTarget, name: 'My Library', level: 0, filesEditable: true }];
+  const stack = (children.get(null) || []).map(row => ({ row, level: 1 })).reverse();
+  while (stack.length) {
+    const { row, level } = stack.pop()!;
+    targets.push({ id: 'C' + row.id, name: row.name, level, filesEditable: true });
+    const descendants = children.get(row.id) || [];
+    for (let i = descendants.length - 1; i >= 0; i--) stack.push({ row: descendants[i], level: level + 1 });
+  }
+  const active = targets.find(t => t.id === selectedId) || targets[0];
+  return json({ libraryID: 1, libraryName: 'My Library', libraryEditable: true, filesEditable: true,
+    editable: true, id: active.id === rootTarget ? null : active.id, name: active.name, targets, tags: { L1: [] } });
+}
+
+function hash(value: string | Uint8Array) { return createHash('sha256').update(value).digest('hex'); }
+function readSession(db: DatabaseSync, id: string): Session {
+  const row = db.prepare('SELECT * FROM connector_sessions WHERE id=?').get(id);
+  if (!row) throw new BadRequest('SESSION_NOT_FOUND');
+  return row as Session;
+}
+
+// Only session metadata is expirable. Items and attachment files belong to the library.
+function beginSession(db: DatabaseSync, id: string, fingerprint: string) {
+  db.prepare("DELETE FROM connector_sessions WHERE created < unixepoch() - 30*86400").run();
+  const existing = db.prepare('SELECT fingerprint FROM connector_sessions WHERE id=?').get(id);
+  if (existing && existing.fingerprint !== fingerprint) throw new BadRequest('SESSION_EXISTS', 409);
+  if (existing) return false;
+  db.prepare('INSERT INTO connector_sessions(id,fingerprint,target) VALUES(?,?,?)').run(id, fingerprint, target(db));
+  return true;
+}
+
+function saveItem(db: DatabaseSync, session: Session, source: string, data: Fields) {
+  const key = newKey(db);
+  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(data), new Date().toISOString());
+  db.prepare('INSERT INTO connector_items(session_id,source,item_id) VALUES(?,?,?)').run(session.id, source, key);
+  if (session.target !== rootTarget) {
+    db.prepare('INSERT INTO memberships(item_id,collection_id) VALUES(?,?)').run(key, session.target.slice(1));
+  }
+  return key;
+}
+
+function saveItems(db: DatabaseSync, data: Fields, snapshot: boolean) {
+  const id = textField(data.sessionID, 'SESSION_ID_REQUIRED', 256);
+  let entries: { source: string; item: Fields }[];
+  if (snapshot) {
+    if (data.title !== undefined && typeof data.title !== 'string') throw new BadRequest('INVALID_TITLE');
+    const url = textField(data.url || data.uri, 'URL_REQUIRED', 32768);
+    entries = [{ source: url, item: { itemType: 'webpage', title: data.title || url, url, accessDate: new Date().toISOString().slice(0, 10) } }];
+  } else {
+    if (!Array.isArray(data.items) || !data.items.length || data.items.length > 1000) throw new BadRequest('ITEMS_REQUIRED');
+    entries = data.items.map(raw => {
+      const { id: sourceID, key: _key, version: _version, collections: _collections, ...item } = object(raw);
+      const source = textField(String(sourceID ?? ''), 'ITEM_ID_REQUIRED', 32768);
+      textField(item.itemType, 'ITEM_TYPE_REQUIRED', 128);
+      if (typeof item.title !== 'string') item.title = '';
+      return { source, item };
+    });
+  }
+  if (new Set(entries.map(e => e.source)).size !== entries.length) throw new BadRequest('DUPLICATE_ITEM_ID');
+  const fingerprint = hash(snapshot ? JSON.stringify(['webpage', data.url || data.uri, data.title]) : JSON.stringify(['items', entries]));
+  transaction(db, () => {
+    if (!beginSession(db, id, fingerprint)) return;
+    const session = readSession(db, id);
+    for (const { source, item } of entries) saveItem(db, session, source, item);
+  });
+  return json({}, 201);
+}
+
+function tags(value: unknown): string[] {
+  if (value === undefined) return [];
+  const parts = typeof value === 'string' ? value.split(',') : value;
+  if (!Array.isArray(parts) || parts.some(t => typeof t !== 'string')) throw new BadRequest('INVALID_TAGS');
+  return [...new Set((parts as string[]).map(t => t.trim()).filter(Boolean))];
+}
+function tagName(value: unknown) {
+  return typeof value === 'string' ? value : value && typeof value === 'object' ? (value as Fields).tag : undefined;
+}
+
+function updateSession(db: DatabaseSync, data: Fields) {
+  const id = textField(data.sessionID, 'SESSION_ID_REQUIRED', 256);
+  const dest = textField(data.target, 'TARGET_REQUIRED', 256);
+  return transaction(db, () => {
+    const s = readSession(db, id);
+    if (dest !== rootTarget && (!dest.startsWith('C') || !db.prepare('SELECT 1 FROM collections WHERE id=?').get(dest.slice(1)))) {
+      throw new BadRequest('COLLECTION_NOT_FOUND');
+    }
+    const requestedTags: string[] = data.tags === undefined ? JSON.parse(s.tags) : tags(data.tags);
+    const note = data.note === undefined ? s.note : data.note;
+    if (typeof note !== 'string') throw new BadRequest('INVALID_NOTE');
+    const rows = db.prepare('SELECT * FROM connector_items WHERE session_id=?').all(id) as SavedItem[];
+    for (const row of rows) {
+      const { item_id } = row;
+      if (dest !== s.target) {
+        if (s.target !== rootTarget) db.prepare('DELETE FROM memberships WHERE item_id=? AND collection_id=?').run(item_id, s.target.slice(1));
+        if (dest !== rootTarget) db.prepare('INSERT OR IGNORE INTO memberships(item_id,collection_id) VALUES(?,?)').run(item_id, dest.slice(1));
+      }
+      const original = db.prepare('SELECT data FROM items WHERE id=?').get(item_id)?.data as string | undefined;
+      if (!original) continue;
+      const item = JSON.parse(original);
+      const previous = new Set<string>(JSON.parse(row.added_tags));
+      const base = (Array.isArray(item.tags) ? item.tags : []).filter((tag: unknown) => !previous.has(String(tagName(tag))));
+      const retained = new Set(base.map(tagName));
+      const addedTags = requestedTags.filter(tag => !retained.has(tag));
+      if (previous.size || addedTags.length) item.tags = [...base, ...addedTags.map(tag => ({tag}))];
+      if (row.added_note || note) {
+        const notes: unknown[] = Array.isArray(item.notes) ? [...item.notes] : [];
+        const index = row.added_note ? notes.findLastIndex(entry => entry && typeof entry === 'object' && (entry as Fields).note === row.added_note) : -1;
+        if (index !== -1) notes.splice(index, 1);
+        if (note) notes.push({note});
+        item.notes = notes;
+      }
+      const updated = JSON.stringify(item);
+      if (original !== updated || dest !== s.target) {
+        db.prepare('UPDATE items SET data=?, updated=?, version=version+1 WHERE id=?').run(updated, new Date().toISOString(), item_id);
+      }
+      db.prepare('UPDATE connector_items SET added_tags=?,added_note=? WHERE session_id=? AND source=?').run(JSON.stringify(addedTags), note, id, row.source);
+    }
+    db.prepare('UPDATE connector_sessions SET target=?,tags=?,note=? WHERE id=?').run(dest, JSON.stringify(requestedTags), note, id);
+    db.prepare('UPDATE connector_settings SET target=? WHERE id=1').run(dest);
+    return json({});
+  });
+}
+
+function decodedTitle(raw: unknown) {
+  if (typeof raw !== 'string') return '';
+  const decoded = raw.replace(/^=\?UTF-8\?Q\?(.+)\?=$/i, (_, content: string) => {
+    const bytes = content.replace(/_/g, ' ').replace(/=([A-F\d]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    return Buffer.from(bytes, 'latin1').toString('utf8');
+  });
+  return decoded.replace(/[\x00-\x1f\x7f/\\]/g, ' ').trim().slice(0, 250);
+}
+
+type Upload = { session: string; source: string; parent: string; url: string; title: string; mime: string; bytes: Uint8Array };
+function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
+  if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
+  if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
+  const digest = hash(file.bytes);
+  const identity = JSON.stringify([file.parent, file.source]);
+  const suffix = ({ 'application/pdf': '.pdf', 'application/epub+zip': '.epub', 'text/html': '.html' } as Record<string,string>)[file.mime] ?? '';
+  const name = file.title || 'Attachment';
+  let created: string | undefined;
+  try {
+    transaction(db, () => {
+      if (standalone) {
+        if (beginSession(db, file.session, hash(JSON.stringify(['standalone', file.url, file.title, digest])))) {
+          saveItem(db, readSession(db, file.session), file.parent, { itemType: 'attachment', url: file.url, title: name, contentType: file.mime });
+        }
+      }
+      readSession(db, file.session);
+      const parent = db.prepare('SELECT item_id FROM connector_items WHERE session_id=? AND source=?').get(file.session, file.parent);
+      if (!parent) throw new BadRequest('PARENT_ITEM_NOT_FOUND');
+      const exists = db.prepare('SELECT digest FROM connector_uploads WHERE session_id=? AND source=?').get(file.session, identity);
+      if (exists) {
+        if (digest !== exists.digest) throw new BadRequest('ATTACHMENT_EXISTS', 409);
+        return;
+      }
+      const id = newKey(db);
+      const path = 'files/' + randomUUID() + suffix;
+      mkdirSync(join(dataDir, 'files'), {recursive: true});
+      const absolute = join(dataDir, path);
+      // Open exclusively so an identifier collision cannot replace an existing file.
+      const fd = openSync(absolute, 'wx', 0o600);
+      created = absolute;
+      try { writeFileSync(fd, file.bytes); } finally { closeSync(fd); }
+      db.prepare('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)').run(id, parent.item_id, name, file.mime, path);
+      db.prepare('INSERT INTO connector_uploads(session_id,source,digest,attachment_id) VALUES(?,?,?,?)').run(file.session, identity, digest, id);
+      db.prepare('UPDATE items SET version=version+1,updated=? WHERE id=?').run(new Date().toISOString(), parent.item_id);
+    });
+  } catch (error) {
+    if (created) unlinkSync(created);
+    throw error;
+  }
+  return json(standalone ? {canRecognize: false} : {}, 201);
+}
+
+async function binary(req: Request, db: DatabaseSync, dataDir: string, standalone: boolean) {
+  const meta = object(parse(req.headers.get('x-metadata') || 'null'));
+  const session = textField(meta.sessionID || new URL(req.url).searchParams.get('sessionID'), 'SESSION_ID_REQUIRED', 256);
+  const url = typeof meta.url === 'string' ? meta.url : '';
+  const parent = textField(String((standalone ? url : meta.parentItemID) ?? ''), 'PARENT_REQUIRED', 32768);
+  const source = textField(String(meta.id || url), 'ATTACHMENT_ID_REQUIRED', 32768);
+  const mime = (req.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/.test(mime)) throw new BadRequest('INVALID_CONTENT_TYPE');
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  return storeUpload(db, dataDir, { session, source, parent, url, mime, title: decodedTitle(meta.title), bytes }, standalone);
+}
+
+function singleFile(db: DatabaseSync, dir: string, data: Fields) {
+  const session = textField(data.sessionID, 'SESSION_ID_REQUIRED', 256);
+  const url = textField(data.url, 'URL_REQUIRED', 32768);
+  const parent = Array.isArray(data.items) && data.items.length ? String(object(data.items[0]).id) : url;
+  if (typeof data.snapshotContent !== 'string' || !data.snapshotContent) throw new BadRequest('SNAPSHOT_REQUIRED');
+  return storeUpload(db, dir, { session, source: 'singlefile:' + url, parent, url, mime: 'text/html',
+    title: decodedTitle(data.title) || 'Snapshot', bytes: Buffer.from(data.snapshotContent) }, false);
+}
+
+export async function connector(request: Request, db: DatabaseSync, dataDir: string): Promise<Response> {
+  const action = new URL(request.url).pathname.slice('/connector/'.length);
+  try {
+    init(db);
+    if (request.method === 'GET' && action === 'ping') {
+      return new Response('Zotero Connector Server is Available', { headers: version });
+    }
+    if (request.method !== 'POST') return json({error: 'METHOD_NOT_ALLOWED'}, 405);
+    if (action === 'saveAttachment' || action === 'saveStandaloneAttachment') {
+      return await binary(request, db, dataDir, action === 'saveStandaloneAttachment');
+    }
+    switch (action) {
+      case 'ping': return json({prefs: {automaticSnapshots: true, downloadAssociatedFiles: true, supportsAttachmentUpload: true,
+        supportsTagsAutocomplete: false, canUserAddNote: true, reportActiveURL: false}});
+      case 'getSelectedCollection': return selected(db);
+      case 'proxies':
+      case 'getClientHostnames': return json([]);
+      case 'delaySync':
+      case 'getRecognizedItem': return new Response(null, {status: 204, headers: version});
+      case 'hasAttachmentResolvers': return json(false);
+      case 'saveItems':
+      case 'saveSnapshot': return saveItems(db, object(parse(await request.text())), action === 'saveSnapshot');
+      case 'saveSingleFile': return singleFile(db, dataDir, object(parse(await request.text())));
+      case 'updateSession': return updateSession(db, object(parse(await request.text())));
+      default: return json({error: 'UNSUPPORTED_CONNECTOR_METHOD'}, 404);
+    }
+  } catch (error) {
+    if (error instanceof BadRequest) return json({error: error.message}, error.status);
+    throw error;
+  }
+}
