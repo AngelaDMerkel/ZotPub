@@ -1,0 +1,8 @@
+**
+!native-ui/
+!native-ui/**
+!server/
+!server/**
+server/*.test.ts
+!scripts/
+!scripts/import_zotero.py
