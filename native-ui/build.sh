@@ -1,0 +1,49 @@
+#!/bin/sh
+# Build the upstream Zotero Web Library and offline citation catalog for a NAS image.
+set -eu
+tools_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+checkout=${1:?Usage: build.sh EMPTY-UPSTREAM-CHECKOUT}
+revision=40bc45c280d00115f792b5cc7ea6e3ae274b1ead
+styles_revision=92058423c6cc23b030b5de741ac89a3a90194225
+styles_hash=2b3ba96fe1c052a8b871702fe3708c3d6f1195809215e5049ceac7bf2cd67f93
+
+mkdir -p "$checkout"
+cd "$checkout"
+if [ -n "$(ls -A)" ]; then
+    echo "Choose an empty upstream build directory." >&2
+    exit 1
+fi
+git init -q
+git remote add origin https://github.com/zotero/web-library.git
+git fetch -q --depth 1 origin "$revision"
+git checkout -q --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$revision"
+git submodule update --init --depth 1 --jobs 4
+git submodule update --init --recursive --depth 1 --jobs 4 modules/web-common
+git apply --check "$tools_dir/nas-web-library.patch"
+git apply "$tools_dir/nas-web-library.patch"
+npm ci --include=dev --no-audit --no-fund
+
+archive=$(mktemp)
+trap 'rm -f "$archive"' EXIT
+curl -fsSL --retry 3 "https://codeload.github.com/citation-style-language/styles/tar.gz/$styles_revision" -o "$archive"
+python3 "$tools_dir/prepare-styles.py" "$archive" "$PWD" "$styles_hash"
+TARGET=zotero NODE_ENV=production npm run build
+
+assets=build/static/web-library
+test -s "$assets/zotero-web-library.js"
+test -s "$assets/zotero-web-library.css"
+test -s "$assets/reader/reader.html"
+test -s "$assets/note-editor/editor.html"
+test -s "$assets/pdf-worker/worker.js"
+test -s "$assets/styles/modern-language-association"
+test ! -e "$assets/fonts/36AC02_5_0.woff2"
+mkdir -p "$assets/licenses"
+cp COPYING "$assets/licenses/web-library-COPYING"
+for module in reader pdf-worker web-common note-editor; do
+    cp "modules/$module/COPYING" "$assets/licenses/$module-COPYING"
+done
+cp modules/locales/README.md "$assets/licenses/locales-README.md"
+cp modules/zotero-schema/README.md "$assets/licenses/schema-README.md"
+cp modules/zotero-schema/schema.json "$assets/schema.json"
+printf '%s\n' "https://github.com/zotero/web-library/tree/$revision" "https://github.com/citation-style-language/styles/tree/$styles_revision" > "$assets/licenses/sources.txt"

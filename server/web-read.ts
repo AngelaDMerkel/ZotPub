@@ -124,6 +124,7 @@ function indexLibrary(db: DatabaseSync) {
     data.tags = normalizedTags(data.tags);
     data.relations ||= {};
     data.dateAdded ||= updated;
+    if (data.accessDate === 'CURRENT_TIMESTAMP') data.accessDate = data.dateAdded;
     data.dateModified = updated;
     items.set(key, { key, data, version, updated });
   }
