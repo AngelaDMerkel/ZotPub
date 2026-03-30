@@ -1,0 +1,79 @@
+import type { DatabaseSync } from 'node:sqlite';
+
+export type WebKind = 'items' | 'collections';
+const initialized = new WeakSet<DatabaseSync>();
+
+export function ensureWebVersions(db: DatabaseSync) {
+  if (initialized.has(db)) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS web_clock(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, batch INTEGER);
+    INSERT OR IGNORE INTO web_clock VALUES(1,1,NULL);
+    CREATE TABLE IF NOT EXISTS web_versions(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
+    CREATE TABLE IF NOT EXISTS web_deleted(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
+    CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
+    CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
+    CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
+    CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
+    CREATE TABLE IF NOT EXISTS web_write_tokens(token TEXT PRIMARY KEY,created INTEGER NOT NULL);
+  `);
+  const tick = 'UPDATE web_clock SET version=coalesce(batch,version+1) WHERE id=1;';
+  const version = '(SELECT version FROM web_clock WHERE id=1)';
+  function mark(kind: WebKind, key: string, condition = '1') {
+    return `INSERT INTO web_versions(kind,key,version) SELECT '${kind}',${key},${version} WHERE (${condition}) AND ${key} IS NOT NULL
+      ON CONFLICT(kind,key) DO UPDATE SET version=excluded.version;
+      DELETE FROM web_deleted WHERE kind='${kind}' AND key=${key} AND (${condition});`;
+  }
+  function remove(kind: WebKind, key: string, condition = '1') {
+    return `DELETE FROM web_versions WHERE kind='${kind}' AND key=${key} AND (${condition});
+      INSERT INTO web_deleted(kind,key,version) SELECT '${kind}',${key},${version} WHERE (${condition})
+      ON CONFLICT(kind,key) DO UPDATE SET version=excluded.version;`;
+  }
+  function trigger(table: string, op: string, body: string) {
+    db.exec(
+      `CREATE TRIGGER IF NOT EXISTS web_${table}_${op} AFTER ${op} ON ${table} BEGIN ${tick} ${body} END;`,
+    );
+  }
+  for (const op of ['insert', 'update']) {
+    trigger('items', op, mark('items', 'new.id'));
+    trigger('collections', op, mark('collections', 'new.id'));
+    trigger(
+      'attachments',
+      op,
+      mark('items', 'new.id') + mark('items', 'new.item_id', 'new.item_id != new.id'),
+    );
+    trigger('web_collection_data', op, mark('collections', 'new.key'));
+    trigger('web_file_data', op, mark('items', 'new.key'));
+  }
+  trigger('items', 'delete', remove('items', 'old.id'));
+  trigger('collections', 'delete', remove('collections', 'old.id'));
+  trigger(
+    'attachments',
+    'delete',
+    remove('items', 'old.id', 'NOT EXISTS(SELECT 1 FROM items WHERE id=old.id)') +
+      mark(
+        'items',
+        'old.item_id',
+        'old.item_id!=old.id AND EXISTS(SELECT 1 FROM items WHERE id=old.item_id)',
+      ),
+  );
+  trigger('memberships', 'insert', mark('items', 'new.item_id'));
+  trigger(
+    'memberships',
+    'delete',
+    mark('items', 'old.item_id', 'EXISTS(SELECT 1 FROM items WHERE id=old.item_id)'),
+  );
+  initialized.add(db);
+}
+
+export function webVersion(db: DatabaseSync): number {
+  ensureWebVersions(db);
+  return Number(db.prepare('SELECT version FROM web_clock WHERE id=1').get()!.version);
+}
+
+export function objectVersion(db: DatabaseSync, kind: WebKind, key: string): number {
+  ensureWebVersions(db);
+  return Number(
+    db.prepare('SELECT version FROM web_versions WHERE kind=? AND key=?').get(kind, key)?.version ?? 1,
+  );
+}

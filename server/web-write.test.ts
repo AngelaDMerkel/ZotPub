@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openLibrary } from './library.ts';
+import { webWrite } from './web-write.ts';
+import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
+
+test('Web Library writes, stale edits, batch memberships, trash and out-of-band versions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'library-write-'));
+  const db = openLibrary(dir);
+  const send = async (method: string, path: string, body?: unknown, version?: number, token?: string) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (version !== undefined) headers['If-Unmodified-Since-Version'] = String(version);
+    if (token) headers['Zotero-Write-Token'] = token;
+    const result = await webWrite(
+      new Request('http://test/users/1/' + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+      db,
+      dir,
+    );
+    assert.ok(result);
+    return result;
+  };
+  try {
+    ensureWebVersions(db);
+    const beforeEmpty = webVersion(db);
+    assert.equal((await send('DELETE','items?itemKey=')).status,204);
+    assert.equal((await send('DELETE','items')).status,400);
+    assert.equal(webVersion(db),beforeEmpty);
+    const col = await (await send('POST', 'collections', [{ name: 'Inbox' }])).json();
+    const collection = col.success['0'];
+    assert.equal(col.successful['0'].data.name, 'Inbox');
+    const post = await send(
+      'POST',
+      'items',
+      [{ itemType: 'journalArticle', title: 'Before', creators: [], collections: [collection] }],
+      undefined,
+      'once',
+    );
+    assert.equal(post.status, 200);
+    const created = await post.json(), id = created.success['0'];
+    assert.equal(created.successful['0'].data.title, 'Before');
+    assert.equal((await send('POST', 'items', [{ itemType: 'book' }], undefined, 'once')).status, 412);
+    const version = Number(post.headers.get('Last-Modified-Version'));
+    const edit = await send('PATCH', 'items/' + id, { title: 'After', tags: [{ tag: 'topic' }] }, version);
+    assert.equal(edit.status, 204);
+    assert.equal((await send('PATCH', 'items/' + id, { title: 'Lost edit' }, version)).status, 412);
+    const notes = await send('POST', 'items', [{
+      itemType: 'note',
+      parentItem: id,
+      note: '<p>Evidence</p>',
+    }]);
+    assert.ok((await notes.json()).success['0']);
+    assert.equal(
+      (await send(
+        'PATCH',
+        'collections/' + collection,
+        { parentCollection: collection },
+        objectVersion(db, 'collections', collection),
+      )).status,
+      400,
+    );
+    const mixed = await send('POST', 'items', [{ key: id, deleted: 1, collections: [] }, {
+      itemType: 'note',
+      parentItem: 'UNKNOWN',
+    }], webVersion(db));
+    assert.equal(mixed.status, 200);
+    const result = await mixed.json();
+    assert.equal(result.successful['0'].data.deleted, 1);
+    assert.equal(result.failed['1'].code, 400);
+    assert.equal(db.prepare('SELECT count(*) n FROM memberships WHERE item_id=?').get(id)?.n, 0);
+    const externalVersion = webVersion(db);
+    db.prepare("UPDATE items SET data=json_set(data,'$.title','Connector edit') WHERE id=?").run(id);
+    assert.ok(webVersion(db) > externalVersion);
+    assert.equal((await send('PATCH', 'items/' + id, { title: 'Stale' }, externalVersion)).status, 412);
+    const restore = await send('PATCH', 'items/' + id, { deleted: 0 }, objectVersion(db, 'items', id));
+    assert.equal(restore.status, 204);
+    assert.equal((await send('PUT', 'settings/tagColors', { value: [] }, 0)).status, 204);
+    assert.equal((await send('PUT', 'settings/tagColors', { value: [] }, 0)).status, 412);
+    assert.equal(
+      (await send('DELETE', 'items/' + id, undefined, objectVersion(db, 'items', id))).status,
+      204,
+    );
+    assert.equal(db.prepare('SELECT count(*) n FROM items').get()?.n, 0);
+    assert.ok(db.prepare("SELECT 1 FROM web_deleted WHERE kind='items' AND key=?").get(id));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('child attachments retain uploaded bytes on edit and trash, and remove managed files on permanent deletion', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'library-write-file-'));
+  const db = openLibrary(dir);
+  const { writeFileSync, existsSync } = await import('node:fs');
+  const created = new Date().toISOString();
+  try {
+    ensureWebVersions(db);
+    db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(
+      'PAPER001',
+      JSON.stringify({
+        itemType: 'journalArticle',
+        title: 'Local paper',
+        notes: [{ key: 'NOTE0001', note: '<p>Original note</p>' }],
+      }),
+      created,
+    );
+    const path = join(dir, 'files', 'paper.pdf');
+    writeFileSync(path, '%PDF-fixture');
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(
+      'PDF00001',
+      'PAPER001',
+      'paper.pdf',
+      'application/pdf',
+      'files/paper.pdf',
+    );
+    const send = async (key: string, method: string, version: number, body?: unknown) =>
+      webWrite(
+        new Request('http://local/users/1/items/' + key, {
+          method,
+          headers: { 'Content-Type': 'application/json', 'If-Unmodified-Since-Version': String(version) },
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+        db,
+        dir,
+      );
+    const { webEntity } = await import('./web-read.ts');
+    const noteVersion = webEntity(db, 'items', 'NOTE0001')!.version;
+    assert.equal((await send('NOTE0001', 'PATCH', noteVersion, { note: '<p>Revised</p>' }))?.status, 204);
+    assert.equal(webEntity(db, 'items', 'NOTE0001')!.data.note, '<p>Revised</p>');
+    const version = objectVersion(db, 'items', 'PDF00001');
+    assert.equal(
+      (await send('PDF00001', 'PATCH', version, {
+        title: 'Primary source',
+        tags: [{ tag: 'reading' }],
+        deleted: 1,
+      }))?.status,
+      204,
+    );
+    assert.equal(webEntity(db, 'items', 'PDF00001')!.data.title, 'Primary source');
+    assert.ok(existsSync(path));
+    assert.equal((await send('PDF00001', 'DELETE', objectVersion(db, 'items', 'PDF00001')))?.status, 204);
+    assert.equal(existsSync(path), false);
+    assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

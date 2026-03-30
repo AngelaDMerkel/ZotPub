@@ -1,0 +1,10 @@
+/data/
+/secrets/
+/.env
+/connector-unpacked/
+/node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+/dist/
+nas-endpoint.json

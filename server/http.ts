@@ -1,0 +1,249 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
+import {
+  collections,
+  createCollection,
+  listItems,
+  object,
+  openLibrary,
+  readItem,
+  RequestError,
+  saveItem,
+} from './library.ts';
+import { connector } from './connector.ts';
+
+import { staticAsset, webPolicy } from './http-assets.ts';
+import { shell } from './web-shell.ts';
+import { changeFeed } from './changes.ts';
+import { webRead } from './web-read.ts';
+import { webWrite } from './web-write.ts';
+import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
+
+const dataDir = resolve(process.env.APP_DATA || './data');
+const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
+const token = process.env.LIBRARY_TOKEN ||
+  (process.env.TOKEN_FILE && readFileSync(process.env.TOKEN_FILE, 'utf8').trim());
+if (!token || token.length < 32) {
+  throw new Error('Configure a randomly generated LIBRARY_TOKEN or TOKEN_FILE of at least 32 characters.');
+}
+const digest = (text: string) => createHash('sha256').update(text).digest();
+const keyDigest = digest(token);
+const db = openLibrary(dataDir);
+const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
+const events = changeFeed(db);
+const maxSize = 128 * 1024 * 1024;
+
+function isAuthorized(value: string | undefined, connectorOnly: boolean) {
+  if (!value) return false;
+  let candidate: string;
+  if (value.startsWith('Bearer ')) candidate = value.slice(7);
+  else if (!connectorOnly && value.startsWith('Basic ')) {
+    const login = Buffer.from(value.slice(6), 'base64').toString();
+    if (!login.startsWith('library:')) return false;
+    candidate = login.slice(8);
+  } else return false;
+  return timingSafeEqual(digest(candidate), keyDigest);
+}
+async function body(req: IncomingMessage, limit: number) {
+  if (Number(req.headers['content-length'] || 0) > limit) {
+    throw new RequestError(413, 'Body exceeds the size limit.');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new RequestError(413, 'Body exceeds the size limit.');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+function json(res: ServerResponse, status: number, value: unknown) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(value));
+}
+function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
+  const row = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?').get(id);
+  if (!row) throw new RequestError(404, 'Attachment not found.');
+  const root = realpathSync(resolve(dataDir, 'files')) + sep;
+  let file: string;
+  try {
+    file = realpathSync(resolve(dataDir, String(row.path)));
+  } catch {
+    throw new RequestError(404, 'Attachment file is missing.');
+  }
+  if (!file.startsWith(root)) throw new RequestError(403, 'Invalid attachment path.');
+  const size = statSync(file).size;
+  const pdf = row.mime === 'application/pdf';
+  res.setHeader('Content-Type', pdf ? 'application/pdf' : 'application/octet-stream');
+  const filename = encodeURIComponent(String(row.name)).replace(/'/g, '%27');
+  res.setHeader('Content-Disposition', (pdf ? 'inline' : 'attachment') + "; filename*=UTF-8''" + filename);
+  res.setHeader('Accept-Ranges', 'bytes');
+  let start = 0, end = size - 1;
+  if (req.headers.range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+    if (match && (match[1] || match[2])) {
+      if (match[1]) {
+        start = Number(match[1]);
+        if (match[2]) end = Math.min(end, Number(match[2]));
+      } else start = Math.max(0, size - Number(match[2]));
+    } else start = size;
+    if (start > end || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+      res.setHeader('Content-Range', 'bytes */' + size);
+      res.writeHead(416);
+      res.end();
+      return;
+    }
+    res.statusCode = 206;
+    res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + size);
+  }
+  res.setHeader('Content-Length', Math.max(0, end - start + 1));
+  if (req.method === 'HEAD' || size === 0) {
+    res.end();
+    return;
+  }
+  return pipeline(createReadStream(file, { start, end }), res);
+}
+const server = createServer(async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', webPolicy());
+  try {
+    const url = new URL(req.url || '/', 'http://library.internal');
+    const path = url.pathname, method = req.method || 'GET', isConnector = path.startsWith('/connector/');
+    if (path === '/health' && method === 'GET') {
+      db.prepare('SELECT 1').get();
+      return json(res, 200, { status: 'ok' });
+    }
+    if (isConnector) {
+      res.setHeader('X-Zotero-Version', 'NAS-1');
+      res.setHeader('X-Zotero-Connector-API-Version', '3');
+    }
+    // A stock Zotero client sends only the item-scoped upload capability with its file bytes.
+    const contentMatch = method === 'POST' && uploadContentPath.exec(path);
+    const suppliedOrigin = req.headers.origin;
+    const matchesOrigin = configuredOrigin
+      ? suppliedOrigin === configuredOrigin
+      : ['http://' + req.headers.host, 'https://' + req.headers.host].includes(suppliedOrigin || '');
+    if (contentMatch) {
+      if (suppliedOrigin && !matchesOrigin) {
+        throw new RequestError(403, 'Request origin does not match this library.');
+      }
+      const upload = await webUploadContent(req, db, dataDir, contentMatch[1], contentMatch[2]);
+      for (const [name, value] of upload.headers) res.setHeader(name, value);
+      res.writeHead(upload.status);
+      res.end();
+      return;
+    }
+    if (!isAuthorized(req.headers.authorization, isConnector)) {
+      if (!isConnector) res.setHeader('WWW-Authenticate', 'Basic realm="Research library", charset="UTF-8"');
+      return json(res, 401, { error: 'Library credentials required.' });
+    }
+    if (!['GET', 'HEAD'].includes(method) && !req.headers.authorization?.startsWith('Bearer ')) {
+      if (!matchesOrigin) {
+        throw new RequestError(403, 'Request origin does not match this library.');
+      }
+    }
+    if (isConnector) {
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (typeof value === 'string') headers.set(name, value);
+      }
+      const options: RequestInit = { method, headers };
+      if (!['GET', 'HEAD'].includes(method)) options.body = new Uint8Array(await body(req, maxSize));
+      const result = await connector(new Request(url, options), db, dataDir);
+      for (const [name, value] of result.headers) res.setHeader(name, value);
+      res.writeHead(result.status);
+      res.end(Buffer.from(await result.arrayBuffer()));
+      return;
+    }
+    const origin = new URL(configuredOrigin || 'http://' + (req.headers.host || 'localhost'));
+    if (path.startsWith('/zapi/')) {
+      const normalized = new URL(path.slice(5) + url.search, origin);
+      const headers = new Headers();
+      for (const [key, val] of Object.entries(req.headers)) {
+        if (typeof val === 'string') headers.set(key, val);
+      }
+      const options: RequestInit = { method, headers };
+      if (!['GET', 'HEAD'].includes(method)) {
+        const limit = /^\/users\/1\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
+        options.body = new Uint8Array(await body(req, limit));
+      }
+      const apiReq = new Request(normalized, options);
+      const result = ['GET', 'HEAD'].includes(method)
+        ? await webRead(apiReq, db, dataDir)
+        : (await webUpload(apiReq, db, dataDir)) ?? (await webWrite(apiReq, db, dataDir));
+      if (!result) throw new RequestError(501, 'This Web API operation is unavailable in this release.');
+      for (const [key, val] of result.headers) res.setHeader(key, val);
+      res.writeHead(result.status);
+      res.end(method === 'HEAD' ? undefined : Buffer.from(await result.arrayBuffer()));
+      return;
+    }
+    if (path === '/api/changes' && method === 'GET') {
+      events.add(res);
+      return;
+    }
+    if (method === 'GET' || method === 'HEAD') {
+      if (await staticAsset(res, method, publicDir, path)) return;
+      if (path === '/' || path === '/mylibrary' || path === '/library' || path.startsWith('/library/')) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(method === 'HEAD' ? undefined : shell(origin));
+        return;
+      }
+    }
+    const file = /^\/files\/([^/]+)$/.exec(path);
+    if (file && ['GET', 'HEAD'].includes(method)) {
+      await attachment(req, res, file[1]);
+      return;
+    }
+    if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
+    if (path === '/api/items' && method === 'GET') return json(res, 200, listItems(db, url.searchParams));
+    const item = /^\/api\/items\/([^/]+)$/.exec(path);
+    if (item && method === 'GET') return json(res, 200, readItem(db, item[1]));
+    if (
+      (method === 'POST' && ['/api/collections', '/api/items'].includes(path)) || (item && method === 'PATCH')
+    ) {
+      if (!req.headers['content-type']?.startsWith('application/json')) {
+        throw new RequestError(415, 'Send JSON.');
+      }
+      const raw = await body(req, 1048576);
+      let input;
+      try {
+        input = object(JSON.parse(raw.toString()));
+      } catch {
+        throw new RequestError(400, 'Invalid JSON object.');
+      }
+      if (path === '/api/collections') return json(res, 201, createCollection(db, input));
+      return json(res, item ? 200 : 201, saveItem(db, input, item?.[1]));
+    }
+    throw new RequestError(404, 'Route not found.');
+  } catch (err) {
+    if (res.headersSent || res.destroyed) {
+      res.destroy();
+      return;
+    }
+    const known = err instanceof RequestError;
+    if (!known) console.error('Library request failed', err instanceof Error ? err.name : 'Error');
+    json(res, known ? err.status : 500, { error: known ? err.message : 'Library request failed.' });
+  }
+});
+server.requestTimeout = 180000;
+const port = Number(process.env.PORT || 8080);
+server.listen(
+  port,
+  process.env.BIND_HOST || '127.0.0.1',
+  () => console.log('Library ready on port ' + (server.address() as { port: number }).port),
+);
+function stop() {
+  events.close();
+  server.close(() => {
+    db.close();
+    process.exit(0);
+  });
+}
+process.once('SIGTERM', stop);
+process.once('SIGINT', stop);

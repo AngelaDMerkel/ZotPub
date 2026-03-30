@@ -1,0 +1,510 @@
+diff --git a/src/common/api.js b/src/common/api.js
+index a2deb7e..71330f1 100644
+--- a/src/common/api.js
++++ b/src/common/api.js
+@@ -46,56 +46,7 @@ Zotero.API = new function() {
+ 	 * Performs OAuth authorization
+ 	 */
+ 	this.authorize = async function() {
+-		if (this._deferred) {
+-			if (this._authWindow) {
+-				Zotero.Connector_Browser.bringToFront(false, this._authWindow.tabs[0]);
+-			}
+-			return this._deferred.promise;
+-		}
+-		this._deferred = Zotero.Promise.defer();
+-		this._deferred.promise
+-			.then((r) => {this._deferred = null}, (e) => {this._deferred = null});
+-		
+-		var oauthSimple = new OAuthSimple(config.OAUTH.ZOTERO.CLIENT_KEY,
+-			config.OAUTH.ZOTERO.CLIENT_SECRET);
+-		oauthSimple.setURL(config.OAUTH.ZOTERO.REQUEST_URL);
+-		oauthSimple.setAction("POST");
+-		
+-		let options = {
+-			body: '',
+-			headers: {"Authorization": oauthSimple.getHeaderString()}
+-		};
+-		try {
+-			let xmlhttp = await Zotero.HTTP.request("POST", config.OAUTH.ZOTERO.REQUEST_URL, options)
+-			// parse output and store token_secret
+-			var data = _decodeFormData(xmlhttp.responseText);
+-			_tokenSecret = data.oauth_token_secret;
+-			
+-			// get signed URL
+-			oauthSimple.signatures(data);
+-			oauthSimple.setURL(config.OAUTH.ZOTERO.AUTHORIZE_URL);
+-			var signature = oauthSimple.sign();
+-			
+-			// add parameters
+-			var url = signature.signed_url+"&library_access=1&notes_access=0&write_access=1&name=Zotero Connector for ";
+-			if (Zotero.isChrome) {
+-				url += "Chrome";
+-			} else if(Zotero.isSafari) {
+-				url += "Safari";
+-			} else if (Zotero.isFirefox) {
+-				url += "Firefox";
+-			} else if (Zotero.isEdge) {
+-				url += "Edge";
+-			}
+-			
+-			this._authWindow = await Zotero.Connector_Browser.openWindow(url, {width: 900, height: 600, type: 'normal',
+-				onClose: Zotero.API.onAuthorizationCancel.bind(Zotero.API)});
+-		}		
+-		catch (e) {
+-			Zotero.logError(`OAuth request failed with ${e.status}; response was ${e.responseText}`);
+-			this._deferred.reject(new Error("An invalid response was received from the Zotero server"));
+-		}
+-		return this._deferred.promise;
++		throw new Error("Online library saving is disabled in the NAS Connector.");
+ 	};
+ 	
+ 	/**
+@@ -265,41 +216,7 @@ Zotero.API = new function() {
+ 	 *     already authorized.
+ 	 */
+ 	this.createItem = async function(payload, askForAuth) {
+-		var userInfo = await Zotero.API.getUserInfo();
+-		if(!userInfo) {
+-			if(askForAuth === false) {
+-				throw new Error("Not authorized");
+-			}
+-			return Zotero.API.authorize().then(function() {
+-				return Zotero.API.createItem(payload, false);
+-			}, function(e) {
+-				e.message = `Authentication failed: ${e.message}`;
+-				throw e;
+-			})
+-		}
+-		
+-		var url = config.API_URL + "users/" + userInfo['auth-userID'] + "/items";
+-		var options = {
+-			body: JSON.stringify(payload),
+-			headers: {
+-				"Content-Type": "application/json",
+-				"Zotero-API-Key": userInfo['auth-token_secret'],
+-				"Zotero-API-Version": "3"
+-			}
+-		};
+-		try {
+-			var xhr = await Zotero.HTTP.request("POST", url, options);
+-			return xhr.responseText;
+-		}
+-		catch(e) {
+-			if (e.status === 403 && askForAuth !== false) {
+-				// Stored API key may have been revoked, so clear credentials and reauthorize
+-				await Zotero.API.clearCredentials();
+-				return Zotero.API.createItem(payload);
+-			}
+-			Zotero.logError(e);
+-			throw e;
+-		};
++		throw new Error("Online library saving is disabled in the NAS Connector.");
+ 	};
+ 	
+ 	/**
+@@ -312,95 +229,6 @@ Zotero.API = new function() {
+ 	 *     mimeType - the attachment MIME type
+ 	 */
+ 	this.uploadAttachment = async function(attachment) {
+-		const REQUIRED_PROPERTIES = ["data", "key", "md5", "mimeType"];
+-		for (const property of REQUIRED_PROPERTIES) {
+-			if (!attachment[property]) {
+-				throw new Error('Required property "' + property + '" not defined');
+-			}
+-		}
+-		
+-		if (/[^a-zA-Z0-9]/.test(attachment.key)) {
+-			throw new Error('Attachment key is invalid');
+-		}
+-		
+-		var data = {
+-			"md5":attachment.md5,
+-			"filename":attachment.filename,
+-			"filesize":attachment.data.byteLength,
+-			"mtime":(+new Date),
+-			"contentType":attachment.mimeType
+-		};
+-		if (attachment.charset) data.charset = attachment.charset;
+-		var dataString = [];
+-		for (const [key, value] of Object.entries(data)) {
+-			dataString.push(`${key}=${encodeURIComponent(value)}`);
+-		}
+-		data = dataString.join("&");
+-		
+-		const userInfo = await Zotero.API.getUserInfo()
+-		if (!userInfo) {
+-			// We should always have authorization credentials, since an item needs to
+-			// be created before we can upload data. Thus, this code is probably
+-			// unreachable, but it's here just in case.
+-			throw new Error("No authorization credentials available");
+-		}
+-		
+-		const url = config.API_URL + "users/" + userInfo['auth-userID'] + "/items/" + attachment.key + "/file";
+-		let options = {
+-			body: data,
+-			headers: {
+-				"Content-Type": "application/x-www-form-urlencoded",
+-				"If-None-Match": "*",
+-				"Zotero-API-Key": userInfo['auth-token_secret'],
+-				"Zotero-API-Version": "3"
+-			}
+-		};
+-		let xhr = await Zotero.HTTP.request("POST", url, options);
+-		try {
+-			var response = JSON.parse(xhr.responseText);
+-		} catch(e) {
+-			throw new Error("Error parsing JSON from server");
+-		}
+-		
+-		// { "exists": 1 } implies no further action necessary
+-		if (response.exists) {
+-			Zotero.debug("OAuth: Attachment exists; no upload necessary");
+-			return attachment;
+-		}
+-		
+-		Zotero.debug("OAuth: Upload authorized");
+-		
+-		// Append prefix and suffix to data array
+-		var prefixLength = Zotero.Utilities.getStringByteLength(response.prefix),
+-			suffixLength = Zotero.Utilities.getStringByteLength(response.suffix),
+-			uploadData = new Uint8Array(attachment.data.byteLength + prefixLength
+-				+ suffixLength);
+-		Zotero.Utilities.stringToUTF8Array(response.prefix, uploadData, 0);
+-		uploadData.set(new Uint8Array(attachment.data), prefixLength);
+-		Zotero.Utilities.stringToUTF8Array(response.suffix, uploadData,
+-			attachment.data.byteLength+prefixLength);
+-		
+-		await Zotero.HTTP.request("POST", response.url, {
+-			headers: {
+-				"Zotero-API-Key": userInfo['auth-token_secret'],
+-				"Zotero-API-Version": "3",
+-				"Content-Type": response.contentType
+-			},
+-			body: uploadData.buffer
+-		})
+-		// Upload complete; register it
+-		options = {
+-			body: `upload=${response.uploadKey}`,
+-			headers: {
+-				"Content-Type": "application/x-www-form-urlencoded",
+-				"If-None-Match": "*",
+-				"Zotero-API-Key": userInfo['auth-token_secret'],
+-				"Zotero-API-Version": "3"
+-			},
+-			successCodes: false
+-		};
+-		await Zotero.HTTP.request("POST", url, options);
+-		Zotero.debug("Zotero API: Upload registered");
+-		return attachment;
++		throw new Error("Online library saving is disabled in the NAS Connector.");
+ 	};
+ }
+\ No newline at end of file
+diff --git a/src/common/connector.js b/src/common/connector.js
+index 84f1ddb..2afcae5 100644
+--- a/src/common/connector.js
++++ b/src/common/connector.js
+@@ -31,7 +31,7 @@ Zotero.Connector = new function() {
+ 	this.isOnline = (Zotero.isSafari || Zotero.isFirefox) ? false : null;
+ 	this.clientVersion = '';
+ 	this.prefs = {
+-		reportActiveURL: true
++		reportActiveURL: false
+ 	};
+ 	
+ 	/**
+@@ -196,7 +196,18 @@ Zotero.Connector = new function() {
+ 		var timeout = "timeout" in options ? options.timeout : 15000;
+ 		var queryString = options.queryString ? ("?" + options.queryString) : "";
+ 		
+-		var uri = Zotero.Prefs.get('connector.url') + "connector/" + method + queryString;
++		// The package file is private to the extension and is read by the worker.
++		const configResponse = await fetch(chrome.runtime.getURL("nas-endpoint.json"));
++		if (!configResponse.ok) throw new Error("Configure the NAS Connector before saving.");
++		const { origin, token } = await configResponse.json();
++		const base = new URL(origin);
++		const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
++		if (origin !== base.origin || !(base.protocol === "https:" || (loopback && base.protocol === "http:"))
++				|| !token || !/^[a-z][a-z0-9]*(?:\/[a-z][a-z0-9]*)*$/i.test(method)) {
++			throw new Error("Invalid NAS Connector configuration or method.");
++		}
++		const uri = base.origin + "/connector/" + method + queryString;
++		headers.Authorization = "Bearer " + token;
+ 		if (headers["Content-Type"] == 'application/json') {
+ 			data = JSON.stringify(data);
+ 		}
+@@ -214,10 +225,19 @@ Zotero.Connector = new function() {
+ 			}
+ 			data = formData;
+ 		}
+-		options = { body: data, headers, successCodes: false, timeout };
++		// Reject redirects before any request can be replayed to another host.
++		if (data instanceof FormData) delete headers["Content-Type"];
+ 		let httpMethod = data === null ? "GET" : "POST";
+ 		try {
+-			const xhr = await Zotero.HTTP.request(httpMethod, uri, options);
++			const response = await fetch(uri, {
++				method: httpMethod, headers, body: data, redirect: "error", credentials: "omit",
++				signal: timeout ? AbortSignal.timeout(timeout) : undefined
++			});
++			const responseText = await response.text();
++			const xhr = {
++				status: response.status, response: responseText, responseText,
++				getResponseHeader: name => response.headers.get(name)
++			};
+ 			Zotero.Connector.clientVersion = xhr.getResponseHeader('X-Zotero-Version');
+ 			if (Zotero.Connector.isOnline !== true) {
+ 				Zotero.Connector.isOnline = true;
+diff --git a/src/common/inject/inject.jsx b/src/common/inject/inject.jsx
+index 31f96bc..c58a9d9 100644
+--- a/src/common/inject/inject.jsx
++++ b/src/common/inject/inject.jsx
+@@ -370,38 +370,12 @@ Zotero.Inject = {
+ 	 *     the status check, e.g., on a retry after it has already been displayed
+ 	 * return {Promise<Boolean>} whether the action should proceed
+ 	 */
+-	async checkActionToServer(permissionPromptShown=false) {
+-		var [firstSaveToServer, zoteroIsOnline] = await Zotero.Promise.all([
+-			Zotero.Prefs.getAsync('firstSaveToServer'),
+-			Zotero.Connector.checkIsOnline({active: true, permissionPromptShown})
+-		]);
+-		if (zoteroIsOnline) {
+-			return true;
+-		}
+-		// null means Safari blocked the localhost request, leaving Zotero's status unknown
+-		let localhostDenied = zoteroIsOnline === null;
+-		if (!localhostDenied && Zotero.isSafari) {
+-			await Zotero.HostPermissions.prompt({
+-				domains: ['repo.zotero.org', 'api.zotero.org']
+-			});
+-		}
+-		if (!firstSaveToServer) {
+-			return true;
+-		}
+-		var result = await this.firstSaveToServerPrompt(localhostDenied);
+-		if (result == 'server') {
+-			Zotero.Prefs.set('firstSaveToServer', false);
+-			return true;
+-		}
+-		else if (result == 'retry') {
+-			// If we perform the retry immediately and Zotero is still unavailable the prompt returns instantly
+-			// making the user interaction confusing so we wait a bit first
+-			await Zotero.Promise.delay(500);
+-			return this.checkActionToServer(true);
+-		}
+-		return false;
++	async checkActionToServer() {
++		// Refresh file-saving preferences before translation, including the first save.
++		await Zotero.Connector.checkIsOnline({active: true});
++		return true;
+ 	},
+-	
++
+ 	addKeyboardShortcut(eventDescriptor, fn, elem) {
+ 		elem = elem || document;
+ 		let listener = (event) => {
+diff --git a/src/common/itemSaver.js b/src/common/itemSaver.js
+index f20b72d..11f3e2d 100644
+--- a/src/common/itemSaver.js
++++ b/src/common/itemSaver.js
+@@ -92,17 +92,9 @@ ItemSaver.prototype = {
+ 	 */
+ 	saveItems: async function (items, attachmentCallback, itemsDoneCallback=()=>0) {
+ 		Zotero.debug(`ItemSaver.saveItems: Saving ${items.length} items`);
+-		try {
+-			return await this._saveToZotero(items, attachmentCallback, itemsDoneCallback);
+-		}
+-		catch (e) {
+-			if (e.status == 0) {
+-				return this._saveToServer(items, attachmentCallback, itemsDoneCallback);
+-			}
+-  			throw e;
+-		}
++		return this._saveToZotero(items, attachmentCallback, itemsDoneCallback);
+ 	},
+-	
++
+ 	_saveToZotero: async function (items, attachmentCallback, itemsDoneCallback=()=>0) {
+ 		this._items = items;
+ 		var payload = {
+diff --git a/src/common/repo.js b/src/common/repo.js
+index a1cfe7e..59c6e4d 100644
+--- a/src/common/repo.js
++++ b/src/common/repo.js
+@@ -23,109 +23,19 @@
+     ***** END LICENSE BLOCK *****
+ */
+ 
+-/**
+- * Intended behavior as follows:
+- * 1. Check for translator updates every REPOSITORY_CHECK_INTERVAL (24hrs) starting with
+- *    Zotero and cascading to the Zotero Repo
+- * 2. When translators retrieved from Zotero we get the full up-to-date translator metadata
+- * 3. When translators retrieved from the Zotero Repo we only fetch the diff between the last time
+- *    we checked the Repo and now
+- * 4. Can override to fetch all metadata from Zotero Repo if needed
+- */
++// The packaged translators make detection independent of desktop and cloud services.
+ Zotero.Repo = new function() {
+-	this.infoRe = /^\s*{[\S\s]*?}\s*?[\r\n]/;
+-
+-	async function checkRepositoryAccess() {
+-		if (!Zotero.isSafari) return;
+-		const hasPermission = await browser.permissions.contains({
+-			origins: ["https://repo.zotero.org/*"]
+-		});
+-		if (!hasPermission) {
+-			throw new Error('Repo: Skipping request without repo.zotero.org permission');
+-		}
++	async function bundled(name) {
++		const response = await fetch(chrome.runtime.getURL("nas-translators/" + name));
++		if (!response.ok) throw new Error("Packaged translator unavailable: " + name);
++		return response;
+ 	}
+-	
+-	/**
+-	 * Get translator code from repository
+-	 * @param {String} translatorID ID of the translator to retrieve code for
+-	 * @param {Boolean} debugMode used in translator tester to prevent fetching from repo
+-	 */
+-	this.getTranslatorCode = async function (translatorID, debugMode) {
+-		var translator = await Zotero.Translators.getWithoutCode(translatorID);
+-		var code;
+-		
+-		if (!ZOTERO_CONFIG.ALWAYS_FETCH_FROM_REPOSITORY) {
+-			// try standalone
+-			try {
+-				code = await Zotero.Connector.callMethod("getTranslatorCode", { translatorID: translatorID })
+-			}
+-			catch (e) {}
+-		}
+-		
+-		// Don't fetch from repo in debug mode
+-		if (!code && !debugMode) {
+-			// then try repo
+-			const url = `${ZOTERO_CONFIG.REPOSITORY_URL}code/${translatorID}?version=${Zotero.version}`;
+-			try {
+-				await checkRepositoryAccess();
+-				let xhr = await Zotero.HTTP.request("GET", url);
+-				code = xhr.responseText;
+-			}
+-			catch (e) {}
+-		}
+-		
+-		if (!code) {
+-			throw new Error(`Failed to fetch code for translator ${translator.label}`)
+-		}
+-		
+-		var m = Zotero.Repo.infoRe.exec(code);
+-		if (!m) {
+-			throw new Error("Invalid or missing translator metadata JSON object for " + translator.label);
+-		}
+-
+-		try {
+-			var metadata = JSON.parse(m[0]);
+-		} catch(e) {
+-			throw new Error("Invalid or missing translator metadata JSON object for " + translator.label);
+-		}
+-
+-		if(metadata.lastUpdated !== translator.lastUpdated) {
+-			if (Zotero.Date.sqlToDate(metadata.lastUpdated) > Zotero.Date.sqlToDate(translator.lastUpdated)) {
+-				Zotero.debug("Repo: Retrieved code for "+metadata.label+" newer than stored metadata; updating");
+-				await Zotero.Translators.updateTranslator(metadata);
+-			}
+-			// else {
+-			// 	Zotero.debug("Repo: Retrieved code for "+metadata.label+" older than stored metadata; not caching");
+-			// }
+-		}
+-		return code;
++	this.getTranslatorCode = async function(id) {
++		if (!/^[a-z0-9 -]+$/i.test(id)) throw new Error("Invalid translator ID");
++		return (await bundled(encodeURIComponent(id) + ".txt")).text();
+ 	};
+-	
+-	/**
+-	 * Retrieve translator metadata from Zotero Standalone
+-	 */
+ 	this.getTranslatorMetadataFromZotero = async function() {
+-		if (ZOTERO_CONFIG.ALWAYS_FETCH_FROM_REPOSITORY) {
+-			throw new Error("Cannot fetch metadata from Zotero when ALWAYS_FETCH_FROM_REPOSITORY is enabled");
+-		}
+-		let translatorMetadata = await Zotero.Connector.callMethod("getTranslators", {});
+-		Zotero.Prefs.set("connector.repo.lastCheck.localTime", Date.now());
+-		return translatorMetadata;
+-	}
+-	
+-	/**
+-	 * Retrieve metadata from repository
+-	 * @param reset {Boolean} When false only retrieves updates since last repo check
+-	 */
+-	this.getTranslatorMetadataFromServer = async function(reset=false) {
+-		var url = ZOTERO_CONFIG.REPOSITORY_URL + "metadata?version=" + Zotero.version + "&last="+
+-				(reset ? "0" : Zotero.Prefs.get("connector.repo.lastCheck.repoTime"));
+-
+-		await checkRepositoryAccess();
+-		xhr = await Zotero.HTTP.request('GET', url);
+-		var date = xhr.getResponseHeader("Date");
+-		Zotero.Prefs.set("connector.repo.lastCheck.localTime", Date.now());
+-		Zotero.Prefs.set("connector.repo.lastCheck.repoTime", Math.floor(Date.parse(date)/1000));
+-		return JSON.parse(xhr.responseText);
+-	}
+-}
+\ No newline at end of file
++		return (await bundled("index.json")).json();
++	};
++	this.getTranslatorMetadataFromServer = this.getTranslatorMetadataFromZotero;
++};
+diff --git a/src/common/translators.js b/src/common/translators.js
+index d410fe1..e56ce54 100644
+--- a/src/common/translators.js
++++ b/src/common/translators.js
+@@ -50,16 +50,8 @@ Zotero.Translators = new function() {
+ 		_translators = {};
+ 		_initializedPromise = new Promise(async (resolve, reject) => {
+ 			try {
+-				let translators = Zotero.Prefs.get("translatorMetadata");
+-				// No stored translators
+-				if (typeof translators !== "object" || !translators.length) {
+-					Zotero.debug(`Translators: First time launch, getting all translators.`);
+-					await this.updateFromRemote(true);
+-				}
+-				else {
+-					this._load(translators);
+-				}
+-				this.keepTranslatorsUpdated();
++				const metadata = await Zotero.Repo.getTranslatorMetadataFromZotero();
++				this._load(metadata);
+ 				resolve();
+ 			}
+ 			catch (e) {
+@@ -342,15 +334,7 @@ Zotero.Translators = new function() {
+ 	this.getCodeForTranslator = async function (translator) {
+ 		if (translator.code) return translator.code;
+ 		
+-		let code;
+-		try {
+-			code = Zotero.Prefs.get(Zotero.Translators.PREFS_TRANSLATOR_CODE_PREFIX + translator.translatorID);
+-		}
+-		catch (e) {
+-			code = await Zotero.Repo.getTranslatorCode(translator.translatorID);
+-			// Store in prefs for future retrieval
+-			Zotero.Prefs.set(Zotero.Translators.PREFS_TRANSLATOR_CODE_PREFIX + translator.translatorID, code);
+-		}
++		const code = await Zotero.Repo.getTranslatorCode(translator.translatorID);
+ 
+ 		translator.code = code;
+ 		return code;
+diff --git a/src/common/zotero.js b/src/common/zotero.js
+index 30fea4a..1681e6d 100644
+--- a/src/common/zotero.js
++++ b/src/common/zotero.js
+@@ -344,7 +344,7 @@ Zotero.Prefs = new function() {
+ 		"interceptKnownFileTypes": true,
+ 		"allowedCSLExtensionHosts": ["^https://raw\\.githubusercontent\\.com/", "^https://gitee\\.com/.+/raw/"],
+ 		"allowedInterceptHosts": [],
+-		"firstUse": true,
++		"firstUse": false,
+ 		"firstSaveToServer": true,
+ 		"suppressAllHostsRecommendation": false,
+ 		"reportTranslationFailure": true,

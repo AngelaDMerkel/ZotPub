@@ -1,0 +1,103 @@
+--- a/src/js/actions/meta.js
++++ b/src/js/actions/meta.js
+@@ -10,7 +10,8 @@
+ 
+ // must return template, cannot use backoff
+ const fetchItemTemplate = (itemType, subType = null, opts = {}) => {
+-	return async (dispatch) => {
++	return async (dispatch, getState) => {
++		const { apiKey, apiConfig } = getState().config;
+ 		dispatch({
+ 			type: REQUEST_ITEM_TEMPLATE,
+ 			itemType
+@@ -20,7 +21,7 @@
+ 			var template;
+ 			if(apiCheckCache(cacheKey)) {
+ 				try {
+-					template = (await api()
++					template = (await api(apiKey, apiConfig)
+ 						.template(itemType, subType)
+ 						.get({ ...opts, cache: 'force-cache' }))
+ 					.getData();
+@@ -29,7 +30,7 @@
+ 				}
+ 			}
+ 			if(!template) {
+-				template = (await api().template(itemType, subType).get(opts)).getData();
++				template = (await api(apiKey, apiConfig).template(itemType, subType).get(opts)).getData();
+ 			}
+ 			dispatch({
+ 				type: RECEIVE_ITEM_TEMPLATE,
+--- a/src/js/constants/defaults.js
++++ b/src/js/constants/defaults.js
+@@ -13,6 +13,7 @@
+ export const buyStorageUrl = websiteUrl + 'storage?ref=usb';
+ export const stylesSourceUrl = 'https://www.zotero.org/styles-files/styles.json';
+ export const stylesBaseUrl = 'https://www.zotero.org/styles/';
++export const nasChangesUrl = '';
+ export const streamingApiUrl = 'wss://stream.zotero.org/';
+ export const translateUrl = 'location' in window ? window.location.origin : '';
+ export const recognizerUrl = 'location' in window ? window.location.origin : '';
+--- a/src/js/component/zotero-streaming-client.js
++++ b/src/js/component/zotero-streaming-client.js
+@@ -31,6 +31,8 @@
+ 	const dispatch = useDispatch();
+ 	const apiKey = useSelector(state => state.config.apiKey);
+ 	const streamingApiUrl = useSelector(state => state.config.streamingApiUrl);
++	const nasChangesUrl = useSelector(state => state.config.nasChangesUrl);
++	const defaultLibraryKey = useSelector(state => state.config.defaultLibraryKey);
+ 	const externalLibraries = useSelector(state => state.config.libraries).filter(l => l.isExternal);
+ 	const ws = useRef(null);
+ 	const isTearDown = useRef(false);
+@@ -112,6 +114,19 @@
+ 			}
+ 		}
+ 	}, []);
++	useEffect(() => {
++		if (!nasChangesUrl || !defaultLibraryKey) return;
++		const url = new URL(nasChangesUrl, window.location.origin);
++		if (url.origin !== window.location.origin) return;
++		const changes = new EventSource(url);
++		changes.onmessage = event => {
++			const version = Number(event.data);
++			if (Number.isSafeInteger(version) && version > 0) {
++				dispatch(remoteLibraryUpdate(defaultLibraryKey, version));
++			}
++		};
++		return () => changes.close();
++	}, [nasChangesUrl, defaultLibraryKey, dispatch]);
+ 	return null;
+ }
+ 
+--- a/scripts/build.mjs
++++ b/scripts/build.mjs
+@@ -8,7 +8,6 @@
+ 	{ label: 'Version', cmd: 'npm', args: ['run', 'build:version'] },
+ 	{ label: 'Locale', cmd: 'npm', args: ['run', 'build:locale'] },
+ 	{ label: 'Modules', cmd: 'npm', args: ['run', 'build:fetch-or-build-modules'] },
+-	{ label: 'Fonts', cmd: 'npm', args: ['run', 'build:fonts'] },
+ 	{ label: 'Styles JSON', cmd: 'npm', args: ['run', 'build:styles-json'] },
+ 	{ label: 'Check Icons', cmd: 'npm', args: ['run', 'build:check-icons'] },
+ 	{ label: 'Citeproc', cmd: 'npm', args: ['run', 'build:citeproc-js'] },
+--- a/src/scss/base/_fonts.scss
++++ b/src/scss/base/_fonts.scss
+@@ -45,7 +45,5 @@
+ 	font-family: AvenirNextLTPro;
+ 	font-weight: 400;
+ 	font-style: normal;
+-	src:
+-		asset-url.font-url('36AC02_5_0.woff2') format('woff2'),
+-		asset-url.font-url('36AC02_5_0.woff') format('woff');
++	src: local('Avenir Next');
+ }
+--- a/scripts/prepare-citeproc-js.mjs
++++ b/scripts/prepare-citeproc-js.mjs
+@@ -8,7 +8,7 @@
+ 
+ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+ const stylesCacheTime = process.env.CITEPROC_JS_CACHE_TIME ?? 86400000;
+-const citeprocJSURL = 'https://raw.githubusercontent.com/zotero/zotero/master/chrome/content/zotero/xpcom/citeproc.js';
++const citeprocJSURL = 'https://raw.githubusercontent.com/zotero/zotero/d434694a031a9dbd4e8b0c786447f2bf27f2a07e/chrome/content/zotero/xpcom/citeproc.js';
+ 
+ (async () => {
+     const citeprocJSPath = join(ROOT, 'src', 'static', 'js', 'citeproc.js');

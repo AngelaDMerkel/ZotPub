@@ -1,0 +1,15 @@
+FROM --platform=$BUILDPLATFORM node:24-bookworm AS native_web_library
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY native-ui/ /opt/native-ui/
+RUN sh /opt/native-ui/build.sh /build
+
+FROM node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY server/ ./server/
+COPY scripts/import_zotero.py ./scripts/
+COPY --from=native_web_library /build/build/static/web-library/ /app/public/static/web-library/
+ENV NODE_ENV=production APP_DATA=/data TOKEN_FILE=/run/secrets/library-token BIND_HOST=0.0.0.0 PORT=8080
+USER node
+EXPOSE 8080
+CMD ["node", "server/http.ts"]
