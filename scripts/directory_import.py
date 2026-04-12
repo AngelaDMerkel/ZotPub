@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""Scan or import an explicitly staged Zotero folder. The web service owns staging and authentication."""
+
+import argparse
+from collections import defaultdict
+import contextlib
+import hashlib
+import json
+import mimetypes
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import sys
+import tempfile
+import unicodedata
+import zipfile
+
+import import_zotero as shared
+
+MAX_BYTES = 1024**3
+MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
+ANNOTATION_TYPES = {1: 'highlight', 2: 'note', 3: 'image', 4: 'ink', 5: 'underline', 6: 'text'}
+
+
+class Problem(ValueError):
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+def output_json(path, report):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False, encoding='utf-8') as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(report, handle, ensure_ascii=False, separators=(',', ':'))
+            handle.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def digest_stream(handle, algorithm='sha256'):
+    digest = hashlib.new(algorithm)
+    while chunk := handle.read(256 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def digest_file(path, algorithm='sha256'):
+    with path.open('rb') as handle:
+        return digest_stream(handle, algorithm)
+
+
+def manifest_input(manifest):
+    entries = manifest.get('files')
+    if not isinstance(entries, list):
+        raise Problem('invalid', 'Choose a Zotero data folder.')
+    files = {}
+    for entry in entries:
+        path = shared.safe_name(unicodedata.normalize('NFC', entry['path']))
+        size = entry['size']
+        if type(size) is not int or size < 0 or path in files:
+            raise Problem('invalid', 'Invalid or duplicate file in the selected folder.')
+        files[path] = size
+    if 'zotero.sqlite' not in files:
+        raise Problem('invalid', 'Choose the folder containing zotero.sqlite.')
+    if any(files.get('zotero.sqlite' + ext, 0) for ext in ('-journal', '-wal')):
+        raise Problem('source_open', 'Quit Zotero and select a fresh copy of its data folder.')
+    return files
+
+
+def open_source(root, files):
+    path = shared.confined(root, 'zotero.sqlite')
+    if not path.is_file() or path.stat().st_size != files['zotero.sqlite']:
+        raise Problem('invalid', 'The staged Zotero database is incomplete.')
+    if any(
+        p.is_file() and p.stat().st_size for p in (Path(str(path) + '-wal'), Path(str(path) + '-journal'))
+    ):
+        raise Problem('source_open', 'Quit Zotero and select a fresh copy of its data folder.')
+    src = sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)
+    src.row_factory = sqlite3.Row
+    src.execute('PRAGMA trusted_schema=OFF')
+    src.execute('PRAGMA query_only=ON')
+    return src
+
+
+def item_graph(src, library):
+    tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    annotation_select = 'an.parentItemID' if 'itemAnnotations' in tables else 'NULL'
+    annotation_join = 'LEFT JOIN itemAnnotations an USING(itemID)' if 'itemAnnotations' in tables else ''
+    db_hash = (
+        'a.storageHash'
+        if 'storageHash' in [r[1] for r in src.execute('PRAGMA table_info(itemAttachments)')]
+        else 'NULL'
+    )
+    # A library may contain items below a trashed note, attachment, or top-level item.
+    rows = src.execute(
+        f"""SELECT i.*, COALESCE(tc.typeName,t.typeName) AS itemType,
+        COALESCE(a.parentItemID,n.parentItemID,{annotation_select}) AS parentID, a.path,a.linkMode,a.contentType,
+        {db_hash} AS storageHash, d.itemID IS NOT NULL AS trashed, n.title AS noteTitle
+        FROM items i LEFT JOIN itemTypesCombined tc USING(itemTypeID) LEFT JOIN itemTypes t USING(itemTypeID)
+        LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID) {annotation_join}
+        LEFT JOIN deletedItems d USING(itemID) WHERE i.libraryID=?""",
+        (library,),
+    )
+    records = {row['itemID']: dict(row) for row in rows}
+    active = {}
+
+    def live(id_, ancestors):
+        if id_ not in active:
+            if id_ in ancestors or id_ not in records:
+                raise Problem('invalid', 'Invalid parent relationship in the source database.')
+            row = records[id_]
+            active[id_] = not row['trashed'] and (
+                row['parentID'] is None or live(row['parentID'], ancestors | {id_})
+            )
+        return active[id_]
+
+    titles = dict(
+        src.execute(
+            """SELECT d.itemID,v.value FROM itemData d JOIN itemDataValues v USING(valueID)
+        LEFT JOIN fieldsCombined fc USING(fieldID) LEFT JOIN fields f USING(fieldID) JOIN items i USING(itemID)
+        WHERE i.libraryID=? AND COALESCE(fc.fieldName,f.fieldName)='title' """,
+            (library,),
+        )
+    )
+    result = {}
+    for id_, row in records.items():
+        if not live(id_, set()):
+            continue
+        key = shared.key_of(row['key'])
+        if key in result or not row['itemType']:
+            raise Problem('invalid', 'Invalid or duplicate item key in the source.')
+        row['parent'] = shared.key_of(records[row['parentID']]['key']) if row['parentID'] else None
+        row['title'] = titles.get(id_) or row['noteTitle'] or key
+        result[key] = row
+    return result
+
+
+def collection_graph(src, library):
+    deleted = (
+        {r[0] for r in src.execute('SELECT collectionID FROM deletedCollections')}
+        if src.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections'"
+        ).fetchone()
+        else set()
+    )
+    children = defaultdict(list)
+    for row in src.execute(
+        'SELECT collectionID,parentCollectionID,key,collectionName FROM collections WHERE libraryID=?',
+        (library,),
+    ):
+        children[row['parentCollectionID']].append(row)
+    todo = [(None, r) for r in children[None]]
+    result = {}
+    while todo:
+        parent, row = todo.pop()
+        if row['collectionID'] in deleted:
+            continue
+        key = shared.key_of(row['key'])
+        result[key] = (row['collectionName'], parent)
+        todo.extend((key, child) for child in children[row['collectionID']])
+    return result
+
+
+def link_name(path):
+    path = (path or '').replace('\\', '/')
+    if path.startswith('attachments:'):
+        return shared.safe_name(path[len('attachments:') :])
+    # Absolute desktop paths must never be opened on the NAS.
+    suffix = re.sub(r'^[A-Za-z]:/', '', path).lstrip('/')
+    return shared.safe_name(suffix)
+
+
+def is_snapshot(name, mime):
+    return mime in ('text/html', 'application/xhtml+xml') or name.lower().endswith(
+        ('.html', '.htm', '.xhtml')
+    )
+
+
+def plan(src, files, resolutions):
+    if not isinstance(resolutions, dict):
+        raise Problem('invalid', 'Invalid attachment replacement list.')
+    libraries = src.execute('SELECT libraryID,type FROM libraries').fetchall()
+    if any(r['type'] == 'group' for r in libraries):
+        raise Problem(
+            'groups', 'Group libraries need a separate destination. Choose a personal library to continue.'
+        )
+    users = [r['libraryID'] for r in libraries if r['type'] == 'user']
+    if len(users) != 1:
+        raise Problem('invalid', 'No unique personal library was found.')
+    records = item_graph(src, users[0])
+    collections = collection_graph(src, users[0])
+    counts = dict(
+        collections=len(collections), references=0, notes=0, documents=0, embeddedImages=0, annotations=0
+    )
+    contents = defaultdict(list)
+    for rel in files:
+        parts = rel.split('/')
+        if len(parts) > 2 and parts[0] == 'storage' and all(not part.startswith('.') for part in parts[2:]):
+            contents[parts[1]].append(rel)
+    missing, needed, attachments = [], {}, {}
+    used_resolutions = set()
+    for key, row in records.items():
+        type_ = row['itemType']
+        if type_ != 'attachment':
+            counts[{'note': 'notes', 'annotation': 'annotations'}.get(type_, 'references')] += 1
+            continue
+        mode = row['linkMode']
+        if mode not in MODE:
+            raise Problem('invalid', 'Unsupported attachment link mode for ' + key + '.')
+        if mode == 3:  # Web links have metadata and no local bytes.
+            continue
+        counts['embeddedImages' if mode == 4 else 'documents'] += 1
+        if mode == 2:
+            relative = link_name(row['path'])
+        else:
+            path = row['path'] or ''
+            if not path.startswith('storage:'):
+                raise Problem('invalid', 'Stored attachment has no usable filename: ' + key)
+            relative = shared.safe_name(path[8:])
+        relative = unicodedata.normalize('NFC', relative)
+        name = PurePosixPath(relative).name
+        mime = row['contentType'] or mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        expected = 'storage/' + key + '/' + relative
+        kind = 'linked' if mode == 2 else 'webdav'
+        spec = dict(name=name, relative=relative, mime=mime, key=key)
+        if mode != 2 and expected in files:
+            paths = sorted(contents[key]) if is_snapshot(name, mime) else [expected]
+            needed.update({p: files[p] for p in paths})
+            spec.update(source='stored', path=expected, parts=paths)
+        elif key in resolutions:
+            resolution = resolutions[key]
+            staged = 'resolutions/' + key + ('.file' if kind == 'linked' else '.zip')
+            if (
+                resolution.get('path') != staged
+                or resolution.get('kind') != kind
+                or type(resolution.get('size')) is not int
+                or resolution['size'] < 0
+            ):
+                raise Problem('invalid', 'Invalid replacement for ' + key)
+            needed[staged] = resolution['size']
+            spec.update(source=kind, path=staged, parts=[staged])
+            used_resolutions.add(key)
+        else:
+            owner = records.get(row['parent']) or row
+            missing.append(dict(key=key, name=name, item=owner['title'], kind=kind, relativePath=relative))
+        attachments[key] = spec
+    if set(resolutions) != used_resolutions:
+        raise Problem('invalid', 'The replacement list contains an unexpected attachment.')
+    if any(size > MAX_BYTES for size in needed.values()):
+        raise Problem('invalid', 'An attachment exceeds the 1 GiB import limit.')
+    return (
+        records,
+        collections,
+        attachments,
+        dict(counts=counts, needed=[dict(path=p, size=n) for p, n in needed.items()], missing=missing),
+    )
+
+
+def previously_imported(dst, records, collections):
+    if not dst.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zotero_imported'"
+    ).fetchone():
+        return False
+    known = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+    return (
+        bool(records or collections)
+        and all(('item', k) in known for k in records)
+        and all(('collection', k) in known for k in collections)
+    )
+
+
+def annotation_fields(src, id_):
+    row = src.execute('SELECT * FROM itemAnnotations WHERE itemID=?', (id_,)).fetchone()
+    if not row:
+        raise Problem('invalid', 'Missing annotation metadata.')
+    fields = {
+        'annotation' + k[0].upper() + k[1:]: row[k]
+        for k in ('text', 'comment', 'color', 'pageLabel', 'sortIndex', 'position', 'authorName')
+        if row[k] is not None
+    }
+    fields['annotationType'] = ANNOTATION_TYPES.get(row['type'])
+    if not fields['annotationType']:
+        raise Problem('invalid', 'Unsupported annotation type.')
+    if 'isExternal' in row.keys():
+        fields['annotationIsExternal'] = bool(row['isExternal'])
+    return fields
+
+
+def item_metadata(src, row, file):
+    data = shared.metadata(src, row, False, include_children=False)
+    if row['parent']:
+        data['parentItem'] = row['parent']
+    if row['itemType'] == 'annotation':
+        data.update(annotation_fields(src, row['itemID']))
+    if row['itemType'] == 'attachment':
+        data['linkMode'] = MODE[row['linkMode']]
+        data['contentType'] = row['contentType'] or ''
+        if file:
+            data['filename'] = file['name']
+            data['contentType'] = file['mime']
+            if data['title'] == row['key']:
+                data['title'] = file['name']
+    return data
+
+
+def copy_and_hash(reader, writer):
+    """Hash source bytes before writing; the installed NAS file is independently read back."""
+    digest = hashlib.sha256()
+    size = 0
+    while block := reader.read(1024 * 1024):
+        size += len(block)
+        if size > MAX_BYTES:
+            raise Problem('invalid', 'An attachment exceeds the 1 GiB import limit.')
+        digest.update(block)
+        writer.write(block)
+    return digest.hexdigest()
+
+
+def member_digests(entries, opener):
+    if len(entries) > 100000:
+        raise Problem('invalid', 'A snapshot contains too many files.')
+    checks = {}
+    for name, source in entries.items():
+        with opener(source) as reader:
+            checks[name] = digest_stream(reader)
+    return checks
+
+
+def pack_snapshot(entries, opener, writer):
+    # Hash each original member independently of the new managed ZIP's compressed representation.
+    hashes = member_digests(entries, opener)
+    shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES)
+    return hashes
+
+
+def write_payload(root, spec, handle):
+    key, name, mime = spec['key'], spec['name'], spec['mime']
+    main = shared.confined(root, spec['path'])
+    if spec['source'] == 'stored' and is_snapshot(name, mime) and len(spec['parts']) > 1:
+        entries = {p[len('storage/' + key + '/') :]: shared.confined(root, p) for p in spec['parts']}
+        if sum(p.stat().st_size for p in entries.values()) > MAX_BYTES:
+            raise Problem('invalid', 'Snapshot exceeds the 1 GiB import limit.')
+        hashes = pack_snapshot(entries, lambda p: p.open('rb'), handle)
+        return name + '.zip', 'application/zip', hashes
+    if spec['source'] == 'webdav':
+        with zipfile.ZipFile(main) as archive:
+            raw_members = shared.zip_members(archive)
+            members = {unicodedata.normalize('NFC', n): info for n, info in raw_members.items()}
+            if len(members) != len(raw_members):
+                raise Problem('invalid', 'Archive contains duplicate normalized names.')
+            if spec['relative'] not in members:
+                raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
+            if is_snapshot(name, mime) and len(members) > 1:
+                if sum(info.file_size for info in members.values()) > MAX_BYTES:
+                    raise Problem('invalid', 'Snapshot exceeds the 1 GiB import limit.')
+                hashes = pack_snapshot(members, archive.open, handle)
+                return name + '.zip', 'application/zip', hashes
+            with archive.open(members[spec['relative']]) as reader:
+                digest = copy_and_hash(reader, handle)
+    else:
+        with main.open('rb') as reader:
+            digest = copy_and_hash(reader, handle)
+    return name, mime, digest
+
+
+def prepare_files(root, attachments, records, needed, temp):
+    for part in needed:
+        path = shared.confined(root, part['path'])
+        if not path.is_file() or path.stat().st_size != part['size']:
+            raise Problem('unresolved', 'Transfer incomplete: ' + part['path'])
+    for key, spec in attachments.items():
+        path = temp / key
+        with path.open('xb') as handle:
+            name, mime, original = write_payload(root, spec, handle)
+        # A Zotero sync hash, when available for a recovered individual file, authenticates the choice.
+        expected = records[key]['storageHash']
+        if (
+            spec['source'] != 'stored'
+            and mime != 'application/zip'
+            and expected
+            and re.fullmatch('[a-fA-F0-9]{32}', expected)
+        ):
+            if digest_file(path, 'md5') != expected.lower():
+                raise Problem('verification', 'Replacement checksum differs from Zotero for ' + key + '.')
+        if isinstance(original, dict):
+            with zipfile.ZipFile(path) as packed:
+                if member_digests(shared.zip_members(packed), packed.open) != original:
+                    raise Problem('verification', 'Snapshot contents differ for ' + key + '.')
+            original = digest_file(path)
+        spec.update(name=name, mime=mime, sha256=original, temp=path)
+
+
+def check_data(kind, data):
+    if kind == 'note':
+        return {k: data.get(k) for k in ('note', 'parentItem')}
+    return {
+        k: data.get(k)
+        for k in (
+            'parentItem',
+            'annotationType',
+            'annotationText',
+            'annotationComment',
+            'annotationColor',
+            'annotationPageLabel',
+            'annotationPosition',
+            'annotationSortIndex',
+            'annotationAuthorName',
+            'annotationIsExternal',
+        )
+    }
+
+
+def source_annotations_and_notes(src, records, attachments):
+    for key, row in records.items():
+        yield key, item_metadata(src, row, attachments.get(key))
+
+
+def table_exists(db, name):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+
+def ensure_tracking(db):
+    db.execute(
+        'CREATE TABLE IF NOT EXISTS zotero_imported(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))'
+    )
+    db.execute('CREATE TABLE IF NOT EXISTS zotero_directory_seen(id TEXT PRIMARY KEY)')
+    db.execute(
+        'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
+    )
+
+
+def migrate_embedded(db, data_by_key, owned):
+    """Promote old CLI nested JSON to first-class items, carrying any NAS edits forward."""
+    old = {}
+    for owner, raw in db.execute(
+        "SELECT id,data FROM items WHERE json_type(data,'$.notes')='array' OR json_type(data,'$.annotations')='array'"
+    ).fetchall():
+        if ('item', owner) not in owned:
+            continue
+        data = json.loads(raw)
+        changed = False
+        for field, kind in (('notes', 'note'), ('annotations', 'annotation')):
+            retained = []
+            for child in data.get(field, []):
+                key = child.get('key') if isinstance(child, dict) else None
+                if key not in data_by_key or data_by_key[key]['itemType'] != kind:
+                    retained.append(child)
+                    continue
+                changed = True
+                old[key] = {**data_by_key[key], **child, 'parentItem': child.get('parentItem') or owner}
+            if changed and field in data:
+                data[field] = retained
+        if changed:
+            db.execute(
+                'UPDATE items SET data=?,version=version+1 WHERE id=?',
+                (json.dumps(data, ensure_ascii=False), owner),
+            )
+    return old
+
+
+def imported_collections(dst, collections, owned):
+    for key, (name, parent) in collections.items():
+        if ('collection', key) in owned:
+            continue
+        if dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
+            raise Problem('verification', 'A NAS collection already uses source key ' + key + '.')
+        if not parent or dst.execute('SELECT 1 FROM collections WHERE id=?', (parent,)).fetchone():
+            dst.execute('INSERT INTO collections(id,name,parent_id) VALUES(?,?,?)', (key, name, parent))
+        shared.mark(dst, 'collection', key)
+
+
+def materialize(src, dst, records, collections, data_by_key, report):
+    ensure_tracking(dst)
+    owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+    imported_collections(dst, collections, owned)
+    embedded = migrate_embedded(dst, data_by_key, owned)
+    known_files = {r[0] for r in dst.execute('SELECT id FROM attachments')}
+    seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
+    processed = set()
+    deleted = (
+        set(dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
+        if table_exists(dst, 'web_deleted')
+        else set()
+    )
+    inserted = set()
+    preserved_deletes = set()
+
+    # All note parent rows must exist before storing files attached to them.
+    def save(key):
+        if key in processed:
+            return
+        processed.add(key)
+        original = data_by_key[key]
+        parent = original.get('parentItem')
+        if parent and not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
+            save(parent)
+        row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        parent_data = (
+            dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone() if parent else None
+        )
+        parent_removed = parent and (not parent_data or json.loads(parent_data[0]).get('deleted'))
+        legacy_child = bool(
+            parent and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
+        )
+        if row:
+            if ('item', key) not in owned:
+                # Older versions promote edited child notes on first edit.
+                if not (legacy_child and json.loads(row[0]).get('parentItem') == parent):
+                    raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
+                shared.mark(dst, 'item', key)
+            return
+        if (
+            key in deleted
+            or ('item', key) in owned
+            or parent_removed
+            or (('attachment', key) in owned and key not in known_files)
+            or (
+                legacy_child
+                and parent not in seen_before
+                and key not in embedded
+                and original['itemType'] == 'note'
+            )
+        ):
+            preserved_deletes.add(key)
+            dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)", (key,))
+            return
+        if key in known_files and ('attachment', key) not in owned:
+            raise Problem('verification', 'A NAS attachment already uses source key ' + key + '.')
+        value = embedded.get(key, original)
+        if key in known_files and table_exists(dst, 'web_file_data'):
+            overlay = dst.execute('SELECT data FROM web_file_data WHERE key=?', (key,)).fetchone()
+            if overlay:
+                value = {**value, **json.loads(overlay[0])}
+                dst.execute('DELETE FROM web_file_data WHERE key=?', (key,))
+        dst.execute(
+            'INSERT INTO items(id,data,updated) VALUES(?,?,?)',
+            (key, json.dumps(value, ensure_ascii=False), value['dateModified']),
+        )
+        shared.mark(dst, 'item', key)
+        if key not in embedded and key not in known_files:
+            inserted.add(key)
+
+    for key in records:
+        save(key)
+    for (
+        collection,
+        item,
+    ) in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
+        JOIN items i USING(itemID)"""):
+        if item in inserted and collection in collections:
+            dst.execute(
+                'INSERT OR IGNORE INTO memberships SELECT ?,id FROM collections WHERE id=?',
+                (item, collection),
+            )
+    dst.executemany('INSERT OR IGNORE INTO zotero_directory_seen VALUES(?)', ((k,) for k in records))
+    return owned, inserted, preserved_deletes
+
+
+def audit(report, category, key, status, **details):
+    if status == 'verified':
+        report['verified'][category] += 1
+    else:
+        report['preserved'][category] += 1
+    report['records'].append(dict(kind=category, key=key, status=status, **details))
+
+
+def verify_note_rows(dst, data_by_key, inserted, report):
+    for key, source in data_by_key.items():
+        kind = source['itemType']
+        if kind not in ('note', 'annotation'):
+            continue
+        row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        dest = json.loads(row[0]) if row else {}
+        same = bool(row and not dest.get('deleted') and check_data(kind, source) == check_data(kind, dest))
+        parent = source.get('parentItem')
+        if same and parent:
+            parent_row = dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone()
+            same = bool(parent_row and not json.loads(parent_row[0]).get('deleted'))
+        if key in inserted and not same:
+            raise Problem('verification', 'Note or annotation verification failed for ' + key + '.')
+        audit(
+            report,
+            'notes' if kind == 'note' else 'annotations',
+            key,
+            'verified' if same else 'preserved',
+            parent=parent,
+        )
+
+
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report):
+    for key, spec in files.items():
+        current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
+        parent = records[key]['parent'] or key
+        data_row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        if key in preserved_deletes or not data_row or (not current and ('attachment', key) in owned):
+            audit(report, 'files', key, 'preserved', name=spec['name'], reason='deleted on NAS')
+            continue
+        if not current:
+            relative = f'files/import-{key}-{spec["sha256"]}'
+            dest = shared.confined(root, relative)
+            try:
+                os.link(spec['temp'], dest)
+                created.append(dest)
+            except FileExistsError:
+                pass
+            dst.execute(
+                'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
+                (key, parent, spec['name'], spec['mime'], relative),
+            )
+            shared.mark(dst, 'attachment', key)
+        else:
+            relative = current[1]
+            if ('attachment', key) not in owned:
+                raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
+        if not relative.startswith('files/'):
+            raise Problem('verification', 'Invalid managed file path for ' + key + '.')
+        dest = shared.confined(root, relative)
+        if not dest.is_file():
+            raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
+        actual = digest_file(dest)
+        initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
+        if initial and relative == initial[0] and actual != initial[1]:
+            raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
+        if not current and actual != spec['sha256']:
+            raise Problem('verification', 'File checksum verification failed for ' + key + '.')
+        data = json.loads(data_row[0])
+        same = (
+            actual == spec['sha256']
+            and (not current or current[0] == parent)
+            and not data.get('deleted')
+            and (data.get('parentItem') or key) == parent
+        )
+        audit(
+            report,
+            'files',
+            key,
+            'verified' if same else 'preserved',
+            name=spec['name'],
+            sourceSHA256=spec['sha256'],
+            destinationSHA256=actual,
+            parent=parent,
+        )
+        dst.execute('INSERT OR IGNORE INTO zotero_directory_files VALUES(?,?,?)', (key, relative, actual))
+
+
+def execute(command, source, data, manifest):
+    source = source.resolve(strict=True)
+    data = data.resolve(strict=True)
+    source_bytes = manifest_input(manifest)
+    target = shared.confined(data, 'library.sqlite')
+    if not target.is_file() or target.samefile(shared.confined(source, 'zotero.sqlite')):
+        raise Problem('invalid', 'Choose a separate, initialized NAS library.')
+    mode = 'ro' if command == 'scan' else 'rw'
+    with (
+        contextlib.closing(open_source(source, source_bytes)) as src,
+        contextlib.closing(sqlite3.connect(target.as_uri() + '?mode=' + mode, uri=True, timeout=30)) as dst,
+    ):
+        dst.execute('PRAGMA foreign_keys=ON')
+        records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
+        report['previouslyImported'] = previously_imported(dst, records, collections)
+        if command == 'scan':
+            return report
+        if report['missing']:
+            raise Problem('unresolved', 'Locate all missing files before importing.')
+        stats = {'notes': 0, 'files': 0, 'annotations': 0}
+        report.update(verified=dict(stats), preserved=dict(stats), records=[])
+        output = shared.confined(data, 'files')
+        output.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
+            prepare_files(source, attachments, records, report['needed'], Path(temp))
+            data_by_key = dict(source_annotations_and_notes(src, records, attachments))
+            created = []
+            dst.execute('BEGIN IMMEDIATE')
+            try:
+                owned, inserted, preserved_deletes = materialize(
+                    src, dst, records, collections, data_by_key, report
+                )
+                assemble_files(dst, data, attachments, records, owned, preserved_deletes, created, report)
+                verify_note_rows(dst, data_by_key, inserted, report)
+                dst.commit()
+            except BaseException:
+                # Remove files exclusively created by this attempt before releasing its DB write lock.
+                for path in created:
+                    path.unlink(missing_ok=True)
+                dst.rollback()
+                raise
+        return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('scan', 'import'))
+    for name in ('source', 'data', 'manifest', 'report'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        manifest = json.loads(args.manifest.read_text())
+        result = execute(args.command, args.source, args.data, manifest)
+    except Problem as exc:
+        output_json(args.report, dict(error=str(exc), code=exc.code))
+        return 1
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        OverflowError,
+        sqlite3.Error,
+        zipfile.BadZipFile,
+        RuntimeError,
+    ) as exc:
+        # Filesystem errors can contain internal absolute staging paths.
+        detail = (
+            str(exc)
+            if isinstance(exc, shared.ImportProblem)
+            else 'Invalid or unreadable Zotero database or attachment.'
+        )
+        output_json(args.report, dict(error=detail, code='invalid'))
+        return 1
+    output_json(args.report, result)
+    if args.command == 'import':
+        summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing')}
+        output_json(Path(str(args.report) + '.summary.json'), summary)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

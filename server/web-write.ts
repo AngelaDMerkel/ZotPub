@@ -148,12 +148,14 @@ function itemWrite(
     const obj = webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
     const parentType = obj.data.itemType;
-    if (
-      data.itemType === 'annotation'
-        ? parentType !== 'attachment'
-        : (!['note', 'attachment'].includes(String(data.itemType)) ||
-          ['note', 'annotation', 'attachment'].includes(String(parentType)))
-    ) reject(400, 'Invalid parent item type');
+    const imageInNote = data.itemType === 'attachment' && data.linkMode === 'embedded_image';
+    const ordinaryParent = !['note', 'annotation', 'attachment'].includes(String(parentType));
+    const validParent = data.itemType === 'annotation'
+      ? parentType === 'attachment'
+      : imageInNote
+      ? parentType === 'note'
+      : ['note', 'attachment'].includes(String(data.itemType)) && ordinaryParent;
+    if (!validParent) reject(400, 'Invalid parent item type');
     if (Array.isArray(memberships) && memberships.length) {
       reject(400, 'Child items cannot be added to collections');
     }

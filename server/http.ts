@@ -19,6 +19,7 @@ import { connector } from './connector.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
 import { changeFeed } from './changes.ts';
+import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
@@ -35,6 +36,7 @@ const keyDigest = digest(token);
 const db = openLibrary(dataDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
+const directoryImports = createDirectoryImports(dataDir);
 const maxSize = 128 * 1024 * 1024;
 
 function isAuthorized(value: string | undefined, connectorOnly: boolean) {
@@ -77,10 +79,16 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
   }
   if (!file.startsWith(root)) throw new RequestError(403, 'Invalid attachment path.');
   const size = statSync(file).size;
-  const pdf = row.mime === 'application/pdf';
-  res.setHeader('Content-Type', pdf ? 'application/pdf' : 'application/octet-stream');
+  // The native note editor displays imported raster images from this endpoint.
+  const mime = String(row.mime);
+  const raster = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'].includes(
+    mime,
+  );
+  const inline = raster || mime === 'application/pdf';
+  if (raster) res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+  res.setHeader('Content-Type', inline ? mime : 'application/octet-stream');
   const filename = encodeURIComponent(String(row.name)).replace(/'/g, '%27');
-  res.setHeader('Content-Disposition', (pdf ? 'inline' : 'attachment') + "; filename*=UTF-8''" + filename);
+  res.setHeader('Content-Disposition', (inline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + filename);
   res.setHeader('Accept-Ranges', 'bytes');
   let start = 0, end = size - 1;
   if (req.headers.range) {
@@ -148,6 +156,7 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
+    if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
       const headers = new Headers();
       for (const [name, value] of Object.entries(req.headers)) {
@@ -231,7 +240,10 @@ const server = createServer(async (req, res) => {
     json(res, known ? err.status : 500, { error: known ? err.message : 'Library request failed.' });
   }
 });
-server.requestTimeout = 180000;
+// A large library file can take longer than three minutes over a tailnet link.
+server.requestTimeout = 0;
+server.headersTimeout = 60_000;
+server.timeout = 180_000;
 const port = Number(process.env.PORT || 8080);
 server.listen(
   port,
@@ -239,6 +251,7 @@ server.listen(
   () => console.log('Library ready on port ' + (server.address() as { port: number }).port),
 );
 function stop() {
+  directoryImports.close();
   events.close();
   server.close(() => {
     db.close();

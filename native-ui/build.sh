@@ -22,6 +22,9 @@ git submodule update --init --depth 1 --jobs 4
 git submodule update --init --recursive --depth 1 --jobs 4 modules/web-common
 git apply --check "$tools_dir/nas-web-library.patch"
 git apply "$tools_dir/nas-web-library.patch"
+git apply --check "$tools_dir/directory-import.patch"
+git apply "$tools_dir/directory-import.patch"
+cp -R "$tools_dir/features/library-import" src/js/component/nas-library-import
 npm ci --include=dev --no-audit --no-fund
 
 archive=$(mktemp)

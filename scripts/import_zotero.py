@@ -168,7 +168,7 @@ def file_bytes(options, key, relative, mime, writer):
             return name, mime
 
 
-def metadata(src, item, has_annotations):
+def metadata(src, item, has_annotations, *, include_children=True):
     item_id = item['itemID']
     fields = dict(src.execute('''SELECT COALESCE(fc.fieldName, f.fieldName), v.value
         FROM itemData d JOIN itemDataValues v USING(valueID)
@@ -185,10 +185,16 @@ def metadata(src, item, has_annotations):
         creators.append({'creatorType': role, **person})
     tags = [{'tag': tag, 'type': kind} for tag, kind in src.execute('''SELECT name, type FROM itemTags
         JOIN tags USING(tagID) WHERE itemID=? ORDER BY name''', (item_id,))]
-    notes = [dict(n) for n in src.execute('''SELECT i.key, n.note, n.title FROM itemNotes n
-        JOIN items i USING(itemID) WHERE parentItemID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)''', (item_id,))]
-    if item['itemType'] == 'note' and (n := src.execute('SELECT note, title FROM itemNotes WHERE itemID=?', (item_id,)).fetchone()):
-        fields.update(n)
+    notes = []
+    if include_children:
+        notes = [dict(n) for n in src.execute('''SELECT i.key, n.note, n.title FROM itemNotes n
+            JOIN items i USING(itemID) WHERE parentItemID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)''', (item_id,))]
+    if item['itemType'] in ('note', 'attachment'):
+        attached_note = src.execute('SELECT note, title FROM itemNotes WHERE itemID=?', (item_id,)).fetchone()
+        if attached_note:
+            fields['note'] = attached_note['note'] or ''
+            if item['itemType'] == 'note':
+                fields['title'] = attached_note['title'] or ''
     fields.update(key=item['key'], itemType=item['itemType'], creators=creators, tags=tags,
                   dateAdded=item['dateAdded'].replace(' ', 'T') + 'Z', dateModified=item['dateModified'].replace(' ', 'T') + 'Z')
     fields.setdefault('title', fields.get('caseName') or fields.get('nameOfAct') or fields.get('subject') or item['key'])

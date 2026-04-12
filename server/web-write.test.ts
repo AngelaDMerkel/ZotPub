@@ -29,9 +29,9 @@ test('Web Library writes, stale edits, batch memberships, trash and out-of-band 
   try {
     ensureWebVersions(db);
     const beforeEmpty = webVersion(db);
-    assert.equal((await send('DELETE','items?itemKey=')).status,204);
-    assert.equal((await send('DELETE','items')).status,400);
-    assert.equal(webVersion(db),beforeEmpty);
+    assert.equal((await send('DELETE', 'items?itemKey=')).status, 204);
+    assert.equal((await send('DELETE', 'items')).status, 400);
+    assert.equal(webVersion(db), beforeEmpty);
     const col = await (await send('POST', 'collections', [{ name: 'Inbox' }])).json();
     const collection = col.success['0'];
     assert.equal(col.successful['0'].data.name, 'Inbox');
@@ -55,7 +55,17 @@ test('Web Library writes, stale edits, batch memberships, trash and out-of-band 
       parentItem: id,
       note: '<p>Evidence</p>',
     }]);
-    assert.ok((await notes.json()).success['0']);
+    const noteKey = (await notes.json()).success['0'];
+    assert.ok(noteKey);
+    const image = {
+      itemType: 'attachment',
+      linkMode: 'embedded_image',
+      parentItem: noteKey,
+      contentType: 'image/png',
+    };
+    const imageBatch = await (await send('POST', 'items', [image, { ...image, parentItem: id }])).json();
+    assert.equal(imageBatch.successful['0'].data.parentItem, noteKey);
+    assert.equal(imageBatch.failed['1'].code, 400);
     assert.equal(
       (await send(
         'PATCH',

@@ -18,4 +18,4 @@ with tempfile.TemporaryDirectory() as temp:
         sys.exit("Unexpected upstream schema checksum")
     schema.write_bytes(contents)
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(Path(__file__).parent),
-                    "-p", "test_import_zotero.py"], env={**os.environ, "ZOTERO_TEST_SCHEMA": str(schema)}, check=True)
+                    "-p", "test_*.py"], env={**os.environ, "ZOTERO_TEST_SCHEMA": str(schema)}, check=True)
