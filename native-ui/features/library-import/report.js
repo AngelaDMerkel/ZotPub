@@ -41,7 +41,10 @@ export function reportCSV(report) {
     '',
     '',
   ]);
+  // Missing attachments have their own rows below, including their source reference.
+  const missingByKey = new Set((report.missing || []).map((file) => file.key));
   for (const record of report.records || []) {
+    if (record.status === 'missing' && missingByKey.has(record.key)) continue;
     rows.push([
       record.kind,
       record.key,
@@ -68,7 +71,7 @@ export function reportCSV(report) {
       '',
       '',
       '',
-      file.kind,
+      [file.kind, file.item || file.parentTitle].filter(Boolean).join(' — '),
     ]);
   }
   return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';

@@ -61,11 +61,15 @@ test('report CSV includes preserved records, original and copied hashes, and esc
       status: 'verified',
       sourceSHA256: 'sourcehash',
       destinationSHA256: 'copiedhash',
+    }, {
+      kind: 'files', key: 'F0000002', status: 'missing', name: 'absent.pdf',
     }],
-    missing: [{ key: 'F0000002', name: 'absent.pdf', kind: 'linked' }],
+    missing: [{ key: 'F0000002', name: 'absent.pdf', parent: 'REF00002', item: 'Forest survey', kind: 'linked' }],
   });
   assert.match(csv, /"notes","","","","summary","2","1","1"/);
   assert.match(csv, /"'=test,""x"""/);
   assert.match(csv, /"sourcehash","copiedhash"/);
-  assert.match(csv, /"absent.pdf","missing"/);
+  assert.equal(csv.split('F0000002').length - 1, 1);
+  assert.match(csv, /"REF00002","absent.pdf","missing"/);
+  assert.match(csv, /Forest survey/);
 });

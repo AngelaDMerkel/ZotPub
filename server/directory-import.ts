@@ -49,6 +49,7 @@ type Missing = {
   name: string;
   kind: 'linked' | 'webdav';
   parentTitle: string;
+  parent?: string | null;
   relativePath?: string;
 };
 type Inventory = {
@@ -188,27 +189,40 @@ function filesFrom(values: unknown, maxEntries: number, maxGiB: number): FileEnt
 async function jsonBody(
   req: IncomingMessage,
   limit: number,
+  allowEmpty = false,
 ): Promise<Record<string, unknown>> {
-  if (!req.headers['content-type']?.startsWith('application/json')) {
-    throw new Problem(415, 'content_type', 'Send a JSON manifest.');
-  }
+  const json = req.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'application/json';
+  if (!json && !allowEmpty) throw new Problem(415, 'content_type', 'Send a JSON object.');
   if (Number(req.headers['content-length']) > limit) {
-    throw new Problem(413, 'limit', 'The manifest is too large.');
+    throw new Problem(413, 'limit', 'The request body is too large.');
   }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
     if (size > limit) {
-      throw new Problem(413, 'limit', 'The manifest is too large.');
+      throw new Problem(413, 'limit', 'The request body is too large.');
     }
     chunks.push(chunk);
   }
+  if (allowEmpty && size === 0) return {};
+  if (!json) throw new Problem(415, 'content_type', 'Send a JSON object.');
   try {
     return obj(JSON.parse(Buffer.concat(chunks).toString()));
   } catch {
-    return bad('Invalid JSON manifest.');
+    return bad('Invalid JSON object.');
   }
+}
+
+async function importAllowsMissing(req: IncomingMessage): Promise<boolean> {
+  const options = await jsonBody(req, 1024, true);
+  if (
+    Object.keys(options).some((key) => key !== 'allowMissing') ||
+    ('allowMissing' in options && typeof options.allowMissing !== 'boolean')
+  ) {
+    return bad('The only import option is the boolean allowMissing.');
+  }
+  return options.allowMissing === true;
 }
 function reply(res: ServerResponse, status: number, data?: unknown) {
   res.writeHead(status, {
@@ -242,14 +256,18 @@ function inventory(raw: unknown): Inventory {
 }
 function missingFrom(raw: unknown): Missing[] {
   if (!Array.isArray(raw)) return bad('Invalid source report.');
+  const seen = new Set<string>();
   return raw.map((row) => {
     const f = obj(row), key = text(f.key), name = text(f.name);
     if (
-      !KEY.test(key) || !name || !['linked', 'webdav'].includes(text(f.kind))
+      !KEY.test(key) || seen.has(key) || !name || !['linked', 'webdav'].includes(text(f.kind)) ||
+      (f.parent != null && !KEY.test(text(f.parent)))
     ) return bad('Invalid source attachment.');
+    seen.add(key);
     return {
       key,
       name,
+      parent: f.parent == null ? null : String(f.parent),
       parentTitle: text(f.item),
       kind: f.kind as Missing['kind'],
       ...(f.relativePath ? { relativePath: text(f.relativePath) } : {}),
@@ -604,28 +622,51 @@ export function createDirectoryImports(
     });
   }
   function finishImport(id: string, r: Record<string, unknown>) {
-    const inv = inventory(r.counts),
-      v = obj(r.verified),
-      missing = Array.isArray(r.missing) ? r.missing.length : 1;
-    if (missing) throw new Error('Import finished with unresolved entries.');
+    const inv = inventory(r.counts);
+    const j = job(id);
+    const reviewedInventory: Inventory = JSON.parse(j.inventory!);
+    const expected = new Map((JSON.parse(j.missing) as Missing[]).map((f) => [f.key, f]));
+    const missing = missingFrom(r.missing);
+    if (
+      Object.keys(inv).some((k) => inv[k as keyof Inventory] !== reviewedInventory[k as keyof Inventory]) ||
+      missing.length !== expected.size || missing.some((f) => {
+        const seen = expected.get(f.key);
+        return !seen || seen.name !== f.name || seen.kind !== f.kind || seen.parentTitle !== f.parentTitle ||
+          seen.relativePath !== f.relativePath || (seen.parent !== undefined && seen.parent !== f.parent);
+      })
+    ) {
+      throw new Error('The verification report differs from the reviewed inventory.');
+    }
+
+    const v = obj(r.verified), p = obj(r.preserved ?? {});
+    const checked = (x: unknown) => number(x, Number.MAX_SAFE_INTEGER, 'Invalid verification count.');
     const checks = {
-      notes: Number(v.notes),
-      files: Number(v.files),
-      annotations: Number(v.annotations),
-      missing,
+      notes: checked(v.notes),
+      files: checked(v.files),
+      annotations: checked(v.annotations),
+      missing: missing.length,
+    };
+    const preserved = {
+      notes: checked(p.notes ?? 0),
+      files: checked(p.files ?? 0),
+      annotations: checked(p.annotations ?? 0),
     };
     if (
-      !Object.values(checks).every((n) => Number.isSafeInteger(n) && n >= 0)
-    ) throw new Error('Invalid verification counts.');
+      checks.notes + preserved.notes !== inv.notes ||
+      checks.annotations + preserved.annotations !== inv.annotations ||
+      checks.files + preserved.files + checks.missing !== inv.documents + inv.images
+    ) {
+      throw new Error('Verification did not account for every source record.');
+    }
     tx(() => {
       db.prepare(
-        "UPDATE jobs SET phase='done',updated=unixepoch(),inventory=?,summary=?,fault=NULL WHERE id=?",
-      )
-        .run(
-          JSON.stringify(inv),
-          JSON.stringify({ inventory: inv, checks, preserved: r.preserved ?? {} }),
-          id,
-        );
+        "UPDATE jobs SET phase='done',updated=unixepoch(),inventory=?,missing=?,summary=?,fault=NULL WHERE id=?",
+      ).run(
+        JSON.stringify(inv),
+        JSON.stringify(missing),
+        JSON.stringify({ inventory: inv, checks, preserved, missing, partial: missing.length > 0 }),
+        id,
+      );
       db.prepare('DELETE FROM files WHERE job=?').run(id);
     });
     try {
@@ -644,7 +685,7 @@ export function createDirectoryImports(
       "UPDATE jobs SET phase='error',updated=unixepoch(),fault=? WHERE id=?",
     ).run(JSON.stringify({ code, message }), id);
   }
-  function start(id: string, action: 'scan' | 'import') {
+  function start(id: string, action: 'scan' | 'import', allowMissing = false) {
     const j = job(id), p = paths(id);
     const phase = action === 'scan' ? 'scanning' : 'importing';
     if (j.phase === phase || (action === 'import' && j.phase === 'done')) {
@@ -679,8 +720,15 @@ export function createDirectoryImports(
       db.prepare('DELETE FROM files WHERE job=? AND resolution IS NOT NULL').run(id);
     }
     if (action === 'import') {
-      if (!j.inventory || JSON.parse(j.missing).length) {
-        conflict('Resolve missing files and rescan before importing.');
+      if (!j.inventory) conflict('Scan the source before importing.');
+      const omitted = new Set((JSON.parse(j.missing) as Missing[]).map((f) => f.key));
+      if (omitted.size) {
+        if (!allowMissing) conflict('Resolve missing files or explicitly choose a partial import.');
+        const resolutions = db.prepare('SELECT resolution FROM files WHERE job=? AND resolution IS NOT NULL')
+          .all(id);
+        if (resolutions.some((row) => omitted.has(String(row.resolution)))) {
+          conflict('Rescan the located files before importing.');
+        }
       }
       if (
         db.prepare(
@@ -703,12 +751,13 @@ export function createDirectoryImports(
         }],
       ),
     );
-    atomicJson(p.manifest, { files, resolutions });
+    atomicJson(p.manifest, { files, resolutions, ...(allowMissing ? { allowMissing: true } : {}) });
     rmSync(p.report, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
+    // A failed or interrupted new scan must not leave an older review valid for starting an import.
     db.prepare(
-      'UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL WHERE id=?',
-    ).run(phase, id);
+      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
+    ).run(phase, phase, id);
     const child = spawn(python, [
       script,
       action,
@@ -845,7 +894,8 @@ export function createDirectoryImports(
         parts.length === 2 && method === 'POST' &&
         (op === 'scan' || op === 'start')
       ) {
-        start(id, op === 'scan' ? 'scan' : 'import');
+        if (op === 'scan') start(id, 'scan');
+        else start(id, 'import', await importAllowsMissing(req));
         reply(res, 202, state(id));
       } else if (parts.length === 2 && op === 'file' && method === 'PUT') {
         const path = safePath(url.searchParams.get('path'));

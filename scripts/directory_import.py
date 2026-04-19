@@ -245,7 +245,16 @@ def plan(src, files, resolutions):
             used_resolutions.add(key)
         else:
             owner = records.get(row['parent']) or row
-            missing.append(dict(key=key, name=name, item=owner['title'], kind=kind, relativePath=relative))
+            missing.append(
+                dict(
+                    key=key,
+                    name=name,
+                    item=owner['title'],
+                    parent=row['parent'],
+                    kind=kind,
+                    relativePath=relative,
+                )
+            )
         attachments[key] = spec
     if set(resolutions) != used_resolutions:
         raise Problem('invalid', 'The replacement list contains an unexpected attachment.')
@@ -259,7 +268,7 @@ def plan(src, files, resolutions):
     )
 
 
-def previously_imported(dst, records, collections):
+def previously_imported(dst, records, collections, attachments):
     if not dst.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zotero_imported'"
     ).fetchone():
@@ -269,6 +278,7 @@ def previously_imported(dst, records, collections):
         bool(records or collections)
         and all(('item', k) in known for k in records)
         and all(('collection', k) in known for k in collections)
+        and all(('attachment', k) in known for k in attachments)
     )
 
 
@@ -386,10 +396,13 @@ def prepare_files(root, attachments, records, needed, temp):
             if digest_file(path, 'md5') != expected.lower():
                 raise Problem('verification', 'Replacement checksum differs from Zotero for ' + key + '.')
         if isinstance(original, dict):
+            spec['snapshotMembers'] = original
             with zipfile.ZipFile(path) as packed:
                 if member_digests(shared.zip_members(packed), packed.open) != original:
                     raise Problem('verification', 'Snapshot contents differ for ' + key + '.')
             original = digest_file(path)
+        if name != spec['name'] or mime != spec['mime']:
+            spec['sourceFormat'] = {'filename': spec['name'], 'contentType': spec['mime']}
         spec.update(name=name, mime=mime, sha256=original, temp=path)
 
 
@@ -530,6 +543,10 @@ def materialize(src, dst, records, collections, data_by_key, report):
         if key in known_files and ('attachment', key) not in owned:
             raise Problem('verification', 'A NAS attachment already uses source key ' + key + '.')
         value = embedded.get(key, original)
+        if key in known_files:
+            # A partial replay can encounter the old CLI's repackaged snapshot before it receives a source ZIP.
+            name, mime = dst.execute('SELECT name,mime FROM attachments WHERE id=?', (key,)).fetchone()
+            value = {**value, 'filename': name, 'contentType': mime}
         if key in known_files and table_exists(dst, 'web_file_data'):
             overlay = dst.execute('SELECT data FROM web_file_data WHERE key=?', (key,)).fetchone()
             if overlay:
@@ -590,48 +607,137 @@ def verify_note_rows(dst, data_by_key, inserted, report):
         )
 
 
+def managed_digest(dst, root, key, relative):
+    if not relative.startswith('files/'):
+        raise Problem('verification', 'Invalid managed file path for ' + key + '.')
+    dest = shared.confined(root, relative)
+    if not dest.is_file():
+        raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
+    actual = digest_file(dest)
+    initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
+    # Both importers use content-addressed filenames, including legacy imports with no receipt.
+    legacy_hash = re.fullmatch('files/import-' + re.escape(key) + '-([0-9a-f]{64})', relative)
+    if (initial and relative == initial[0] and actual != initial[1]) or (
+        legacy_hash and actual != legacy_hash[1]
+    ):
+        raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
+    if table_exists(dst, 'web_file_hashes'):
+        uploaded = dst.execute(
+            'SELECT md5 FROM web_file_hashes WHERE item=? AND path=?', (key, relative)
+        ).fetchone()
+        if uploaded and digest_file(dest, 'md5') != uploaded[0]:
+            raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
+    return actual
+
+
+def install_file(dst, root, key, spec, data, created):
+    relative = f'files/import-{key}-{spec["sha256"]}'
+    dest = shared.confined(root, relative)
+    try:
+        os.link(spec['temp'], dest)
+        created.append(dest)
+    except FileExistsError:
+        pass
+    parent = data.get('parentItem') or key
+    dst.execute(
+        'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
+        (key, parent, spec['name'], spec['mime'], relative),
+    )
+    actual = managed_digest(dst, root, key, relative)
+    if actual != spec['sha256']:
+        raise Problem('verification', 'File checksum verification failed for ' + key + '.')
+    # Restoring a multi-file snapshot can turn a pending HTML placeholder into a managed ZIP.
+    changed = {
+        field: value
+        for field, value in (('filename', spec['name']), ('contentType', spec['mime']))
+        if field in spec.get('sourceFormat', {})
+        and data.get(field) == spec['sourceFormat'][field]
+        and value != data[field]
+    }
+    if changed:
+        data.update(changed)
+        dst.execute(
+            'UPDATE items SET data=?,version=version+1 WHERE id=?',
+            (json.dumps(data, ensure_ascii=False), key),
+        )
+    return relative, actual
+
+
+def snapshot_matches(path, expected):
+    # Old CLI snapshots can contain identical files in a different ZIP member order.
+    if not zipfile.is_zipfile(path):
+        return False
+    with zipfile.ZipFile(path) as saved:
+        members = shared.zip_members(saved)
+        if set(members) != set(expected) or sum(member.file_size for member in members.values()) > MAX_BYTES:
+            return False
+        return member_digests(members, saved.open) == expected
+
+
 def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report):
     for key, spec in files.items():
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
-        parent = records[key]['parent'] or key
+        if current:
+            # Locally uploaded bytes on an imported placeholder also belong to its existing item.
+            if ('attachment', key) not in owned and ('item', key) not in owned:
+                raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
+            relative = current[1]
+            actual = managed_digest(dst, root, key, relative)
+        source_parent = records[key]['parent']
+        if 'source' not in spec:
+            record = dict(
+                kind='files',
+                key=key,
+                status='missing',
+                name=spec['name'],
+                parent=source_parent,
+                item=records[source_parent or key]['title'],
+                reason='source unavailable',
+            )
+            if current:
+                record['destinationSHA256'] = actual
+            report['records'].append(record)
+            continue
         data_row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        data = json.loads(data_row[0]) if data_row else {}
         if key in preserved_deletes or not data_row or (not current and ('attachment', key) in owned):
-            audit(report, 'files', key, 'preserved', name=spec['name'], reason='deleted on NAS')
+            audit(
+                report,
+                'files',
+                key,
+                'preserved',
+                name=spec['name'],
+                parent=source_parent,
+                reason='deleted on NAS',
+            )
             continue
         if not current:
-            relative = f'files/import-{key}-{spec["sha256"]}'
-            dest = shared.confined(root, relative)
-            try:
-                os.link(spec['temp'], dest)
-                created.append(dest)
-            except FileExistsError:
-                pass
-            dst.execute(
-                'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
-                (key, parent, spec['name'], spec['mime'], relative),
-            )
-            shared.mark(dst, 'attachment', key)
-        else:
-            relative = current[1]
-            if ('attachment', key) not in owned:
-                raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
-        if not relative.startswith('files/'):
-            raise Problem('verification', 'Invalid managed file path for ' + key + '.')
-        dest = shared.confined(root, relative)
-        if not dest.is_file():
-            raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
-        actual = digest_file(dest)
-        initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
-        if initial and relative == initial[0] and actual != initial[1]:
-            raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
-        if not current and actual != spec['sha256']:
-            raise Problem('verification', 'File checksum verification failed for ' + key + '.')
-        data = json.loads(data_row[0])
+            if data.get('deleted') or data.get('itemType') != 'attachment':
+                audit(
+                    report,
+                    'files',
+                    key,
+                    'preserved',
+                    name=spec['name'],
+                    parent=source_parent,
+                    reason='edited on NAS',
+                )
+                continue
+            relative, actual = install_file(dst, root, key, spec, data, created)
+        identical = actual == spec['sha256']
+        details = {}
+        if not identical and spec.get('snapshotMembers'):
+            identical = snapshot_matches(shared.confined(root, relative), spec['snapshotMembers'])
+            if identical:
+                details = {
+                    'comparison': 'snapshot-member-checksums',
+                    'memberCount': len(spec['snapshotMembers']),
+                }
         same = (
-            actual == spec['sha256']
-            and (not current or current[0] == parent)
+            identical
+            and (not current or current[0] == (source_parent or key))
             and not data.get('deleted')
-            and (data.get('parentItem') or key) == parent
+            and data.get('parentItem') == source_parent
         )
         audit(
             report,
@@ -641,8 +747,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             name=spec['name'],
             sourceSHA256=spec['sha256'],
             destinationSHA256=actual,
-            parent=parent,
+            parent=source_parent,
+            **details,
         )
+        dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
         dst.execute('INSERT OR IGNORE INTO zotero_directory_files VALUES(?,?,?)', (key, relative, actual))
 
 
@@ -660,17 +768,18 @@ def execute(command, source, data, manifest):
     ):
         dst.execute('PRAGMA foreign_keys=ON')
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
-        report['previouslyImported'] = previously_imported(dst, records, collections)
+        report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
         if command == 'scan':
             return report
-        if report['missing']:
+        if report['missing'] and manifest.get('allowMissing') is not True:
             raise Problem('unresolved', 'Locate all missing files before importing.')
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
         report.update(verified=dict(stats), preserved=dict(stats), records=[])
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
-            prepare_files(source, attachments, records, report['needed'], Path(temp))
+            available = {key: spec for key, spec in attachments.items() if 'source' in spec}
+            prepare_files(source, available, records, report['needed'], Path(temp))
             data_by_key = dict(source_annotations_and_notes(src, records, attachments))
             created = []
             dst.execute('BEGIN IMMEDIATE')

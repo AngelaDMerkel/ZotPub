@@ -18,12 +18,18 @@ a=p.parse_args()
 m=json.loads(a.manifest.read_text())
 counts={"collections":1,"references":3,"notes":4,"documents":2,"embeddedImages":1,"annotations":5}
 base={"counts":counts,"needed":[f for f in m["files"] if f["path"]=="storage/ABCD1234/paper.pdf"],"previouslyImported":False}
-base["missing"]=[{"key":"MISSING1","name":"linked.pdf","item":"Parent","kind":"linked","relativePath":"archive/linked.pdf"}] if not m["resolutions"] else []
+base["missing"]=[{"key":"MISSING1","name":"linked.pdf","parent":"PARENT01","item":"Parent","kind":"linked","relativePath":"archive/linked.pdf"}] if not m["resolutions"] else []
 if (a.data/"block-worker").exists():time.sleep(5)
 if a.mode=="import":
     assert (a.source/"storage/ABCD1234/paper.pdf").read_bytes()==b"%PDF-test"
-    assert (a.source/"resolutions/MISSING1.file").read_bytes()==b"linked file"
-    base.update(verified={"notes":4,"files":3,"annotations":5},preserved={},records=[{"key":"MISSING1","status":"verified"}])
+    partial=bool(base["missing"])
+    if partial: assert m.get("allowMissing") is True
+    else: assert (a.source/"resolutions/MISSING1.file").read_bytes()==b"linked file"
+    record=dict(kind="files",key="MISSING1",name="linked.pdf",parent="PARENT01",status="missing" if partial else "verified")
+    base.update(verified={"notes":4,"files":3-len(base["missing"]),"annotations":5},preserved={},records=[record])
+    if (a.data/"bad-count").exists():base["verified"]["files"]=3
+    if (a.data/"bad-label").exists():base["missing"][0]["name"]="different.pdf"
+    if (a.data/"bad-key").exists():base["missing"][0]["key"]="NEW00001"
 a.report.write_text(json.dumps(base))
 `;
 async function fixture() {
@@ -260,5 +266,112 @@ test('operator-configured manifest and storage limits report their actual values
       else process.env[names[i]] = prior[i];
     }
     await f?.finish();
+  }
+});
+
+test('partial imports require an explicit boolean and only skip files absent from the reviewed source', async () => {
+  const f = await fixture();
+  try {
+    const { id } = await (await f.create()).json(), path = '/' + id;
+    const start = (options?: unknown) => f.post(path + '/start', options);
+    await f.put(id, 'zotero.sqlite', f.dbBytes);
+    assert.equal((await start({ allowMissing: true })).status, 409);
+    await f.post(path + '/scan');
+    const scan = await f.wait(id, 'review');
+    assert.equal(scan.missing.length, 1);
+    // Opting in does not make a present but untransferred file optional.
+    assert.equal((await start({ allowMissing: true })).status, 409);
+    await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+    for (const strict of [undefined, {}, { allowMissing: false }]) {
+      assert.equal((await start(strict)).status, 409);
+    }
+    for (
+      const invalid of [
+        null,
+        [],
+        true,
+        { allowMissing: 'true' },
+        { allowMissing: 1 },
+        { allowMissing: null },
+        { allowMissing: true, missing: [] },
+        { checks: { missing: 0 } },
+      ]
+    ) assert.equal((await start(invalid)).status, 400);
+    assert.equal((await f.req('POST', path + '/start', '{"allowMissing":true}')).status, 415);
+    const optIn = await start({ allowMissing: true });
+    assert.equal(optIn.status, 202);
+    const done = await f.wait(id, 'done');
+    const missing = [{
+      key: 'MISSING1',
+      name: 'linked.pdf',
+      parent: 'PARENT01',
+      parentTitle: 'Parent',
+      kind: 'linked',
+      relativePath: 'archive/linked.pdf',
+    }];
+    assert.deepEqual(done.missing, missing);
+    assert.deepEqual(done.report.missing, missing);
+    assert.deepEqual(done.report.checks, { notes: 4, files: 2, annotations: 5, missing: 1 });
+    assert.equal(done.report.partial, true);
+    f.restart();
+    assert.deepEqual((await (await f.req('GET', path)).json()).report, done.report);
+    const full = await (await f.req('GET', path + '/report')).json();
+    assert.deepEqual(full.records, [{
+      kind: 'files',
+      key: 'MISSING1',
+      name: 'linked.pdf',
+      parent: 'PARENT01',
+      status: 'missing',
+    }]);
+    assert.equal(full.verified.files, 2);
+    assert.equal((await start()).status, 202); // Idempotent result; a retry never writes again.
+  } finally {
+    await f.finish();
+  }
+});
+test('the completion summary rejects unaccounted or unreviewed missing records', async () => {
+  const f = await fixture();
+  try {
+    const { id } = await (await f.create()).json(), p = '/' + id;
+    await f.put(id, 'zotero.sqlite', f.dbBytes);
+    await f.post(p + '/scan');
+    await f.wait(id, 'review');
+    await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+    for (const flag of ['bad-count', 'bad-key', 'bad-label']) {
+      writeFileSync(join(f.root, flag), '');
+      const res = await f.post(p + '/start', { allowMissing: true });
+      assert.equal(res.status, 202);
+      const failed = await f.wait(id, 'error');
+      assert.equal(failed.error.code, 'import_failed');
+      assert.equal(failed.report, undefined);
+      assert.equal((await f.req('GET', p + '/report')).status, 409);
+      assert.equal((await f.post(p + '/start')).status, 409);
+      rmSync(join(f.root, flag));
+    }
+  } finally {
+    await f.finish();
+  }
+});
+
+test('retrying an interrupted partial job requires explicit consent again', async () => {
+  const f = await fixture();
+  try {
+    const { id } = await (await f.create()).json(), p = '/' + id;
+    await f.put(id, 'zotero.sqlite', f.dbBytes);
+    await f.post(p + '/scan');
+    await f.wait(id, 'review');
+    await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+    writeFileSync(join(f.root, 'block-worker'), '');
+    assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
+    assert.equal((await f.req('DELETE', p)).status, 409);
+    f.restart();
+    rmSync(join(f.root, 'block-worker'));
+    const interrupted = await (await f.req('GET', p)).json();
+    assert.equal(interrupted.error.code, 'interrupted');
+    assert.equal((await f.post(p + '/start')).status, 409);
+    assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
+    assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
+  } finally {
+    await f.finish();
   }
 });
