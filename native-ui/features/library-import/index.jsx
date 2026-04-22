@@ -160,7 +160,7 @@ export default function DirectoryImport() {
     paused: 'Transfer paused',
     reselect: 'Resume library import',
     commit: 'Verifying import',
-    done: 'Import complete',
+    done: job?.report?.checks?.missing ? 'Imported with missing files' : 'Import complete',
   }[page] || 'Import Zotero Library';
   const actions = {
     choose: ['Choose folder…', 'Choose…', () => selectSource()],
@@ -169,10 +169,14 @@ export default function DirectoryImport() {
       ? ['Review files…', 'Review…', rescan]
       : ['Choose another folder…', 'Choose…', () => selectSource()],
     reselect: ['Choose original folder…', 'Choose…', () => selectSource(true)],
-    review: missing.length ? ['Locate files…', 'Locate…', () => change({ page: 'resolve', message: '' })] : [
-      job?.previouslyImported ? 'Verify existing import' : 'Import library',
-      job?.previouslyImported ? 'Verify' : 'Import',
-      start,
+    review: [
+      missing.length
+        ? 'Import available items'
+        : job?.previouslyImported
+        ? 'Verify existing import'
+        : 'Import library',
+      !missing.length && job?.previouslyImported ? 'Verify' : 'Import',
+      () => start(job),
     ],
     resolve: ['Back to review', 'Back', goBack],
     progress: ['Pause transfer', 'Pause', () => pause()],
@@ -187,6 +191,13 @@ export default function DirectoryImport() {
   const showCancel = !blocked && !['done', 'scan', 'commit'].includes(page);
   const heading = <h4 className='modal-title truncate'>{small && locating ? 'Missing files' : title}</h4>;
   const download = <Button className='btn-link' onClick={report}>Download report</Button>;
+  const locateFiles = page === 'review' && missing.length > 0
+    ? (
+      <Button className='btn-link' onClick={() => change({ page: 'resolve', message: '' })}>
+        Locate files…
+      </Button>
+    )
+    : null;
   const inv = job?.inventory;
   const checks = job?.report?.checks;
   const kept = Object.values(job?.report?.preserved || {}).reduce((total, n) => total + Number(n), 0);
@@ -281,6 +292,8 @@ export default function DirectoryImport() {
               <Counts
                 values={[...counts.map(([k, name]) => [name, inv[k]]), ['Missing documents', missing.length]]}
               />
+              {locateFiles && <div>Missing documents will be listed in the report.</div>}
+              {small && locateFiles}
               {job.previouslyImported && <div>Previously imported. Existing edits will be kept.</div>}
             </>
           )}
@@ -336,6 +349,7 @@ export default function DirectoryImport() {
         </div>
         {!small && !locating && perform && (
           <div className='modal-footer justify-content-end'>
+            {locateFiles && <div className='modal-footer-left'>{locateFiles}</div>}
             {page === 'done' && <div className='modal-footer-left'>{download}</div>}
             <Button className='btn-lg btn-secondary' onClick={perform}>{label}</Button>
           </div>

@@ -18,7 +18,7 @@ export default function useDirectoryImport() {
   const selectedSource = useRef(null);
   const jobId = useRef(null);
   const active = useRef(null);
-  const retryStep = useRef('scan');
+  const approvedImport = useRef(null);
 
   const change = useCallback((update) => setView((previous) => ({ ...previous, ...update })), []);
   const stop = useCallback(() => {
@@ -99,6 +99,7 @@ export default function useDirectoryImport() {
     const id = jobId.current;
     if (!id) return;
     jobId.current = null;
+    approvedImport.current = null;
     rememberedJob(null);
     selectedSource.current = null;
     // A committed import continues on the NAS even if this tab disconnects.
@@ -112,9 +113,12 @@ export default function useDirectoryImport() {
   }, [change, showJob, waitForJob]);
 
   const transfer = useCallback(async (id, signal) => {
-    retryStep.current = 'start';
     const status = await waitForJob(await request(jobURL(id), 'GET', signal), signal);
-    if (status.phase !== 'review' || status.missing.length) {
+    const approval = approvedImport.current;
+    if (
+      status.phase !== 'review' || approval?.id !== id ||
+      status.missing.some((file) => !approval.missingKeys.has(file.key))
+    ) {
       showJob(status);
       return;
     }
@@ -147,7 +151,8 @@ export default function useDirectoryImport() {
     }
     signal.throwIfAborted();
     change({ page: 'commit', label: 'Importing and verifying…' });
-    const job = await request(jobURL(id, '/start'), 'POST', signal);
+    const options = status.missing.length ? { allowMissing: true } : undefined;
+    const job = await request(jobURL(id, '/start'), 'POST', signal, options);
     showJob(await waitForJob(job, signal));
   }, [change, showJob, waitForJob]);
 
@@ -171,14 +176,21 @@ export default function useDirectoryImport() {
         rememberedJob(id);
       }
       await upload(fileURL(id, 'zotero.sqlite'), source.files.get('zotero.sqlite'), signal);
-      if (resume && retryStep.current === 'start') await transfer(id, signal);
+      if (resume && approvedImport.current?.id === id) await transfer(id, signal);
       else {
-        retryStep.current = 'scan';
+        approvedImport.current = null;
         await scan(id, signal);
       }
     }), [change, run, scan, transfer]);
 
-  const start = useCallback(() => run((signal) => transfer(jobId.current, signal)), [run, transfer]);
+  const start = useCallback((reviewedJob) => {
+    // A retry may reuse this tab's choice only for the missing files shown at review.
+    approvedImport.current = {
+      id: reviewedJob.id,
+      missingKeys: new Set(reviewedJob.missing.map((f) => f.key)),
+    };
+    return run((signal) => transfer(reviewedJob.id, signal));
+  }, [run, transfer]);
   const pause = useCallback((recovery = false) => {
     stop();
     change(
@@ -205,7 +217,7 @@ export default function useDirectoryImport() {
           );
           await scan(id, signal);
         } else change({ page: 'reselect', job, message: 'Select the original Zotero folder to resume.' });
-      } else if (job.phase === 'review' && retryStep.current === 'start') {
+      } else if (job.phase === 'review' && approvedImport.current?.id === id) {
         await transfer(id, signal);
       } else showJob(await waitForJob(job, signal));
     }), [change, run, scan, transfer, showJob, waitForJob]);
