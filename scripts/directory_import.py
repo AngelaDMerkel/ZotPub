@@ -17,6 +17,7 @@ import unicodedata
 import zipfile
 
 import import_zotero as shared
+import pdf_naming
 
 MAX_BYTES = 1024**3
 MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
@@ -616,7 +617,9 @@ def managed_digest(dst, root, key, relative):
     actual = digest_file(dest)
     initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
     # Both importers use content-addressed filenames, including legacy imports with no receipt.
-    legacy_hash = re.fullmatch('files/import-' + re.escape(key) + '-([0-9a-f]{64})', relative)
+    legacy_hash = re.fullmatch(
+        'files/import-' + re.escape(key) + '-([0-9a-f]{64})(?:-[0-9a-f]{32})?', relative
+    )
     if (initial and relative == initial[0] and actual != initial[1]) or (
         legacy_hash and actual != legacy_hash[1]
     ):
@@ -630,19 +633,16 @@ def managed_digest(dst, root, key, relative):
     return actual
 
 
-def install_file(dst, root, key, spec, data, created):
-    relative = f'files/import-{key}-{spec["sha256"]}'
-    dest = shared.confined(root, relative)
-    try:
-        os.link(spec['temp'], dest)
-        created.append(dest)
-    except FileExistsError:
-        pass
+def install_file(dst, root, key, spec, data, created, rename_pdfs):
+    relative = shared.publish_import_file(root / 'files', spec['temp'], key, spec['sha256'])
+    created.append(root / relative)
     parent = data.get('parentItem') or key
     dst.execute(
         'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
         (key, parent, spec['name'], spec['mime'], relative),
     )
+    if spec['mime'].lower() == 'application/pdf':
+        pdf_naming.queue_import(dst, key, rename_pdfs)
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')
@@ -674,7 +674,7 @@ def snapshot_matches(path, expected):
         return member_digests(members, saved.open) == expected
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs):
     for key, spec in files.items():
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
         if current:
@@ -723,7 +723,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                     reason='edited on NAS',
                 )
                 continue
-            relative, actual = install_file(dst, root, key, spec, data, created)
+            relative, actual = install_file(dst, root, key, spec, data, created, rename_pdfs)
         identical = actual == spec['sha256']
         details = {}
         if not identical and spec.get('snapshotMembers'):
@@ -757,6 +757,9 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
 def execute(command, source, data, manifest):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
+    rename_pdfs = manifest.get('renameSourceFiles')
+    if 'renameSourceFiles' in manifest and type(rename_pdfs) is not bool:
+        raise Problem('invalid', 'The PDF naming option must be a boolean.')
     source_bytes = manifest_input(manifest)
     target = shared.confined(data, 'library.sqlite')
     if not target.is_file() or target.samefile(shared.confined(source, 'zotero.sqlite')):
@@ -782,12 +785,15 @@ def execute(command, source, data, manifest):
             prepare_files(source, available, records, report['needed'], Path(temp))
             data_by_key = dict(source_annotations_and_notes(src, records, attachments))
             created = []
+            pdf_naming.initialize(dst)
             dst.execute('BEGIN IMMEDIATE')
             try:
                 owned, inserted, preserved_deletes = materialize(
                     src, dst, records, collections, data_by_key, report
                 )
-                assemble_files(dst, data, attachments, records, owned, preserved_deletes, created, report)
+                assemble_files(
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs
+                )
                 verify_note_rows(dst, data_by_key, inserted, report)
                 dst.commit()
             except BaseException:
@@ -796,6 +802,7 @@ def execute(command, source, data, manifest):
                     path.unlink(missing_ok=True)
                 dst.rollback()
                 raise
+        shared.finish_pdf_naming(dst, data, attachments)
         return report
 
 

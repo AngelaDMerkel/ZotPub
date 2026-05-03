@@ -60,7 +60,9 @@ type Inventory = {
   images: number;
   annotations: number;
 };
+type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean };
 type Job = {
+  rename_source_files: number | null;
   id: string;
   folder: string;
   phase: Phase;
@@ -214,15 +216,14 @@ async function jsonBody(
   }
 }
 
-async function importAllowsMissing(req: IncomingMessage): Promise<boolean> {
+async function importOptions(req: IncomingMessage): Promise<StartOptions> {
   const options = await jsonBody(req, 1024, true);
-  if (
-    Object.keys(options).some((key) => key !== 'allowMissing') ||
-    ('allowMissing' in options && typeof options.allowMissing !== 'boolean')
-  ) {
-    return bad('The only import option is the boolean allowMissing.');
+  for (const [name, value] of Object.entries(options)) {
+    if ((name !== 'allowMissing' && name !== 'renameSourceFiles') || typeof value !== 'boolean') {
+      return bad('Import options must be boolean allowMissing or renameSourceFiles.');
+    }
   }
-  return options.allowMissing === true;
+  return options as StartOptions;
 }
 function reply(res: ServerResponse, status: number, data?: unknown) {
   res.writeHead(status, {
@@ -277,7 +278,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string } = {},
+  options: { script?: string; python?: string; getRenameSourceFiles?: () => boolean } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -292,6 +293,7 @@ export function createDirectoryImports(
   db.exec(
     `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, folder TEXT NOT NULL, phase TEXT NOT NULL,
+      rename_source_files INTEGER CHECK(rename_source_files IN (0,1)),
       inventory TEXT, missing TEXT NOT NULL DEFAULT '[]', repeated INTEGER NOT NULL DEFAULT 0, fault TEXT, summary TEXT,
       created INTEGER NOT NULL DEFAULT(unixepoch()), updated INTEGER NOT NULL DEFAULT(unixepoch()));
     CREATE TABLE IF NOT EXISTS files(job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, path TEXT NOT NULL,
@@ -300,6 +302,10 @@ export function createDirectoryImports(
     UPDATE jobs SET phase='error',fault='{"code":"interrupted","message":"The service restarted. Retry the operation."}'
       WHERE phase IN('scanning','importing');`,
   );
+  // Catalogs from older builds may have reviewed or interrupted jobs on disk.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='rename_source_files'").get()) {
+    db.exec('ALTER TABLE jobs ADD COLUMN rename_source_files INTEGER CHECK(rename_source_files IN (0,1))');
+  }
   const script = options.script ??
     fileURLToPath(new URL('../scripts/directory_import.py', import.meta.url));
   const python = options.python ?? 'python3';
@@ -342,6 +348,7 @@ export function createDirectoryImports(
       created: j.created,
       inventory: j.inventory ? JSON.parse(j.inventory) : null,
       previouslyImported: !!j.repeated,
+      ...(j.rename_source_files === null ? {} : { renameSourceFiles: !!j.rename_source_files }),
       ...(j.fault ? { error: JSON.parse(j.fault) } : {}),
     };
   }
@@ -685,9 +692,13 @@ export function createDirectoryImports(
       "UPDATE jobs SET phase='error',updated=unixepoch(),fault=? WHERE id=?",
     ).run(JSON.stringify({ code, message }), id);
   }
-  function start(id: string, action: 'scan' | 'import', allowMissing = false) {
+  function start(id: string, action: 'scan' | 'import', requested: StartOptions = {}) {
     const j = job(id), p = paths(id);
     const phase = action === 'scan' ? 'scanning' : 'importing';
+    if (
+      action === 'import' && j.rename_source_files !== null && requested.renameSourceFiles !== undefined &&
+      requested.renameSourceFiles !== !!j.rename_source_files
+    ) conflict('This import already started with a different PDF naming setting.');
     if (j.phase === phase || (action === 'import' && j.phase === 'done')) {
       return;
     }
@@ -723,7 +734,7 @@ export function createDirectoryImports(
       if (!j.inventory) conflict('Scan the source before importing.');
       const omitted = new Set((JSON.parse(j.missing) as Missing[]).map((f) => f.key));
       if (omitted.size) {
-        if (!allowMissing) conflict('Resolve missing files or explicitly choose a partial import.');
+        if (!requested.allowMissing) conflict('Resolve missing files or explicitly choose a partial import.');
         const resolutions = db.prepare('SELECT resolution FROM files WHERE job=? AND resolution IS NOT NULL')
           .all(id);
         if (resolutions.some((row) => omitted.has(String(row.resolution)))) {
@@ -751,13 +762,22 @@ export function createDirectoryImports(
         }],
       ),
     );
-    atomicJson(p.manifest, { files, resolutions, ...(allowMissing ? { allowMissing: true } : {}) });
+    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
+    const renameSourceFiles = action === 'import'
+      ? pinnedPolicy ?? requested.renameSourceFiles ?? options.getRenameSourceFiles?.() ?? true
+      : undefined;
+    atomicJson(p.manifest, {
+      files,
+      resolutions,
+      ...(requested.allowMissing ? { allowMissing: true } : {}),
+      renameSourceFiles,
+    });
     rmSync(p.report, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
     // A failed or interrupted new scan must not leave an older review valid for starting an import.
     db.prepare(
-      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
-    ).run(phase, phase, id);
+      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
+    ).run(phase, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
     const child = spawn(python, [
       script,
       action,
@@ -895,7 +915,7 @@ export function createDirectoryImports(
         (op === 'scan' || op === 'start')
       ) {
         if (op === 'scan') start(id, 'scan');
-        else start(id, 'import', await importAllowsMissing(req));
+        else start(id, 'import', await importOptions(req));
         reply(res, 202, state(id));
       } else if (parts.length === 2 && op === 'file' && method === 'PUT') {
         const path = safePath(url.searchParams.get('path'));

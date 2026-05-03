@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { realpathSync, unlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { cleanDeletedFiles } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
@@ -267,34 +266,6 @@ function settingsWrite(db: DatabaseSync, key: string, method: string, input: unk
     db.prepare("DELETE FROM web_deleted WHERE kind='settings' AND key=?").run(key);
   }
   return response(db, 204);
-}
-
-// Metadata removal commits before bytes are unlinked. A failed unlink remains queued for the next write.
-function cleanDeletedFiles(db: DatabaseSync, dataDir: string) {
-  const entries = db.prepare('SELECT path FROM web_pending_unlinks LIMIT 100').all();
-  if (!entries.length) return;
-  const root = realpathSync(dataDir);
-  const files = join(root, 'files');
-  if (realpathSync(files) !== files) return;
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const row of entries) {
-      const path = String(row.path);
-      if (!/^files\/[^/\\]+$/.test(path) || resolve(root, path) === files) continue;
-      if (!db.prepare('SELECT 1 FROM attachments WHERE path=?').get(path)) {
-        try {
-          unlinkSync(resolve(root, path));
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') continue;
-        }
-      }
-      db.prepare('DELETE FROM web_pending_unlinks WHERE path=?').run(path);
-    }
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
 }
 
 export async function webWrite(

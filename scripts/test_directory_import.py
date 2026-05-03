@@ -124,6 +124,63 @@ class DirectoryImport(unittest.TestCase):
         with self.assertRaisesRegex(engine.Problem, 'checksum changed'):
             self.run_job('import')
 
+    def test_pdf_naming_override_uses_real_paths_and_survives_reimport(self):
+        self.resolve()
+        self.manifest['renameSourceFiles'] = False
+        report = self.run_job('import')
+        self.assertEqual(report['verified']['files'], 5)
+
+        def path_of(key):
+            return self.dst.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
+
+        self.assertEqual(path_of('ATTACH01'), 'files/2024/paper.pdf')
+        self.assertEqual(path_of('ATTACH02'), 'files/2024/remote.pdf')
+        self.assertEqual((self.data / path_of('ATTACH01')).read_bytes(), b'%PDF-local')
+        self.assertEqual(self.dst.execute('SELECT enabled FROM pdf_naming_settings').fetchone()[0], 1)
+        self.manifest['renameSourceFiles'] = True
+        self.assertTrue(self.run_job('import')['previouslyImported'])
+        self.assertEqual(path_of('ATTACH01'), 'files/2024/paper.pdf')
+
+        # Explicitly enabling the global setting later includes previously exempt files.
+        engine.pdf_naming.set_setting(self.dst, False)
+        engine.pdf_naming.set_setting(self.dst, True)
+        self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
+        renamed = path_of('ATTACH01')
+        self.assertTrue(renamed.startswith('files/2024/Smith'))
+        self.assertTrue(renamed.endswith(' - 2024 - Research paper.pdf'))
+        receipt = self.dst.execute(
+            "SELECT path,sha256 FROM zotero_directory_files WHERE id='ATTACH01'"
+        ).fetchone()
+        self.assertEqual(receipt, (renamed, engine.digest_file(self.data / renamed)))
+        self.assertEqual(self.run_job('import')['verified']['files'], 5)
+
+    def test_batch_can_enable_naming_without_changing_library_default(self):
+        engine.pdf_naming.initialize(self.dst)
+        engine.pdf_naming.set_setting(self.dst, False)
+        self.manifest.update(renameSourceFiles=True, allowMissing=True)
+        report = self.run_job('import')
+        self.assertEqual(len(report['missing']), 3)
+        row = self.dst.execute("SELECT path,name FROM attachments WHERE id='ATTACH01'").fetchone()
+        self.assertTrue(row[0].endswith(' - 2024 - Research paper.pdf'), row)
+        self.assertEqual((self.data / row[0]).name, row[1])
+        self.assertEqual(self.dst.execute('SELECT enabled FROM pdf_naming_settings').fetchone()[0], 0)
+
+    def test_uses_library_default_and_preserves_preexisting_staging_name(self):
+        self.manifest['allowMissing'] = True
+        engine.pdf_naming.initialize(self.dst)
+        engine.pdf_naming.set_setting(self.dst, False)
+        output = self.data / 'files'
+        output.mkdir(exist_ok=True)
+        digest = engine.digest_file(self.source / 'storage/ATTACH01/paper.pdf')
+        unmanaged = output / ('import-ATTACH01-' + digest)
+        unmanaged.write_bytes(b'unrelated user data')
+        self.assertEqual(self.run_job('import')['verified']['files'], 2)
+        self.assertEqual(unmanaged.read_bytes(), b'unrelated user data')
+        self.assertEqual((output / '2024/paper.pdf').read_bytes(), b'%PDF-local')
+        self.manifest['renameSourceFiles'] = 0
+        with self.assertRaisesRegex(engine.Problem, 'must be a boolean'):
+            self.run_job('import')
+
     def test_group_journal_and_bad_archive_leave_library_empty(self):
         self.manifest['allowMissing'] = True
         self.manifest['files'].append({'path': 'zotero.sqlite-wal', 'size': 24})
@@ -326,7 +383,8 @@ class DirectoryImport(unittest.TestCase):
         full = self.run_job('import')
         self.assertEqual(full['verified']['files'], 3)
         self.assertEqual(full['preserved']['files'], 2)
-        self.assertEqual(local.read_bytes(), b'local user upload')
+        readable = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH02'").fetchone()[0]
+        self.assertEqual((self.data / readable).read_bytes(), b'local user upload')
         self.assertEqual(
             self.dst.execute("SELECT item_id FROM attachments WHERE id='LINKED01'").fetchone()[0], 'OTHER001'
         )

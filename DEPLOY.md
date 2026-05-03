@@ -26,6 +26,14 @@ Set `APP_ORIGIN` in `.env` to the complete HTTPS origin printed by Tailscale, e.
 
 Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the separate library credential file when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
+## PDF filenames on the bind mount
+
+**Settings → Rename Source Files** controls the physical filenames under the NAS data directory. Turning it on organizes existing managed PDFs and future PDF saves from web uploads, the Chrome Connector, and imports. For example, a paper can be stored as `files/2024/Chen - 2024 - Mapping the urban forest.pdf`. Turning it off keeps existing paths and uses the original basename for newly saved PDFs. New libraries start with renaming on. When upgrading a library that already contains PDFs, its first setting is off until you enable it.
+
+**Review library import** starts with the library setting. Its switch changes only that batch, including retries. Files are grouped by year in either mode, with `Undated/` for a missing year. The primary PDF uses author, year and title when available. Supplements and secondary PDFs retain their own names. When a Connector capture has no PDF filename in its download URL, its attachment title supplies the original-name fallback. Duplicate names receive an attachment-key suffix. The app sanitizes characters that are unsuitable for NAS/SMB paths.
+
+Only the NAS-managed copy is organized. Reader links and annotations keep their attachment keys. If the server reports that a PDF could not be placed, check NAS permissions and free space. A restart retries pending placements. The data directory needs a filesystem with SQLite locking and same-filesystem hard-link support.
+
 ## Import from the Web Library
 
 In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to identify the source folder. Quit Zotero before selecting it. In the native Web Library, the **Import entire Zotero library…** button is the building-and-arrow icon beside Settings. On narrow screens, open the navigation menu and select **Import Library…**.

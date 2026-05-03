@@ -6,6 +6,7 @@ import { toggleNavbar } from '../../actions';
 import { jobURL, linkedFile } from './transport';
 import { downloadReport } from './report';
 import useDirectoryImport from './use-import';
+import { ImportNaming, useImportNaming } from '../nas-pdf-naming';
 
 const counts = [
   ['collections', 'Collections'],
@@ -64,6 +65,8 @@ export default function DirectoryImport() {
   const { view, change, open, hide, cancel, choose, start, pause, retry, recover, rescan } =
     useDirectoryImport();
   const { page, job, message } = view;
+  const naming = useImportNaming(job, page === 'review');
+  const awaitingNaming = page === 'review' && naming.value === null;
   const missing = job?.missing || [];
   const [explicitFileKey, setExplicitFileKey] = useState(null);
   const sourceInput = useRef(null), linkedInput = useRef(null), replacementInput = useRef(null);
@@ -176,7 +179,7 @@ export default function DirectoryImport() {
         ? 'Verify existing import'
         : 'Import library',
       !missing.length && job?.previouslyImported ? 'Verify' : 'Import',
-      () => start(job),
+      () => start(job, naming.value),
     ],
     resolve: ['Back to review', 'Back', goBack],
     progress: ['Pause transfer', 'Pause', () => pause()],
@@ -231,7 +234,14 @@ export default function DirectoryImport() {
                 <div className='modal-header-center'>{heading}</div>
                 <div className='modal-header-right'>
                   {!locating && perform && (
-                    <Button className='btn-link' aria-label={label} onClick={perform}>{shortLabel}</Button>
+                    <Button
+                      className='btn-link'
+                      aria-label={label}
+                      disabled={awaitingNaming}
+                      onClick={perform}
+                    >
+                      {shortLabel}
+                    </Button>
                   )}
                 </div>
               </>
@@ -292,6 +302,7 @@ export default function DirectoryImport() {
               <Counts
                 values={[...counts.map(([k, name]) => [name, inv[k]]), ['Missing documents', missing.length]]}
               />
+              <ImportNaming setting={naming} />
               {locateFiles && <div>Missing documents will be listed in the report.</div>}
               {small && locateFiles}
               {job.previouslyImported && <div>Previously imported. Existing edits will be kept.</div>}
@@ -351,7 +362,9 @@ export default function DirectoryImport() {
           <div className='modal-footer justify-content-end'>
             {locateFiles && <div className='modal-footer-left'>{locateFiles}</div>}
             {page === 'done' && <div className='modal-footer-left'>{download}</div>}
-            <Button className='btn-lg btn-secondary' onClick={perform}>{label}</Button>
+            <Button className='btn-lg btn-secondary' disabled={awaitingNaming} onClick={perform}>
+              {label}
+            </Button>
           </div>
         )}
       </FocusTrap>

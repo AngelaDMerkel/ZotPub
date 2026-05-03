@@ -25,6 +25,9 @@ git apply "$tools_dir/nas-web-library.patch"
 git apply --check "$tools_dir/directory-import.patch"
 git apply "$tools_dir/directory-import.patch"
 cp -R "$tools_dir/features/library-import" src/js/component/nas-library-import
+git apply --check "$tools_dir/pdf-naming.patch"
+git apply "$tools_dir/pdf-naming.patch"
+cp -R "$tools_dir/features/pdf-naming" src/js/component/nas-pdf-naming
 npm ci --include=dev --no-audit --no-fund
 
 archive=$(mktemp)

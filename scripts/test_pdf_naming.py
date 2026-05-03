@@ -1,0 +1,265 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+
+import pdf_naming as naming
+
+
+class PDFNaming(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'files').mkdir()
+        self.db = sqlite3.connect(self.root / 'library.sqlite', timeout=10)
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            PRAGMA foreign_keys=ON;
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE items(id TEXT PRIMARY KEY,data TEXT NOT NULL,updated TEXT,version INTEGER DEFAULT 1);
+            CREATE TABLE attachments(id TEXT PRIMARY KEY,item_id TEXT NOT NULL REFERENCES items(id),name TEXT,mime TEXT,path TEXT UNIQUE);
+            CREATE TABLE web_uploads(item TEXT,path TEXT,previous TEXT,phase TEXT,version INTEGER);
+            CREATE TABLE web_file_hashes(item TEXT PRIMARY KEY,path TEXT,md5 TEXT);
+        """)
+        self.parent('PARENT01')
+
+    def parent(self, key, title='Mapping the urban forest', year='2024', who='Chen'):
+        data = dict(
+            itemType='journalArticle',
+            title=title,
+            date=year,
+            creators=[dict(creatorType='author', lastName=who)],
+        )
+        self.db.execute('INSERT INTO items VALUES(?,?,?,1)', (key, json.dumps(data), '2026-01-01'))
+        self.db.commit()
+
+    def add(
+        self,
+        key,
+        owner='PARENT01',
+        name='article-0193.pdf',
+        mime='application/pdf',
+        path=None,
+        override=None,
+        item=True,
+    ):
+        path = path or 'files/' + key.lower() + ('.pdf' if mime == 'application/pdf' else '.jpg')
+        if item:
+            data = dict(
+                itemType='attachment', title='Descriptive attachment', filename=name, parentItem=owner
+            )
+            self.db.execute('INSERT INTO items VALUES(?,?,?,1)', (key, json.dumps(data), '2026-01-01'))
+        (self.root / path).write_bytes(('Bytes ' + key).encode())
+        self.db.execute('INSERT INTO attachments VALUES(?,?,?,?,?)', (key, owner, name, mime, path))
+        if override is not None:
+            naming.queue_import(self.db, key, override)
+        self.db.commit()
+        return path
+
+    def path(self, key):
+        return self.db.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
+
+    def drain(self):
+        report = naming.drain(self.db, self.root)
+        self.assertEqual(report['errors'], [])
+        self.assertEqual(report['pending'], 0)
+        return report
+
+    def test_global_batch_and_physical_bytes(self):
+        naming.initialize(self.db)
+        self.assertEqual(self.drain()['renameSourceFiles'], True)
+        self.parent('PARENT02', title='Shade survey', who='Patel')
+        old = self.add('PDF00001')
+        override = self.add('PDF00002', owner='PARENT02', name='publisher.pdf', override=False)
+        supp = self.add('PDF00003', name='Supplementary data.pdf')
+        image = self.add('IMAGE001', name='map.jpg', mime='image/jpeg')
+        self.assertEqual(self.drain()['renamed'], 3)
+        self.assertEqual(self.path('PDF00001'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
+        self.assertEqual(self.path('PDF00002'), 'files/2024/publisher.pdf')
+        self.assertEqual(self.path('PDF00003'), 'files/2024/Supplementary data.pdf')
+        self.assertEqual(self.path('IMAGE001'), image)
+        for key, rel in [('PDF00001', old), ('PDF00002', override), ('PDF00003', supp)]:
+            self.assertFalse((self.root / rel).exists())
+            self.assertEqual((self.root / self.path(key)).read_bytes(), ('Bytes ' + key).encode())
+            value = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()[0])
+            self.assertEqual(value['title'], 'Descriptive attachment')
+            self.assertEqual(value['filename'], Path(self.path(key)).name)
+        naming.set_setting(self.db, True)
+        self.assertEqual(self.drain()['renamed'], 0)
+        naming.set_setting(self.db, False)
+        self.assertEqual(self.drain()['renamed'], 0)
+        self.parent('PARENT03', title='Other paper')
+        self.add('PDF00004', owner='PARENT03', name='from-new-batch.pdf', override=True)
+        self.drain()
+        self.assertEqual(self.path('PDF00004'), 'files/2024/Chen - 2024 - Other paper.pdf')
+        naming.set_setting(self.db, True)
+        self.assertEqual(self.drain()['renamed'], 1)
+        self.assertEqual(self.path('PDF00002'), 'files/2024/Patel - 2024 - Shade survey.pdf')
+
+    def test_legacy_init_receipts_and_inflight_upload(self):
+        key = 'PDF00001'
+        sha = hashlib.sha256(('Bytes ' + key).encode()).hexdigest()
+        old = self.add(key, item=False, path=f'files/import-{key}-{sha}-' + 'a' * 32)
+        self.db.execute(
+            "INSERT INTO web_uploads(item,path,previous,phase) VALUES(?,?,?,'pending')",
+            (key, 'files/upload.pdf', old),
+        )
+        self.db.execute('INSERT INTO web_file_hashes VALUES(?,?,?)', (key, old, 'md5'))
+        self.db.commit()
+        naming.initialize(self.db)
+        self.assertFalse(self.drain()['renameSourceFiles'])
+        self.assertEqual(self.path(key), old)
+        naming.set_setting(self.db, True)
+        self.drain()
+        new = self.path(key)
+        self.assertEqual(
+            self.db.execute('SELECT path,sha256 FROM zotero_directory_files').fetchone(), (new, sha)
+        )
+        self.assertEqual(self.db.execute('SELECT previous FROM web_uploads').fetchone()[0], new)
+        self.assertEqual(self.db.execute('SELECT path,md5 FROM web_file_hashes').fetchone(), (new, 'md5'))
+        self.assertEqual(
+            json.loads(self.db.execute('SELECT data FROM web_file_data').fetchone()[0]),
+            dict(title='article-0193.pdf', filename=Path(new).name),
+        )
+
+    def test_commit_receipt_tracks_publication_only(self):
+        naming.initialize(self.db)
+        original = self.add('PDF00001')
+        self.db.executescript("""
+            CREATE TABLE web_versions(kind TEXT,key TEXT,version INTEGER,PRIMARY KEY(kind,key));
+            INSERT INTO web_versions VALUES('items','PDF00001',10);
+            CREATE TRIGGER named_version AFTER UPDATE ON attachments BEGIN
+              UPDATE web_versions SET version=version+1 WHERE key=NEW.id;
+            END;
+        """)
+        self.db.executemany(
+            "INSERT INTO web_uploads VALUES('PDF00001',?,NULL,'committed',?)",
+            [(original, 10), ('files/older.pdf', 4)],
+        )
+        self.db.commit()
+        self.drain()
+        self.assertEqual(
+            dict(self.db.execute('SELECT path,version FROM web_uploads')),
+            {original: 11, 'files/older.pdf': 4},
+        )
+        naming.set_setting(self.db, False)
+        self.db.execute("UPDATE items SET data=json_set(data,'$.title','New edition') WHERE id='PARENT01'")
+        self.db.commit()
+        naming.set_setting(self.db, True)
+        self.drain()
+        self.assertEqual(
+            self.db.execute('SELECT version FROM web_uploads WHERE path=?', (original,)).fetchone()[0], 11
+        )
+        self.assertEqual(self.db.execute('SELECT version FROM web_versions').fetchone()[0], 12)
+
+    def test_casefold_collisions_and_portable_names(self):
+        naming.initialize(self.db)
+        self.parent('PARENT02', title='../../Mapping: the urban forest???', year='in press', who='A/B')
+        self.add('PDF00001', owner='PARENT02')
+        self.parent('PARENT03', title='Mapping the urban forest')
+        self.add('PDF00002', owner='PARENT03')
+        self.add('PDF00003')
+        dest = self.root / 'files' / '2024'
+        dest.mkdir()
+        external = dest / 'chen - 2024 - mapping the URBAN FOREST.PDF'
+        external.write_text('unmanaged')
+        suffix = dest / 'Chen - 2024 - Mapping the urban forest [PDF00003].pdf'
+        suffix.write_text('also unmanaged')
+        self.drain()
+        self.assertEqual(external.read_text(), 'unmanaged')
+        self.assertEqual(suffix.read_text(), 'also unmanaged')
+        self.assertEqual(
+            self.path('PDF00002'), 'files/2024/Chen - 2024 - Mapping the urban forest [PDF00002].pdf'
+        )
+        self.assertEqual(
+            self.path('PDF00003'), 'files/2024/Chen - 2024 - Mapping the urban forest [PDF00003-2].pdf'
+        )
+        a = Path(self.path('PDF00001'))
+        self.assertEqual(a.parts[:-1], ('files', 'Undated'))
+        self.assertNotIn(':', a.name)
+        self.assertLessEqual(len(naming.pdf_name('銀' * 300, ' [PDF00001]').encode()), 240)
+        self.assertEqual(naming.clean_component('CON'), '_CON')
+
+    def test_crash_recovery_and_external_interference(self):
+        naming.initialize(self.db)
+        self.add('PDF00001')
+        move = naming.plan(self.db, self.root, 'PDF00001')
+        old, new, *_ = move
+        os.link(self.root / old, self.root / new)  # simulate process death after link but before DB COMMIT
+        self.assertTrue(naming.apply_plan(self.db, self.root, 'PDF00001', move))
+        self.assertTrue((self.root / old).is_file())  # simulate restart before unlinking old name
+        self.drain()
+        self.assertFalse((self.root / old).exists())
+        self.parent('PARENT02', title='Later')
+        self.add('PDF00002', owner='PARENT02')
+        move = naming.plan(self.db, self.root, 'PDF00002')
+        (self.root / move[1]).write_bytes(b'other writer')
+        self.drain()
+        self.assertNotEqual(self.path('PDF00002'), move[1])
+        self.assertEqual((self.root / move[1]).read_bytes(), b'other writer')
+
+    def test_missing_file_and_symlink_year_folder(self):
+        naming.initialize(self.db)
+        old = self.add('PDF00001')
+        (self.root / old).unlink()
+        self.assertEqual(naming.drain(self.db, self.root)['pending'], 1)
+        (self.root / old).write_bytes(b'restored')
+        outside = self.root / 'not-managed'
+        outside.mkdir()
+        (self.root / 'files' / '2024').symlink_to(outside, target_is_directory=True)
+        self.assertTrue(naming.drain(self.db, self.root)['errors'])
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.path('PDF00001'), old)
+        (self.root / 'files' / '2024').unlink()
+        self.drain()
+
+    def test_corrupt_legacy_content_keeps_original(self):
+        old = self.add('PDF00001', path='files/import-PDF00001-' + '0' * 64, item=False)
+        naming.initialize(self.db)
+        naming.set_setting(self.db, True)
+        self.assertIn('checksum', naming.drain(self.db, self.root)['errors'][0]['error'])
+        self.assertEqual(self.path('PDF00001'), old)
+        self.assertTrue((self.root / old).is_file())
+
+    def test_two_workers_and_replacement(self):
+        naming.initialize(self.db)
+        self.add('PDF00001')
+        self.parent('PARENT02')
+        self.add('PDF00002', owner='PARENT02')
+        barrier = threading.Barrier(2)
+        out = []
+
+        def work():
+            con = sqlite3.connect(self.root / 'library.sqlite', timeout=10)
+            try:
+                con.execute('PRAGMA foreign_keys=ON')
+                barrier.wait()
+                out.append(naming.drain(con, self.root))
+            finally:
+                con.close()
+
+        threads = [threading.Thread(target=work) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(out), 2)
+        self.assertEqual([e for o in out for e in o['errors']], [])
+        self.assertEqual(len({self.path('PDF00001'), self.path('PDF00002')}), 2)
+        naming.set_setting(self.db, False)
+        tmp = self.root / 'files' / 'new.pdf'
+        tmp.write_bytes(b'new PDF')
+        self.db.execute("UPDATE attachments SET path='files/new.pdf',name='Revised.pdf' WHERE id='PDF00001'")
+        self.db.commit()
+        self.drain()
+        self.assertEqual(self.path('PDF00001'), 'files/2024/Revised.pdf')
+        self.assertEqual((self.root / self.path('PDF00001')).read_bytes(), b'new PDF')
+
+
+if __name__ == '__main__':
+    unittest.main()

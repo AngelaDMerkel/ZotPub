@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -18,6 +18,8 @@ import { connector } from './connector.ts';
 
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
+import { createPdfNaming } from './pdf-naming.ts';
+import { cleanDeletedFiles, existingManagedFile } from './managed-files.ts';
 import { changeFeed } from './changes.ts';
 import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
@@ -36,7 +38,8 @@ const keyDigest = digest(token);
 const db = openLibrary(dataDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
-const directoryImports = createDirectoryImports(dataDir);
+const naming = await createPdfNaming(db, dataDir);
+const directoryImports = createDirectoryImports(dataDir, { getRenameSourceFiles: naming.enabled });
 const maxSize = 128 * 1024 * 1024;
 
 function isAuthorized(value: string | undefined, connectorOnly: boolean) {
@@ -67,18 +70,28 @@ function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
-function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
-  const row = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?').get(id);
-  if (!row) throw new RequestError(404, 'Attachment not found.');
-  const root = realpathSync(resolve(dataDir, 'files')) + sep;
-  let file: string;
-  try {
-    file = realpathSync(resolve(dataDir, String(row.path)));
-  } catch {
-    throw new RequestError(404, 'Attachment file is missing.');
+function openAttachment(id: string) {
+  const lookup = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const row = lookup.get(id);
+    if (!row) throw new RequestError(404, 'Attachment not found.');
+    try {
+      const path = existingManagedFile(dataDir, String(row.path));
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      return { fd, row, path };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // The naming worker can publish a new DB path between lookup and open.
+      if (attempt > 0 || lookup.get(id)?.path === row.path) {
+        throw new RequestError(404, 'Attachment file is missing.');
+      }
+    }
   }
-  if (!file.startsWith(root)) throw new RequestError(403, 'Invalid attachment path.');
-  const size = statSync(file).size;
+  throw new RequestError(404, 'Attachment file is missing.');
+}
+function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
+  const { fd, row, path } = openAttachment(id);
+  const size = fstatSync(fd).size;
   // The native note editor displays imported raster images from this endpoint.
   const mime = String(row.mime);
   const raster = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'].includes(
@@ -101,6 +114,7 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
     } else start = size;
     if (start > end || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
       res.setHeader('Content-Range', 'bytes */' + size);
+      closeSync(fd);
       res.writeHead(416);
       res.end();
       return;
@@ -110,10 +124,11 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
   }
   res.setHeader('Content-Length', Math.max(0, end - start + 1));
   if (req.method === 'HEAD' || size === 0) {
+    closeSync(fd);
     res.end();
     return;
   }
-  return pipeline(createReadStream(file, { start, end }), res);
+  return pipeline(createReadStream(path, { fd, start, end, autoClose: true }), res);
 }
 const server = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -156,6 +171,24 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
+    if (path === '/api/settings/rename-source-files') {
+      if (method === 'GET') return json(res, 200, { enabled: naming.enabled() });
+      if (method !== 'PUT') throw new RequestError(405, 'Use GET or PUT.');
+      if (!req.headers['content-type']?.startsWith('application/json')) {
+        throw new RequestError(415, 'Send JSON.');
+      }
+      const raw = await body(req, 4096);
+      let setting;
+      try {
+        setting = object(JSON.parse(raw.toString()));
+      } catch {
+        throw new RequestError(400, 'Invalid JSON setting.');
+      }
+      if (Object.keys(setting).length !== 1 || typeof setting.enabled !== 'boolean') {
+        throw new RequestError(400, 'Expected a boolean enabled setting.');
+      }
+      return json(res, 200, await naming.set(setting.enabled));
+    }
     if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
       const headers = new Headers();
@@ -165,6 +198,10 @@ const server = createServer(async (req, res) => {
       const options: RequestInit = { method, headers };
       if (!['GET', 'HEAD'].includes(method)) options.body = new Uint8Array(await body(req, maxSize));
       const result = await connector(new Request(url, options), db, dataDir);
+      if (
+        result.ok && method === 'POST' &&
+        (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')
+      ) await naming.flush();
       for (const [name, value] of result.headers) res.setHeader(name, value);
       res.writeHead(result.status);
       res.end(Buffer.from(await result.arrayBuffer()));
@@ -183,9 +220,15 @@ const server = createServer(async (req, res) => {
         options.body = new Uint8Array(await body(req, limit));
       }
       const apiReq = new Request(normalized, options);
-      const result = ['GET', 'HEAD'].includes(method)
-        ? await webRead(apiReq, db, dataDir)
-        : (await webUpload(apiReq, db, dataDir)) ?? (await webWrite(apiReq, db, dataDir));
+      let result;
+      if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir);
+      else {
+        const registration = await webUpload(apiReq, db, dataDir, async () => {
+          cleanDeletedFiles(db, dataDir);
+          await naming.flush();
+        });
+        result = registration ?? await webWrite(apiReq, db, dataDir);
+      }
       if (!result) throw new RequestError(501, 'This Web API operation is unavailable in this release.');
       for (const [key, val] of result.headers) res.setHeader(key, val);
       res.writeHead(result.status);

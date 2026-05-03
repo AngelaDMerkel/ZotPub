@@ -7,3 +7,4 @@ server/*.test.ts
 !scripts/
 !scripts/import_zotero.py
 !scripts/directory_import.py
+!scripts/pdf_naming.py

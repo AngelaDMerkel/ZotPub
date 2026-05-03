@@ -16,6 +16,9 @@ import sys
 import tempfile
 from urllib import error, parse, request
 import zipfile
+from uuid import uuid4
+
+import pdf_naming
 
 
 class ImportProblem(ValueError):
@@ -262,13 +265,34 @@ def copy_metadata(src, dst, library, counts):
         counts['items'] += 1
 
 
-def copy_files(options, src, dst, library, counts):
+def publish_import_file(files, staged, key, digest):
+    """Install a private staging inode without overwriting an unmanaged file."""
+    stem = f'import-{key}-{digest}'
+    name = stem
+    while True:
+        try:
+            os.link(staged, files / name)
+            return 'files/' + name
+        except FileExistsError:
+            name = stem + '-' + uuid4().hex
+
+
+def finish_pdf_naming(dst, root, keys):
+    results = pdf_naming.drain(dst, root)
+    failed = [entry for entry in results['errors'] if entry['key'] in keys]
+    if failed:
+        first = failed[0]
+        raise ImportProblem(f"PDF placement failed for {first['key']}: {first['error']}")
+
+
+def copy_files(options, src, dst, library, counts, rename_pdfs):
+    source_keys = set()
     records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
         FROM itemAttachments a JOIN items i USING(itemID) LEFT JOIN items p ON p.itemID=a.parentItemID
         WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
         AND COALESCE(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)''', (library,))
     for key, parent, path, mode, mime in records:
-        key_of(key)
+        source_keys.add(key_of(key))
         if not imported(dst, 'item', parent) or not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
             continue
         if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
@@ -289,16 +313,21 @@ def copy_files(options, src, dst, library, counts):
                 with staged.open('rb') as f:
                     while chunk := f.read(1024 * 1024):
                         digest.update(chunk)
-                filename = f'import-{key}-{digest.hexdigest()}'
                 with dst:
                     dst.execute('BEGIN IMMEDIATE')
                     if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
                         continue
                     if not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
                         continue
-                    os.replace(staged, options.files / filename)
-                    dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, 'files/' + filename))
-                    mark(dst, 'attachment', key)
+                    relative = publish_import_file(options.files, staged, key, digest.hexdigest())
+                    try:
+                        dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
+                        if mime.lower() == 'application/pdf':
+                            pdf_naming.queue_import(dst, key, rename_pdfs)
+                        mark(dst, 'attachment', key)
+                    except BaseException:
+                        (options.data / relative).unlink(missing_ok=True)
+                        raise
                     counts['attachments'] += 1
             finally:
                 staged.unlink(missing_ok=True)
@@ -308,6 +337,7 @@ def copy_files(options, src, dst, library, counts):
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
             counts['attachment_errors'] += 1
             print(f'{key}: {exc}', file=sys.stderr)
+    return source_keys
 
 
 def run(opts):
@@ -347,11 +377,14 @@ def run(opts):
         opts.files = confined(opts.data, 'files')
         opts.files.mkdir(exist_ok=True)
         counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
+        pdf_naming.initialize(dst)
+        rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             copy_metadata(src, dst, library[0], counts)
-        copy_files(opts, src, dst, library[0], counts)
+        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs)
+        finish_pdf_naming(dst, opts.data, source_keys)
         return counts
 
 

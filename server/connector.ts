@@ -1,3 +1,4 @@
+import { ensureWebVersions } from './web-versions.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -324,6 +325,13 @@ type Upload = {
   mime: string;
   bytes: Uint8Array;
 };
+function sourcePdfName(file: Upload) {
+  try {
+    const basename = decodeURIComponent(new URL(file.url).pathname.split('/').pop() || '');
+    if (/\.pdf$/i.test(basename)) return decodedTitle(basename);
+  } catch { /* Some translators supply a title without a file URL. */ }
+  return /\.pdf$/i.test(file.title) ? file.title : (file.title || 'Attachment') + '.pdf';
+}
 function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
   if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
   if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
@@ -376,13 +384,21 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       } finally {
         closeSync(fd);
       }
+      const filename = file.mime === 'application/pdf' ? sourcePdfName(file) : name;
       db.prepare('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)').run(
         id,
         parent.item_id,
-        name,
+        filename,
         file.mime,
         path,
       );
+      if (filename !== name) {
+        ensureWebVersions(db);
+        db.prepare('INSERT INTO web_file_data(key,data) VALUES(?,?)').run(
+          id,
+          JSON.stringify({ title: name }),
+        );
+      }
       db.prepare('INSERT INTO connector_uploads(session_id,source,digest,attachment_id) VALUES(?,?,?,?)').run(
         file.session,
         identity,

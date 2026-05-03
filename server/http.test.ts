@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,10 +53,27 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
       403,
     );
     assert.equal((await httpPost('/api/collections', basic, { name: 'Research' }, live.origin)).status, 201);
+    const setting = '/api/settings/rename-source-files';
+    const setNaming = (enabled: unknown, origin = live.origin) =>
+      fetch(live.origin + setting, {
+        method: 'PUT',
+        headers: { authorization: basic, origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+    assert.equal((await fetch(live.origin + setting)).status, 401);
+    assert.equal((await setNaming(false, 'https://other.example')).status, 403);
+    assert.equal((await setNaming('false')).status, 400);
+    assert.deepEqual(await (await setNaming(false)).json(), { enabled: false });
     const save = await httpPost('/connector/saveItems', bearer, {
       sessionID: 'browser',
       uri: 'https://example.org/paper',
-      items: [{ id: '1', title: 'Canopy study', itemType: 'journalArticle' }],
+      items: [{
+        id: '1',
+        title: 'Canopy study',
+        date: '2024',
+        creators: [{ creatorType: 'author', lastName: 'Chen' }],
+        itemType: 'journalArticle',
+      }],
     });
     assert.equal(save.status, 201);
     await live.stop();
@@ -66,6 +83,34 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     });
     assert.equal(response.status, 200);
     assert.equal((await response.json())[0].data.title, 'Canopy study');
+    assert.deepEqual(
+      await (await fetch(live.origin + setting, { headers: { authorization: basic } })).json(),
+      { enabled: false },
+    );
+    const payload = Buffer.from('%PDF-1.4\nCaptured citation\n%%EOF');
+    const attachment = await fetch(live.origin + '/connector/saveAttachment?sessionID=browser', {
+      method: 'POST',
+      headers: {
+        authorization: bearer,
+        'Content-Type': 'application/pdf',
+        'X-Metadata': JSON.stringify({
+          id: 'pdf',
+          parentItemID: '1',
+          url: 'https://journal.example/articles/original%20paper.pdf',
+          title: 'Full Text PDF',
+        }),
+      },
+      body: payload,
+    });
+    assert.equal(attachment.status, 201);
+    const oldPath = join(root, 'files', '2024', 'original paper.pdf');
+    assert.deepEqual(readFileSync(oldPath), payload);
+    assert.deepEqual(await (await setNaming(true)).json(), { enabled: true });
+    const named = join(root, 'files', '2024', 'Chen - 2024 - Canopy study.pdf');
+    assert.deepEqual(readFileSync(named), payload);
+    assert.equal(existsSync(oldPath), false);
+    assert.deepEqual(await (await setNaming(false)).json(), { enabled: false });
+    assert.ok(existsSync(named));
   } finally {
     await live.stop();
     rmSync(root, { recursive: true, force: true });
