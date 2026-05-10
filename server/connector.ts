@@ -4,7 +4,7 @@ import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { key as newKey } from './library.ts';
+import { key as newKey, transaction } from './library.ts';
 
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
@@ -47,18 +47,6 @@ function parse(value: string): unknown {
     return JSON.parse(value);
   } catch {
     throw new BadRequest('INVALID_JSON');
-  }
-}
-
-function transaction<T>(db: DatabaseSync, operation: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = operation();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
   }
 }
 

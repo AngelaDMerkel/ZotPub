@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { RequestError } from './library.ts';
+import { RequestError, transaction } from './library.ts';
 
 /** Resolve an existing managed file, including legacy names and readable year folders. */
 export function existingManagedFile(root: string, relative: string): string {
@@ -19,25 +19,48 @@ export function existingManagedFile(root: string, relative: string): string {
   return path;
 }
 
+function identity(path: string) {
+  const s = lstatSync(path, { bigint: true });
+  return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs].join(':');
+}
+
+/** Call inside the transaction that replaces or removes the attachment. */
+export function queueFileRemoval(db: DatabaseSync, root: string, relative: string) {
+  let receipt: string;
+  try {
+    receipt = identity(existingManagedFile(root, relative));
+  } catch {
+    // Missing, inaccessible or unmanaged file. Preserve any future occupant of this path.
+    return;
+  }
+  db.prepare('INSERT OR IGNORE INTO web_pending_unlinks(path) VALUES(?)').run(relative);
+  db.prepare('INSERT OR REPLACE INTO web_unlink_identities(path,identity) VALUES(?,?)').run(
+    relative,
+    receipt,
+  );
+}
+
 /** Metadata removal commits first. A busy or inaccessible file stays queued for retry. */
 export function cleanDeletedFiles(db: DatabaseSync, root: string) {
   if (!db.prepare('SELECT 1 FROM web_pending_unlinks LIMIT 1').get()) return;
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const row of db.prepare('SELECT path FROM web_pending_unlinks LIMIT 100').all()) {
+  transaction(db, () => {
+    for (
+      const row of db.prepare(
+        'SELECT path,identity FROM web_pending_unlinks LEFT JOIN web_unlink_identities USING(path) LIMIT 100',
+      ).all()
+    ) {
       const path = String(row.path);
-      if (!db.prepare('SELECT 1 FROM attachments WHERE path=?').get(path)) {
+      if (row.identity && !db.prepare('SELECT 1 FROM attachments WHERE path=?').get(path)) {
         try {
-          unlinkSync(existingManagedFile(root, path));
+          const file = existingManagedFile(root, path);
+          if (identity(file) === row.identity) unlinkSync(file);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof RequestError)) {
+            continue;
+          }
         }
       }
       db.prepare('DELETE FROM web_pending_unlinks WHERE path=?').run(path);
     }
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  });
 }

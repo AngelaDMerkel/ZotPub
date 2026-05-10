@@ -39,6 +39,10 @@ def has_table(db, name):
 def initialize(db):
     """Install enqueue triggers before accepting library writes. No nested/implicit commit."""
     with locked(db):
+        # The CLI can initialize a library before the web server installs its API tables.
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))'
+        )
         if has_table(db, 'pdf_naming_settings'):
             return
         db.execute(
@@ -97,9 +101,9 @@ def set_setting(db, enabled):
             return
         db.execute('UPDATE pdf_naming_settings SET enabled=? WHERE id=1', (int(enabled),))
         if enabled:
-            db.execute("""INSERT INTO pdf_naming_queue(id,enabled,existing)
-                SELECT id,1,1 FROM attachments WHERE lower(mime)='application/pdf'
-                ON CONFLICT(id) DO UPDATE SET enabled=1""")
+            # Files already awaiting placement retain the policy pinned for their capture or batch.
+            db.execute("""INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing)
+                SELECT id,1,1 FROM attachments WHERE lower(mime)='application/pdf'""")
         else:
             # Previously confirmed per-import choices remain in force for newly installed files.
             db.execute('DELETE FROM pdf_naming_queue WHERE existing=1')
@@ -140,18 +144,19 @@ def name_parts(db, key, owner, original, enabled):
     if enabled and title and parent.get('itemType') not in ('attachment', 'note', 'annotation'):
         # Preserve explicitly labelled supplements and secondary PDFs even when the primary arrived later.
         candidates = db.execute(
-            """SELECT a.id,o.name,i.data FROM attachments a
-            LEFT JOIN pdf_naming_originals o ON o.id=a.id LEFT JOIN items i ON i.id=a.id
+            """SELECT a.id,o.name,coalesce(json_extract(f.data,'$.title'), json_extract(i.data,'$.title'))
+            FROM attachments a LEFT JOIN pdf_naming_originals o ON o.id=a.id
+            LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
             WHERE a.item_id=? AND lower(a.mime)='application/pdf' ORDER BY a.rowid""",
             (owner,),
         )
         primary = next(
             (
                 k
-                for k, label, data in candidates
+                for k, label, attachment_title in candidates
                 if not re.search(
                     r'\b(?:suppl(?:ement(?:al|ary)?|\.)?|appendi(?:x|ces)|supporting(?: information| material)?|ancillary)\b',
-                    (str(label or '') + ' ' + str(json_object(data).get('title') or '')).replace('_', ' '),
+                    (str(label or '') + ' ' + str(attachment_title or '')).replace('_', ' '),
                     re.I,
                 )
             ),
@@ -358,10 +363,6 @@ def update_names(db, key, owner, source, target):
             """UPDATE items SET data=json_set(data,'$.filename',?),version=version+1
             WHERE id=? AND json_extract(data,'$.filename') IS NOT ?""",
             (name, key, name),
-        )
-    if not has_table(db, 'web_file_data'):
-        db.execute(
-            'CREATE TABLE web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))'
         )
     # Legacy Connector rows have no item record of their own. Preserve the label before changing their filename.
     if not db.execute('SELECT 1 FROM items WHERE id=?', (key,)).fetchone():

@@ -20,14 +20,11 @@ git checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$revision"
 git submodule update --init --depth 1 --jobs 4
 git submodule update --init --recursive --depth 1 --jobs 4 modules/web-common
-git apply --check "$tools_dir/nas-web-library.patch"
-git apply "$tools_dir/nas-web-library.patch"
-git apply --check "$tools_dir/directory-import.patch"
-git apply "$tools_dir/directory-import.patch"
-cp -R "$tools_dir/features/library-import" src/js/component/nas-library-import
-git apply --check "$tools_dir/pdf-naming.patch"
-git apply "$tools_dir/pdf-naming.patch"
-cp -R "$tools_dir/features/pdf-naming" src/js/component/nas-pdf-naming
+git apply "$tools_dir/nas-web-library.patch" "$tools_dir/directory-import.patch" "$tools_dir/pdf-naming.patch"
+cp "$tools_dir/features/nas-http.js" src/js/component/nas-http.js
+for feature in library-import pdf-naming; do
+    cp -R "$tools_dir/features/$feature" "src/js/component/nas-$feature"
+done
 npm ci --include=dev --no-audit --no-fund
 
 archive=$(mktemp)

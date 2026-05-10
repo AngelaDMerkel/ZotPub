@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { existingManagedFile } from './managed-files.ts';
+import { existingManagedFile, queueFileRemoval } from './managed-files.ts';
 import { RequestError, transaction } from './library.ts';
 import { objectVersion, webVersion } from './web-versions.ts';
 
@@ -136,7 +136,7 @@ function finish(db: DatabaseSync, dataDir: string, key: string, token: string, r
   db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,'application/pdf',?)
    ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime=excluded.mime,path=excluded.path,item_id=excluded.item_id`)
     .run(key, parent, upload.filename, upload.path);
-  if (existing) db.prepare('INSERT OR IGNORE INTO web_pending_unlinks VALUES(?)').run(existing.path);
+  if (existing) queueFileRemoval(db, dataDir, String(existing.path));
   db.prepare(
     'INSERT INTO web_file_hashes VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET path=excluded.path,md5=excluded.md5',
   ).run(key, upload.path, upload.md5);

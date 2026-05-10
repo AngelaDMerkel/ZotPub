@@ -1,12 +1,11 @@
+import {NasError, request} from '../nas-http.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createJob,
-  ImportError,
   jobURL,
   pauseForPoll,
   readFolder,
   rememberedJob,
-  request,
   upload,
 } from './transport';
 
@@ -39,10 +38,10 @@ export default function useDirectoryImport() {
           rememberedJob(null);
         }
         if (onError) onError(err);
-        else {change({
-            page: err.status === 0 && jobId.current ? 'paused' : 'problem',
-            message: err.message || 'Import could not continue.',
-          });}
+        else change({
+          page: err.status === 0 && jobId.current ? 'paused' : 'problem',
+          message: err.message || 'Import could not continue.',
+        });
       }
     } finally {
       if (active.current === controller) active.current = null;
@@ -58,7 +57,7 @@ export default function useDirectoryImport() {
         label: job.phase === 'scanning' ? 'Checking the Zotero database…' : 'Importing and verifying…',
       });
       await pauseForPoll(signal);
-      job = await request(jobURL(job.id), 'GET', signal);
+      job = await request(jobURL(job.id, '?poll=1'), 'GET', signal);
     }
     signal.throwIfAborted();
     return job;
@@ -66,7 +65,11 @@ export default function useDirectoryImport() {
 
   const showJob = useCallback((job, locating = false) => {
     if (job.phase === 'error') {
-      change({ page: 'problem', message: job.error?.message || 'The import could not be verified.', job });
+      change({
+        page: job.error?.code === 'interrupted' ? 'paused' : 'problem',
+        message: job.error?.message || 'The import could not be verified.',
+        job,
+      });
     } else if (job.phase === 'done') {
       change({ page: 'done', message: '', job });
     } else if (job.phase === 'review') {
@@ -213,7 +216,11 @@ export default function useDirectoryImport() {
         return;
       }
       const job = await request(jobURL(id), 'GET', signal);
-      if (job.phase === 'source') {
+      if (job.phase === 'error' && job.error?.code === 'interrupted') {
+        // Reuse staged bytes and return to review for fresh import consent.
+        approvedImport.current = null;
+        await scan(id, signal);
+      } else if (job.phase === 'source') {
         if (selectedSource.current) {
           await upload(
             fileURL(id, 'zotero.sqlite'),
@@ -232,7 +239,7 @@ export default function useDirectoryImport() {
       const id = jobId.current;
       const expectedName = doc.kind === 'webdav' ? doc.key + '.zip' : doc.name;
       if (file.name.normalize('NFC') !== expectedName.normalize('NFC')) {
-        throw new ImportError('Select ' + expectedName + '.');
+        throw new NasError('Select ' + expectedName + '.');
       }
       const params = new URLSearchParams({
         kind: doc.kind,

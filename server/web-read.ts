@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
 
 type Fields = Record<string, any>;
@@ -202,9 +202,7 @@ function currentIndex(db: DatabaseSync): LibraryIndex {
 function fileSize(dataDir: string | undefined, file: FileInfo) {
   if (!dataDir) return;
   try {
-    const dir = realpathSync(resolve(dataDir, 'files'));
-    const path = realpathSync(resolve(dataDir, file.path));
-    if (path.startsWith(dir + sep)) return statSync(path).size;
+    return statSync(existingManagedFile(dataDir, file.path)).size;
   } catch { /* A disconnected/missing attachment still has independently usable metadata. */ }
 }
 

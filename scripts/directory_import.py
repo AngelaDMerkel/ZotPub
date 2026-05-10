@@ -199,7 +199,7 @@ def plan(src, files, resolutions):
     contents = defaultdict(list)
     for rel in files:
         parts = rel.split('/')
-        if len(parts) > 2 and parts[0] == 'storage' and all(not part.startswith('.') for part in parts[2:]):
+        if len(parts) > 2 and parts[0] == 'storage' and not shared.snapshot_cache(parts[2:]):
             contents[parts[1]].append(rel)
     missing, needed, attachments = [], {}, {}
     used_resolutions = set()
@@ -320,13 +320,7 @@ def item_metadata(src, row, file):
 def copy_and_hash(reader, writer):
     """Hash source bytes before writing; the installed NAS file is independently read back."""
     digest = hashlib.sha256()
-    size = 0
-    while block := reader.read(1024 * 1024):
-        size += len(block)
-        if size > MAX_BYTES:
-            raise Problem('invalid', 'An attachment exceeds the 1 GiB import limit.')
-        digest.update(block)
-        writer.write(block)
+    shared.bounded_copy(reader, writer, MAX_BYTES, digest=digest)
     return digest.hexdigest()
 
 
@@ -341,10 +335,10 @@ def member_digests(entries, opener):
 
 
 def pack_snapshot(entries, opener, writer):
-    # Hash each original member independently of the new managed ZIP's compressed representation.
-    hashes = member_digests(entries, opener)
-    shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES)
-    return hashes
+    # Hash each member as it is copied, then independently read back the resulting ZIP.
+    if len(entries) > 100000:
+        raise Problem('invalid', 'A snapshot contains too many files.')
+    return shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES, record_hashes=True)
 
 
 def write_payload(root, spec, handle):
@@ -432,10 +426,6 @@ def source_annotations_and_notes(src, records, attachments):
         yield key, item_metadata(src, row, attachments.get(key))
 
 
-def table_exists(db, name):
-    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
-
-
 def ensure_tracking(db):
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_imported(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))'
@@ -496,7 +486,7 @@ def materialize(src, dst, records, collections, data_by_key, report):
     processed = set()
     deleted = (
         set(dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
-        if table_exists(dst, 'web_deleted')
+        if pdf_naming.has_table(dst, 'web_deleted')
         else set()
     )
     inserted = set()
@@ -548,7 +538,7 @@ def materialize(src, dst, records, collections, data_by_key, report):
             # A partial replay can encounter the old CLI's repackaged snapshot before it receives a source ZIP.
             name, mime = dst.execute('SELECT name,mime FROM attachments WHERE id=?', (key,)).fetchone()
             value = {**value, 'filename': name, 'contentType': mime}
-        if key in known_files and table_exists(dst, 'web_file_data'):
+        if key in known_files and pdf_naming.has_table(dst, 'web_file_data'):
             overlay = dst.execute('SELECT data FROM web_file_data WHERE key=?', (key,)).fetchone()
             if overlay:
                 value = {**value, **json.loads(overlay[0])}
@@ -624,7 +614,7 @@ def managed_digest(dst, root, key, relative):
         legacy_hash and actual != legacy_hash[1]
     ):
         raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
-    if table_exists(dst, 'web_file_hashes'):
+    if pdf_naming.has_table(dst, 'web_file_hashes'):
         uploaded = dst.execute(
             'SELECT md5 FROM web_file_hashes WHERE item=? AND path=?', (key, relative)
         ).fetchone()

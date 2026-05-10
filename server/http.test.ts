@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { request } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,6 +65,19 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal((await setNaming(false, 'https://other.example')).status, 403);
     assert.equal((await setNaming('false')).status, 400);
     assert.deepEqual(await (await setNaming(false)).json(), { enabled: false });
+    const oversized = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(live.origin + setting, {
+        method: 'PUT',
+        headers: { authorization: bearer, 'content-type': 'application/json' },
+      }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      req.on('error', reject);
+      req.write(' '.repeat(2048));
+      req.end(' '.repeat(2049));
+    });
+    assert.equal(oversized, 413);
     const save = await httpPost('/connector/saveItems', bearer, {
       sessionID: 'browser',
       uri: 'https://example.org/paper',

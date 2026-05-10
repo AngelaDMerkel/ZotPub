@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { cleanDeletedFiles } from './managed-files.ts';
+import { cleanDeletedFiles, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
@@ -218,7 +218,7 @@ function writeObject(
   else itemWrite(db, key, change, replace, existing?.data);
   return key;
 }
-function removeObject(db: DatabaseSync, kind: WebKind, key: string) {
+function removeObject(db: DatabaseSync, kind: WebKind, key: string, dataDir: string) {
   if (kind === 'collections') {
     // Keep library items and reparent nested collections when permanently deleting their parent.
     const parent = db.prepare('SELECT parent_id FROM collections WHERE id=?').get(key);
@@ -240,6 +240,8 @@ function removeObject(db: DatabaseSync, kind: WebKind, key: string) {
   }
   for (const id of children.reverse()) {
     removeEmbedded(db, id);
+    const file = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
+    if (file) queueFileRemoval(db, dataDir, String(file.path));
     db.prepare('DELETE FROM attachments WHERE id=?').run(id);
     db.prepare('DELETE FROM items WHERE id=?').run(id);
     db.prepare(
@@ -349,7 +351,7 @@ export async function webWrite(
             const entity = webEntity(db, kind, keyString(id));
             if (!entity) reject(404, 'Object not found');
             if (key) condition(expected, Number(entity.version), true);
-            removeObject(db, kind, id);
+            removeObject(db, kind, id, dataDir);
           }
           result = response(db, 204);
         } else {

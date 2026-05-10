@@ -1,3 +1,4 @@
+import { BodyError, readJsonObject } from './http-body.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -18,6 +19,7 @@ import {
 import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { transaction } from './library.ts';
 import { pipeline } from 'node:stream/promises';
 
 const BASE = '/api/directory-imports';
@@ -188,36 +190,9 @@ function filesFrom(values: unknown, maxEntries: number, maxGiB: number): FileEnt
   }
   return result;
 }
-async function jsonBody(
-  req: IncomingMessage,
-  limit: number,
-  allowEmpty = false,
-): Promise<Record<string, unknown>> {
-  const json = req.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'application/json';
-  if (!json && !allowEmpty) throw new Problem(415, 'content_type', 'Send a JSON object.');
-  if (Number(req.headers['content-length']) > limit) {
-    throw new Problem(413, 'limit', 'The request body is too large.');
-  }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) {
-      throw new Problem(413, 'limit', 'The request body is too large.');
-    }
-    chunks.push(chunk);
-  }
-  if (allowEmpty && size === 0) return {};
-  if (!json) throw new Problem(415, 'content_type', 'Send a JSON object.');
-  try {
-    return obj(JSON.parse(Buffer.concat(chunks).toString()));
-  } catch {
-    return bad('Invalid JSON object.');
-  }
-}
 
 async function importOptions(req: IncomingMessage): Promise<StartOptions> {
-  const options = await jsonBody(req, 1024, true);
+  const options = await readJsonObject(req, 1024, true);
   for (const [name, value] of Object.entries(options)) {
     if ((name !== 'allowMissing' && name !== 'renameSourceFiles') || typeof value !== 'boolean') {
       return bad('Import options must be boolean allowMissing or renameSourceFiles.');
@@ -312,17 +287,6 @@ export function createDirectoryImports(
   const workers = new Map<string, ChildProcess>(),
     uploads = new Map<string, Set<string>>();
   let closing = false, requests = 0, closed = false;
-  function tx<T>(func: () => T): T {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const value = func();
-      db.exec('COMMIT');
-      return value;
-    } catch (e) {
-      db.exec('ROLLBACK');
-      throw e;
-    }
-  }
   function job(id: string): Job {
     const result = ID.test(id) &&
       db.prepare('SELECT * FROM jobs WHERE id=?').get(id);
@@ -352,8 +316,10 @@ export function createDirectoryImports(
       ...(j.fault ? { error: JSON.parse(j.fault) } : {}),
     };
   }
-  function state(id: string) {
+  function state(id: string, polling = false) {
     const j = job(id);
+    // A browser polling a running worker needs its phase, not the library's complete file inventory.
+    if (polling && (j.phase === 'scanning' || j.phase === 'importing')) return summary(j);
     const files = db.prepare(
       'SELECT path,size,sha FROM files WHERE job=? AND needed=1 ORDER BY path',
     ).all(id) as SourceFile[];
@@ -421,7 +387,7 @@ export function createDirectoryImports(
     privateDir(p.source);
     privateDir(p.temp);
     try {
-      tx(() => {
+      transaction(db, () => {
         db.prepare("INSERT INTO jobs(id,folder,phase) VALUES(?,?,'source')")
           .run(id, name);
         const add = db.prepare(
@@ -503,7 +469,7 @@ export function createDirectoryImports(
       const hash = createHash('sha256');
       let length = 0;
       try {
-        for await (const value of req) {
+        for await (const value of req.iterator({ destroyOnReturn: false })) {
           if (closing) {
             throw new Problem(503, 'interrupted', 'Transfer interrupted.');
           }
@@ -569,7 +535,7 @@ export function createDirectoryImports(
       }
       const target = join(p.source, path);
       privateDir(dirname(target));
-      tx(() => {
+      transaction(db, () => {
         if (meta) {
           const total = Number(
             db.prepare(
@@ -603,7 +569,7 @@ export function createDirectoryImports(
     const counts = inventory(r.counts), missing = missingFrom(r.missing);
     if (!Array.isArray(r.needed)) return bad('Invalid scan manifest.');
     const needed = r.needed as unknown[];
-    tx(() => {
+    transaction(db, () => {
       db.prepare('UPDATE files SET needed=0 WHERE job=?').run(id);
       const mark = db.prepare(
         'UPDATE files SET needed=1 WHERE job=? AND path=? AND size=?',
@@ -665,7 +631,7 @@ export function createDirectoryImports(
     ) {
       throw new Error('Verification did not account for every source record.');
     }
-    tx(() => {
+    transaction(db, () => {
       db.prepare(
         "UPDATE jobs SET phase='done',updated=unixepoch(),inventory=?,missing=?,summary=?,fault=NULL WHERE id=?",
       ).run(
@@ -886,7 +852,7 @@ export function createDirectoryImports(
             ).all() as Job[]).map(summary),
           });
         } else if (method === 'POST') {
-          const b = await jsonBody(
+          const b = await readJsonObject(
             req,
             Math.min(128 * 1024 ** 2, Math.max(32 * 1024 ** 2, maxEntries * 256)),
           );
@@ -896,8 +862,9 @@ export function createDirectoryImports(
       }
       const [id, op, key] = parts, j = job(id);
       if (cancelling.has(id)) conflict('The job is being discarded.');
-      if (parts.length === 1 && method === 'GET') reply(res, 200, state(id));
-      else if (parts.length === 1 && method === 'DELETE') {
+      if (parts.length === 1 && method === 'GET') {
+        reply(res, 200, state(id, url.searchParams.get('poll') === '1'));
+      } else if (parts.length === 1 && method === 'DELETE') {
         await cancel(j);
         reply(res, 204);
       } else if (parts.length === 2 && op === 'report' && method === 'GET') {
@@ -967,7 +934,7 @@ export function createDirectoryImports(
       } else throw new Problem(404, 'not_found', 'Unknown import operation.');
     } catch (e) {
       if (!res.headersSent && !res.destroyed) {
-        const known = e instanceof Problem;
+        const known = e instanceof Problem || e instanceof BodyError;
         if (!known) {
           console.error('Directory import request failed:', (e as Error).name);
         }

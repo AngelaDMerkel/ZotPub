@@ -101,6 +101,27 @@ class PDFNaming(unittest.TestCase):
         self.assertEqual(self.drain()['renamed'], 1)
         self.assertEqual(self.path('PDF00002'), 'files/2024/Patel - 2024 - Shade survey.pdf')
 
+    def test_pending_import_keeps_its_override_when_library_setting_changes(self):
+        naming.initialize(self.db)
+        naming.set_setting(self.db, False)
+        self.add('PDF00001', name='batch-original.pdf', override=False)
+        # The import has committed the validated bytes, but its naming worker has not finished.
+        naming.set_setting(self.db, True)
+        self.drain()
+        self.assertEqual(self.path('PDF00001'), 'files/2024/batch-original.pdf')
+
+    def test_connector_supplement_title_is_respected_before_the_primary_pdf_arrives(self):
+        naming.initialize(self.db)
+        self.add('SUPP0001', name='sj-00801.pdf', item=False)
+        with self.db:
+            self.db.execute("INSERT INTO web_file_data VALUES(?,?)",
+                            ('SUPP0001', json.dumps({'title': 'Supporting Information'})))
+        self.drain()
+        self.assertEqual(self.path('SUPP0001'), 'files/2024/sj-00801.pdf')
+        self.add('PAPER001', name='journal-00801.pdf', item=False)
+        self.drain()
+        self.assertEqual(self.path('PAPER001'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
+
     def test_legacy_init_receipts_and_inflight_upload(self):
         key = 'PDF00001'
         sha = hashlib.sha256(('Bytes ' + key).encode()).hexdigest()

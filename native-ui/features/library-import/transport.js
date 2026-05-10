@@ -1,12 +1,7 @@
+import { NasError, request } from '../nas-http.js';
+
 const base = '/api/directory-imports';
 const storageKey = 'nas-directory-import-job';
-
-export class ImportError extends Error {
-  constructor(message, status = 0) {
-    super(message);
-    this.status = status;
-  }
-}
 
 export function rememberedJob(id) {
   // Only the opaque job ID survives a reload. Folder contents stay in this tab.
@@ -23,32 +18,6 @@ export function jobURL(id, suffix = '') {
   return base + '/' + encodeURIComponent(id) + suffix;
 }
 
-export async function request(url, method, signal, body) {
-  let res;
-  try {
-    res = await fetch(url, {
-      method,
-      signal,
-      credentials: 'same-origin',
-      redirect: 'error',
-      cache: 'no-store',
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    throw new ImportError('Reconnect to the NAS and retry.');
-  }
-  if (!res.ok) {
-    const payload = await res.json().catch(() => ({}));
-    throw new ImportError(
-      typeof payload.error === 'string' ? payload.error : 'The NAS could not complete the request.',
-      res.status,
-    );
-  }
-  return res.status === 204 ? null : res.json();
-}
-
 export function readFolder(fileList) {
   const files = new Map();
   let folder;
@@ -59,7 +28,7 @@ export function readFolder(fileList) {
       !root || (folder && folder !== root) || !parts.length ||
       parts.some((p) => !p || p === '.' || p === '..')
     ) {
-      throw new ImportError('Select one Zotero data folder.');
+      throw new NasError('Select one Zotero data folder.');
     }
     folder = root;
     const path = parts.join('/');
@@ -74,13 +43,13 @@ export function readFolder(fileList) {
         ))
     ) continue;
     if (files.has(path)) {
-      throw new ImportError('Two files share the same normalized path. Check the source folder.');
+      throw new NasError('Two files share the same normalized path. Check the source folder.');
     }
     files.set(path, file);
   }
-  if (!files.has('zotero.sqlite')) throw new ImportError('Choose the folder containing zotero.sqlite.');
+  if (!files.has('zotero.sqlite')) throw new NasError('Choose the folder containing zotero.sqlite.');
   if (['zotero.sqlite-wal', 'zotero.sqlite-journal'].some((p) => files.get(p)?.size)) {
-    throw new ImportError('Quit Zotero and select a fresh copy of its data folder.');
+    throw new NasError('Quit Zotero and select a fresh copy of its data folder.');
   }
   return { folder, files };
 }
@@ -142,7 +111,7 @@ export function upload(url, file, signal, onProgress) {
     };
     xhr.onerror = () => {
       cleanup();
-      reject(new ImportError('Reconnect to the NAS and retry.'));
+      reject(new NasError('Reconnect to the NAS and retry.'));
     };
     xhr.onload = () => {
       cleanup();
@@ -154,7 +123,7 @@ export function upload(url, file, signal, onProgress) {
       try {
         message = JSON.parse(xhr.responseText).error || message;
       } catch { /* Non-JSON proxy error. */ }
-      reject(new ImportError(message, xhr.status));
+      reject(new NasError(message, xhr.status));
     };
     signal.addEventListener('abort', onAbort, { once: true });
     xhr.send(file);

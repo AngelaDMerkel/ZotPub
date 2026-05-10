@@ -67,12 +67,14 @@ def dav_headers(url):
     return {'Authorization': f'Basic {auth}'}
 
 
-def bounded_copy(reader, writer, limit):
+def bounded_copy(reader, writer, limit, *, digest=None):
     size = 0
     while chunk := reader.read(1024 * 1024):
         size += len(chunk)
         if size > limit:
             raise ImportProblem('attachment exceeds --max-file-mib')
+        if digest is not None:
+            digest.update(chunk)
         writer.write(chunk)
     return size
 
@@ -102,6 +104,11 @@ def dav_archive(options, key):
         yield None
 
 
+def snapshot_cache(parts):
+    """Exclude Finder sidecars and Zotero caches; websites can use dot-prefixed asset paths."""
+    return any(p == '.DS_Store' or p.startswith(('._', '.zotero-ft-', '.zotero-reader-')) for p in parts)
+
+
 def zip_members(archive):
     names = {}
     for info in archive.infolist():
@@ -114,7 +121,7 @@ def zip_members(archive):
             except (ValueError, binascii.Error) as exc:
                 raise ImportProblem('invalid encoded WebDAV filename') from exc
         safe_name(name)
-        if any(p.startswith('.') for p in PurePosixPath(name).parts):
+        if snapshot_cache(PurePosixPath(name).parts):
             continue
         if stat.S_ISLNK(info.external_attr >> 16) or name in names:
             raise ImportProblem('archive contains a symbolic link or duplicate path')
@@ -122,12 +129,17 @@ def zip_members(archive):
     return names
 
 
-def snapshot_zip(entries, open_file, writer, limit):
+def snapshot_zip(entries, open_file, writer, limit, *, record_hashes=False):
+    hashes = {}
     size = 0
     with zipfile.ZipFile(writer, 'w', zipfile.ZIP_DEFLATED) as out:
         for name, source in entries.items():
+            digest = hashlib.sha256() if record_hashes else None
             with open_file(source) as reader, out.open(name, 'w') as dest:
-                size += bounded_copy(reader, dest, limit - size)
+                size += bounded_copy(reader, dest, limit - size, digest=digest)
+            if digest is not None:
+                hashes[name] = digest.hexdigest()
+    return hashes
 
 
 def file_bytes(options, key, relative, mime, writer):
@@ -141,7 +153,7 @@ def file_bytes(options, key, relative, mime, writer):
             entries = {}
             for entry in base.rglob('*'):
                 path = entry.relative_to(base)
-                if any(part.startswith('.') for part in path.parts):
+                if snapshot_cache(path.parts):
                     continue
                 if entry.is_symlink():
                     raise ImportProblem('snapshot contains a symbolic link')

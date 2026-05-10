@@ -1,5 +1,3 @@
-import { request } from './transport.js';
-
 function cell(value) {
   let text = value == null ? '' : String(value);
   // Neutralize spreadsheet formula interpretation, including leading whitespace.
@@ -75,15 +73,4 @@ export function reportCSV(report) {
     ]);
   }
   return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
-}
-
-export async function downloadReport(url, signal) {
-  const report = await request(url, 'GET', signal);
-  const blob = new Blob([reportCSV(report)], { type: 'text/csv;charset=utf-8' });
-  const link = document.createElement('a');
-  const objectURL = URL.createObjectURL(blob);
-  link.href = objectURL;
-  link.download = 'zotero-import-report.csv';
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(objectURL), 1000);
 }

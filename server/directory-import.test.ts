@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -95,6 +95,7 @@ async function fixture(getRenameSourceFiles = () => true) {
   }
   return {
     root,
+    base,
     files,
     req,
     post,
@@ -155,6 +156,7 @@ test('directory job validates source inventory and stages only requested bytes',
     assert.equal((await f.put(id, 'zotero.sqlite', f.dbBytes)).status, 204);
     assert.equal((await f.post(path + '/scan')).status, 202);
     const scan = await f.wait(id, 'review');
+    assert.deepEqual((await (await f.req('GET', path + '?poll=1')).json()).remaining, scan.remaining);
     assert.deepEqual(scan.inventory, {
       collections: 1,
       references: 3,
@@ -164,6 +166,22 @@ test('directory job validates source inventory and stages only requested bytes',
       annotations: 5,
     });
     assert.equal(scan.missing[0].parentTitle, 'Parent');
+    // A proxy can forward a browser upload without Content-Length. The client should
+    // still receive the permanent 413 instead of a socket reset implying it can retry.
+    const excess = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        f.base + path + '/file?path=storage/ABCD1234/paper.pdf',
+        { method: 'PUT' },
+        (res) => {
+          res.resume();
+          req.end();
+          resolve(res.statusCode!);
+        },
+      );
+      req.on('error', reject);
+      req.write(Buffer.alloc(10));
+    });
+    assert.equal(excess, 413);
     assert.deepEqual(scan.remaining, [{
       path: 'storage/ABCD1234/paper.pdf',
       size: 9,
@@ -233,6 +251,10 @@ test('restart reports interrupted workers and allows a retry without losing the 
     writeFileSync(join(f.root, 'block-worker'), '');
     assert.equal((await f.post('/' + id + '/scan')).status, 202);
 
+    const poll = await (await f.req('GET', '/' + id + '?poll=1')).json();
+    assert.equal(poll.phase, 'scanning');
+    assert.equal(poll.required, undefined);
+    assert.ok(Array.isArray((await (await f.req('GET', '/' + id)).json()).required));
     f.restart();
     const interrupted = await (await f.req('GET', '/' + id)).json();
     assert.equal(interrupted.phase, 'error');

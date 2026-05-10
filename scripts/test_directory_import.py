@@ -124,6 +124,36 @@ class DirectoryImport(unittest.TestCase):
         with self.assertRaisesRegex(engine.Problem, 'checksum changed'):
             self.run_job('import')
 
+    def test_snapshot_preserves_dot_prefixed_assets_but_skips_os_and_index_caches(self):
+        members = {
+            'index.html': b'<img src=".assets/chart.png">',
+            '.assets/chart.png': b'chart',
+            'style.css': b'body{}',
+            '.DS_Store': b'Finder',
+            '._chart.png': b'fork',
+            '.zotero-ft-cache': b'index',
+        }
+        expected = {k: members[k] for k in ('index.html', '.assets/chart.png', 'style.css')}
+        folder = self.source / 'storage' / 'ATTACH03'
+        for name, contents in members.items():
+            entry = folder / name
+            entry.parent.mkdir(exist_ok=True, parents=True)
+            entry.write_bytes(contents)
+            self.manifest['files'].append({'path': entry.relative_to(self.source).as_posix(), 'size': len(contents)})
+        self.manifest['allowMissing'] = True
+        report = self.run_job('import')
+        self.assertEqual(next(r['status'] for r in report['records'] if r['key'] == 'ATTACH03'), 'verified')
+        rel = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH03'").fetchone()[0]
+        with zipfile.ZipFile(self.data / rel) as archive:
+            self.assertEqual({name: archive.read(name) for name in archive.namelist()}, expected)
+        # Apply the same member filter to a Zotero WebDAV archive when scanning or verifying.
+        archive_path = self.fixture.options.webdav_dir / 'ATTACH03.zip'
+        with zipfile.ZipFile(archive_path, 'w') as archive:
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertEqual(set(engine.shared.zip_members(archive)), set(expected))
+
     def test_pdf_naming_override_uses_real_paths_and_survives_reimport(self):
         self.resolve()
         self.manifest['renameSourceFiles'] = False

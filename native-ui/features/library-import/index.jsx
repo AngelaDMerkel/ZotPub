@@ -1,10 +1,12 @@
+import { request } from '../nas-http.js';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { saveAs } from 'file-saver';
 import { useDispatch, useSelector } from 'react-redux';
 import { Button, FocusTrap, Icon, ProgressRing, Spinner } from 'web-common/components';
 import Modal from '../ui/modal';
 import { toggleNavbar } from '../../actions';
 import { jobURL, linkedFile } from './transport';
-import { downloadReport } from './report';
+import { reportCSV } from './report';
 import useDirectoryImport from './use-import';
 import { ImportNaming, useImportNaming } from '../nas-pdf-naming';
 
@@ -139,12 +141,13 @@ export default function DirectoryImport() {
   }
   async function report() {
     downloadRequest.current?.abort();
-    const request = new AbortController();
-    downloadRequest.current = request;
+    const controller = new AbortController();
+    downloadRequest.current = controller;
     try {
-      await downloadReport(jobURL(job.id, '/report'), request.signal);
+      const data = await request(jobURL(job.id, '/report'), 'GET', controller.signal);
+      saveAs(new Blob([reportCSV(data)], { type: 'text/csv;charset=utf-8' }), 'zotero-import-report.csv');
     } catch (err) {
-      if (!request.signal.aborted) change({ message: err.message });
+      if (!controller.signal.aborted) change({ message: err.message });
     }
   }
 

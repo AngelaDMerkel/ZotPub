@@ -8,7 +8,6 @@ import {
   collections,
   createCollection,
   listItems,
-  object,
   openLibrary,
   readItem,
   RequestError,
@@ -16,6 +15,7 @@ import {
 } from './library.ts';
 import { connector } from './connector.ts';
 
+import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
 import { createPdfNaming } from './pdf-naming.ts';
@@ -53,18 +53,19 @@ function isAuthorized(value: string | undefined, connectorOnly: boolean) {
   } else return false;
   return timingSafeEqual(digest(candidate), keyDigest);
 }
-async function body(req: IncomingMessage, limit: number) {
-  if (Number(req.headers['content-length'] || 0) > limit) {
-    throw new RequestError(413, 'Body exceeds the size limit.');
+async function toWebRequest(req: IncomingMessage, url: URL, limit: number) {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (typeof value === 'string') headers.set(key, value);
   }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) throw new RequestError(413, 'Body exceeds the size limit.');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
+  const method = req.method || 'GET';
+  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await readBody(req, limit));
+  return new Request(url, { method, headers, body });
+}
+async function sendWebResponse(res: ServerResponse, response: Response, method: string) {
+  for (const [key, value] of response.headers) res.setHeader(key, value);
+  res.writeHead(response.status);
+  res.end(method === 'HEAD' ? undefined : Buffer.from(await response.arrayBuffer()));
 }
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -174,16 +175,7 @@ const server = createServer(async (req, res) => {
     if (path === '/api/settings/rename-source-files') {
       if (method === 'GET') return json(res, 200, { enabled: naming.enabled() });
       if (method !== 'PUT') throw new RequestError(405, 'Use GET or PUT.');
-      if (!req.headers['content-type']?.startsWith('application/json')) {
-        throw new RequestError(415, 'Send JSON.');
-      }
-      const raw = await body(req, 4096);
-      let setting;
-      try {
-        setting = object(JSON.parse(raw.toString()));
-      } catch {
-        throw new RequestError(400, 'Invalid JSON setting.');
-      }
+      const setting = await readJsonObject(req, 4096);
       if (Object.keys(setting).length !== 1 || typeof setting.enabled !== 'boolean') {
         throw new RequestError(400, 'Expected a boolean enabled setting.');
       }
@@ -191,35 +183,18 @@ const server = createServer(async (req, res) => {
     }
     if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(req.headers)) {
-        if (typeof value === 'string') headers.set(name, value);
-      }
-      const options: RequestInit = { method, headers };
-      if (!['GET', 'HEAD'].includes(method)) options.body = new Uint8Array(await body(req, maxSize));
-      const result = await connector(new Request(url, options), db, dataDir);
+      const result = await connector(await toWebRequest(req, url, maxSize), db, dataDir);
       if (
         result.ok && method === 'POST' &&
         (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')
       ) await naming.flush();
-      for (const [name, value] of result.headers) res.setHeader(name, value);
-      res.writeHead(result.status);
-      res.end(Buffer.from(await result.arrayBuffer()));
-      return;
+      return await sendWebResponse(res, result, method);
     }
     const origin = new URL(configuredOrigin || 'http://' + (req.headers.host || 'localhost'));
     if (path.startsWith('/zapi/')) {
       const normalized = new URL(path.slice(5) + url.search, origin);
-      const headers = new Headers();
-      for (const [key, val] of Object.entries(req.headers)) {
-        if (typeof val === 'string') headers.set(key, val);
-      }
-      const options: RequestInit = { method, headers };
-      if (!['GET', 'HEAD'].includes(method)) {
-        const limit = /^\/users\/1\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
-        options.body = new Uint8Array(await body(req, limit));
-      }
-      const apiReq = new Request(normalized, options);
+      const limit = /^\/users\/1\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
+      const apiReq = await toWebRequest(req, normalized, limit);
       let result;
       if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir);
       else {
@@ -230,10 +205,7 @@ const server = createServer(async (req, res) => {
         result = registration ?? await webWrite(apiReq, db, dataDir);
       }
       if (!result) throw new RequestError(501, 'This Web API operation is unavailable in this release.');
-      for (const [key, val] of result.headers) res.setHeader(key, val);
-      res.writeHead(result.status);
-      res.end(method === 'HEAD' ? undefined : Buffer.from(await result.arrayBuffer()));
-      return;
+      return await sendWebResponse(res, result, method);
     }
     if (path === '/api/changes' && method === 'GET') {
       events.add(res);
@@ -259,16 +231,7 @@ const server = createServer(async (req, res) => {
     if (
       (method === 'POST' && ['/api/collections', '/api/items'].includes(path)) || (item && method === 'PATCH')
     ) {
-      if (!req.headers['content-type']?.startsWith('application/json')) {
-        throw new RequestError(415, 'Send JSON.');
-      }
-      const raw = await body(req, 1048576);
-      let input;
-      try {
-        input = object(JSON.parse(raw.toString()));
-      } catch {
-        throw new RequestError(400, 'Invalid JSON object.');
-      }
+      const input = await readJsonObject(req, 1048576);
       if (path === '/api/collections') return json(res, 201, createCollection(db, input));
       return json(res, item ? 200 : 201, saveItem(db, input, item?.[1]));
     }
