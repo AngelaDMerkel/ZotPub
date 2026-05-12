@@ -15,6 +15,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
+    CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_write_tokens(token TEXT PRIMARY KEY,created INTEGER NOT NULL);
   `);
   const tick = 'UPDATE web_clock SET version=coalesce(batch,version+1) WHERE id=1;';

@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 import zipfile
 
+import pdf_naming
 import import_zotero as imp
 
 
@@ -124,6 +125,20 @@ class LibraryImport(unittest.TestCase):
             self.dst.execute("UPDATE items SET data='{}'"); self.dst.execute('DELETE FROM memberships'); self.dst.execute("DELETE FROM attachments WHERE id='ATTACH01'")
         again = self.run_import(); self.assertEqual((again['attachments'],again['items'],again['collections']), (0,0,0))
         self.assertEqual(self.dst.execute('SELECT data FROM items').fetchone()[0],'{}'); self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(),[])
+
+    def test_local_cli_uses_library_pdf_naming_setting(self):
+        pdf_naming.initialize(self.dst)
+        pdf_naming.set_setting(self.dst, False)
+        self.run_import()
+        row = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH01'").fetchone()
+        self.assertEqual(row, ('files/2024/paper.pdf',))
+        self.assertEqual((self.options.data / row[0]).read_bytes(), b'%PDF-local')
+        pdf_naming.set_setting(self.dst, True)
+        self.assertFalse(pdf_naming.drain(self.dst, self.options.data)['errors'])
+        named = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH01'").fetchone()[0]
+        self.assertTrue(named.endswith(' - 2024 - Research paper.pdf'))
+        self.assertEqual((self.options.data / named).read_bytes(), b'%PDF-local')
+        self.assertEqual(self.run_import()['attachments'], 0)
 
     def test_unsafe_archive_then_retry(self):
         with zipfile.ZipFile(self.remote,'w') as arc:

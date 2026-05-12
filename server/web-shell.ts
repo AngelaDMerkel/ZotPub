@@ -19,7 +19,10 @@ export function shell(origin: URL) {
     stylesBaseUrl: origin.origin + '/static/web-library/styles/',
     isRecognizerAvailable: false,
   };
-  const links = [{ label: 'My Library', href: '/library', active: true }];
+  const links = [
+    { label: 'My Library', href: '/library', active: true },
+    { label: 'Import Library…', href: '#nas-import' },
+  ];
   const serialize = (data: unknown) => JSON.stringify(data).replaceAll('<', '\\u003c');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

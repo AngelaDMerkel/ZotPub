@@ -16,6 +16,9 @@ import sys
 import tempfile
 from urllib import error, parse, request
 import zipfile
+from uuid import uuid4
+
+import pdf_naming
 
 
 class ImportProblem(ValueError):
@@ -64,12 +67,14 @@ def dav_headers(url):
     return {'Authorization': f'Basic {auth}'}
 
 
-def bounded_copy(reader, writer, limit):
+def bounded_copy(reader, writer, limit, *, digest=None):
     size = 0
     while chunk := reader.read(1024 * 1024):
         size += len(chunk)
         if size > limit:
             raise ImportProblem('attachment exceeds --max-file-mib')
+        if digest is not None:
+            digest.update(chunk)
         writer.write(chunk)
     return size
 
@@ -99,6 +104,11 @@ def dav_archive(options, key):
         yield None
 
 
+def snapshot_cache(parts):
+    """Exclude Finder sidecars and Zotero caches; websites can use dot-prefixed asset paths."""
+    return any(p == '.DS_Store' or p.startswith(('._', '.zotero-ft-', '.zotero-reader-')) for p in parts)
+
+
 def zip_members(archive):
     names = {}
     for info in archive.infolist():
@@ -111,7 +121,7 @@ def zip_members(archive):
             except (ValueError, binascii.Error) as exc:
                 raise ImportProblem('invalid encoded WebDAV filename') from exc
         safe_name(name)
-        if any(p.startswith('.') for p in PurePosixPath(name).parts):
+        if snapshot_cache(PurePosixPath(name).parts):
             continue
         if stat.S_ISLNK(info.external_attr >> 16) or name in names:
             raise ImportProblem('archive contains a symbolic link or duplicate path')
@@ -119,12 +129,17 @@ def zip_members(archive):
     return names
 
 
-def snapshot_zip(entries, open_file, writer, limit):
+def snapshot_zip(entries, open_file, writer, limit, *, record_hashes=False):
+    hashes = {}
     size = 0
     with zipfile.ZipFile(writer, 'w', zipfile.ZIP_DEFLATED) as out:
         for name, source in entries.items():
+            digest = hashlib.sha256() if record_hashes else None
             with open_file(source) as reader, out.open(name, 'w') as dest:
-                size += bounded_copy(reader, dest, limit - size)
+                size += bounded_copy(reader, dest, limit - size, digest=digest)
+            if digest is not None:
+                hashes[name] = digest.hexdigest()
+    return hashes
 
 
 def file_bytes(options, key, relative, mime, writer):
@@ -138,7 +153,7 @@ def file_bytes(options, key, relative, mime, writer):
             entries = {}
             for entry in base.rglob('*'):
                 path = entry.relative_to(base)
-                if any(part.startswith('.') for part in path.parts):
+                if snapshot_cache(path.parts):
                     continue
                 if entry.is_symlink():
                     raise ImportProblem('snapshot contains a symbolic link')
@@ -168,7 +183,7 @@ def file_bytes(options, key, relative, mime, writer):
             return name, mime
 
 
-def metadata(src, item, has_annotations):
+def metadata(src, item, has_annotations, *, include_children=True):
     item_id = item['itemID']
     fields = dict(src.execute('''SELECT COALESCE(fc.fieldName, f.fieldName), v.value
         FROM itemData d JOIN itemDataValues v USING(valueID)
@@ -185,10 +200,16 @@ def metadata(src, item, has_annotations):
         creators.append({'creatorType': role, **person})
     tags = [{'tag': tag, 'type': kind} for tag, kind in src.execute('''SELECT name, type FROM itemTags
         JOIN tags USING(tagID) WHERE itemID=? ORDER BY name''', (item_id,))]
-    notes = [dict(n) for n in src.execute('''SELECT i.key, n.note, n.title FROM itemNotes n
-        JOIN items i USING(itemID) WHERE parentItemID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)''', (item_id,))]
-    if item['itemType'] == 'note' and (n := src.execute('SELECT note, title FROM itemNotes WHERE itemID=?', (item_id,)).fetchone()):
-        fields.update(n)
+    notes = []
+    if include_children:
+        notes = [dict(n) for n in src.execute('''SELECT i.key, n.note, n.title FROM itemNotes n
+            JOIN items i USING(itemID) WHERE parentItemID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)''', (item_id,))]
+    if item['itemType'] in ('note', 'attachment'):
+        attached_note = src.execute('SELECT note, title FROM itemNotes WHERE itemID=?', (item_id,)).fetchone()
+        if attached_note:
+            fields['note'] = attached_note['note'] or ''
+            if item['itemType'] == 'note':
+                fields['title'] = attached_note['title'] or ''
     fields.update(key=item['key'], itemType=item['itemType'], creators=creators, tags=tags,
                   dateAdded=item['dateAdded'].replace(' ', 'T') + 'Z', dateModified=item['dateModified'].replace(' ', 'T') + 'Z')
     fields.setdefault('title', fields.get('caseName') or fields.get('nameOfAct') or fields.get('subject') or item['key'])
@@ -256,13 +277,34 @@ def copy_metadata(src, dst, library, counts):
         counts['items'] += 1
 
 
-def copy_files(options, src, dst, library, counts):
+def publish_import_file(files, staged, key, digest):
+    """Install a private staging inode without overwriting an unmanaged file."""
+    stem = f'import-{key}-{digest}'
+    name = stem
+    while True:
+        try:
+            os.link(staged, files / name)
+            return 'files/' + name
+        except FileExistsError:
+            name = stem + '-' + uuid4().hex
+
+
+def finish_pdf_naming(dst, root, keys):
+    results = pdf_naming.drain(dst, root)
+    failed = [entry for entry in results['errors'] if entry['key'] in keys]
+    if failed:
+        first = failed[0]
+        raise ImportProblem(f"PDF placement failed for {first['key']}: {first['error']}")
+
+
+def copy_files(options, src, dst, library, counts, rename_pdfs):
+    source_keys = set()
     records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
         FROM itemAttachments a JOIN items i USING(itemID) LEFT JOIN items p ON p.itemID=a.parentItemID
         WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
         AND COALESCE(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)''', (library,))
     for key, parent, path, mode, mime in records:
-        key_of(key)
+        source_keys.add(key_of(key))
         if not imported(dst, 'item', parent) or not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
             continue
         if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
@@ -283,16 +325,21 @@ def copy_files(options, src, dst, library, counts):
                 with staged.open('rb') as f:
                     while chunk := f.read(1024 * 1024):
                         digest.update(chunk)
-                filename = f'import-{key}-{digest.hexdigest()}'
                 with dst:
                     dst.execute('BEGIN IMMEDIATE')
                     if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
                         continue
                     if not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
                         continue
-                    os.replace(staged, options.files / filename)
-                    dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, 'files/' + filename))
-                    mark(dst, 'attachment', key)
+                    relative = publish_import_file(options.files, staged, key, digest.hexdigest())
+                    try:
+                        dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
+                        if mime.lower() == 'application/pdf':
+                            pdf_naming.queue_import(dst, key, rename_pdfs)
+                        mark(dst, 'attachment', key)
+                    except BaseException:
+                        (options.data / relative).unlink(missing_ok=True)
+                        raise
                     counts['attachments'] += 1
             finally:
                 staged.unlink(missing_ok=True)
@@ -302,6 +349,7 @@ def copy_files(options, src, dst, library, counts):
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
             counts['attachment_errors'] += 1
             print(f'{key}: {exc}', file=sys.stderr)
+    return source_keys
 
 
 def run(opts):
@@ -341,11 +389,14 @@ def run(opts):
         opts.files = confined(opts.data, 'files')
         opts.files.mkdir(exist_ok=True)
         counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
+        pdf_naming.initialize(dst)
+        rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             copy_metadata(src, dst, library[0], counts)
-        copy_files(opts, src, dst, library[0], counts)
+        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs)
+        finish_pdf_naming(dst, opts.data, source_keys)
         return counts
 
 

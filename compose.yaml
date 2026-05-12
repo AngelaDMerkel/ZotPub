@@ -1,7 +1,7 @@
 name: zotero-nas
 services:
   library:
-    image: nas-zotero-library:local
+    image: "${LIBRARY_IMAGE:-nas-zotero-library:local}"
     build: .
     init: true
     restart: unless-stopped
@@ -9,6 +9,8 @@ services:
     ports:
       - "127.0.0.1:${LIBRARY_PORT:-8080}:8080"
     environment:
+      DIRECTORY_IMPORT_MAX_GIB: "${DIRECTORY_IMPORT_MAX_GIB:-32}"
+      DIRECTORY_IMPORT_MAX_ENTRIES: "${DIRECTORY_IMPORT_MAX_ENTRIES:-100000}"
       APP_ORIGIN: "${APP_ORIGIN:-}"
     volumes:
       - type: bind

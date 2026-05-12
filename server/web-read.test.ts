@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { webEntity, webRead } from './web-read.ts';
@@ -96,6 +96,13 @@ test('stock library lists, selects, edits locally and resolves PDFs through v3',
   const pdf = await rows('/items/FILE0001');
   assert.equal(pdf.data.linkMode, 'imported_file');
   assert.equal(pdf.links.enclosure.length, 9);
+  renameSync(join(root, 'files', 'paper'), join(root, 'files', 'backing'));
+  symlinkSync('backing', join(root, 'files', 'paper'));
+  const unavailable = await (await get('/users/1/items/FILE0001')).json();
+  assert.equal(unavailable.links.enclosure.length, undefined);
+  unlinkSync(join(root, 'files', 'paper'));
+  renameSync(join(root, 'files', 'backing'), join(root, 'files', 'paper'));
+
   assert.equal(await (await get('/users/1/items/FILE0001/file/view/url')).text(), '/files/FILE0001');
   assert.equal((await get('/users/1/items/FILE0001/file')).headers.get('Location'), '/files/FILE0001');
   assert.equal((await get('/users/1/settings/tagColors')).status, 404);

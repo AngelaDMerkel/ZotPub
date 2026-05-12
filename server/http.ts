@@ -1,14 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import {
   collections,
   createCollection,
   listItems,
-  object,
   openLibrary,
   readItem,
   RequestError,
@@ -16,9 +15,13 @@ import {
 } from './library.ts';
 import { connector } from './connector.ts';
 
+import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
+import { createPdfNaming } from './pdf-naming.ts';
+import { cleanDeletedFiles, existingManagedFile } from './managed-files.ts';
 import { changeFeed } from './changes.ts';
+import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
@@ -35,6 +38,8 @@ const keyDigest = digest(token);
 const db = openLibrary(dataDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
+const naming = await createPdfNaming(db, dataDir);
+const directoryImports = createDirectoryImports(dataDir, { getRenameSourceFiles: naming.enabled });
 const maxSize = 128 * 1024 * 1024;
 
 function isAuthorized(value: string | undefined, connectorOnly: boolean) {
@@ -48,39 +53,56 @@ function isAuthorized(value: string | undefined, connectorOnly: boolean) {
   } else return false;
   return timingSafeEqual(digest(candidate), keyDigest);
 }
-async function body(req: IncomingMessage, limit: number) {
-  if (Number(req.headers['content-length'] || 0) > limit) {
-    throw new RequestError(413, 'Body exceeds the size limit.');
+async function toWebRequest(req: IncomingMessage, url: URL, limit: number) {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (typeof value === 'string') headers.set(key, value);
   }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) throw new RequestError(413, 'Body exceeds the size limit.');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
+  const method = req.method || 'GET';
+  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await readBody(req, limit));
+  return new Request(url, { method, headers, body });
+}
+async function sendWebResponse(res: ServerResponse, response: Response, method: string) {
+  for (const [key, value] of response.headers) res.setHeader(key, value);
+  res.writeHead(response.status);
+  res.end(method === 'HEAD' ? undefined : Buffer.from(await response.arrayBuffer()));
 }
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
-function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
-  const row = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?').get(id);
-  if (!row) throw new RequestError(404, 'Attachment not found.');
-  const root = realpathSync(resolve(dataDir, 'files')) + sep;
-  let file: string;
-  try {
-    file = realpathSync(resolve(dataDir, String(row.path)));
-  } catch {
-    throw new RequestError(404, 'Attachment file is missing.');
+function openAttachment(id: string) {
+  const lookup = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const row = lookup.get(id);
+    if (!row) throw new RequestError(404, 'Attachment not found.');
+    try {
+      const path = existingManagedFile(dataDir, String(row.path));
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      return { fd, row, path };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // The naming worker can publish a new DB path between lookup and open.
+      if (attempt > 0 || lookup.get(id)?.path === row.path) {
+        throw new RequestError(404, 'Attachment file is missing.');
+      }
+    }
   }
-  if (!file.startsWith(root)) throw new RequestError(403, 'Invalid attachment path.');
-  const size = statSync(file).size;
-  const pdf = row.mime === 'application/pdf';
-  res.setHeader('Content-Type', pdf ? 'application/pdf' : 'application/octet-stream');
+  throw new RequestError(404, 'Attachment file is missing.');
+}
+function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
+  const { fd, row, path } = openAttachment(id);
+  const size = fstatSync(fd).size;
+  // The native note editor displays imported raster images from this endpoint.
+  const mime = String(row.mime);
+  const raster = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'].includes(
+    mime,
+  );
+  const inline = raster || mime === 'application/pdf';
+  if (raster) res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+  res.setHeader('Content-Type', inline ? mime : 'application/octet-stream');
   const filename = encodeURIComponent(String(row.name)).replace(/'/g, '%27');
-  res.setHeader('Content-Disposition', (pdf ? 'inline' : 'attachment') + "; filename*=UTF-8''" + filename);
+  res.setHeader('Content-Disposition', (inline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + filename);
   res.setHeader('Accept-Ranges', 'bytes');
   let start = 0, end = size - 1;
   if (req.headers.range) {
@@ -93,6 +115,7 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
     } else start = size;
     if (start > end || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
       res.setHeader('Content-Range', 'bytes */' + size);
+      closeSync(fd);
       res.writeHead(416);
       res.end();
       return;
@@ -102,10 +125,11 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
   }
   res.setHeader('Content-Length', Math.max(0, end - start + 1));
   if (req.method === 'HEAD' || size === 0) {
+    closeSync(fd);
     res.end();
     return;
   }
-  return pipeline(createReadStream(file, { start, end }), res);
+  return pipeline(createReadStream(path, { fd, start, end, autoClose: true }), res);
 }
 const server = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -148,40 +172,40 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
-    if (isConnector) {
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(req.headers)) {
-        if (typeof value === 'string') headers.set(name, value);
+    if (path === '/api/settings/rename-source-files') {
+      if (method === 'GET') return json(res, 200, { enabled: naming.enabled() });
+      if (method !== 'PUT') throw new RequestError(405, 'Use GET or PUT.');
+      const setting = await readJsonObject(req, 4096);
+      if (Object.keys(setting).length !== 1 || typeof setting.enabled !== 'boolean') {
+        throw new RequestError(400, 'Expected a boolean enabled setting.');
       }
-      const options: RequestInit = { method, headers };
-      if (!['GET', 'HEAD'].includes(method)) options.body = new Uint8Array(await body(req, maxSize));
-      const result = await connector(new Request(url, options), db, dataDir);
-      for (const [name, value] of result.headers) res.setHeader(name, value);
-      res.writeHead(result.status);
-      res.end(Buffer.from(await result.arrayBuffer()));
-      return;
+      return json(res, 200, await naming.set(setting.enabled));
+    }
+    if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
+    if (isConnector) {
+      const result = await connector(await toWebRequest(req, url, maxSize), db, dataDir);
+      if (
+        result.ok && method === 'POST' &&
+        (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')
+      ) await naming.flush();
+      return await sendWebResponse(res, result, method);
     }
     const origin = new URL(configuredOrigin || 'http://' + (req.headers.host || 'localhost'));
     if (path.startsWith('/zapi/')) {
       const normalized = new URL(path.slice(5) + url.search, origin);
-      const headers = new Headers();
-      for (const [key, val] of Object.entries(req.headers)) {
-        if (typeof val === 'string') headers.set(key, val);
+      const limit = /^\/users\/1\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
+      const apiReq = await toWebRequest(req, normalized, limit);
+      let result;
+      if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir);
+      else {
+        const registration = await webUpload(apiReq, db, dataDir, async () => {
+          cleanDeletedFiles(db, dataDir);
+          await naming.flush();
+        });
+        result = registration ?? await webWrite(apiReq, db, dataDir);
       }
-      const options: RequestInit = { method, headers };
-      if (!['GET', 'HEAD'].includes(method)) {
-        const limit = /^\/users\/1\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
-        options.body = new Uint8Array(await body(req, limit));
-      }
-      const apiReq = new Request(normalized, options);
-      const result = ['GET', 'HEAD'].includes(method)
-        ? await webRead(apiReq, db, dataDir)
-        : (await webUpload(apiReq, db, dataDir)) ?? (await webWrite(apiReq, db, dataDir));
       if (!result) throw new RequestError(501, 'This Web API operation is unavailable in this release.');
-      for (const [key, val] of result.headers) res.setHeader(key, val);
-      res.writeHead(result.status);
-      res.end(method === 'HEAD' ? undefined : Buffer.from(await result.arrayBuffer()));
-      return;
+      return await sendWebResponse(res, result, method);
     }
     if (path === '/api/changes' && method === 'GET') {
       events.add(res);
@@ -207,16 +231,7 @@ const server = createServer(async (req, res) => {
     if (
       (method === 'POST' && ['/api/collections', '/api/items'].includes(path)) || (item && method === 'PATCH')
     ) {
-      if (!req.headers['content-type']?.startsWith('application/json')) {
-        throw new RequestError(415, 'Send JSON.');
-      }
-      const raw = await body(req, 1048576);
-      let input;
-      try {
-        input = object(JSON.parse(raw.toString()));
-      } catch {
-        throw new RequestError(400, 'Invalid JSON object.');
-      }
+      const input = await readJsonObject(req, 1048576);
       if (path === '/api/collections') return json(res, 201, createCollection(db, input));
       return json(res, item ? 200 : 201, saveItem(db, input, item?.[1]));
     }
@@ -231,7 +246,10 @@ const server = createServer(async (req, res) => {
     json(res, known ? err.status : 500, { error: known ? err.message : 'Library request failed.' });
   }
 });
-server.requestTimeout = 180000;
+// A large library file can take longer than three minutes over a tailnet link.
+server.requestTimeout = 0;
+server.headersTimeout = 60_000;
+server.timeout = 180_000;
 const port = Number(process.env.PORT || 8080);
 server.listen(
   port,
@@ -239,6 +257,7 @@ server.listen(
   () => console.log('Library ready on port ' + (server.address() as { port: number }).port),
 );
 function stop() {
+  directoryImports.close();
   events.close();
   server.close(() => {
     db.close();

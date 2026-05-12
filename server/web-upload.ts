@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
+import { existingManagedFile, queueFileRemoval } from './managed-files.ts';
 import { RequestError, transaction } from './library.ts';
 import { objectVersion, webVersion } from './web-versions.ts';
 
@@ -91,7 +92,9 @@ function target(db: DatabaseSync, key: string) {
 }
 function stored(db: DatabaseSync, id: string) {
   return db.prepare(
-    'SELECT a.path,h.md5 FROM attachments a LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path WHERE a.id=?',
+    `SELECT a.path,a.name,h.md5,o.name AS original FROM attachments a
+     LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path
+     LEFT JOIN pdf_naming_originals o ON o.id=a.id WHERE a.id=?`,
   ).get(id);
 }
 function precondition(req: Request, previous: ReturnType<typeof stored>) {
@@ -133,7 +136,7 @@ function finish(db: DatabaseSync, dataDir: string, key: string, token: string, r
   db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,'application/pdf',?)
    ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime=excluded.mime,path=excluded.path,item_id=excluded.item_id`)
     .run(key, parent, upload.filename, upload.path);
-  if (existing) db.prepare('INSERT OR IGNORE INTO web_pending_unlinks VALUES(?)').run(existing.path);
+  if (existing) queueFileRemoval(db, dataDir, String(existing.path));
   db.prepare(
     'INSERT INTO web_file_hashes VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET path=excluded.path,md5=excluded.md5',
   ).run(key, upload.path, upload.md5);
@@ -144,7 +147,12 @@ function finish(db: DatabaseSync, dataDir: string, key: string, token: string, r
 }
 
 /** Authenticated registration and finalization. The gateway bounds this URL-encoded body to 8 KiB. */
-export async function webUpload(req: Request, db: DatabaseSync, dataDir: string) {
+export async function webUpload(
+  req: Request,
+  db: DatabaseSync,
+  dataDir: string,
+  afterWrite?: () => Promise<void>,
+) {
   const match = fileRoute.exec(new URL(req.url).pathname);
   if (!match || req.method !== 'POST') return;
   if (!req.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) {
@@ -154,7 +162,7 @@ export async function webUpload(req: Request, db: DatabaseSync, dataDir: string)
   const key = match[1], body = await req.text();
   if (Buffer.byteLength(body) > 8192) fail(413, 'Upload form is too large.');
   const form = new URLSearchParams(body);
-  return transaction(db, () => {
+  const result = transaction(db, () => {
     cleanup(db, dataDir);
     if (form.has('upload')) return finish(db, dataDir, key, form.get('upload')!, req);
     target(db, key);
@@ -171,11 +179,17 @@ export async function webUpload(req: Request, db: DatabaseSync, dataDir: string)
     ) fail(400, 'Invalid file metadata.');
     if (bytes > maxBytes) fail(413, 'PDF exceeds the 128 MiB limit.');
     if (existing?.md5 === md5) {
-      if (statSync(pathFor(dataDir, String(existing.path))).size !== bytes) {
+      if (statSync(existingManagedFile(dataDir, String(existing.path))).size !== bytes) {
         fail(400, 'Registered byte count differs from the existing file.');
       }
-      db.prepare('UPDATE attachments SET name=? WHERE id=?').run(filename, key);
-      metadata(db, key, { filename, md5, mtime });
+      // A duplicate registration may use the historical filename. Keep the already
+      // published path; a distinct, explicit rename should use the requested basename.
+      if (filename !== existing.original && filename !== existing.name) {
+        db.prepare('UPDATE pdf_naming_originals SET name=? WHERE id=?').run(filename, key);
+        db.prepare(`INSERT INTO pdf_naming_queue(id,enabled) VALUES(?,0)
+          ON CONFLICT(id) DO UPDATE SET enabled=0,existing=0`).run(key);
+      }
+      metadata(db, key, { filename: String(existing.name), md5, mtime });
       return reply(db, 200, { exists: 1 });
     }
     const previous = existing?.path ?? null;
@@ -203,6 +217,16 @@ export async function webUpload(req: Request, db: DatabaseSync, dataDir: string)
     const url = req.headers.has('origin') ? path : new URL(path, req.url).href;
     return reply(db, 200, { url, contentType: 'application/pdf', prefix: '', suffix: '', uploadKey: token });
   });
+  if (afterWrite) {
+    await afterWrite();
+    // Placement can change the published filename in a second transaction.
+    // The saved upload receipt keeps the final response stable across retries.
+    if (result.status === 204 && form.has('upload')) {
+      const upload = claim(db, key, form.get('upload')!);
+      result.headers.set('Last-Modified-Version', String(upload.version));
+    }
+  }
+  return result;
 }
 
 /** Validate the item-bound capability and declared length before reading a byte. */

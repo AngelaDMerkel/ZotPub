@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { realpathSync, unlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { cleanDeletedFiles, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
@@ -148,12 +147,14 @@ function itemWrite(
     const obj = webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
     const parentType = obj.data.itemType;
-    if (
-      data.itemType === 'annotation'
-        ? parentType !== 'attachment'
-        : (!['note', 'attachment'].includes(String(data.itemType)) ||
-          ['note', 'annotation', 'attachment'].includes(String(parentType)))
-    ) reject(400, 'Invalid parent item type');
+    const imageInNote = data.itemType === 'attachment' && data.linkMode === 'embedded_image';
+    const ordinaryParent = !['note', 'annotation', 'attachment'].includes(String(parentType));
+    const validParent = data.itemType === 'annotation'
+      ? parentType === 'attachment'
+      : imageInNote
+      ? parentType === 'note'
+      : ['note', 'attachment'].includes(String(data.itemType)) && ordinaryParent;
+    if (!validParent) reject(400, 'Invalid parent item type');
     if (Array.isArray(memberships) && memberships.length) {
       reject(400, 'Child items cannot be added to collections');
     }
@@ -217,7 +218,7 @@ function writeObject(
   else itemWrite(db, key, change, replace, existing?.data);
   return key;
 }
-function removeObject(db: DatabaseSync, kind: WebKind, key: string) {
+function removeObject(db: DatabaseSync, kind: WebKind, key: string, dataDir: string) {
   if (kind === 'collections') {
     // Keep library items and reparent nested collections when permanently deleting their parent.
     const parent = db.prepare('SELECT parent_id FROM collections WHERE id=?').get(key);
@@ -239,6 +240,8 @@ function removeObject(db: DatabaseSync, kind: WebKind, key: string) {
   }
   for (const id of children.reverse()) {
     removeEmbedded(db, id);
+    const file = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
+    if (file) queueFileRemoval(db, dataDir, String(file.path));
     db.prepare('DELETE FROM attachments WHERE id=?').run(id);
     db.prepare('DELETE FROM items WHERE id=?').run(id);
     db.prepare(
@@ -265,34 +268,6 @@ function settingsWrite(db: DatabaseSync, key: string, method: string, input: unk
     db.prepare("DELETE FROM web_deleted WHERE kind='settings' AND key=?").run(key);
   }
   return response(db, 204);
-}
-
-// Metadata removal commits before bytes are unlinked. A failed unlink remains queued for the next write.
-function cleanDeletedFiles(db: DatabaseSync, dataDir: string) {
-  const entries = db.prepare('SELECT path FROM web_pending_unlinks LIMIT 100').all();
-  if (!entries.length) return;
-  const root = realpathSync(dataDir);
-  const files = join(root, 'files');
-  if (realpathSync(files) !== files) return;
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const row of entries) {
-      const path = String(row.path);
-      if (!/^files\/[^/\\]+$/.test(path) || resolve(root, path) === files) continue;
-      if (!db.prepare('SELECT 1 FROM attachments WHERE path=?').get(path)) {
-        try {
-          unlinkSync(resolve(root, path));
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') continue;
-        }
-      }
-      db.prepare('DELETE FROM web_pending_unlinks WHERE path=?').run(path);
-    }
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
 }
 
 export async function webWrite(
@@ -376,7 +351,7 @@ export async function webWrite(
             const entity = webEntity(db, kind, keyString(id));
             if (!entity) reject(404, 'Object not found');
             if (key) condition(expected, Number(entity.version), true);
-            removeObject(db, kind, id);
+            removeObject(db, kind, id, dataDir);
           }
           result = response(db, 204);
         } else {

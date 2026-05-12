@@ -26,7 +26,26 @@ Set `APP_ORIGIN` in `.env` to the complete HTTPS origin printed by Tailscale, e.
 
 Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the separate library credential file when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
-## Import a Zotero library
+## PDF filenames on the bind mount
+
+**Settings → Rename Source Files** controls the physical filenames under the NAS data directory. Turning it on organizes existing managed PDFs and future PDF saves from web uploads, the Chrome Connector, and imports. For example, a paper can be stored as `files/2024/Chen - 2024 - Mapping the urban forest.pdf`. Turning it off keeps existing paths and uses the original basename for newly saved PDFs. New libraries start with renaming on. When upgrading a library that already contains PDFs, its first setting is off until you enable it.
+
+**Review library import** starts with the library setting. Its switch changes only that batch, including retries. Files are grouped by year in either mode, with `Undated/` for a missing year. The primary PDF uses author, year and title when available. Supplements and secondary PDFs retain their own names. When a Connector capture has no PDF filename in its download URL, its attachment title supplies the original-name fallback. Duplicate names receive an attachment-key suffix. The app sanitizes characters that are unsuitable for NAS/SMB paths.
+
+Only the NAS-managed copy is organized. Reader links and annotations keep their attachment keys. If the server reports that a PDF could not be placed, check NAS permissions and free space. A restart retries pending placements. The data directory needs a filesystem with SQLite locking and same-filesystem hard-link support.
+
+## Import from the Web Library
+
+In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to identify the source folder. Quit Zotero before selecting it. In the native Web Library, the **Import entire Zotero library…** button is the building-and-arrow icon beside Settings. On narrow screens, open the navigation menu and select **Import Library…**.
+
+1. Choose the folder containing `zotero.sqlite`. The browser sends a file inventory and a read-only copy of the database to the NAS. Review the counts for notes, documents, embedded note images, and annotations.
+2. If any documents are missing, select **Import available items** to import the library now, or **Locate files…** to supply them first. For a linked document, select its local folder or the exact file if prompted. For a WebDAV-only attachment, select the original Zotero archive named `<attachment-key>.zip`. The keyed archive and original filename identify the document. You can also download stored attachments in Zotero Desktop before starting.
+3. With all files available, select **Import library**. Transfers can be paused and resumed. After a page reload, select the same source folder again if requested. Once the NAS begins the database import, it can finish while the dialog is closed.
+4. Review the verification counts and use **Download report** for the CSV with per-record results and file hashes. A partial import retains attachment records and lists each missing filename and parent reference. Reimport the same library when you have the files to fill in those records. Repeated imports preserve NAS edits and deletions; the report lists those separately. Group libraries require a separate destination and block this personal-library import.
+
+The service stages jobs under the library's `directory-imports/` bind mount, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata; multi-file webpage snapshots are stored as ZIPs.
+
+## Import from a NAS-mounted copy
 
 Quit Zotero and copy the complete personal data directory to a NAS-local import directory. Mount this copy read-only. Start the service once to initialize `data/library.sqlite`. The importer preserves original keys and copies available stored files into managed storage.
 
@@ -43,15 +62,17 @@ Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage
 
 | Component | Where the pin lives | How to verify an update |
 |---|---|---|
-| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. Review `native-ui/nas-web-library.patch` for local transport and asset handling. |
+| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the two UI mount patches. Import and filename components live in `native-ui/features/`. |
 | Chrome Connector and translators | `connector/Dockerfile` pins each repository. | Build and pair an unpacked extension, capture a citation and PDF, then verify collection assignment. |
 | Zotero Desktop compatibility | `scripts/test-desktop-compat.py` pins the release schema and its checksum. | Run that script and the importer tests on a closed copy before migrating an existing library. |
 
 ```sh
-node --test server/*.test.ts
+node --test server/*.test.ts native-ui/tests/*.test.mjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/test-desktop-compat.py
 ```
+
+For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
 
 Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The bind mounts persist across container recreation.
 

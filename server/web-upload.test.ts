@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,13 @@ test('local PDF upload validates capability, integrity, ownership, versions and 
       method: 'POST',
       headers,
       body: JSON.stringify([
-        { itemType: 'journalArticle', title: 'Article', key: 'ARTICLE1' },
+        {
+          itemType: 'journalArticle',
+          title: 'Article',
+          date: '2024',
+          creators: [{ creatorType: 'author', lastName: 'Chen' }],
+          key: 'ARTICLE1',
+        },
         {
           itemType: 'attachment',
           title: 'File',
@@ -85,9 +91,39 @@ test('local PDF upload validates capability, integrity, ownership, versions and 
     assert.deepEqual(Buffer.from(await get.arrayBuffer()), bytes);
     const item = await (await fetch(base + '/zapi/users/1/items/PDFKEY01', { headers })).json();
     assert.equal(item.data.md5, md5);
+    assert.equal(Number(done.headers.get('Last-Modified-Version')), item.version);
     assert.equal(item.data.parentItem, 'ARTICLE1');
     assert.equal(item.links.enclosure.length, bytes.length);
     assert.equal(readdirSync(join(dir, 'files')).length, 1);
+    const namedPath = join(dir, 'files', '2024', 'Chen - 2024 - Article.pdf');
+    assert.deepEqual(readFileSync(namedPath), bytes);
+    assert.equal(item.data.filename, 'Chen - 2024 - Article.pdf');
+    const matching = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Authorization: 'Bearer ' + token,
+      'If-Match': md5,
+    };
+    assert.deepEqual(await (await post(file, matching, form)).json(), { exists: 1 });
+    assert.equal(
+      (await (await fetch(base + '/zapi/users/1/items/PDFKEY01', { headers })).json()).data.filename,
+      item.data.filename,
+    );
+    const newer = Buffer.concat([bytes, Buffer.from('changed')]);
+    const updated = new URLSearchParams(form);
+    updated.set('md5', createHash('md5').update(newer).digest('hex'));
+    updated.set('filesize', String(newer.length));
+    const next = await (await post(file, matching, updated)).json();
+    assert.equal((await post(next.url, {}, newer)).status, 201);
+    assert.equal((await post(file, matching, new URLSearchParams({ upload: next.uploadKey }))).status, 204);
+    assert.deepEqual(readFileSync(namedPath), newer);
+    assert.deepEqual(readdirSync(join(dir, 'files', '2024')), ['Chen - 2024 - Article.pdf']);
+    const latest = await (await fetch(base + '/zapi/users/1/items/PDFKEY01', { headers })).json();
+    const removed = await fetch(base + '/zapi/users/1/items/PDFKEY01', {
+      method: 'DELETE',
+      headers: { ...headers, 'If-Unmodified-Since-Version': String(latest.version) },
+    });
+    assert.equal(removed.status, 204);
+    assert.equal(existsSync(namedPath), false);
   } finally {
     const exit = once(child, 'exit');
     child.kill();

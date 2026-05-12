@@ -1,0 +1,435 @@
+"""Regression tests for verified browser folder imports."""
+
+import contextlib
+import json
+import shutil
+import sqlite3
+import unittest
+import zipfile
+
+import directory_import as engine
+import test_import_zotero as legacy
+
+
+class DirectoryImport(unittest.TestCase):
+    def setUp(self):
+        fixture = legacy.LibraryImport()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.fixture = fixture
+        self.source, self.data = fixture.options.source, fixture.options.data
+        self.dst = fixture.dst
+        with contextlib.closing(sqlite3.connect(fixture.input)) as db, db:
+            db.execute('DELETE FROM items WHERE libraryID=2')
+            db.execute('DELETE FROM libraries WHERE libraryID=2')
+            for i, typeid, key in [
+                (10, 3, 'SOLE0001'),
+                (11, 2, 'IMG00001'),
+                (12, 2, 'HIDDEN01'),
+                (13, 1, 'TRASH002'),
+            ]:
+                db.execute(
+                    "INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(?,?,1,?,'2025-01-01','2025-01-02')",
+                    (i, typeid, key),
+                )
+            db.execute(
+                "INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(10,NULL,'<p>Independent</p>','Independent')"
+            )
+            db.execute(
+                "INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType) VALUES(11,5,'storage:tree.png',4,'image/png')"
+            )
+            db.execute(
+                'UPDATE itemNotes SET note=? WHERE itemID=5',
+                ('<p>Child</p><img data-attachment-key="IMG00001">',),
+            )
+            db.execute(
+                "INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType) VALUES(12,13,'storage:missing.pdf',0,'application/pdf')"
+            )
+            db.execute('INSERT INTO deletedItems(itemID) VALUES(13)')
+        image = self.source / 'storage' / 'IMG00001' / 'tree.png'
+        image.parent.mkdir()
+        image.write_bytes(b'picture bytes')
+        self.manifest = {
+            'files': [
+                {'path': p.relative_to(self.source).as_posix(), 'size': p.stat().st_size}
+                for p in self.source.rglob('*')
+                if p.is_file()
+            ],
+            'resolutions': {},
+        }
+
+    def resolve(self):
+        folder = self.source / 'resolutions'
+        folder.mkdir(exist_ok=True)
+        for key in ('ATTACH02', 'ATTACH03', 'LINKED01'):
+            kind = 'linked' if key == 'LINKED01' else 'webdav'
+            p = folder / (key + ('.file' if kind == 'linked' else '.zip'))
+            if kind == 'webdav':
+                shutil.copyfile(self.fixture.options.webdav_dir / (key + '.zip'), p)
+            else:
+                p.write_bytes(b'linked file')
+            self.manifest['resolutions'][key] = {
+                'kind': kind,
+                'path': 'resolutions/' + p.name,
+                'size': p.stat().st_size,
+            }
+
+    def run_job(self, mode):
+        return engine.execute(mode, self.source, self.data, self.manifest)
+
+    def test_inventory_and_complete_import(self):
+        scan = self.run_job('scan')
+        self.assertEqual(
+            scan['counts'],
+            dict(collections=2, references=1, notes=2, documents=4, embeddedImages=1, annotations=1),
+        )
+        self.assertEqual({f['key'] for f in scan['missing']}, {'ATTACH02', 'ATTACH03', 'LINKED01'})
+        self.assertEqual(
+            {f['path'] for f in scan['needed']}, {'storage/ATTACH01/paper.pdf', 'storage/IMG00001/tree.png'}
+        )
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
+        with self.assertRaisesRegex(engine.Problem, 'Locate all'):
+            self.run_job('import')
+        self.resolve()
+        before = engine.digest_file(self.fixture.input)
+        first = self.run_job('import')
+        self.assertEqual(first['verified'], {'files': 5, 'notes': 2, 'annotations': 1})
+        img = self.dst.execute("SELECT data FROM items WHERE id='IMG00001'").fetchone()
+        self.assertEqual(json.loads(img[0])['linkMode'], 'embedded_image')
+        self.assertEqual(
+            self.dst.execute("SELECT item_id FROM attachments WHERE id='IMG00001'").fetchone()[0], 'CHILD001'
+        )
+        self.assertEqual(
+            json.loads(self.dst.execute("SELECT data FROM items WHERE id='CHILD001'").fetchone()[0])[
+                'parentItem'
+            ],
+            'PAPER001',
+        )
+        for record in first['records']:
+            if record['kind'] == 'files':
+                self.assertEqual(record['sourceSHA256'], record['destinationSHA256'])
+        repeated = self.run_job('import')
+        self.assertTrue(repeated['previouslyImported'])
+        self.assertEqual(repeated['verified'], first['verified'])
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.note','edited') WHERE id='CHILD001'")
+        edited = self.run_job('import')
+        self.assertEqual(edited['verified']['notes'], 1)
+        self.assertEqual(edited['preserved']['notes'], 1)
+        self.assertEqual(engine.digest_file(self.fixture.input), before)
+        target = (
+            self.data / self.dst.execute("SELECT path FROM attachments WHERE id='IMG00001'").fetchone()[0]
+        )
+        target.write_bytes(b'tampered')
+        with self.assertRaisesRegex(engine.Problem, 'checksum changed'):
+            self.run_job('import')
+
+    def test_snapshot_preserves_dot_prefixed_assets_but_skips_os_and_index_caches(self):
+        members = {
+            'index.html': b'<img src=".assets/chart.png">',
+            '.assets/chart.png': b'chart',
+            'style.css': b'body{}',
+            '.DS_Store': b'Finder',
+            '._chart.png': b'fork',
+            '.zotero-ft-cache': b'index',
+        }
+        expected = {k: members[k] for k in ('index.html', '.assets/chart.png', 'style.css')}
+        folder = self.source / 'storage' / 'ATTACH03'
+        for name, contents in members.items():
+            entry = folder / name
+            entry.parent.mkdir(exist_ok=True, parents=True)
+            entry.write_bytes(contents)
+            self.manifest['files'].append({'path': entry.relative_to(self.source).as_posix(), 'size': len(contents)})
+        self.manifest['allowMissing'] = True
+        report = self.run_job('import')
+        self.assertEqual(next(r['status'] for r in report['records'] if r['key'] == 'ATTACH03'), 'verified')
+        rel = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH03'").fetchone()[0]
+        with zipfile.ZipFile(self.data / rel) as archive:
+            self.assertEqual({name: archive.read(name) for name in archive.namelist()}, expected)
+        # Apply the same member filter to a Zotero WebDAV archive when scanning or verifying.
+        archive_path = self.fixture.options.webdav_dir / 'ATTACH03.zip'
+        with zipfile.ZipFile(archive_path, 'w') as archive:
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertEqual(set(engine.shared.zip_members(archive)), set(expected))
+
+    def test_pdf_naming_override_uses_real_paths_and_survives_reimport(self):
+        self.resolve()
+        self.manifest['renameSourceFiles'] = False
+        report = self.run_job('import')
+        self.assertEqual(report['verified']['files'], 5)
+
+        def path_of(key):
+            return self.dst.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
+
+        self.assertEqual(path_of('ATTACH01'), 'files/2024/paper.pdf')
+        self.assertEqual(path_of('ATTACH02'), 'files/2024/remote.pdf')
+        self.assertEqual((self.data / path_of('ATTACH01')).read_bytes(), b'%PDF-local')
+        self.assertEqual(self.dst.execute('SELECT enabled FROM pdf_naming_settings').fetchone()[0], 1)
+        self.manifest['renameSourceFiles'] = True
+        self.assertTrue(self.run_job('import')['previouslyImported'])
+        self.assertEqual(path_of('ATTACH01'), 'files/2024/paper.pdf')
+
+        # Explicitly enabling the global setting later includes previously exempt files.
+        engine.pdf_naming.set_setting(self.dst, False)
+        engine.pdf_naming.set_setting(self.dst, True)
+        self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
+        renamed = path_of('ATTACH01')
+        self.assertTrue(renamed.startswith('files/2024/Smith'))
+        self.assertTrue(renamed.endswith(' - 2024 - Research paper.pdf'))
+        receipt = self.dst.execute(
+            "SELECT path,sha256 FROM zotero_directory_files WHERE id='ATTACH01'"
+        ).fetchone()
+        self.assertEqual(receipt, (renamed, engine.digest_file(self.data / renamed)))
+        self.assertEqual(self.run_job('import')['verified']['files'], 5)
+
+    def test_batch_can_enable_naming_without_changing_library_default(self):
+        engine.pdf_naming.initialize(self.dst)
+        engine.pdf_naming.set_setting(self.dst, False)
+        self.manifest.update(renameSourceFiles=True, allowMissing=True)
+        report = self.run_job('import')
+        self.assertEqual(len(report['missing']), 3)
+        row = self.dst.execute("SELECT path,name FROM attachments WHERE id='ATTACH01'").fetchone()
+        self.assertTrue(row[0].endswith(' - 2024 - Research paper.pdf'), row)
+        self.assertEqual((self.data / row[0]).name, row[1])
+        self.assertEqual(self.dst.execute('SELECT enabled FROM pdf_naming_settings').fetchone()[0], 0)
+
+    def test_uses_library_default_and_preserves_preexisting_staging_name(self):
+        self.manifest['allowMissing'] = True
+        engine.pdf_naming.initialize(self.dst)
+        engine.pdf_naming.set_setting(self.dst, False)
+        output = self.data / 'files'
+        output.mkdir(exist_ok=True)
+        digest = engine.digest_file(self.source / 'storage/ATTACH01/paper.pdf')
+        unmanaged = output / ('import-ATTACH01-' + digest)
+        unmanaged.write_bytes(b'unrelated user data')
+        self.assertEqual(self.run_job('import')['verified']['files'], 2)
+        self.assertEqual(unmanaged.read_bytes(), b'unrelated user data')
+        self.assertEqual((output / '2024/paper.pdf').read_bytes(), b'%PDF-local')
+        self.manifest['renameSourceFiles'] = 0
+        with self.assertRaisesRegex(engine.Problem, 'must be a boolean'):
+            self.run_job('import')
+
+    def test_group_journal_and_bad_archive_leave_library_empty(self):
+        self.manifest['allowMissing'] = True
+        self.manifest['files'].append({'path': 'zotero.sqlite-wal', 'size': 24})
+        with self.assertRaisesRegex(engine.Problem, 'Quit Zotero'):
+            self.run_job('scan')
+        self.manifest['files'].pop()
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute("INSERT INTO libraries(libraryID,type,editable,filesEditable) VALUES(4,'group',1,1)")
+        with self.assertRaisesRegex(engine.Problem, 'Group librar'):
+            self.run_job('scan')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute('DELETE FROM libraries WHERE libraryID=4')
+        self.resolve()
+        archive = self.source / 'resolutions' / 'ATTACH02.zip'
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('unrelated.pdf', b'wrong replacement')
+        self.manifest['resolutions']['ATTACH02']['size'] = archive.stat().st_size
+        with self.assertRaisesRegex(engine.Problem, 'does not contain'):
+            self.run_job('import')
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
+        self.assertFalse(list((self.data / 'files').iterdir()))
+
+    def test_legacy_notes_promoted_without_losing_edits(self):
+        self.fixture.run_import()
+        with self.dst:
+            self.dst.execute(
+                "UPDATE items SET data=json_set(data,'$.notes[0].note','legacy change') WHERE id='PAPER001'"
+            )
+        self.resolve()
+        report = self.run_job('import')
+        self.assertEqual(report['preserved']['notes'], 1)
+        book = json.loads(self.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()[0])
+        self.assertEqual(book['notes'], [])
+        note = json.loads(self.dst.execute("SELECT data FROM items WHERE id='CHILD001'").fetchone()[0])
+        self.assertEqual(note['note'], 'legacy change')
+        self.assertEqual(
+            self.dst.execute("SELECT item_id FROM attachments WHERE id='IMG00001'").fetchone()[0], 'CHILD001'
+        )
+
+    def test_rollback_keeps_existing_library_on_conflict(self):
+        with self.dst:
+            self.dst.execute("INSERT INTO items(id,data,updated) VALUES('SOLE0001','{}','prior')")
+        self.resolve()
+        with self.assertRaisesRegex(engine.Problem, 'already uses'):
+            self.run_job('import')
+        self.assertEqual(self.dst.execute('SELECT id FROM items').fetchall(), [('SOLE0001',)])
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM collections').fetchone()[0], 0)
+        self.assertFalse(any((self.data / 'files').iterdir()))
+
+    def test_mac_normalization_and_new_child_after_reimport(self):
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute('UPDATE itemAttachments SET path=? WHERE itemID=2', ('storage:cafe\u0301.pdf',))
+        local = self.source / 'storage/ATTACH01'
+        (local / 'paper.pdf').rename(local / 'café.pdf')
+        self.manifest['files'] = [
+            dict(path='storage/ATTACH01/café.pdf', size=e['size'])
+            if e['path'] == 'storage/ATTACH01/paper.pdf'
+            else e
+            for e in self.manifest['files']
+        ]
+        self.resolve()
+        self.run_job('import')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute(
+                "INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(22,3,1,'LATER001','2026-01-01','2026-01-01')"
+            )
+            db.execute(
+                "INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(22,1,'<p>Later addition</p>','Later addition')"
+            )
+        self.manifest['files'][0:] = [
+            dict(path=e['path'], size=self.fixture.input.stat().st_size)
+            if e['path'] == 'zotero.sqlite'
+            else e
+            for e in self.manifest['files']
+        ]
+        latest = self.run_job('import')
+        self.assertEqual(latest['verified']['notes'], 3)
+        self.assertEqual(latest['preserved']['notes'], 0)
+        self.assertIsNotNone(self.dst.execute("SELECT id FROM items WHERE id='LATER001'").fetchone())
+
+    def test_partial_import_preserves_pending_file_graph_and_restores_it(self):
+        # The missing PDF has both a child note and a highlight; the missing image is embedded in a note.
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute('UPDATE itemAnnotations SET parentItemID=3 WHERE itemID=9')
+            db.execute(
+                "INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(21,3,1,'PDFNOTE1','2026-01-02','2026-01-02')"
+            )
+            db.execute(
+                "INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(21,3,'<p>PDF note</p>','PDF note')"
+            )
+        self.manifest['files'][0:] = [
+            dict(path=e['path'], size=self.fixture.input.stat().st_size)
+            if e['path'] == 'zotero.sqlite'
+            else e
+            for e in self.manifest['files']
+        ]
+        image_entry = next(e for e in self.manifest['files'] if e['path'].endswith('/tree.png'))
+        self.manifest['files'].remove(image_entry)
+        self.manifest['allowMissing'] = True
+        report = self.run_job('import')
+        self.assertEqual(report['verified'], {'files': 1, 'notes': 3, 'annotations': 1})
+        self.assertEqual(report['preserved']['files'], 0)
+        expected_missing = {
+            'ATTACH02': 'PAPER001',
+            'ATTACH03': 'PAPER001',
+            'LINKED01': 'PAPER001',
+            'IMG00001': 'CHILD001',
+        }
+        self.assertEqual({r['key']: r['parent'] for r in report['missing']}, expected_missing)
+        missing_rows = [r for r in report['records'] if r['status'] == 'missing']
+        self.assertEqual({r['key']: r['parent'] for r in missing_rows}, expected_missing)
+        self.assertTrue(all(r['name'] and 'sourceSHA256' not in r for r in missing_rows))
+        self.assertEqual(self.dst.execute('SELECT id FROM attachments').fetchall(), [('ATTACH01',)])
+
+        def item(key):
+            return json.loads(self.dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()[0])
+
+        self.assertEqual(item('IMG00001')['linkMode'], 'embedded_image')
+        self.assertEqual(item('PDFNOTE1')['parentItem'], 'ATTACH02')
+        self.assertEqual(item('ANNOT001')['parentItem'], 'ATTACH02')
+        self.assertEqual(item('CHILD001')['note'], '<p>Child</p><img data-attachment-key="IMG00001">')
+        num_items = self.dst.execute('SELECT count(*) FROM items').fetchone()[0]
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.title','NAS title') WHERE id='ATTACH02'")
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.note','NAS note') WHERE id='CHILD001'")
+        self.assertFalse(self.run_job('scan')['previouslyImported'])
+        again = self.run_job('import')
+        self.assertEqual(again['preserved']['notes'], 1)
+        self.assertEqual(len(again['missing']), 4)
+        self.assertEqual(again['verified']['files'], 1)
+        self.resolve()
+        self.manifest['files'].append(image_entry)
+        self.manifest.pop('allowMissing')
+        full = self.run_job('import')
+        self.assertEqual(full['missing'], [])
+        self.assertEqual(full['verified']['files'], 5)
+        self.assertEqual(full['preserved']['notes'], 1)
+        self.assertEqual(item('ATTACH02')['title'], 'NAS title')
+        self.assertEqual(item('CHILD001')['note'], 'NAS note')
+        self.assertEqual(item('ATTACH03')['contentType'], 'application/zip')
+        self.assertEqual(item('ATTACH03')['filename'], 'index.html.zip')
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], num_items)
+        self.assertTrue(self.run_job('scan')['previouslyImported'])
+        self.assertEqual(self.run_job('import')['verified'], full['verified'])
+
+    def test_database_only_partial_import_keeps_all_missing_attachment_records(self):
+        self.manifest['files'] = [f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite']
+        self.manifest['allowMissing'] = True
+        report = self.run_job('import')
+        self.assertEqual(report['verified'], {'notes': 2, 'files': 0, 'annotations': 1})
+        missing = {f['key'] for f in report['missing']}
+        self.assertEqual(len(missing), report['counts']['documents'] + report['counts']['embeddedImages'])
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM attachments').fetchone()[0], 0)
+        for key in missing:
+            row = self.dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+            self.assertEqual(json.loads(row[0])['itemType'], 'attachment')
+
+    def test_partial_requires_explicit_boolean_and_complete_transfer(self):
+        for setting in (False, 1, 'true', None):
+            self.manifest['allowMissing'] = setting
+            with self.assertRaisesRegex(engine.Problem, 'Locate all'):
+                self.run_job('import')
+        self.manifest['allowMissing'] = True
+        (self.source / 'storage' / 'ATTACH01' / 'paper.pdf').unlink()
+        with self.assertRaisesRegex(engine.Problem, 'Transfer incomplete'):
+            self.run_job('import')
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
+
+    def test_partial_checks_existing_bytes_even_when_source_is_missing(self):
+        self.resolve()
+        self.run_job('import')
+        file = self.data / self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH02'").fetchone()[0]
+        self.manifest['resolutions'].pop('ATTACH02')
+        self.manifest['allowMissing'] = True
+        report = self.run_job('import')
+        row = next(r for r in report['records'] if r['key'] == 'ATTACH02')
+        self.assertEqual(row['status'], 'missing')
+        self.assertIn('destinationSHA256', row)
+        self.assertEqual(report['verified']['files'], 4)
+        file.write_bytes(b'corrupt')
+        with self.assertRaisesRegex(engine.Problem, 'Managed file checksum changed'):
+            self.run_job('import')
+
+    def test_partial_keeps_local_file_and_moved_placeholder(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        local = self.data / 'files' / 'nas-upload.pdf'
+        local.write_bytes(b'local user upload')
+        with self.dst:
+            self.dst.execute(
+                "INSERT INTO attachments(id,item_id,name,mime,path) VALUES('ATTACH02','PAPER001','local.pdf','application/pdf','files/nas-upload.pdf')"
+            )
+            self.dst.execute(
+                'INSERT INTO items(id,data,updated) VALUES(\'OTHER001\',\'{"itemType":"document","title":"Local parent"}\',\'now\')'
+            )
+            self.dst.execute(
+                "UPDATE items SET data=json_set(data,'$.parentItem','OTHER001') WHERE id='LINKED01'"
+            )
+        self.resolve()
+        full = self.run_job('import')
+        self.assertEqual(full['verified']['files'], 3)
+        self.assertEqual(full['preserved']['files'], 2)
+        readable = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH02'").fetchone()[0]
+        self.assertEqual((self.data / readable).read_bytes(), b'local user upload')
+        self.assertEqual(
+            self.dst.execute("SELECT item_id FROM attachments WHERE id='LINKED01'").fetchone()[0], 'OTHER001'
+        )
+        self.assertEqual(self.run_job('import')['preserved']['files'], 2)
+
+    def test_partial_after_legacy_cli(self):
+        self.fixture.run_import()
+        self.manifest['allowMissing'] = True
+        partial = self.run_job('import')
+        self.assertEqual(partial['verified']['files'], 2)
+        self.assertEqual({r['key'] for r in partial['missing']}, {'ATTACH02', 'ATTACH03', 'LINKED01'})
+        self.assertEqual(partial['verified']['notes'], 2)
+        snapshot = json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH03'").fetchone()[0])
+        self.assertEqual(snapshot['contentType'], 'application/zip')
+        self.assertEqual(snapshot['filename'], 'index.html.zip')
+        self.resolve()
+        full = self.run_job('import')
+        self.assertEqual(full['verified'], {'files': 5, 'notes': 2, 'annotations': 1})

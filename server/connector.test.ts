@@ -101,7 +101,11 @@ test('Connector saves citations, target changes and browser-supplied bytes exact
   assert.equal((await upload('saveAttachment', 'sess-1', metadata, 'other')).status, 409);
   assert.equal(readdirSync(join(dir, 'files')).length, 1);
   const stored = db.prepare('SELECT * FROM attachments').get()!;
-  assert.equal(stored.name, 'Café PDF');
+  assert.equal(stored.name, 'file.pdf');
+  assert.equal(
+    JSON.parse(String(db.prepare('SELECT data FROM web_file_data WHERE key=?').get(stored.id)?.data)).title,
+    'Café PDF',
+  );
   assert.equal(readFileSync(join(dir, stored.path as string), 'utf8'), pdf);
   assert.equal((await upload('saveAttachment', 'missing', metadata, pdf)).status, 400);
   assert.equal(
