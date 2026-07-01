@@ -1,19 +1,12 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Button, Spinner, Switcher } from 'web-common/components';
-import {
-  readRenameSetting,
-  rememberBatchSetting,
-  rememberedBatchSetting,
-  writeRenameSetting,
-} from './policy';
+import { readRenameSetting, writeRenameSetting } from './policy';
 
-function RenameSwitch({ value, busy, error, onToggle, retry, settings = false }) {
+function RenameSwitch({ value, busy, error, onToggle, retry }) {
   const id = useId();
   return (
     <>
-      <div
-        className={settings ? 'form-group' : 'form-group flex-row justify-content-between align-items-center'}
-      >
+      <div className='form-group'>
         <label className='col-form-label' htmlFor={value === null ? undefined : id}>Rename Source Files</label>
         <div className='switcher-container'>
           {value === null
@@ -75,7 +68,6 @@ export function NamingSettings() {
 
   return (
     <RenameSwitch
-      settings
       value={value}
       busy={busy}
       error={error}
@@ -83,44 +75,4 @@ export function NamingSettings() {
       onToggle={save}
     />
   );
-}
-
-export function useImportNaming(job, reviewing) {
-  const id = job?.id;
-  const pinned = typeof job?.renameSourceFiles === 'boolean' ? job.renameSourceFiles : null;
-  const [draft, setDraft] = useState(null);
-  const [attempt, setAttempt] = useState(0);
-  const value = pinned ?? (draft?.id === id ? draft?.enabled : null) ?? null;
-  const error = value === null && draft?.id === id ? draft?.error : '';
-
-  const choose = useCallback((enabled) => {
-    if (!id || pinned !== null) return;
-    rememberBatchSetting(id, enabled);
-    setDraft({ id, enabled });
-  }, [id, pinned]);
-
-  useEffect(() => {
-    if (!reviewing || !id || value !== null) return;
-    const cached = rememberedBatchSetting(id);
-    if (cached !== null) {
-      setDraft({ id, enabled: cached });
-      return;
-    }
-    const controller = new AbortController();
-    setDraft({ id, enabled: null });
-    readRenameSetting(controller.signal).then((enabled) => {
-      if (!controller.signal.aborted) choose(enabled);
-    }).catch(() => {
-      if (!controller.signal.aborted) {
-        setDraft({ id, enabled: null, error: 'Could not read the filename setting.' });
-      }
-    });
-    return () => controller.abort();
-  }, [reviewing, id, value, choose, attempt]);
-
-  return { value, busy: pinned !== null, error, onToggle: choose, retry: () => setAttempt((x) => x + 1) };
-}
-
-export function ImportNaming({ setting }) {
-  return <RenameSwitch {...setting} />;
 }

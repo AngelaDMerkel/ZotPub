@@ -257,7 +257,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; getRenameSourceFiles?: () => boolean; getDeduplicateImports?: () => boolean } = {},
+  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -769,7 +769,7 @@ export function createDirectoryImports(
     );
     const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
     const renameSourceFiles = action === 'import'
-      ? pinnedPolicy ?? requested.renameSourceFiles ?? options.getRenameSourceFiles?.() ?? true
+      ? pinnedPolicy ?? requested.renameSourceFiles
       : undefined;
     // Freeze the setting at scan time, so imports and retries use the policy that produced the review.
     // A job reviewed by an older service retains the original skip-unless-requested behavior.

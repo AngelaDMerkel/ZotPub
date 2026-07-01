@@ -66,7 +66,7 @@ export default function useDirectoryImport() {
   const showJob = useCallback((job, locating = false) => {
     if (job.phase === 'error') {
       change({
-        page: job.error?.code === 'interrupted' ? 'paused' : 'problem',
+        page: ['interrupted', 'duplicates_changed'].includes(job.error?.code) ? 'paused' : 'problem',
         message: job.error?.message || 'The import could not be verified.',
         job,
       });
@@ -154,10 +154,7 @@ export default function useDirectoryImport() {
     }
     signal.throwIfAborted();
     change({ page: 'commit', label: 'Importing and verifying…' });
-    const options = {
-      renameSourceFiles: approval.renameSourceFiles,
-      ...(status.missing.length ? { allowMissing: true } : {}),
-    };
+    const options = status.missing.length ? { allowMissing: true } : {};
     const job = await request(jobURL(id, '/start'), 'POST', signal, options);
     showJob(await waitForJob(job, signal));
   }, [change, showJob, waitForJob]);
@@ -189,13 +186,11 @@ export default function useDirectoryImport() {
       }
     }), [change, run, scan, transfer]);
 
-  const start = useCallback((reviewedJob, renameSourceFiles) => {
-    if (typeof renameSourceFiles !== 'boolean') return;
+  const start = useCallback((reviewedJob) => {
     // A retry may reuse this tab's choice only for the missing files shown at review.
     approvedImport.current = {
       id: reviewedJob.id,
       missingKeys: new Set(reviewedJob.missing.map((f) => f.key)),
-      renameSourceFiles,
     };
     return run((signal) => transfer(reviewedJob.id, signal));
   }, [run, transfer]);
@@ -216,7 +211,7 @@ export default function useDirectoryImport() {
         return;
       }
       const job = await request(jobURL(id), 'GET', signal);
-      if (job.phase === 'error' && job.error?.code === 'interrupted') {
+      if (job.phase === 'error' && ['interrupted', 'duplicates_changed'].includes(job.error?.code)) {
         // Reuse staged bytes and return to review for fresh import consent.
         approvedImport.current = null;
         await scan(id, signal);
