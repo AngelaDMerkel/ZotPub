@@ -17,6 +17,7 @@ import unicodedata
 import zipfile
 
 import import_zotero as shared
+import import_duplicates as duplicates
 import pdf_naming
 
 MAX_BYTES = 1024**3
@@ -476,13 +477,26 @@ def imported_collections(dst, collections, owned):
         shared.mark(dst, 'collection', key)
 
 
-def materialize(src, dst, records, collections, data_by_key, report):
+def check_review(matches, reviewed):
+    if reviewed is None:
+        return
+    # Exact-key arrivals can safely be skipped. A different destination for
+    # the same reference needs a fresh review before any children are moved.
+    for key in matches.keys() | reviewed.keys():
+        actual = matches.get(key, {}).get('target', key)
+        expected = reviewed.get(key, {}).get('target', key)
+        if actual != expected:
+            raise Problem('duplicates_changed', 'Duplicate matches changed. Review the library import again.')
+
+
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
     embedded = migrate_embedded(dst, data_by_key, owned)
-    known_files = {r[0] for r in dst.execute('SELECT id FROM attachments')}
+    known_files = dict(dst.execute('SELECT id,item_id FROM attachments'))
     seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
+    matched_parents = {m['target'] for m in matches.values()}
     processed = set()
     deleted = (
         set(dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
@@ -498,7 +512,19 @@ def materialize(src, dst, records, collections, data_by_key, report):
             return
         processed.add(key)
         original = data_by_key[key]
+        if key in matches:
+            match = matches[key]
+            allowed = None if reviewed is None else reviewed.get(key, {}).get('fields', [])
+            filled = duplicates.apply_match(dst, original, match, mode, allowed)
+            status = 'filled' if filled else 'skipped'
+            report['duplicateResults'][status] += 1
+            report['records'].append(dict(kind='reference', key=key, name=match['title'], status=status,
+                                          targetKey=match['target'], fields=filled, match=match['reason'],
+                                          reason='Matched ' + match['target'] + ('; filled ' + ', '.join(filled) if filled else '')))
+            return
         parent = original.get('parentItem')
+        if parent in matches:
+            parent = original['parentItem'] = matches[parent]['target']
         if parent and not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
             save(parent)
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
@@ -507,14 +533,17 @@ def materialize(src, dst, records, collections, data_by_key, report):
         )
         parent_removed = parent and (not parent_data or json.loads(parent_data[0]).get('deleted'))
         legacy_child = bool(
-            parent and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
+            parent and parent == records[key]['parent'] and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
         )
         if row:
             if ('item', key) not in owned:
                 # Older versions promote edited child notes on first edit.
-                if not (legacy_child and json.loads(row[0]).get('parentItem') == parent):
+                local = json.loads(row[0])
+                same_child = (parent and local.get('parentItem') == parent and local.get('itemType') == original['itemType'])
+                if not (same_child and (legacy_child or parent in matched_parents)):
                     raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
                 shared.mark(dst, 'item', key)
+                owned.add(('item', key))
             return
         if (
             key in deleted
@@ -532,7 +561,10 @@ def materialize(src, dst, records, collections, data_by_key, report):
             dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)", (key,))
             return
         if key in known_files and ('attachment', key) not in owned:
-            raise Problem('verification', 'A NAS attachment already uses source key ' + key + '.')
+            if original['itemType'] != 'attachment' or parent not in matched_parents or known_files[key] != parent:
+                raise Problem('verification', 'A NAS attachment already uses source key ' + key + '.')
+            shared.mark(dst, 'attachment', key)
+            owned.add(('attachment', key))
         value = embedded.get(key, original)
         if key in known_files:
             # A partial replay can encounter the old CLI's repackaged snapshot before it receives a source ZIP.
@@ -664,7 +696,7 @@ def snapshot_matches(path, expected):
         return member_digests(members, saved.open) == expected
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches):
     for key, spec in files.items():
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
         if current:
@@ -673,7 +705,8 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
             relative = current[1]
             actual = managed_digest(dst, root, key, relative)
-        source_parent = records[key]['parent']
+        original_parent = records[key]['parent']
+        source_parent = matches.get(original_parent, {}).get('target', original_parent)
         if 'source' not in spec:
             record = dict(
                 kind='files',
@@ -681,7 +714,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 status='missing',
                 name=spec['name'],
                 parent=source_parent,
-                item=records[source_parent or key]['title'],
+                item=records[original_parent or key]['title'],
                 reason='source unavailable',
             )
             if current:
@@ -747,6 +780,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
 def execute(command, source, data, manifest):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
+    duplicate_mode = manifest.get('duplicateMode', 'skip')
+    if duplicate_mode not in duplicates.MODES:
+        raise Problem('invalid', 'Choose whether to skip or fill missing fields on duplicate records.')
+    reviewed = manifest.get('duplicateReview')
     rename_pdfs = manifest.get('renameSourceFiles')
     if 'renameSourceFiles' in manifest and type(rename_pdfs) is not bool:
         raise Problem('invalid', 'The PDF naming option must be a boolean.')
@@ -760,14 +797,25 @@ def execute(command, source, data, manifest):
         contextlib.closing(sqlite3.connect(target.as_uri() + '?mode=' + mode, uri=True, timeout=30)) as dst,
     ):
         dst.execute('PRAGMA foreign_keys=ON')
+        if command == 'scan':
+            dst.execute('BEGIN')
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
         report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
         if command == 'scan':
+            index = duplicates.MatchIndex(dst)
+            report['duplicates'] = []
+            if index.refs:
+                for key, row in records.items():
+                    if row['parent'] or row['itemType'] in duplicates.CHILD_TYPES:
+                        continue
+                    match = index.match(key, item_metadata(src, row, None))
+                    if match:
+                        report['duplicates'].append(match)
             return report
         if report['missing'] and manifest.get('allowMissing') is not True:
             raise Problem('unresolved', 'Locate all missing files before importing.')
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
-        report.update(verified=dict(stats), preserved=dict(stats), records=[])
+        report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=[])
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
@@ -778,11 +826,14 @@ def execute(command, source, data, manifest):
             pdf_naming.initialize(dst)
             dst.execute('BEGIN IMMEDIATE')
             try:
+                index = duplicates.MatchIndex(dst)
+                matches = {k: m for k, data in data_by_key.items() if (m := index.match(k, data))}
+                check_review(matches, reviewed)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches
                 )
                 verify_note_rows(dst, data_by_key, inserted, report)
                 dst.commit()
@@ -829,7 +880,7 @@ def main():
         return 1
     output_json(args.report, result)
     if args.command == 'import':
-        summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing')}
+        summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing', 'duplicateResults')}
         output_json(Path(str(args.report) + '.summary.json'), summary)
     return 0
 

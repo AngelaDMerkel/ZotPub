@@ -62,9 +62,11 @@ type Inventory = {
   images: number;
   annotations: number;
 };
-type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean };
+type DuplicateMode = 'skip' | 'fill-missing';
+type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean; duplicateMode?: DuplicateMode };
 type Job = {
   rename_source_files: number | null;
+  duplicate_mode: DuplicateMode | null;
   id: string;
   folder: string;
   phase: Phase;
@@ -194,8 +196,9 @@ function filesFrom(values: unknown, maxEntries: number, maxGiB: number): FileEnt
 async function importOptions(req: IncomingMessage): Promise<StartOptions> {
   const options = await readJsonObject(req, 1024, true);
   for (const [name, value] of Object.entries(options)) {
+    if (name === 'duplicateMode' && (value === 'skip' || value === 'fill-missing')) continue;
     if ((name !== 'allowMissing' && name !== 'renameSourceFiles') || typeof value !== 'boolean') {
-      return bad('Import options must be boolean allowMissing or renameSourceFiles.');
+      return bad('Invalid import option. Use boolean file settings and skip or fill-missing for duplicateMode.');
     }
   }
   return options as StartOptions;
@@ -273,6 +276,8 @@ export function createDirectoryImports(
       created INTEGER NOT NULL DEFAULT(unixepoch()), updated INTEGER NOT NULL DEFAULT(unixepoch()));
     CREATE TABLE IF NOT EXISTS files(job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, path TEXT NOT NULL,
       size INTEGER NOT NULL, sha TEXT, needed INTEGER NOT NULL DEFAULT 0, resolution TEXT, kind TEXT, PRIMARY KEY(job,path));
+    CREATE TABLE IF NOT EXISTS job_duplicates(job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,target TEXT NOT NULL,detail TEXT NOT NULL,PRIMARY KEY(job,source));
     CREATE INDEX IF NOT EXISTS by_job_needed ON files(job,needed);
     UPDATE jobs SET phase='error',fault='{"code":"interrupted","message":"The service restarted. Retry the operation."}'
       WHERE phase IN('scanning','importing');`,
@@ -281,6 +286,10 @@ export function createDirectoryImports(
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='rename_source_files'").get()) {
     db.exec('ALTER TABLE jobs ADD COLUMN rename_source_files INTEGER CHECK(rename_source_files IN (0,1))');
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='duplicate_mode'").get()) {
+    db.exec("ALTER TABLE jobs ADD COLUMN duplicate_mode TEXT CHECK(duplicate_mode IN('skip','fill-missing'))");
+  }
+  const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??
     fileURLToPath(new URL('../scripts/directory_import.py', import.meta.url));
   const python = options.python ?? 'python3';
@@ -312,6 +321,8 @@ export function createDirectoryImports(
       created: j.created,
       inventory: j.inventory ? JSON.parse(j.inventory) : null,
       previouslyImported: !!j.repeated,
+      duplicateCount: Number(countDuplicates.get(j.id)!.n),
+      ...(j.duplicate_mode ? { duplicateMode: j.duplicate_mode } : {}),
       ...(j.rename_source_files === null ? {} : { renameSourceFiles: !!j.rename_source_files }),
       ...(j.fault ? { error: JSON.parse(j.fault) } : {}),
     };
@@ -583,6 +594,20 @@ export function createDirectoryImports(
           throw new Error('Scan requested a file outside the manifest.');
         }
       }
+      db.prepare('DELETE FROM job_duplicates WHERE job=?').run(id);
+      const insert = db.prepare('INSERT INTO job_duplicates VALUES(?,?,?,?)');
+      const duplicates = r.duplicates ?? [];
+      if (!Array.isArray(duplicates) || duplicates.length > counts.references) return bad('Invalid duplicate inventory.');
+      for (const entry of duplicates) {
+        const d = obj(entry);
+        const key = text(d.key), target = text(d.target);
+        if (!/^[A-Z0-9]{8}$/.test(key) || !target || typeof d.title !== 'string' ||
+            typeof d.incomingTitle !== 'string' || !['key', 'doi', 'merge', 'previous'].includes(text(d.reason)) ||
+            Object.values(obj(d.fields)).some(value => typeof value !== 'string')) {
+          return bad('Invalid duplicate review record.');
+        }
+        insert.run(id, key, target, JSON.stringify(d));
+      }
       db.prepare(
         "UPDATE jobs SET phase='review',updated=unixepoch(),inventory=?,missing=?,repeated=?,fault=NULL WHERE id=?",
       )
@@ -624,6 +649,13 @@ export function createDirectoryImports(
       files: checked(p.files ?? 0),
       annotations: checked(p.annotations ?? 0),
     };
+    const duplicates = r.duplicateResults === undefined ? null : obj(r.duplicateResults);
+    const duplicateResults = duplicates
+      ? { filled: checked(duplicates.filled), skipped: checked(duplicates.skipped) }
+      : undefined;
+    if (duplicateResults && duplicateResults.filled + duplicateResults.skipped > inv.references) {
+      throw new Error('Invalid duplicate reference counts.');
+    }
     if (
       checks.notes + preserved.notes !== inv.notes ||
       checks.annotations + preserved.annotations !== inv.annotations ||
@@ -637,7 +669,7 @@ export function createDirectoryImports(
       ).run(
         JSON.stringify(inv),
         JSON.stringify(missing),
-        JSON.stringify({ inventory: inv, checks, preserved, missing, partial: missing.length > 0 }),
+        JSON.stringify({ inventory: inv, checks, preserved, missing, partial: missing.length > 0, duplicateResults }),
         id,
       );
       db.prepare('DELETE FROM files WHERE job=?').run(id);
@@ -665,6 +697,9 @@ export function createDirectoryImports(
       action === 'import' && j.rename_source_files !== null && requested.renameSourceFiles !== undefined &&
       requested.renameSourceFiles !== !!j.rename_source_files
     ) conflict('This import already started with a different PDF naming setting.');
+    if (action === 'import' && j.duplicate_mode && requested.duplicateMode && j.duplicate_mode !== requested.duplicateMode) {
+      conflict('This import already started with a different duplicate policy.');
+    }
     if (j.phase === phase || (action === 'import' && j.phase === 'done')) {
       return;
     }
@@ -732,18 +767,26 @@ export function createDirectoryImports(
     const renameSourceFiles = action === 'import'
       ? pinnedPolicy ?? requested.renameSourceFiles ?? options.getRenameSourceFiles?.() ?? true
       : undefined;
+    const duplicateMode = action === 'import' ? j.duplicate_mode ?? requested.duplicateMode ?? 'skip' : null;
+    const duplicateReview = action === 'import' ? Object.fromEntries(
+      db.prepare('SELECT source,target,detail FROM job_duplicates WHERE job=?').all(id).map(row => [
+        row.source, { target: row.target, fields: Object.keys(JSON.parse(String(row.detail)).fields) },
+      ]),
+    ) : undefined;
     atomicJson(p.manifest, {
       files,
       resolutions,
       ...(requested.allowMissing ? { allowMissing: true } : {}),
       renameSourceFiles,
+      duplicateMode: duplicateMode ?? undefined,
+      duplicateReview,
     });
     rmSync(p.report, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
     // A failed or interrupted new scan must not leave an older review valid for starting an import.
     db.prepare(
-      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
-    ).run(phase, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
+      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,duplicate_mode=?,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
+    ).run(phase, duplicateMode, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
     const child = spawn(python, [
       script,
       action,
@@ -867,6 +910,13 @@ export function createDirectoryImports(
       } else if (parts.length === 1 && method === 'DELETE') {
         await cancel(j);
         reply(res, 204);
+      } else if (parts.length === 2 && op === 'duplicates' && method === 'GET') {
+        if (!j.inventory) conflict('Scan the source before reviewing duplicates.');
+        const offset = Number(url.searchParams.get('start') || 0);
+        if (!Number.isSafeInteger(offset) || offset < 0) return bad('Invalid duplicate offset.');
+        const records = db.prepare('SELECT detail FROM job_duplicates WHERE job=? ORDER BY source LIMIT 20 OFFSET ?')
+          .all(id, offset).map(row => JSON.parse(String(row.detail)));
+        reply(res, 200, { total: Number(countDuplicates.get(id)!.n), records, start: offset });
       } else if (parts.length === 2 && op === 'report' && method === 'GET') {
         if (j.phase !== 'done') {
           conflict('The report is available after verification.');

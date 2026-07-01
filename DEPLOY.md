@@ -45,6 +45,8 @@ In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to ide
 3. With all files available, select **Import library**. Transfers can be paused and resumed. After a page reload, select the same source folder again if requested. Once the NAS begins the database import, it can finish while the dialog is closed.
 4. Review the verification counts and use **Download report** for the CSV with per-record results and file hashes. A partial import retains attachment records and lists each missing filename and parent reference. Reimport the same library when you have the files to fill in those records. Repeated imports preserve NAS edits and deletions; the report lists those separately. Group libraries require a separate destination and block this personal-library import.
 
+The import review lists duplicate references by Zotero key, prior merges or previously recorded matches, and normalized DOI when exactly one active reference of the same item type has that DOI. The default policy skips existing reference metadata. The fill-missing policy adds missing citation fields and an absent creator list while preserving populated fields, local edits, and deletions. New child records keep their Zotero keys and attach to the matched reference. A title alone or an ambiguous DOI does not identify a match. The downloaded report records which existing references were skipped and which fields were filled.
+
 The service stages jobs under the library's `directory-imports/` bind mount, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata; multi-file webpage snapshots are stored as ZIPs.
 
 ## Import from a NAS-mounted copy
@@ -58,7 +60,7 @@ docker compose run --rm --no-deps \
   library python3 scripts/import_zotero.py --source /import --data /data --webdav-dir /webdav
 ```
 
-Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage/`. For an HTTPS WebDAV service, use `--webdav-url https://host/dav/zotero/`; this must be the directory containing Zotero's keyed ZIP files. Pass `-e WEBDAV_USERNAME -e WEBDAV_PASSWORD` to Compose if authentication is required. A rerun can fill missing attachments while preserving NAS edits. Review the import counts and any skipped keys. Group libraries and linked files outside the source directory need separate handling. The importer reads WebDAV archives. Ongoing changes live on the NAS.
+Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage/`. For an HTTPS WebDAV service, use `--webdav-url https://host/dav/zotero/`; this must be the directory containing Zotero's keyed ZIP files. Pass `-e WEBDAV_USERNAME -e WEBDAV_PASSWORD` to Compose if authentication is required. A rerun can fill missing attachments while preserving NAS edits. Review the import counts and any skipped keys. Group libraries and linked files outside the source directory need separate handling. The importer reads WebDAV archives. Ongoing changes live on the NAS. Use `--duplicates fill-missing` for the same empty-field policy on a mounted import; the default is `skip`.
 
 ## Upstream maintenance and checks
 

@@ -19,6 +19,12 @@ m=json.loads(a.manifest.read_text())
 counts={"collections":1,"references":3,"notes":4,"documents":2,"embeddedImages":1,"annotations":5}
 base={"counts":counts,"needed":[f for f in m["files"] if f["path"]=="storage/ABCD1234/paper.pdf"],"previouslyImported":False}
 base["missing"]=[{"key":"MISSING1","name":"linked.pdf","parent":"PARENT01","item":"Parent","kind":"linked","relativePath":"archive/linked.pdf"}] if not m["resolutions"] else []
+if (a.data/"duplicates").exists():
+    counts["references"]=23
+    base["duplicates"]=[dict(key=str(i).zfill(8),target="TARGET01",reason="doi",title="Existing",incomingTitle="Incoming",fields={"date":"2025"}) for i in range(23)]
+    if a.mode=="import":
+        assert m["duplicateMode"]=="fill-missing" and len(m["duplicateReview"])==23
+        base["duplicateResults"]={"filled":1,"skipped":22}
 if (a.data/"block-worker").exists():time.sleep(5)
 if a.mode=="import":
     base["namingMode"]=m.get("renameSourceFiles")
@@ -432,4 +438,27 @@ test('a reviewed job from a pre-naming catalog can inherit the updated library s
   } finally {
     await f.finish();
   }
+});
+
+
+test('duplicate details are paged and a reviewed import pins its metadata policy', async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(join(f.root, 'duplicates'), '');
+    const { id } = await (await f.create()).json();
+    await f.put(id, 'zotero.sqlite', f.dbBytes);
+    await f.post('/' + id + '/scan');
+    const review = await f.wait(id, 'review');
+    assert.equal(review.duplicateCount, 23);
+    const page = await (await f.req('GET', '/' + id + '/duplicates?start=20')).json();
+    assert.equal(page.total, 23);
+    assert.equal(page.records.length, 3);
+    assert.equal(page.records[0].key, '00000020');
+    assert.equal((await f.post('/' + id + '/start', { duplicateMode:'replace' })).status, 400);
+    await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+    assert.equal((await f.post('/' + id + '/start', { duplicateMode:'fill-missing', allowMissing:true })).status, 202);
+    const done = await f.wait(id, 'done');
+    assert.deepEqual(done.report.duplicateResults,{filled:1,skipped:22});
+    assert.equal((await f.post('/' + id + '/start', { duplicateMode:'skip' })).status, 409);
+  } finally { await f.finish(); }
 });

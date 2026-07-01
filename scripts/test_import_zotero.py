@@ -126,6 +126,24 @@ class LibraryImport(unittest.TestCase):
         again = self.run_import(); self.assertEqual((again['attachments'],again['items'],again['collections']), (0,0,0))
         self.assertEqual(self.dst.execute('SELECT data FROM items').fetchone()[0],'{}'); self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(),[])
 
+    def test_duplicate_cli_fills_missing_fields_and_reparents_new_files(self):
+        with sqlite3.connect(self.input) as db:
+            db.executescript("""
+                INSERT INTO fields(fieldID,fieldName) VALUES(8,'DOI');
+                INSERT INTO itemDataValues(valueID,value) VALUES(20,'https://doi.org/10.1234/CANOPY');
+                INSERT INTO itemData(itemID,fieldID,valueID) VALUES(1,8,20);
+            """)
+        with self.dst:
+            self.dst.execute("INSERT INTO items(id,data,updated) VALUES(?,?,?)",
+                             ('NAS00001',json.dumps({'itemType':'journalArticle','title':'Keep this','DOI':'10.1234/canopy'}),'2025'))
+        self.options.duplicates = 'fill-missing'
+        self.assertEqual(self.run_import()['filled_duplicate_records'],1)
+        data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='NAS00001'").fetchone()[0])
+        self.assertEqual((data['title'],data['abstractNote']),('Keep this','Abstract text'))
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
+        self.assertEqual(self.dst.execute("SELECT item_id FROM attachments WHERE id='ATTACH01'").fetchone()[0],'NAS00001')
+        self.assertEqual(self.run_import()['skipped_duplicates'],1)
+
     def test_local_cli_uses_library_pdf_naming_setting(self):
         pdf_naming.initialize(self.dst)
         pdf_naming.set_setting(self.dst, False)

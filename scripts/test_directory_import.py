@@ -77,6 +77,86 @@ class DirectoryImport(unittest.TestCase):
     def run_job(self, mode):
         return engine.execute(mode, self.source, self.data, self.manifest)
 
+    def set_source_doi(self, value='https://doi.org/10.1234/Canopy'):
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute("INSERT INTO fields(fieldID,fieldName) VALUES(8,'DOI')")
+            db.execute('INSERT INTO itemDataValues(valueID,value) VALUES(20,?)', (value,))
+            db.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(1,8,20)')
+        for entry in self.manifest['files']:
+            if entry['path'] == 'zotero.sqlite':
+                entry['size'] = self.fixture.input.stat().st_size
+
+    def local_reference(self, key, **fields):
+        data = {'itemType':'journalArticle', 'title':'Local title', **fields}
+        with self.dst:
+            self.dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)', (key,json.dumps(data),'2025'))
+
+    def review_duplicates(self):
+        result = self.run_job('scan')['duplicates']
+        self.manifest['duplicateReview'] = {d['key']: {'target':d['target'], 'fields': list(d['fields'])} for d in result}
+        return result
+
+    def test_new_snapshot_skip_then_fill_empty_fields(self):
+        self.manifest['allowMissing'] = True
+        self.local_reference('PAPER001', abstractNote='Local abstract')
+        match, = self.review_duplicates()
+        self.assertEqual((match['reason'], match['target']), ('key','PAPER001'))
+        self.assertEqual(set(match['fields']), {'date','creators'})
+        skipped = self.run_job('import')
+        self.assertEqual(skipped['duplicateResults'], {'filled':0,'skipped':1})
+        get = lambda: json.loads(self.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()[0])
+        self.assertNotIn('date',get())
+        self.review_duplicates()
+        self.manifest['duplicateMode'] = 'fill-missing'
+        # A NAS edit made between review and commit wins.
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.date','Local date') WHERE id='PAPER001'")
+        report = self.run_job('import')
+        self.assertEqual(report['duplicateResults'], {'filled':1,'skipped':0})
+        self.assertEqual([get()[f] for f in ('date','abstractNote','title')], ['Local date','Local abstract','Local title'])
+        self.assertEqual(len(get()['creators']),2)
+        self.assertEqual([r['fields'] for r in report['records'] if r['kind']=='reference'], [['creators']])
+        self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],1)
+
+    def test_doi_match_remaps_children_and_survives_edit_and_deletion(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='doi:10.1234/canopy')
+        self.local_reference('BOOK0001', itemType='book', DOI='10.1234/canopy')
+        self.manifest.update(allowMissing=True,duplicateMode='fill-missing')
+        match, = self.review_duplicates()
+        self.assertEqual((match['reason'],match['target'],match['identifier']),('doi','DEST0001','10.1234/canopy'))
+        self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
+        for key,parent in [('CHILD001','DEST0001'),('ATTACH01','DEST0001'),('ANNOT001','ATTACH01'),('IMG00001','CHILD001')]:
+            self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id=?",(key,)).fetchone()[0],parent)
+        self.assertEqual(self.dst.execute("SELECT item_id FROM attachments WHERE id='ATTACH01'").fetchone()[0],'DEST0001')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.DOI','10.1234/changed') WHERE id='DEST0001'")
+        self.assertEqual(self.review_duplicates()[0]['reason'],'previous')
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='DEST0001'")
+        self.assertEqual(self.review_duplicates(),[])
+        self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
+
+    def test_prior_merge_and_ambiguous_doi(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001',DOI='10.1234/canopy')
+        self.local_reference('DEST0002',DOI='10.1234/CANOPY')
+        self.assertEqual(self.review_duplicates(),[])
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.relations',json(?)) WHERE id='DEST0001'",
+                (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/PAPER001'}),))
+        match, = self.review_duplicates()
+        self.assertEqual((match['reason'],match['target']),('merge','DEST0001'))
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.relations') WHERE id='DEST0001'")
+        self.manifest['allowMissing']=True
+        with self.assertRaisesRegex(engine.Problem,'matches changed'):
+            self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
+
     def test_inventory_and_complete_import(self):
         scan = self.run_job('scan')
         self.assertEqual(
