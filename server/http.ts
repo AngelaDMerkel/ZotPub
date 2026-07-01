@@ -42,7 +42,11 @@ const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN
 const events = changeFeed(db);
 cleanDeletedFiles(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
-const directoryImports = createDirectoryImports(dataDir, { getRenameSourceFiles: naming.enabled });
+const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
+const directoryImports = createDirectoryImports(dataDir, {
+  getRenameSourceFiles: naming.enabled,
+  getDeduplicateImports: () => dedupSetting.get()?.data !== 'false',
+});
 const maxSize = 128 * 1024 * 1024;
 
 function isAuthorized(value: string | undefined, connectorOnly: boolean) {

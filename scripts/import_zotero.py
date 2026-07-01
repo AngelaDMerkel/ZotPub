@@ -241,7 +241,7 @@ def mark(dst, kind, key):
     dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
 
 
-def copy_metadata(src, dst, library, counts, duplicate_mode):
+def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
     # Traverse roots first, ignoring descendants of trashed collections as Zotero does.
@@ -265,22 +265,31 @@ def copy_metadata(src, dst, library, counts, duplicate_mode):
         LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID)
         WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems) AND
         COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL''', (library,))
-    index = duplicates.MatchIndex(dst)
+    index = duplicates.MatchIndex(dst, enabled)
+    incoming = {key_of(item['key']): (item, metadata(src, item, 'itemAnnotations' in table_names)) for item in records}
+    matches = index.plan({k: fields for k, (_, fields) in incoming.items()})
     targets = {}
-    for item in records:
-        key = key_of(item['key'])
-        fields = metadata(src, item, 'itemAnnotations' in table_names)
-        match = index.match(key, fields)
+    for key, (item, fields) in incoming.items():
+        match = matches.get(key)
         if match:
-            filled = duplicates.apply_match(dst, fields, match, duplicate_mode)
             targets[key] = match['target']
-            outcome = 'filled_duplicate_records' if filled else 'skipped_duplicates'
+            if not match['target']:
+                counts['ambiguous_duplicates'] = counts.get('ambiguous_duplicates', 0) + 1
+                continue
+            enrich = enabled is True and duplicate_mode == 'fill-missing'
+            changed = duplicates.apply_match(dst, fields, match, duplicate_mode, enrich=enrich)
+            if enrich:
+                for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
+                    if imported(dst, 'collection', c) and duplicates.add_collection(dst, key, match['target'], c):
+                        changed.append('collections')
+            outcome = 'filled_duplicate_records' if changed else 'skipped_duplicates'
             counts[outcome] = counts.get(outcome, 0) + 1
             # Older CLI imports store child notes and annotations in the parent JSON.
             # Import only previously unseen child keys into the matched reference.
             local = json.loads(dst.execute('SELECT data FROM items WHERE id=?', (match['target'],)).fetchone()[0])
             for group, kind in [('notes', 'note'), ('annotations', 'annotation')]:
                 known = {c.get('key') for c in local.get(group, []) if isinstance(c, dict)}
+                known.update(duplicates.previous(dst, key, group + '-keys'))
                 for child in fields.get(group, []):
                     child_key = key_of(child['key'])
                     if child_key in known or child_key in index.reserved:
@@ -290,11 +299,16 @@ def copy_metadata(src, dst, library, counts, duplicate_mode):
                                 (child_key, json.dumps(data, ensure_ascii=False), fields['dateModified']))
                     mark(dst, 'item', child_key)
                     index.reserved.add(child_key)
+                duplicates.remember(dst, key, group + '-keys', [''] + [child['key'] for child in fields.get(group, [])])
             continue
         if key in index.reserved or key in index.aliases:
             continue
         dst.execute('INSERT INTO items(id,data,updated,version) VALUES(?,?,?,1)', (key, json.dumps(fields, ensure_ascii=False), fields['dateModified']))
         mark(dst, 'item', key)
+        duplicates.remember_metadata(dst, key, fields)
+        if fields['itemType'] not in duplicates.CHILD_TYPES:
+            for group in ('notes', 'annotations'):
+                duplicates.remember(dst, key, group + '-keys', [''] + [child['key'] for child in fields.get(group, [])])
         for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
             if imported(dst, 'collection', c):
                 dst.execute('INSERT INTO memberships(item_id,collection_id) SELECT ?,id FROM collections WHERE id=?', (key, c))
@@ -427,7 +441,8 @@ def run(opts):
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
-            targets = copy_metadata(src, dst, library[0], counts, getattr(opts, 'duplicates', 'skip'))
+            mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
+            targets = copy_metadata(src, dst, library[0], counts, mode, enabled)
         source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets)
         finish_pdf_naming(dst, opts.data, source_keys)
         return counts
@@ -437,8 +452,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True, help='read-only copy containing zotero.sqlite and storage/')
     parser.add_argument('--data', type=Path, default=Path(os.getenv('APP_DATA', '/data')), help='initialized application data directory')
-    parser.add_argument('--duplicates', choices=duplicates.MODES, default='skip',
-                        help='skip matching reference metadata or fill only its empty citation fields')
+    parser.add_argument('--duplicates', choices=duplicates.MODES,
+                        help='override the library deduplication setting with the legacy skip or fill-missing policy')
     location = parser.add_mutually_exclusive_group()
     location.add_argument('--webdav-dir', type=Path, help='directory containing Zotero <key>.zip files')
     location.add_argument('--webdav-url', help='HTTPS WebDAV collection containing <key>.zip files')

@@ -67,6 +67,7 @@ type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean; dupli
 type Job = {
   rename_source_files: number | null;
   duplicate_mode: DuplicateMode | null;
+  deduplicate_imports: number | null;
   id: string;
   folder: string;
   phase: Phase;
@@ -256,7 +257,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; getRenameSourceFiles?: () => boolean } = {},
+  options: { script?: string; python?: string; getRenameSourceFiles?: () => boolean; getDeduplicateImports?: () => boolean } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -288,6 +289,9 @@ export function createDirectoryImports(
   }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='duplicate_mode'").get()) {
     db.exec("ALTER TABLE jobs ADD COLUMN duplicate_mode TEXT CHECK(duplicate_mode IN('skip','fill-missing'))");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='deduplicate_imports'").get()) {
+    db.exec('ALTER TABLE jobs ADD COLUMN deduplicate_imports INTEGER CHECK(deduplicate_imports IN (0,1))');
   }
   const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??
@@ -601,8 +605,8 @@ export function createDirectoryImports(
       for (const entry of duplicates) {
         const d = obj(entry);
         const key = text(d.key), target = text(d.target);
-        if (!/^[A-Z0-9]{8}$/.test(key) || !target || typeof d.title !== 'string' ||
-            typeof d.incomingTitle !== 'string' || !['key', 'doi', 'merge', 'previous'].includes(text(d.reason)) ||
+        if (!/^[A-Z0-9]{8}$/.test(key) || (!target && d.reason !== 'ambiguous') || typeof d.title !== 'string' ||
+            typeof d.incomingTitle !== 'string' || !['key', 'doi', 'merge', 'previous', 'ambiguous'].includes(text(d.reason)) ||
             Object.values(obj(d.fields)).some(value => typeof value !== 'string')) {
           return bad('Invalid duplicate review record.');
         }
@@ -767,7 +771,15 @@ export function createDirectoryImports(
     const renameSourceFiles = action === 'import'
       ? pinnedPolicy ?? requested.renameSourceFiles ?? options.getRenameSourceFiles?.() ?? true
       : undefined;
-    const duplicateMode = action === 'import' ? j.duplicate_mode ?? requested.duplicateMode ?? 'skip' : null;
+    // Freeze the setting at scan time, so imports and retries use the policy that produced the review.
+    // A job reviewed by an older service retains the original skip-unless-requested behavior.
+    const deduplicate = action === 'scan' ? Number(options.getDeduplicateImports?.() ?? true) : j.deduplicate_imports;
+    const duplicateMode = action === 'import'
+      ? j.duplicate_mode ?? (deduplicate === null ? requested.duplicateMode ?? 'skip' : deduplicate ? 'fill-missing' : 'skip')
+      : null;
+    if (requested.duplicateMode && duplicateMode !== requested.duplicateMode) {
+      conflict('Duplicate handling is set by the library’s Deduplicate Imports preference.');
+    }
     const duplicateReview = action === 'import' ? Object.fromEntries(
       db.prepare('SELECT source,target,detail FROM job_duplicates WHERE job=?').all(id).map(row => [
         row.source, { target: row.target, fields: Object.keys(JSON.parse(String(row.detail)).fields) },
@@ -779,14 +791,15 @@ export function createDirectoryImports(
       ...(requested.allowMissing ? { allowMissing: true } : {}),
       renameSourceFiles,
       duplicateMode: duplicateMode ?? undefined,
+      deduplicateImports: deduplicate === null ? undefined : !!deduplicate,
       duplicateReview,
     });
     rmSync(p.report, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
     // A failed or interrupted new scan must not leave an older review valid for starting an import.
     db.prepare(
-      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,duplicate_mode=?,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
-    ).run(phase, duplicateMode, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
+      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,duplicate_mode=?,deduplicate_imports=?,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
+    ).run(phase, duplicateMode, deduplicate, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
     const child = spawn(python, [
       script,
       action,

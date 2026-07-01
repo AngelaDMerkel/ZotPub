@@ -28,6 +28,8 @@ if (a.data/"duplicates").exists():
 if (a.data/"block-worker").exists():time.sleep(5)
 if a.mode=="import":
     base["namingMode"]=m.get("renameSourceFiles")
+    base["dedupSetting"]=m.get("deduplicateImports")
+    base["policy"]=m.get("duplicateMode")
     assert (a.source/"storage/ABCD1234/paper.pdf").read_bytes()==b"%PDF-test"
     partial=bool(base["missing"])
     if partial: assert m.get("allowMissing") is True
@@ -39,7 +41,7 @@ if a.mode=="import":
     if (a.data/"bad-key").exists():base["missing"][0]["key"]="NEW00001"
 a.report.write_text(json.dumps(base))
 `;
-async function fixture(getRenameSourceFiles = () => true) {
+async function fixture(getRenameSourceFiles = () => true, getDeduplicateImports = () => true) {
   const root = mkdtempSync(join(tmpdir(), 'directory-service-'));
   const script = join(root, 'worker.py');
   writeFileSync(script, worker);
@@ -47,7 +49,7 @@ async function fixture(getRenameSourceFiles = () => true) {
   sqlite.exec('create table records(id integer)');
   sqlite.close();
   const dbBytes = readFileSync(join(root, 'input.sqlite'));
-  let service = createDirectoryImports(root, { script, getRenameSourceFiles });
+  let service = createDirectoryImports(root, { script, getRenameSourceFiles, getDeduplicateImports });
   const http = createServer(async (req, res) => {
     if (
       !await service.handle(
@@ -116,7 +118,7 @@ async function fixture(getRenameSourceFiles = () => true) {
         old.exec('ALTER TABLE jobs DROP COLUMN rename_source_files');
         old.close();
       }
-      service = createDirectoryImports(root, { script, getRenameSourceFiles });
+      service = createDirectoryImports(root, { script, getRenameSourceFiles, getDeduplicateImports });
     },
     async finish() {
       service.close();
@@ -461,4 +463,27 @@ test('duplicate details are paged and a reviewed import pins its metadata policy
     assert.deepEqual(done.report.duplicateResults,{filled:1,skipped:22});
     assert.equal((await f.post('/' + id + '/start', { duplicateMode:'skip' })).status, 409);
   } finally { await f.finish(); }
+});
+
+
+test('a scan pins the global duplicate setting through restart and transfer', async () => {
+  let enabled = false;
+  const f = await fixture(() => true, () => enabled);
+  try {
+    const { id } = await (await f.create()).json();
+    await f.put(id, 'zotero.sqlite', f.dbBytes);
+    await f.post('/' + id + '/scan');
+    await f.wait(id, 'review');
+    enabled = true;
+    f.restart();
+    await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+    assert.equal((await f.post('/' + id + '/start', { allowMissing: true, duplicateMode: 'fill-missing' })).status, 409);
+    assert.equal((await f.post('/' + id + '/start', { allowMissing: true })).status, 202);
+    await f.wait(id, 'done');
+    const report = await (await f.req('GET', '/' + id + '/report')).json();
+    assert.equal(report.dedupSetting, false);
+    assert.equal(report.policy, 'skip');
+  } finally {
+    await f.finish();
+  }
 });

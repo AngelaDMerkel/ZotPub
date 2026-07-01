@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -40,18 +41,95 @@ def missing_fields(incoming, existing, key, target):
             and not (f == 'title' and incoming[f] == key)}
 
 
+def policy(db, mode=None, enabled=None):
+    if enabled is None and mode is None:
+        row = (db.execute("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'").fetchone()
+               if has_table(db, 'web_settings') else None)
+        enabled = row is None or json.loads(row[0]) is not False
+    return mode or ('fill-missing' if enabled else 'skip'), enabled
+
+
+def identity(field, value):
+    if field == 'tags':
+        return str(value.get('tag', '') if isinstance(value, dict) else value).strip().casefold()
+    if not isinstance(value, dict):
+        return ''
+    return json.dumps([str(value.get(k) or '').strip().casefold()
+                       for k in ('creatorType', 'name', 'firstName', 'lastName')], ensure_ascii=False)
+
+
+def remember(db, source, field, values):
+    if not values:
+        return
+    db.execute('CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))')
+    db.executemany('INSERT OR IGNORE INTO zotero_import_values VALUES(?,?,?)', ((source,field,v) for v in values))
+
+
+def previous(db, source, field):
+    if not has_table(db, 'zotero_import_values'):
+        return set()
+    return {r[0] for r in db.execute('SELECT value FROM zotero_import_values WHERE source=? AND field=?', (source,field))}
+
+
+def scalar_receipt(field, value):
+    return field + ':' + hashlib.sha256(str(value).encode()).hexdigest()
+
+
+def remember_metadata(db, key, incoming):
+    fields = SCHEMA.get(incoming.get('itemType'), {}).get('fields', [])
+    remember(db, key, 'scalars', [scalar_receipt(f, incoming[f]) for f in fields if populated(incoming, f)])
+    for field in ('tags', 'creators'):
+        remember(db, key, field, [identity(field, v) for v in incoming.get(field, [])])
+
+
+def metadata_delta(db, incoming, local, key, target, enrich):
+    fields = missing_fields(incoming, local, key, target)
+    if enrich:
+        received = previous(db, key, 'scalars')
+        fields = {f: v for f, v in fields.items() if f == 'creators' or scalar_receipt(f, v) not in received}
+        for field in ('tags', 'creators'):
+            fields.pop(field, None)
+            current = local.get(field) or []
+            if field == 'creators' and not populated(local, field):
+                current = []
+            seen = previous(db, key, field) | {identity(field, v) for v in current}
+            additions = []
+            for entry in incoming.get(field) or []:
+                value = identity(field, entry)
+                if value and value not in seen:
+                    seen.add(value)
+                    additions.append(entry)
+            if additions:
+                fields[field] = current + additions
+    return fields
+
+
+def add_collection(db, source, target, collection):
+    # Remember imported memberships so a later snapshot does not undo a local removal.
+    if has_table(db, 'zotero_import_values') and db.execute(
+        "SELECT 1 FROM zotero_import_values WHERE source=? AND field='collections' AND value=?", (source, collection)
+    ).fetchone():
+        return False
+    cursor = db.execute('INSERT OR IGNORE INTO memberships SELECT ?,id FROM collections WHERE id=?', (target, collection))
+    remember(db, source, 'collections', [collection])
+    return cursor.rowcount > 0
+
+
 def field_preview(value):
     if isinstance(value, list):
-        value = ', '.join(c.get('name') or ' '.join(filter(None, (c.get('firstName'), c.get('lastName'))))
+        value = ', '.join(c.get('tag') or c.get('name') or ' '.join(filter(None, (c.get('firstName'), c.get('lastName'))))
                           for c in value if isinstance(c, dict))
     text = str(value)
     return text if len(text) <= 180 else text[:179] + '…'
 
 
 class MatchIndex:
-    def __init__(self, db):
+    def __init__(self, db, enabled=None):
+        self.enabled = enabled
+        self.proposed = {}
         self.db = db
         self.refs = {}
+        self.ref_doi = {}
         self.dois = defaultdict(set)
         self.replaced = defaultdict(set)
         self.reserved = {row[0] for row in db.execute('SELECT id FROM items UNION ALL SELECT id FROM attachments')}
@@ -66,6 +144,7 @@ class MatchIndex:
             self.refs[key] = kind
             identifier = doi(raw_doi)
             if identifier:
+                self.ref_doi[key] = identifier
                 self.dois[kind, identifier].add(key)
             urls = json.loads(replaced) if replaced else []
             for url in urls if isinstance(urls, list) else [urls]:
@@ -77,35 +156,61 @@ class MatchIndex:
         if has_table(db, 'zotero_imported'):
             self.reserved.update(r[0] for r in db.execute("SELECT id FROM zotero_imported WHERE kind='item'"))
 
+    def plan(self, references):
+        # A known Zotero key can identify the owner even when the DOI is new
+        # to the destination and that source row comes later in the snapshot.
+        if self.enabled:
+            for key, data in references.items():
+                kind = data['itemType']
+                target = self.aliases.get(key, key)
+                if target not in self.refs and len(self.replaced.get(target, ())) == 1:
+                    target = next(iter(self.replaced[target]))
+                identifier = doi(data.get('DOI'))
+                if identifier and self.refs.get(target) == kind and self.ref_doi.get(target, identifier) == identifier:
+                    self.dois[kind, identifier].add(target)
+        return {k: match for k, data in references.items() if (match := self.match(k, data))}
+
     def match(self, key, incoming):
         kind = incoming['itemType']
         if kind in CHILD_TYPES or incoming.get('parentItem'):
             return None
         prior = self.aliases.get(key, key)
+        identifier = doi(incoming.get('DOI'))
         if key in self.refs:
             target, reason = key, 'key'
         elif prior in self.refs:
             target, reason = prior, 'previous'
         elif len(self.replaced.get(prior, ())) == 1:
             target, reason = next(iter(self.replaced[prior])), 'merge'
-        elif key in self.reserved or key in self.aliases or prior in self.replaced:
-            return None  # Local deletion, conflicting key, or ambiguous replacement.
-        else:
-            candidates = self.dois.get((kind, doi(incoming.get('DOI'))), ())
-            if len(candidates) != 1:
-                return None
-            target, reason = next(iter(candidates)), 'doi'
-        if self.refs[target] != kind:
+        elif self.enabled is False or key in self.reserved or key in self.aliases or prior in self.replaced or not identifier:
             return None
-        local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
-        fields = missing_fields(incoming, local, key, target)
+        else:
+            candidates = self.dois[kind, identifier]
+            if not candidates:
+                if self.enabled:
+                    self.proposed[key] = incoming
+                    candidates.add(key)
+                return None
+            if len(candidates) > 1:
+                if not self.enabled:
+                    return None
+                return dict(key=key, target='', reason='ambiguous', title=incoming.get('title') or key,
+                            incomingTitle=incoming.get('title') or key, identifier=identifier, fields={})
+            target, reason = next(iter(candidates)), 'doi'
+        if target in self.proposed:
+            local = self.proposed[target]
+        elif self.refs[target] == kind:
+            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
+        else:
+            return None
+        fields = metadata_delta(self.db, incoming, local, key, target, self.enabled)
         return dict(key=key, target=target, reason=reason, title=local.get('title') or target,
                     incomingTitle=incoming.get('title') or key,
                     identifier=doi(incoming.get('DOI')) if reason == 'doi' else None,
                     fields={name: field_preview(value) for name, value in fields.items()})
 
 
-def apply_match(db, incoming, match, mode, allowed_fields=None):
+def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     key, target = match['key'], match['target']
     if key != target:
         db.execute('CREATE TABLE IF NOT EXISTS zotero_import_matches(source TEXT PRIMARY KEY,target TEXT NOT NULL)')
@@ -115,7 +220,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None):
     if mode == 'skip':
         return []
     data = json.loads(db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
-    fields = missing_fields(incoming, data, key, target)
+    fields = metadata_delta(db, incoming, data, key, target, enrich)
     if allowed_fields is not None:
         fields = {k: v for k, v in fields.items() if k in allowed_fields}
     if fields:
@@ -123,4 +228,6 @@ def apply_match(db, incoming, match, mode, allowed_fields=None):
         data.update(fields, dateModified=now)
         db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
                    (json.dumps(data, ensure_ascii=False), now, target))
+    if enrich:
+        remember_metadata(db, key, incoming)
     return list(fields)

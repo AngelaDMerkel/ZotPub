@@ -422,11 +422,6 @@ def check_data(kind, data):
     }
 
 
-def source_annotations_and_notes(src, records, attachments):
-    for key, row in records.items():
-        yield key, item_metadata(src, row, attachments.get(key))
-
-
 def ensure_tracking(db):
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_imported(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))'
@@ -489,13 +484,26 @@ def check_review(matches, reviewed):
             raise Problem('duplicates_changed', 'Duplicate matches changed. Review the library import again.')
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed):
+def held_records(records, matches):
+    held = {key for key, match in matches.items() if match['reason'] == 'ambiguous'}
+    for key, row in records.items():
+        parent = row['parent']
+        while parent:
+            if parent in held:
+                held.add(key)
+                break
+            parent = records[parent]['parent']
+    return held
+
+
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
-    embedded = migrate_embedded(dst, data_by_key, owned)
     known_files = dict(dst.execute('SELECT id,item_id FROM attachments'))
     seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
+    embedded = migrate_embedded(dst, {k: v for k, v in data_by_key.items() if k not in held} if held else data_by_key, owned)
+    changes = {}
     matched_parents = {m['target'] for m in matches.values()}
     processed = set()
     deleted = (
@@ -512,15 +520,18 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             return
         processed.add(key)
         original = data_by_key[key]
+        if key in held:
+            if key in matches:
+                report['duplicateResults']['skipped'] += 1
+                report['records'].append(dict(kind='reference', key=key, name=matches[key]['title'], status='skipped',
+                                              reason='Multiple existing records share DOI ' + matches[key]['identifier']))
+            return
         if key in matches:
             match = matches[key]
+            if match['target'] != key and match['target'] in records:
+                save(match['target'])
             allowed = None if reviewed is None else reviewed.get(key, {}).get('fields', [])
-            filled = duplicates.apply_match(dst, original, match, mode, allowed)
-            status = 'filled' if filled else 'skipped'
-            report['duplicateResults'][status] += 1
-            report['records'].append(dict(kind='reference', key=key, name=match['title'], status=status,
-                                          targetKey=match['target'], fields=filled, match=match['reason'],
-                                          reason='Matched ' + match['target'] + ('; filled ' + ', '.join(filled) if filled else '')))
+            changes[key] = duplicates.apply_match(dst, original, match, mode, allowed, enrich)
             return
         parent = original.get('parentItem')
         if parent in matches:
@@ -555,6 +566,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 and parent not in seen_before
                 and key not in embedded
                 and original['itemType'] == 'note'
+                and (not (known_notes := duplicates.previous(dst, parent, 'notes-keys')) or key in known_notes)
             )
         ):
             preserved_deletes.add(key)
@@ -585,17 +597,30 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
 
     for key in records:
         save(key)
+        if key in inserted and data_by_key[key]['itemType'] not in duplicates.CHILD_TYPES:
+            duplicates.remember_metadata(dst, key, data_by_key[key])
     for (
         collection,
         item,
     ) in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
         JOIN items i USING(itemID)"""):
-        if item in inserted and collection in collections:
-            dst.execute(
-                'INSERT OR IGNORE INTO memberships SELECT ?,id FROM collections WHERE id=?',
-                (item, collection),
-            )
-    dst.executemany('INSERT OR IGNORE INTO zotero_directory_seen VALUES(?)', ((k,) for k in records))
+        if item in held or collection not in collections:
+            continue
+        if item in inserted:
+            duplicates.add_collection(dst, item, item, collection)
+        elif enrich and item in matches and duplicates.add_collection(dst, item, matches[item]['target'], collection):
+            if 'collections' not in changes[item]:
+                changes[item].append('collections')
+    for key, fields in changes.items():
+        match = matches[key]
+        status = 'filled' if fields else 'skipped'
+        report['duplicateResults'][status] += 1
+        reason = f"Matched {match['target']} ({match['identifier'] or match['reason']})"
+        if fields:
+            reason += '; merged ' + ', '.join(fields)
+        report['records'].append(dict(kind='reference', key=key, name=match['title'], status=status,
+                                      targetKey=match['target'], fields=fields, match=match['reason'], reason=reason))
+    dst.executemany('INSERT OR IGNORE INTO zotero_directory_seen VALUES(?)', ((k,) for k in records if k not in held))
     return owned, inserted, preserved_deletes
 
 
@@ -607,10 +632,13 @@ def audit(report, category, key, status, **details):
     report['records'].append(dict(kind=category, key=key, status=status, **details))
 
 
-def verify_note_rows(dst, data_by_key, inserted, report):
+def verify_note_rows(dst, data_by_key, inserted, report, held):
     for key, source in data_by_key.items():
         kind = source['itemType']
         if kind not in ('note', 'annotation'):
+            continue
+        if key in held:
+            audit(report, 'notes' if kind == 'note' else 'annotations', key, 'preserved', reason='Ambiguous parent DOI')
             continue
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         dest = json.loads(row[0]) if row else {}
@@ -696,8 +724,11 @@ def snapshot_matches(path, expected):
         return member_digests(members, saved.open) == expected
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held):
     for key, spec in files.items():
+        if key in held:
+            audit(report, 'files', key, 'preserved', name=spec['name'], reason='Ambiguous parent DOI')
+            continue
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
         if current:
             # Locally uploaded bytes on an imported placeholder also belong to its existing item.
@@ -780,8 +811,11 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
 def execute(command, source, data, manifest):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
-    duplicate_mode = manifest.get('duplicateMode', 'skip')
-    if duplicate_mode not in duplicates.MODES:
+    duplicate_mode = manifest.get('duplicateMode')
+    enabled = manifest.get('deduplicateImports')
+    if enabled is not None and type(enabled) is not bool:
+        raise Problem('invalid', 'Invalid deduplication setting.')
+    if duplicate_mode is not None and duplicate_mode not in duplicates.MODES:
         raise Problem('invalid', 'Choose whether to skip or fill missing fields on duplicate records.')
     reviewed = manifest.get('duplicateReview')
     rename_pdfs = manifest.get('renameSourceFiles')
@@ -797,21 +831,24 @@ def execute(command, source, data, manifest):
         contextlib.closing(sqlite3.connect(target.as_uri() + '?mode=' + mode, uri=True, timeout=30)) as dst,
     ):
         dst.execute('PRAGMA foreign_keys=ON')
-        if command == 'scan':
-            dst.execute('BEGIN')
+        dst.execute('BEGIN')
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
         report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
+        duplicate_mode, enabled = duplicates.policy(dst, duplicate_mode, enabled)
+        enrich = enabled is True and duplicate_mode == 'fill-missing'
+        refs = {k: item_metadata(src, row, None) for k, row in records.items()
+                if not row['parent'] and row['itemType'] not in duplicates.CHILD_TYPES}
+        matches = duplicates.MatchIndex(dst, enabled).plan(refs)
+        held = held_records(records, matches)
+        if held:
+            needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
+            report['needed'] = [f for f in report['needed'] if f['path'] in needed]
+            report['missing'] = [f for f in report['missing'] if f['key'] not in held]
+        dst.commit()
         if command == 'scan':
-            index = duplicates.MatchIndex(dst)
-            report['duplicates'] = []
-            if index.refs:
-                for key, row in records.items():
-                    if row['parent'] or row['itemType'] in duplicates.CHILD_TYPES:
-                        continue
-                    match = index.match(key, item_metadata(src, row, None))
-                    if match:
-                        report['duplicates'].append(match)
+            report['duplicates'] = list(matches.values())
             return report
+        check_review(matches, reviewed)
         if report['missing'] and manifest.get('allowMissing') is not True:
             raise Problem('unresolved', 'Locate all missing files before importing.')
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
@@ -819,23 +856,25 @@ def execute(command, source, data, manifest):
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
-            available = {key: spec for key, spec in attachments.items() if 'source' in spec}
+            available = {key: spec for key, spec in attachments.items() if 'source' in spec and key not in held}
             prepare_files(source, available, records, report['needed'], Path(temp))
-            data_by_key = dict(source_annotations_and_notes(src, records, attachments))
+            data_by_key = dict(refs)
+            data_by_key.update({k: item_metadata(src, row, attachments.get(k)) for k, row in records.items() if k not in refs})
             created = []
             pdf_naming.initialize(dst)
             dst.execute('BEGIN IMMEDIATE')
             try:
-                index = duplicates.MatchIndex(dst)
-                matches = {k: m for k, data in data_by_key.items() if (m := index.match(k, data))}
-                check_review(matches, reviewed)
+                index = duplicates.MatchIndex(dst, enabled)
+                current = index.plan(refs)
+                check_review(current, matches)
+                matches = current
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held
                 )
-                verify_note_rows(dst, data_by_key, inserted, report)
+                verify_note_rows(dst, data_by_key, inserted, report, held)
                 dst.commit()
             except BaseException:
                 # Remove files exclusively created by this attempt before releasing its DB write lock.

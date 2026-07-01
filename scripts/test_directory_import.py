@@ -97,7 +97,7 @@ class DirectoryImport(unittest.TestCase):
         return result
 
     def test_new_snapshot_skip_then_fill_empty_fields(self):
-        self.manifest['allowMissing'] = True
+        self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')
         match, = self.review_duplicates()
         self.assertEqual((match['reason'], match['target']), ('key','PAPER001'))
@@ -144,7 +144,15 @@ class DirectoryImport(unittest.TestCase):
         self.set_source_doi()
         self.local_reference('DEST0001',DOI='10.1234/canopy')
         self.local_reference('DEST0002',DOI='10.1234/CANOPY')
-        self.assertEqual(self.review_duplicates(),[])
+        match, = self.review_duplicates()
+        self.assertEqual(match['reason'], 'ambiguous')
+        self.assertEqual(self.run_job('scan')['missing'], [])
+        self.assertEqual(self.run_job('scan')['needed'], [])
+        self.manifest['allowMissing'] = True
+        held = self.run_job('import')
+        self.assertEqual(held['duplicateResults']['skipped'], 1)
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id IN ('PAPER001','CHILD001','ATTACH01')").fetchone())
+        self.assertFalse(self.dst.execute("SELECT 1 FROM zotero_imported WHERE id='PAPER001'").fetchone())
         with self.dst:
             self.dst.execute("UPDATE items SET data=json_set(data,'$.relations',json(?)) WHERE id='DEST0001'",
                 (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/PAPER001'}),))
@@ -156,6 +164,54 @@ class DirectoryImport(unittest.TestCase):
         with self.assertRaisesRegex(engine.Problem,'matches changed'):
             self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
+
+    def test_deduplicate_merges_new_metadata_notes_and_collections(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy', tags=[{'tag':'Local'}],
+                             creators=[{'name':'Local Institute','creatorType':'author'}])
+        self.manifest.update(allowMissing=True, deduplicateImports=True)
+        self.review_duplicates()
+        report = self.run_job('import')
+        self.assertEqual(report['duplicateResults'], {'filled':1,'skipped':0})
+        read = lambda: json.loads(self.dst.execute("SELECT data FROM items WHERE id='DEST0001'").fetchone()[0])
+        data = read()
+        self.assertEqual(data['title'],'Local title')
+        self.assertEqual([t['tag'] for t in data['tags']],['Local','Research'])
+        self.assertEqual(len(data['creators']),3)
+        self.assertEqual(self.dst.execute("SELECT collection_id FROM memberships WHERE item_id='DEST0001'").fetchall(),[('COLLECT2',)])
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='CHILD001'").fetchone()[0],'DEST0001')
+        # Removing an already-imported tag or membership on the NAS is respected on replay.
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.tags[1]','$.abstractNote') WHERE id='DEST0001'")
+            self.dst.execute("DELETE FROM memberships WHERE item_id='DEST0001'")
+        self.review_duplicates()
+        self.run_job('import')
+        self.assertNotIn('abstractNote',read())
+        self.assertEqual([t['tag'] for t in read()['tags']],['Local'])
+        self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='DEST0001'").fetchone())
+
+    def test_deduplicate_off_allows_distinct_keys(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        self.manifest.update(allowMissing=True, deduplicateImports=False)
+        self.assertEqual(self.review_duplicates(),[])
+        self.run_job('import')
+        self.assertEqual(self.review_duplicates()[0]['reason'],'key')
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],2)
+
+    def test_deduplicate_matches_two_references_in_first_snapshot(self):
+        self.set_source_doi()
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(45,1,1,'INCOMING','2025-01-01','2025-01-02')")
+            src.execute("INSERT INTO itemData(itemID,fieldID,valueID) VALUES(45,8,20)")
+        for f in self.manifest['files']:
+            if f['path']=='zotero.sqlite': f['size']=self.fixture.input.stat().st_size
+        self.manifest.update(allowMissing=True,deduplicateImports=True)
+        match, = self.review_duplicates()
+        self.assertEqual((match['key'],match['target']),('INCOMING','PAPER001'))
+        self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='INCOMING'").fetchone())
 
     def test_inventory_and_complete_import(self):
         scan = self.run_job('scan')
@@ -312,6 +368,22 @@ class DirectoryImport(unittest.TestCase):
             self.run_job('import')
         self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
         self.assertFalse(list((self.data / 'files').iterdir()))
+
+    def test_new_note_after_a_mounted_import_is_merged_once(self):
+        self.fixture.run_import()
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(62,3,1,'NEWNOTE1','2025-03-01','2025-03-01')")
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(62,1,'<p>New field note</p>','New field note')")
+        for entry in self.manifest['files']:
+            if entry['path'] == 'zotero.sqlite':
+                entry['size'] = self.fixture.input.stat().st_size
+        self.manifest.update(deduplicateImports=True, allowMissing=True)
+        self.review_duplicates()
+        self.run_job('import')
+        self.review_duplicates()
+        self.run_job('import')
+        result = self.dst.execute("SELECT json_extract(data,'$.parentItem'),json_extract(data,'$.note') FROM items WHERE id='NEWNOTE1'").fetchall()
+        self.assertEqual(result,[('PAPER001','<p>New field note</p>')])
 
     def test_legacy_notes_promoted_without_losing_edits(self):
         self.fixture.run_import()
