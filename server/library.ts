@@ -105,7 +105,8 @@ export function listItems(db: DatabaseSync, query: URLSearchParams) {
   const offset = Number(query.get('offset') || 0);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new RequestError(400, 'Invalid offset.');
   const where =
-    `WHERE (?='' OR EXISTS(SELECT 1 FROM memberships m WHERE m.collection_id=? AND m.item_id=i.id))
+    `WHERE NOT coalesce(json_extract(i.data,'$.deleted'),0)
+    AND (?='' OR EXISTS(SELECT 1 FROM memberships m WHERE m.collection_id=? AND m.item_id=i.id))
     AND (?='' OR instr(lower(json_extract(data,'$.title') || ' ' || coalesce(json_extract(data,'$.creators'),'') || ' ' ||
         coalesce(json_extract(data,'$.tags'),'') || ' ' || coalesce(json_extract(data,'$.date'),'')),lower(?))>0)`;
   const count = db.prepare('SELECT count(*) AS total FROM items i ' + where).get(coll, coll, q, q)!.total;

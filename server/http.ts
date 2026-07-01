@@ -24,6 +24,7 @@ import { changeFeed } from './changes.ts';
 import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
+import { mergeItems } from './item-merge.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
 
 const dataDir = resolve(process.env.APP_DATA || './data');
@@ -226,6 +227,9 @@ const server = createServer(async (req, res) => {
     }
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
     if (path === '/api/items' && method === 'GET') return json(res, 200, listItems(db, url.searchParams));
+    if (path === '/api/items/merge' && method === 'POST') {
+      return json(res, 200, mergeItems(db, await readJsonObject(req, 65536)));
+    }
     const item = /^\/api\/items\/([^/]+)$/.exec(path);
     if (item && method === 'GET') return json(res, 200, readItem(db, item[1]));
     if (

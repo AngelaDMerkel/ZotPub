@@ -14,7 +14,7 @@ type Schema = {
     creatorTypes: Record<string, string>;
   };
 };
-const schema: Schema = JSON.parse(readFileSync(new URL('./web-schema.json', import.meta.url), 'utf8'));
+export const schema: Schema = JSON.parse(readFileSync(new URL('./web-schema.json', import.meta.url), 'utf8'));
 const library = {
   type: 'user',
   id: 1,
@@ -59,7 +59,7 @@ function template(type: string, mode?: string | null): Fields | undefined {
   return { ...fields, tags: [], collections: [], relations: {} };
 }
 
-function normalizedTags(value: unknown): Fields[] {
+export function normalizedTags(value: unknown): Fields[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((tag) => {
     if (typeof tag === 'string') return [{ tag }];
