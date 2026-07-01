@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, unlinkSync } from 'node:fs';
+import { lstatSync, realpathSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { RequestError, transaction } from './library.ts';
@@ -19,20 +19,25 @@ export function existingManagedFile(root: string, relative: string): string {
   return path;
 }
 
-function identity(path: string) {
-  const s = lstatSync(path, { bigint: true });
+export function fileIdentity(s: BigIntStats) {
   return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs].join(':');
 }
 
+function identity(path: string) {
+  return fileIdentity(lstatSync(path, { bigint: true }));
+}
+
 /** Call inside the transaction that replaces or removes the attachment. */
-export function queueFileRemoval(db: DatabaseSync, root: string, relative: string) {
+export function queueFileRemoval(db: DatabaseSync, root: string, relative: string, expected?: string) {
   let receipt: string;
   try {
     receipt = identity(existingManagedFile(root, relative));
   } catch {
+    if (expected) throw new RequestError(409, 'The duplicate attachment changed. Review the merge again.');
     // Missing, inaccessible or unmanaged file. Preserve any future occupant of this path.
     return;
   }
+  if (expected && receipt !== expected) throw new RequestError(409, 'The duplicate attachment changed. Review the merge again.');
   db.prepare('INSERT OR IGNORE INTO web_pending_unlinks(path) VALUES(?)').run(relative);
   db.prepare('INSERT OR REPLACE INTO web_unlink_identities(path,identity) VALUES(?,?)').run(
     relative,
@@ -46,7 +51,7 @@ export function cleanDeletedFiles(db: DatabaseSync, root: string) {
   transaction(db, () => {
     for (
       const row of db.prepare(
-        'SELECT path,identity FROM web_pending_unlinks LEFT JOIN web_unlink_identities USING(path) LIMIT 100',
+        'SELECT path,identity FROM web_pending_unlinks LEFT JOIN web_unlink_identities USING(path)',
       ).all()
     ) {
       const path = String(row.path);

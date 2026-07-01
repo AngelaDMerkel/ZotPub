@@ -23,6 +23,7 @@ import { cleanDeletedFiles, existingManagedFile } from './managed-files.ts';
 import { changeFeed } from './changes.ts';
 import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
+import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
 import { mergeItems } from './item-merge.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
@@ -39,6 +40,7 @@ const keyDigest = digest(token);
 const db = openLibrary(dataDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
+cleanDeletedFiles(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
 const directoryImports = createDirectoryImports(dataDir, { getRenameSourceFiles: naming.enabled });
 const maxSize = 128 * 1024 * 1024;
@@ -228,7 +230,10 @@ const server = createServer(async (req, res) => {
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
     if (path === '/api/items' && method === 'GET') return json(res, 200, listItems(db, url.searchParams));
     if (path === '/api/items/merge' && method === 'POST') {
-      return json(res, 200, mergeItems(db, await readJsonObject(req, 65536)));
+      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir);
+      cleanDeletedFiles(db, dataDir);
+      await naming.flush();
+      return json(res, 200, { ...merged, version: webVersion(db) });
     }
     const item = /^\/api\/items\/([^/]+)$/.exec(path);
     if (item && method === 'GET') return json(res, 200, readItem(db, item[1]));

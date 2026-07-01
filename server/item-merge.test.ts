@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { cleanDeletedFiles } from './managed-files.ts';
+import { createPdfNaming } from './pdf-naming.ts';
 import { mergeItems } from './item-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
 import { webEntity } from './web-read.ts';
@@ -49,7 +51,7 @@ test('merge retains selected fields, collections, related links and independentl
     INSERT INTO zotero_imported VALUES('item','COPY0001')`);
 
   const items = selection('KEEP0001', 'COPY0001', 'COPY0002');
-  const merged = mergeItems(db, { items, fields: { title: 'COPY0001', creators: 'COPY0001' } });
+  const merged = await mergeItems(db, { items, fields: { title: 'COPY0001', creators: 'COPY0001' } }, dir);
   assert.equal(merged.key, 'KEEP0001');
   const kept = item(merged.key);
   assert.equal(kept.title, 'Revised');
@@ -80,7 +82,7 @@ test('merge retains selected fields, collections, related links and independentl
   for (const key of ['KEEP0001', 'COPY0001', 'COPY0002', 'FILE0001', 'OLDNOTE1', 'LINK0001', 'WEBNOTE1']) {
     assert.equal(item(key).version, merged.version);
   }
-  assert.throws(() => mergeItems(db, { items }), { status: 409 });
+  await assert.rejects(mergeItems(db, { items }, dir), { status: 409 });
 
   const removal = await webWrite(new Request('http://test/users/1/items/COPY0001', {
     method: 'DELETE', headers: { 'If-Unmodified-Since-Version': String(merged.version) },
@@ -91,8 +93,8 @@ test('merge retains selected fields, collections, related links and independentl
   assert.equal(readFileSync(join(dir, filePath), 'utf8'), '%PDF-merge-test');
 });
 
-test('invalid and stale selections leave all records and the library clock intact', t => {
-  const { db, add, item, selection } = fixture(t);
+test('invalid and stale selections leave all records and the library clock intact', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
   add('A', { itemType: 'book', title: 'First' });
   add('B', { itemType: 'book', title: 'Second' });
   add('C', { itemType: 'document' });
@@ -101,21 +103,161 @@ test('invalid and stale selections leave all records and the library clock intac
   add('F', { itemType: 'book', deleted: 1 });
   add('G', { itemType: 'book', notes: [{ key: 'E', note: 'Conflicting note' }] });
   const version = webVersion(db);
-  assert.throws(() => mergeItems(db, { items: selection('A', 'G') }), { status: 409 });
+  await assert.rejects(mergeItems(db, { items: selection('A', 'G') }, dir), { status: 409 });
   assert.equal(JSON.parse(String(db.prepare("SELECT data FROM items WHERE id='G'").get()?.data)).notes.length, 1);
   for (const keys of [['A'], ['A','A'], ['A','C'], ['A','D'], ['A','E'], ['A','F'], ['A','missing']]) {
-    assert.throws(() => mergeItems(db, { items: selection(...keys) }), RequestError);
+    await assert.rejects(mergeItems(db, { items: selection(...keys) }, dir), RequestError);
   }
   const items = selection('A', 'B');
-  assert.throws(() => mergeItems(db, { items: [items[0], { key: 'B' }] }), { status: 400 });
-  assert.throws(() => mergeItems(db, { items: [items[0], { key: 'B', version: 0 }] }), { status: 409 });
+  await assert.rejects(mergeItems(db, { items: [items[0], { key: 'B' }] }, dir), { status: 400 });
+  await assert.rejects(mergeItems(db, { items: [items[0], { key: 'B', version: 0 }] }, dir), { status: 409 });
   for (const fields of [{ title: 'C' }, { deleted: 'B' }]) {
-    assert.throws(() => mergeItems(db, { items, fields }), { status: 400 });
+    await assert.rejects(mergeItems(db, { items, fields }, dir), { status: 400 });
   }
   db.exec("CREATE TRIGGER fail_merge BEFORE UPDATE ON items WHEN new.id='B' BEGIN SELECT raise(ABORT,'test rollback'); END;");
-  assert.throws(() => mergeItems(db, { items, fields: { title: 'B' } }), /test rollback/);
+  await assert.rejects(mergeItems(db, { items, fields: { title: 'B' } }, dir), /test rollback/);
   assert.equal(item('A').title, 'First');
   assert.equal(item('B').deleted, undefined);
   assert.equal(webVersion(db), version);
   assert.equal(db.prepare('SELECT batch FROM web_clock').get()?.batch, null);
+});
+
+test('merge deduplicates managed bytes, transfers attachment metadata and renames surviving documents', async (t) => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const naming = await createPdfNaming(db, dir);
+  const uri = (key: string) => 'http://zotero.org/users/1/items/' + key;
+  add('A', {
+    itemType: 'book',
+    title: 'Draft',
+    date: '2020',
+    creators: [{ creatorType: 'author', lastName: 'Chen' }],
+  });
+  add('B', { itemType: 'book', title: 'Field guide', date: '2024' });
+  add('NOTE', {
+    itemType: 'note',
+    parentItem: 'B',
+    note: '<a href="zotero://open-pdf/library/items/COPY?page=2">p. 2</a> ' + encodeURIComponent(uri('COPY')),
+  });
+  add('RELATED', { itemType: 'document', relations: { 'dc:relation': uri('COPY') } });
+  add('MARK1', { itemType: 'annotation', parentItem: 'KEEP', annotationText: 'First' });
+  add('MARK2', { itemType: 'annotation', parentItem: 'COPY', annotationText: 'Second' });
+  const file = (id: string, owner: string, name: string, contents: string, mime = 'application/pdf') => {
+    writeFileSync(join(dir, 'files', id), contents);
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(id, owner, name, mime, 'files/' + id);
+  };
+  // The earlier attachment was saved on the record that will go to Trash.
+  file('COPY', 'B', 'other.pdf', 'same');
+  add('COPY', {
+    itemType: 'attachment',
+    title: 'Other title',
+    parentItem: 'B',
+    tags: [{ tag: 'from B' }],
+    relations: { 'dc:relation': uri('RELATED') },
+    note: '<p>Other note</p>',
+    annotations: [{ key: 'LEGACY', parentItem: 'COPY', annotationText: 'Older note' }],
+  });
+  file('KEEP', 'A', 'mine.pdf', 'same');
+  // The keeper is a legacy file-only record with a Web API metadata overlay.
+  db.prepare('INSERT INTO web_file_data VALUES(?,?)').run(
+    'KEEP',
+    JSON.stringify({
+      title: 'Main PDF',
+      tags: [{ tag: 'from A' }],
+      note: '<p>Main note</p>',
+    }),
+  );
+  file('SUP1', 'A', 'appendix.pdf', 'aaaa');
+  file('SUP2', 'B', 'appendix.pdf', 'bbbb');
+  file('EPUB', 'B', 'download.epub', 'epub', 'application/epub+zip');
+  await naming.flush();
+  const oldPaths = db.prepare('SELECT id,path FROM attachments ORDER BY id').all();
+  const input = { items: selection('A', 'B'), fields: { title: 'B', date: 'B' } };
+  db.exec(
+    "CREATE TRIGGER stop_dedup BEFORE DELETE ON attachments WHEN old.id='COPY' BEGIN SELECT raise(ABORT,'rollback'); END;",
+  );
+  await assert.rejects(mergeItems(db, input, dir), /rollback/);
+  assert.deepEqual(db.prepare('SELECT id,path FROM attachments ORDER BY id').all(), oldPaths);
+  assert.equal(item('MARK2').parentItem, 'COPY');
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+  db.exec('DROP TRIGGER stop_dedup');
+
+  await mergeItems(db, input, dir);
+  cleanDeletedFiles(db, dir);
+  await naming.flush();
+  assert.equal(item('B').deleted, 1);
+  assert.equal(webEntity(db, 'items', 'COPY'), null);
+  assert.equal(item('KEEP').title, 'Main PDF');
+  assert.deepEqual(item('KEEP').tags.map((t: { tag: string }) => t.tag).sort(), ['from A', 'from B']);
+  assert.equal(item('KEEP').note, '<p>Main note</p>\n<p>Other note</p>');
+  assert.equal(item('KEEP').relations['dc:replaces'], uri('COPY'));
+  assert.equal(item('RELATED').relations['dc:relation'], uri('KEEP'));
+  for (const key of ['MARK1', 'MARK2', 'LEGACY']) assert.equal(item(key).parentItem, 'KEEP');
+  assert.match(item('NOTE').note, /items\/KEEP\?page=2/);
+  assert.ok(item('NOTE').note.includes(encodeURIComponent(uri('KEEP'))));
+  const files = db.prepare('SELECT id,path,name FROM attachments ORDER BY id').all();
+  assert.equal(files.length, 4);
+  const storage = Object.fromEntries(files.map((row) => [String(row.id), String(row.path)]));
+  assert.equal(storage.KEEP, 'files/2024/Chen - 2024 - Field guide.pdf');
+  assert.equal(storage.EPUB, 'files/2024/Chen - 2024 - Field guide.epub');
+  assert.notEqual(storage.SUP1, storage.SUP2);
+  assert.deepEqual([storage.SUP1, storage.SUP2].sort().map((p) => p.replace(/SUP[12]/, 'key')), [
+    'files/2024/appendix [key].pdf',
+    'files/2024/appendix.pdf',
+  ]);
+  for (const [key, bytes] of Object.entries({ KEEP: 'same', SUP1: 'aaaa', SUP2: 'bbbb', EPUB: 'epub' })) {
+    assert.equal(readFileSync(join(dir, storage[key]), 'utf8'), bytes);
+    assert.equal(item(key).filename, storage[key].split('/').pop());
+  }
+  const disk = readdirSync(join(dir, 'files'), { recursive: true, withFileTypes: true }).filter((entry) =>
+    entry.isFile()
+  );
+  assert.equal(disk.length, 4);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('with naming disabled, identical copies still combine and missing files are retained', async (t) => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const naming = await createPdfNaming(db, dir);
+  await naming.set(false);
+  for (const key of ['A', 'B']) add(key, { itemType: 'book', title: key });
+  for (const [key, owner] of [['KEEP', 'A'], ['COPY', 'B'], ['MISSING', 'B']]) {
+    if (key !== 'MISSING') writeFileSync(join(dir, 'files', key), 'identical');
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(
+      key,
+      owner,
+      key + '.epub',
+      'application/epub+zip',
+      'files/' + key,
+    );
+  }
+  await mergeItems(db, { items: selection('A', 'B') }, dir);
+  cleanDeletedFiles(db, dir);
+  await naming.flush();
+  assert.equal(db.prepare("SELECT path FROM attachments WHERE id='KEEP'").get()?.path, 'files/KEEP');
+  assert.equal(item('MISSING').parentItem, 'A');
+  assert.equal(webEntity(db, 'items', 'COPY'), null);
+  assert.equal(readFileSync(join(dir, 'files', 'KEEP'), 'utf8'), 'identical');
+});
+
+test('an attachment modified during hashing cancels the merge before deleting any copy', async (t) => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const contents = Buffer.alloc(512 * 1024, 65);
+  for (const id of ['A', 'B']) {
+    add(id, { itemType: 'book', title: id });
+    writeFileSync(join(dir, 'files', id), contents);
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(
+      id + 'pdf',
+      id,
+      'paper.pdf',
+      'application/pdf',
+      'files/' + id,
+    );
+  }
+  const merging = mergeItems(db, { items: selection('A', 'B') }, dir);
+  writeFileSync(join(dir, 'files', 'B'), Buffer.alloc(contents.length, 66));
+  await assert.rejects(merging, { status: 409 });
+  assert.equal(item('B').deleted, undefined);
+  assert.equal(item('Bpdf').parentItem, 'B');
+  assert.equal(db.prepare('SELECT count(*) n FROM attachments').get()?.n, 2);
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
 });

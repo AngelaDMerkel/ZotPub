@@ -203,7 +203,7 @@ class PDFNaming(unittest.TestCase):
         a = Path(self.path('PDF00001'))
         self.assertEqual(a.parts[:-1], ('files', 'Undated'))
         self.assertNotIn(':', a.name)
-        self.assertLessEqual(len(naming.pdf_name('銀' * 300, ' [PDF00001]').encode()), 240)
+        self.assertLessEqual(len(naming.managed_name('銀' * 300, ' [PDF00001]').encode()), 240)
         self.assertEqual(naming.clean_component('CON'), '_CON')
 
     def test_crash_recovery_and_external_interference(self):

@@ -1,5 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey, object, RequestError, transaction } from './library.ts';
+import { compareMergeFiles } from './merge-files.ts';
+import { queueFileRemoval } from './managed-files.ts';
+import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema } from './web-read.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
@@ -55,6 +58,12 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
     else if (Object.hasOwn(choices, field)) throw new RequestError(400, 'Invalid source for ' + field + '.');
   }
 
+  Object.assign(data, combineTagsAndRelations(sources));
+  if (sources.some(source => source.data.inPublications)) data.inPublications = true;
+  return data;
+}
+
+function combineTagsAndRelations(sources: Source[]) {
   const tags = new Map<string, Data>();
   const relations = new Map<string, Set<string>>();
   for (const source of sources) {
@@ -72,12 +81,12 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
   const replaces = relations.get('dc:replaces') || new Set<string>();
   for (const source of sources.slice(1)) replaces.add(canonical(source.key));
   relations.set('dc:replaces', replaces);
-  data.tags = [...tags.values()];
-  data.relations = Object.fromEntries([...relations].map(([name, urls]) =>
-    [name, urls.size === 1 ? [...urls][0] : [...urls]]
-  ));
-  if (sources.some(source => source.data.inPublications)) data.inPublications = true;
-  return data;
+  return {
+    tags: [...tags.values()],
+    relations: Object.fromEntries([...relations].map(([name, urls]) =>
+      [name, urls.size === 1 ? [...urls][0] : [...urls]]
+    )),
+  };
 }
 
 // Older imports embed children in the source JSON. Give them independent rows so
@@ -105,34 +114,51 @@ function promoteChildren(db: DatabaseSync, source: Source, keep: string) {
 
 // Zotero stores Related links on both items. Only rewrite canonical links in
 // this personal library. Replacement history and external URIs retain their meaning.
-function redirectRelated(data: Data, owner: string, keep: string, replaced: Set<string>) {
+function redirectRelated(data: Data, owner: string, replacements: Map<string, string>, survivors: Set<string>) {
   const related = data.relations?.['dc:relation'];
   if (!related) return false;
   const urls = Array.isArray(related) ? related : [related];
   const self = canonical(owner), secureSelf = self.replace('http:', 'https:');
-  if (!urls.some(url => replaced.has(url) || (owner === keep && (url === self || url === secureSelf)))) return false;
-  const next = [...new Set(urls.map(url => replaced.has(url) ? canonical(keep) : url))]
+  if (!urls.some(url => replacements.has(url) || (survivors.has(owner) && (url === self || url === secureSelf)))) return false;
+  const next = [...new Set(urls.map(url => replacements.get(url) ?? url))]
     .filter(url => url !== self && url !== secureSelf);
   if (next.length) data.relations['dc:relation'] = next.length === 1 ? next[0] : next;
   else delete data.relations['dc:relation'];
   return true;
 }
 
-function redirectLinks(db: DatabaseSync, keep: string, retired: string[], now: string) {
-  const replaced = new Set(retired.flatMap(key => [canonical(key), canonical(key).replace('http:', 'https:')]));
+// Notes can contain both plain Zotero links and percent-encoded annotation provenance.
+const noteItemURI = /(https?:\/\/zotero\.org\/users\/1\/items\/|zotero:\/\/(?:open-pdf|select)\/library\/items\/|https?%3a%2f%2fzotero\.org%2fusers%2f1%2fitems%2f|zotero%3a%2f%2f(?:open-pdf|select)%2flibrary%2fitems%2f)([a-z0-9_-]+)/gi;
+function redirectNote(data: Data, redirects: Map<string, string>) {
+  if (typeof data.note !== 'string') return false;
+  const original = data.note;
+  data.note = original.replace(noteItemURI, (uri, prefix, key) =>
+    redirects.has(key) ? prefix + redirects.get(key) : uri);
+  return data.note !== original;
+}
+
+function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: string) {
+  const replacements = new Map<string, string>();
+  const survivors = new Set(redirects.values());
+  for (const [from, to] of redirects) {
+    replacements.set(canonical(from), canonical(to));
+    replacements.set(canonical(from).replace('http:', 'https:'), canonical(to));
+  }
   for (const [table, id] of [['items', 'id'], ['web_file_data', 'key']]) {
     const update = db.prepare(table === 'items'
       ? 'UPDATE items SET data=?,version=version+1,updated=? WHERE id=?'
       : 'UPDATE web_file_data SET data=? WHERE key=?');
     const updated = table === 'items' ? 'updated' : 'NULL';
-    const rows = db.prepare(`SELECT ${id} AS key,data,${updated} AS updated FROM ${table} WHERE instr(data,'"dc:relation"')>0`).all();
+    const rows = db.prepare(`SELECT ${id} AS key,data,${updated} AS updated FROM ${table} WHERE instr(data,'"dc:relation"')>0 OR instr(data,'"note"')>0`).all();
     for (const row of rows) {
       const data = JSON.parse(String(row.data));
-      let changed = redirectRelated(data, String(row.key), keep, replaced);
+      let changed = redirectRelated(data, String(row.key), replacements, survivors);
+      if (redirectNote(data, redirects)) changed = true;
       for (const children of [data.notes, data.annotations]) {
         if (!Array.isArray(children)) continue;
         for (const child of children) {
-          if (child?.key && redirectRelated(child, child.key, keep, replaced)) changed = true;
+          if (child && redirectNote(child, redirects)) changed = true;
+          if (child?.key && redirectRelated(child, child.key, replacements, survivors)) changed = true;
         }
       }
       if (changed) {
@@ -146,13 +172,66 @@ function redirectLinks(db: DatabaseSync, keep: string, retired: string[], now: s
   }
 }
 
-export function mergeItems(db: DatabaseSync, input: Record<string, unknown>) {
+function reparentChildren(db: DatabaseSync, ids: string, target: string, now: string) {
+  const selected = '(SELECT value FROM json_each(?))';
+  db.prepare(`UPDATE items SET data=json_set(data,'$.parentItem',?,'$.dateModified',?,
+      '$.dateAdded',coalesce(nullif(json_extract(data,'$.dateAdded'),''),updated)),updated=?,version=version+1
+      WHERE json_extract(data,'$.parentItem') IN ${selected}`).run(target, now, now, ids);
+  db.prepare(`UPDATE web_file_data SET data=json_set(data,'$.parentItem',?)
+      WHERE json_extract(data,'$.parentItem') IN ${selected}`).run(target, ids);
+  db.prepare(`UPDATE attachments SET item_id=? WHERE item_id IN ${selected}`).run(target, ids);
+}
+
+function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string) {
+  const lookup = db.prepare(`SELECT a.name,i.data AS base,i.updated,f.data AS overlay FROM attachments a
+    LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
+  const copies = files.map(file => {
+    const row = lookup.get(file.id)!;
+    return {
+      key: file.id, updated: String(row.updated || now), hasItem: !!row.base,
+      data: { title: row.name, ...JSON.parse(String(row.base || '{}')), ...JSON.parse(String(row.overlay || '{}')) },
+    };
+  });
+  const [keep, ...others] = copies;
+  for (const copy of copies) promoteChildren(db, copy, keep.key);
+  Object.assign(keep.data, combineTagsAndRelations(copies));
+  const notes = [...new Set(copies.map(c => c.data.note).filter(Boolean))];
+  if (notes.length) keep.data.note = notes.join('\n');
+  for (const field of ['url', 'accessDate', 'rights']) {
+    const value = copies.find(copy => copy.data[field])?.data[field];
+    if (value) keep.data[field] = value;
+  }
+  keep.data.dateAdded ||= keep.updated;
+  keep.data.dateModified = now;
+  if (keep.hasItem) {
+    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(JSON.stringify(keep.data), now, keep.key);
+    db.prepare('DELETE FROM web_file_data WHERE key=?').run(keep.key);
+  } else {
+    db.prepare('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data')
+      .run(keep.key, JSON.stringify(keep.data));
+  }
+  const ids = JSON.stringify(others.map(copy => copy.key));
+  reparentChildren(db, ids, keep.key, now);
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_uploads'").get()) {
+    db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
+  }
+  for (const file of files.slice(1)) {
+    queueFileRemoval(db, root, file.path, file.identity);
+    db.prepare('DELETE FROM attachments WHERE id=?').run(file.id);
+    db.prepare('DELETE FROM items WHERE id=?').run(file.id);
+  }
+}
+
+export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string) {
   ensureWebVersions(db);
+  const sources = readSources(db, input.items);
+  // The first source is the record the user chose to keep.
+  const [keep, ...others] = sources;
+  const data = combineMetadata(sources, object(input.fields ?? {}));
+  const files = await compareMergeFiles(db, dataDir, sources.map(source => source.key));
   return transaction(db, () => {
-    // The first source is the record the user chose to keep.
-    const sources = readSources(db, input.items);
-    const [keep, ...others] = sources;
-    const data = combineMetadata(sources, object(input.fields ?? {}));
+    readSources(db, input.items);
+    files.verify();
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);
@@ -173,17 +252,18 @@ export function mergeItems(db: DatabaseSync, input: Record<string, unknown>) {
     const selected = '(SELECT value FROM json_each(?))';
     db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)
       .run(keep.key, ids);
-    db.prepare(`UPDATE items SET data=json_set(data,'$.parentItem',?,'$.dateModified',?,
-      '$.dateAdded',coalesce(nullif(json_extract(data,'$.dateAdded'),''),updated)),updated=?,version=version+1
-      WHERE json_extract(data,'$.parentItem') IN ${selected}`).run(keep.key, now, now, ids);
-    db.prepare(`UPDATE web_file_data SET data=json_set(data,'$.parentItem',?)
-      WHERE json_extract(data,'$.parentItem') IN ${selected}`).run(keep.key, ids);
-    db.prepare(`UPDATE attachments SET item_id=? WHERE item_id IN ${selected}`).run(keep.key, ids);
+    reparentChildren(db, ids, keep.key, now);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_items'").get()) {
       // Delayed uploads from an open Connector save must follow the surviving record.
       db.prepare(`UPDATE connector_items SET item_id=? WHERE item_id IN ${selected}`).run(keep.key, ids);
     }
-    redirectLinks(db, keep.key, retired, now);
+    const redirects = new Map(retired.map(key => [key, keep.key]));
+    for (const copies of files.duplicates) {
+      mergeAttachmentCopies(db, dataDir, copies, now);
+      for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
+    }
+    redirectLinks(db, redirects, now);
+    queueMergedFiles(db, keep.key);
     db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
     return { key: keep.key, version: webVersion(db) };
   });

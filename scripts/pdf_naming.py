@@ -119,13 +119,13 @@ def clean_component(value):
     return value
 
 
-def pdf_name(stem, extra=''):
-    if stem.lower().endswith('.pdf'):
-        stem = stem[:-4]
+def managed_name(stem, extra='', extension='.pdf'):
+    if extension and stem.lower().endswith(extension.lower()):
+        stem = stem[:-len(extension)]
     # Leave ample room for NAS/SMB limits while counting UTF-8 bytes, not characters.
-    room = 240 - len((extra + '.pdf').encode())
+    room = 240 - len((extra + extension).encode())
     stem = stem.encode()[:room].decode('utf8', 'ignore').rstrip(' .') or 'Attachment'
-    return stem + extra + '.pdf'
+    return stem + extra + extension
 
 
 def json_object(value):
@@ -133,7 +133,7 @@ def json_object(value):
     return data if isinstance(data, dict) else {}
 
 
-def name_parts(db, key, owner, original, enabled):
+def name_parts(db, key, owner, original, enabled, mime):
     row = db.execute('SELECT data FROM items WHERE id=?', (owner,)).fetchone()
     parent = json_object(row[0]) if row else {}
     year_match = re.search(r'(?<!\d)([12]\d{3})(?!\d)', str(parent.get('date') or ''))
@@ -147,8 +147,9 @@ def name_parts(db, key, owner, original, enabled):
             """SELECT a.id,o.name,coalesce(json_extract(f.data,'$.title'), json_extract(i.data,'$.title'))
             FROM attachments a LEFT JOIN pdf_naming_originals o ON o.id=a.id
             LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
-            WHERE a.item_id=? AND lower(a.mime)='application/pdf' ORDER BY a.rowid""",
-            (owner,),
+            WHERE a.item_id=? AND lower(a.mime)=lower(?)
+            AND coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)=0 ORDER BY a.rowid""",
+            (owner, mime),
         )
         primary = next(
             (
@@ -219,7 +220,7 @@ def identity(info):
 
 def keyed(db, key):
     return db.execute(
-        """SELECT a.item_id,a.path,a.name,o.name,q.enabled FROM pdf_naming_queue q
+        """SELECT a.item_id,a.path,a.name,o.name,q.enabled,a.mime FROM pdf_naming_queue q
         JOIN attachments a ON a.id=q.id JOIN pdf_naming_originals o ON o.id=q.id WHERE q.id=?""",
         (key,),
     ).fetchone()
@@ -280,7 +281,7 @@ class NameIndex:
             self.disk[folder] = self.signature(fd), old[1]
 
 
-def choose_path(db, root, key, source, year, stem, index):
+def choose_path(db, root, key, source, year, stem, index, extension):
     folder = 'files/' + year
     claimed = index.database(db, folder)
     with parent_fd(root, folder + '/placeholder', create=True) as (fd, _):
@@ -290,7 +291,7 @@ def choose_path(db, root, key, source, year, stem, index):
     i = 0
     while True:
         suffix = '' if i == 0 else ' [' + identifier + ('' if i == 1 else '-' + str(i)) + ']'
-        name = pdf_name(stem, suffix)
+        name = managed_name(stem, suffix, extension)
         taken = disk.get(fold(name), set())
         if not (taken - {current}) and not (claimed.get(fold(name), set()) - {key}):
             dest = folder + '/' + name
@@ -311,11 +312,14 @@ def plan(db, root, key, index=None):
             return previous
         if not row:
             return None
-        owner, source, _label, original, enabled = row
+        owner, source, _label, original, enabled, mime = row
         with parent_fd(root, source) as (fd, name):
             dev, ino = identity(entry(fd, name))
-        year, stem = name_parts(db, key, owner, original, enabled)
-        target = choose_path(db, root, key, source, year, stem, index)
+        year, stem = name_parts(db, key, owner, original, enabled, mime)
+        extension = '.pdf' if mime.lower() == 'application/pdf' else Path(clean_component(original)).suffix
+        if len(extension.encode()) > 80:
+            extension = ''
+        target = choose_path(db, root, key, source, year, stem, index, extension)
         if target == source:
             update_names(db, key, owner, source, target)
             db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
