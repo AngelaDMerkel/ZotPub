@@ -1,0 +1,51 @@
+--- a/src/js/component/item/actions/more-actions.jsx
++++ b/src/js/component/item/actions/more-actions.jsx
+@@ -2,6 +2,7 @@
+ import { Dropdown, DropdownToggle, DropdownMenu, DropdownItem, Icon } from 'web-common/components';
+ import { useDispatch, useSelector } from 'react-redux';
+ 
++import { useMergeAction } from '../../nas-item-merge';
+ import { getDOIURL } from '../../../utils';
+ import { currentGoToSubscribeUrl, pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
+ import { useItemActionHandlers, useItemsActions } from '../../../hooks';
+@@ -9,6 +10,7 @@
+ import { setModalFocusRestore } from '../../../common/modal-focus-restore';
+ 
+ const useMoreActionsGroups = toggleRef => {
++	const mergeAction = useMergeAction(toggleRef);
+ 	const dispatch = useDispatch();
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+ 	const isRecognizerAvailable = useSelector(state => state.config.isRecognizerAvailable);
+@@ -56,6 +58,7 @@
+ 			isViewOnline && { key: 'view-online', label: 'View Online', onClick: handleViewOnlineClick },
+ 		],
+ 		[
++			mergeAction,
+ 			canDuplicate && { key: 'duplicate', label: 'Duplicate Item', onClick: handleDuplicate },
+ 		],
+ 		[
+--- a/src/js/component/modal-manager.jsx
++++ b/src/js/component/modal-manager.jsx
+@@ -19,6 +19,7 @@
+ import NewCollectionModal from './modal/new-collection';
+ import NewItemModal from './modal/new-item';
+ import RenameCollectionModal from './modal/rename-collection';
++import MergeDialog, { MERGE_ITEMS } from './nas-item-merge';
+ import SettingsModal from './modal/settings';
+ import StyleInstallerModal from './modal/style-installer';
+ 
+@@ -29,6 +30,7 @@
+ } from '../constants/modals';
+ 
+ const lookup = {
++	[MERGE_ITEMS]: MergeDialog,
+ 	[ADD_BY_IDENTIFIER]: AddByIdentifierModal,
+ 	[ADD_LINKED_URL_TOUCH]: AddLinkedUrlTouchModal,
+ 	[ADD_RELATED]: AddRelatedModal,
+--- a/src/scss/zotero-web-library.scss
++++ b/src/scss/zotero-web-library.scss
+@@ -98,3 +98,4 @@
+ @use "components/reader";
+ 
+ 
++@use "../js/component/nas-item-merge/comparison";

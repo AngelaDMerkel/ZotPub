@@ -34,6 +34,8 @@ Web Library imports automatically follow the library-wide filename setting. File
 
 Only the NAS-managed copy is organized. Reader links and annotations keep their attachment keys. If the server reports that a PDF could not be placed, check NAS permissions and free space. A restart retries pending placements. The data directory needs a filesystem with SQLite locking and same-filesystem hard-link support.
 
+To merge sources, select two or more records of the same item type and choose **More → Merge Source Records…**. The top selected record is the default keeper. Choose the values to keep, then select **Merge records**.
+
 When you merge source records, the NAS compares the attached files by content. Identical managed files become one attachment, preferring the copy on the record you keep. Its notes, tags, and annotations include those from the other copies. Different files are kept even when their names match. With **Rename Source Files** on, the merge organizes the surviving files under the merged year. The primary file of each media type uses the merged citation, and supplements and secondary files use their original names. A filename collision receives an attachment-key suffix. Files referenced only by a URL or an external path stay as separate attachment records.
 
 ## Import from the Web Library
@@ -66,7 +68,7 @@ Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage
 
 | Component | Where the pin lives | How to verify an update |
 |---|---|---|
-| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the two UI mount patches. Import and filename components live in `native-ui/features/`. |
+| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the UI patches for importing, filename settings, and merging sources. Their components live in `native-ui/features/`. |
 | Chrome Connector and translators | `connector/Dockerfile` pins each repository. | Build and pair an unpacked extension, capture a citation and PDF, then verify collection assignment. |
 | Zotero Desktop compatibility | `scripts/test-desktop-compat.py` pins the release schema and its checksum. | Run that script and the importer tests on a closed copy before migrating an existing library. |
 

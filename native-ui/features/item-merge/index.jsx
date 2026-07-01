@@ -1,0 +1,185 @@
+import { useEffect, useState } from 'react';
+import { useDispatch, useSelector, useStore } from 'react-redux';
+import deepEqual from 'fast-deep-equal';
+import { Button, FocusTrap } from 'web-common/components';
+import { navigate, remoteLibraryUpdate, toggleModal, triggerSelectMode } from '../../actions';
+import { isRegularItem } from '../../common/item';
+import { getItemKeysPath } from '../../common/state';
+import { get } from '../../utils';
+import columnProperties from '../../constants/column-properties';
+import { setModalFocusRestore } from '../../common/modal-focus-restore';
+import Modal from '../ui/modal';
+import Comparison, { displayValue, hasValue } from './comparison';
+import { request } from '../nas-http.js';
+
+export const MERGE_ITEMS = 'NAS_MERGE_ITEMS';
+
+export function useMergeAction(toggleRef) {
+  const dispatch = useDispatch();
+  const keys = useSelector(state => state.current.itemKeys);
+  const store = useStore();
+  const allowed = useSelector(state => {
+    const { libraryKey, isTrash } = state.current;
+    if (libraryKey !== state.config.defaultLibraryKey || isTrash || keys.length < 2 || keys.length > 100 ||
+        state.config.libraries.find(library => library.key === libraryKey)?.isReadOnly) return false;
+    const items = state.libraries[libraryKey]?.dataObjects;
+    return keys.every(key => {
+      const item = items?.[key];
+      return isRegularItem(item) && !item.parentItem && !item.deleted && item.itemType === items[keys[0]]?.itemType;
+    });
+  });
+  return allowed && {
+    key: 'merge', label: 'Merge Source Records…',
+    onClick: () => {
+      if (toggleRef?.current) setModalFocusRestore(toggleRef.current);
+      const state = store.getState();
+      const sourceKeys = get(state, [...getItemKeysPath(state.current), 'keys'], []);
+      const sortColumn = state.preferences.columns.find(column => column.sort);
+      const selected = new Set(keys);
+      const listed = sourceKeys.filter(key => selected.has(key));
+      // A deep link can select items on pages the library has not fetched yet.
+      const queryOrder = listed.length === keys.length ? undefined : {
+        sort: columnProperties[sortColumn?.field]?.sortKey || 'title',
+        direction: sortColumn?.sort?.toLowerCase() || 'asc',
+      };
+      dispatch(toggleModal(MERGE_ITEMS, true, { keys: queryOrder ? keys : listed, queryOrder }));
+    },
+  };
+}
+
+function fieldOptions(records, field) {
+  const values = [];
+  for (const record of records) {
+    const value = record[field];
+    if (!hasValue(value)) continue;
+    if (!values.some(option => deepEqual(option.value, value))) values.push({ key: record.key, value });
+  }
+  return values;
+}
+
+function MergeReview({ keys, queryOrder, close }) {
+  const dispatch = useDispatch();
+  const libraryKey = useSelector(state => state.current.libraryKey);
+  const compact = useSelector(state => state.device.isTouchOrSmall);
+  const { itemTypeFields, mappings } = useSelector(state => state.meta);
+  const [records, setRecords] = useState([]);
+  const [chosenKey, setKeep] = useState(null);
+  const keep = chosenKey ?? records[0]?.key;
+  const [choices, setChoices] = useState({});
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ itemKey: keys.join(','), limit: keys.length, ...queryOrder });
+    async function load() {
+      setError('');
+      setRecords([]);
+      setChoices({});
+      try {
+        const result = await request('/zapi/users/1/items?' + params, 'GET', controller.signal);
+        const byKey = new Map(result.map(({ data }) => [data.key, data]));
+        const selected = keys.map(key => byKey.get(key));
+        if (!selected.every(item => isRegularItem(item) && !item.parentItem && item.itemType === selected[0]?.itemType)) {
+          throw new Error('The selection changed. Close this dialog and select the records again.');
+        }
+        setRecords(queryOrder ? result.map(item => item.data) : selected);
+      } catch (err) {
+        if (!controller.signal.aborted) setError(err.message);
+      }
+    }
+    load();
+    return () => controller.abort();
+  }, [keys, queryOrder, attempt]);
+
+  const ordered = [...records.filter(record => record.key === keep), ...records.filter(record => record.key !== keep)];
+  const type = ordered[0]?.itemType;
+  const titleField = mappings?.[type]?.title || 'title';
+  const typeFields = itemTypeFields[type] || [];
+  const fields = [
+    ...typeFields.filter(f => f.field === titleField),
+    { field: 'creators', localized: 'Creators' },
+    ...typeFields.filter(f => f.field !== titleField),
+  ];
+  const rows = fields.map(field => {
+    const options = fieldOptions(ordered, field.field);
+    const different = options.length > 1 || (options.length > 0 && records.some(r => !hasValue(r[field.field])));
+    return { ...field, options, different };
+  }).filter(row => row.different);
+  const conflicts = rows.filter(row => row.options.length > 1);
+  function changeKeeper(key) {
+    setKeep(key);
+    setChoices({});
+  }
+  function choose(field, key) {
+    setChoices(previous => ({ ...previous, [field]: key }));
+  }
+
+  async function merge() {
+    setSaving(true);
+    setError('');
+    try {
+      const result = await request('/api/items/merge', 'POST', undefined, {
+        items: ordered.map(({ key, version }) => ({ key, version })), fields: choices,
+      });
+      dispatch(remoteLibraryUpdate(libraryKey, result.version));
+      dispatch(triggerSelectMode(false));
+      dispatch(navigate({ items: [result.key], noteKey: null, attachmentKey: null, view: 'item-details' }));
+      close();
+    } catch (err) {
+      setError(err.message);
+      setRecords([]);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal isOpen className={compact ? "modal-touch" : "nas-merge-desktop" + (keys.length > 2 ? " merge-many" : "")} overlayClassName="modal-centered modal-scrollable"
+      contentLabel="Merge source records" onRequestClose={() => { if (!saving) close(); }}>
+      <FocusTrap>
+        <div className="modal-header"><h4 className="modal-title">Merge source records</h4></div>
+        <div className="modal-body">
+          {records.length > 0 && (compact ? <>
+            <label htmlFor="merge-keep">Record to keep</label>
+            <select id="merge-keep" className="form-control" value={keep} disabled={saving}
+              onChange={event => changeKeeper(event.target.value)}>
+              {records.map(record => <option key={record.key} value={record.key}>
+                {(record[titleField] || record.title || 'Untitled') + ' · ' + record.key}
+              </option>)}
+            </select>
+            {conflicts.map(({ field, localized, options }) => (
+              <fieldset key={field} disabled={saving} style={{ marginTop: '1em' }}>
+                <legend>{localized}</legend>
+                {options.map(({ key, value }) => (
+                  <label key={key} style={{ display: 'flex', alignItems: 'baseline', gap: '.5em', overflowWrap: 'anywhere' }}>
+                    <input type="radio" name={field} checked={(choices[field] || options[0].key) === key}
+                      onChange={() => choose(field, key)} />
+                    {displayValue(value)}
+                  </label>
+                ))}
+              </fieldset>
+            ))}
+          </> : <Comparison records={records} rows={rows} titleField={titleField} keep={keep} changeKeeper={changeKeeper}
+            choices={choices} choose={choose} saving={saving} />)}
+          {!records.length && !error && <p role="status">Loading records…</p>}
+          {error && <p role="alert">{error}</p>}
+        </div>
+        <div className="modal-footer justify-content-end">
+          <Button className={compact ? "btn-secondary" : "btn-default"} onClick={close} disabled={saving}>Cancel</Button>
+          {error ? <Button className="btn-secondary" onClick={() => setAttempt(attempt + 1)}>Review again</Button> :
+            <Button className="btn-secondary" disabled={!records.length || saving} onClick={merge}>
+              {saving ? 'Merging…' : 'Merge records'}
+            </Button>}
+        </div>
+      </FocusTrap>
+    </Modal>
+  );
+}
+
+export default function MergeDialog() {
+  const dispatch = useDispatch();
+  const modal = useSelector(state => state.modal);
+  return modal.id === MERGE_ITEMS && <MergeReview keys={modal.keys} queryOrder={modal.queryOrder} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
+}

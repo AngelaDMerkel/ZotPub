@@ -1,0 +1,39 @@
+.modal.nas-merge-desktop {
+  width: min(540px, calc(100% - 32px));
+  &.merge-many { width: min(730px, calc(100% - 32px)); }
+
+  .modal-header { border-bottom: 0; padding: 12px 14px 6px; }
+  .modal-title { font-size: 16px; font-weight: 500; }
+  .modal-body { padding: 0; }
+  .modal-body > p { margin: 8px 16px; }
+  .modal-footer { gap: 4px; border-top: 0; padding: 10px 14px 12px; }
+  .merge-table label { display: flex; align-items: baseline; gap: 6px; }
+  .merge-table input { flex: none; margin: 0; accent-color: var(--accent-blue); }
+  .merge-table-scroll { overflow: auto; max-height: 58vh; }
+  .merge-table-scroll > p { margin: 16px; }
+  .merge-table {
+    width: max(100%, calc(108px + var(--merge-columns) * 195px));
+    table-layout: fixed;
+    border-collapse: separate;
+    border-spacing: 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .merge-field-column { width: 108px; }
+  .merge-table th, .merge-table td {
+    padding: 4px 9px;
+    vertical-align: top;
+    background-color: var(--color-background);
+    border: 0;
+  }
+  .merge-table th:first-child { padding-left: 14px; position: sticky; left: 0; z-index: 1; }
+  .merge-table thead th {
+    position: sticky; top: 0; z-index: 2;
+    padding-top: 6px; padding-bottom: 9px;
+    font-weight: normal;
+  }
+  .merge-table thead th:first-child { z-index: 3; padding-right: 4px; }
+  .merge-table small { display: block; color: var(--color-shade-7); font-size: 11px; font-weight: normal; }
+  .merge-table tr > th:first-child { color: var(--color-shade-7); font-weight: normal; }
+  .merge-empty { color: var(--color-shade-6); }
+}
