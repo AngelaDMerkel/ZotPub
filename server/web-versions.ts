@@ -12,6 +12,15 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_deleted(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
     CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
+    CREATE VIEW IF NOT EXISTS web_attachment_owners AS
+      SELECT a.id, a.item_id AS stored_owner, a.path,
+        CASE WHEN json_type(f.data,'$.parentItem') IS NOT NULL
+               THEN coalesce(nullif(nullif(json_extract(f.data,'$.parentItem'),0),''),a.id)
+             WHEN json_type(i.data,'$.parentItem') IS NOT NULL
+               THEN coalesce(nullif(nullif(json_extract(i.data,'$.parentItem'),0),''),a.id)
+             ELSE a.item_id END AS owner,
+        coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0) AS deleted
+      FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id;
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;

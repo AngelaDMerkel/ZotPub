@@ -174,6 +174,12 @@ function itemWrite(
     );
     return;
   }
+  if (file && (replace || 'parentItem' in change)) {
+    const owner = String(parent || key);
+    if (file.item_id !== owner) db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(owner, key);
+    db.prepare("UPDATE web_file_data SET data=json_remove(data,'$.parentItem') WHERE key=? AND json_type(data,'$.parentItem') IS NOT NULL")
+      .run(key);
+  }
   if (previous && !hasRow) removeEmbedded(db, key);
   db.prepare(
     'INSERT INTO items(id,data,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated,version=items.version+1',

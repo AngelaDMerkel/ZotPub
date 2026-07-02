@@ -5,15 +5,14 @@ import { open } from 'node:fs/promises';
 import { RequestError } from './library.ts';
 import { existingManagedFile, fileIdentity } from './managed-files.ts';
 
-type FileRow = { id: string; path: string };
+type FileRow = { id: string; path: string; owner: string };
 type Candidate = FileRow & { absolute: string; stamp: string; identity: string };
 
 function filesFor(db: DatabaseSync, keys: string[]): FileRow[] {
   // Order by selected source (keeper first), then by original attachment order.
-  return db.prepare(`SELECT a.id,a.path FROM json_each(?) s JOIN attachments a ON a.item_id=s.value
-    LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
-    WHERE coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)=0
-    ORDER BY s.key,a.rowid`).all(JSON.stringify(keys)) as FileRow[];
+  return db.prepare(`SELECT a.id,a.path,a.owner FROM json_each(?) s JOIN web_attachment_owners a ON a.owner=s.value
+    JOIN attachments stored ON stored.id=a.id WHERE a.deleted=0 ORDER BY s.key,stored.rowid`)
+    .all(JSON.stringify(keys)) as FileRow[];
 }
 
 function stamp(s: BigIntStats) {
@@ -80,7 +79,7 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
       const current = filesFor(db, keys);
       if (
         current.length !== rows.length ||
-        current.some((r, i) => r.id !== rows[i].id || r.path !== rows[i].path)
+        current.some((r, i) => r.id !== rows[i].id || r.path !== rows[i].path || r.owner !== rows[i].owner)
       ) changed();
       for (const group of sizes.values()) {
         for (const file of group) {

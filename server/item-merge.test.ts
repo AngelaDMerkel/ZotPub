@@ -261,3 +261,35 @@ test('an attachment modified during hashing cancels the merge before deleting an
   assert.equal(db.prepare('SELECT count(*) n FROM attachments').get()?.n, 2);
   assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
 });
+
+test('moving a managed attachment protects it from merges of its former parent', async (t) => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const id of ['A', 'B', 'C']) add(id, { itemType: 'book', title: id });
+  for (const [id, parent] of [['P', 'A'], ['Q', 'B']]) {
+    add(id, { itemType: 'attachment', parentItem: parent });
+    writeFileSync(join(dir, 'files', id), 'same');
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(
+      id,
+      parent,
+      id,
+      'application/pdf',
+      'files/' + id,
+    );
+  }
+  const response = await webWrite(
+    new Request('http://test/users/1/items/Q', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: item('Q').version, parentItem: 'C' }),
+    }),
+    db,
+    dir,
+  );
+  assert.equal(response?.status, 204);
+  assert.equal(db.prepare("SELECT item_id FROM attachments WHERE id='Q'").get()?.item_id, 'C');
+  db.prepare("UPDATE attachments SET item_id='B' WHERE id='Q'").run(); // old installations
+  await mergeItems(db, { items: selection('A', 'B') }, dir);
+  assert.equal(item('Q').parentItem, 'C');
+  assert.equal(db.prepare("SELECT item_id FROM attachments WHERE id='Q'").get()?.item_id, 'C');
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+});
