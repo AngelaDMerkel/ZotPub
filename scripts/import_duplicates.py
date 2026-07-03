@@ -231,3 +231,23 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     if enrich:
         remember_metadata(db, key, incoming)
     return list(fields)
+
+
+def attachment_redirects(db):
+    """Read replacement history from both first-class and legacy managed attachments."""
+    targets = defaultdict(set)
+    active = set()
+    for key, raw in db.execute("""
+        WITH keys AS (SELECT id FROM attachments UNION SELECT id FROM items WHERE json_extract(data,'$.itemType')='attachment')
+        SELECT k.id, coalesce(f.data->'$.relations', i.data->'$.relations')
+        FROM keys k LEFT JOIN items i ON i.id=k.id LEFT JOIN web_file_data f ON f.key=k.id
+        WHERE NOT coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)
+    """):
+        active.add(key)
+        relations = json.loads(raw) if raw else {}
+        urls = relations.get('dc:replaces', []) if isinstance(relations, dict) else []
+        for url in urls if isinstance(urls, list) else [urls]:
+            match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+            if match:
+                targets[match[1]].add(key)
+    return {key: next(iter(values)) for key, values in targets.items() if key not in active and len(values) == 1}

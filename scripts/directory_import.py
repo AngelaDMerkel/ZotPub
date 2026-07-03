@@ -496,7 +496,7 @@ def held_records(records, matches):
     return held
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held):
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
@@ -507,7 +507,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
     matched_parents = {m['target'] for m in matches.values()}
     processed = set()
     deleted = (
-        set(dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
+        {r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
         if pdf_naming.has_table(dst, 'web_deleted')
         else set()
     )
@@ -526,6 +526,11 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 report['records'].append(dict(kind='reference', key=key, name=matches[key]['title'], status='skipped',
                                               reason='Multiple existing records share DOI ' + matches[key]['identifier']))
             return
+        if key in file_aliases and original['itemType'] == 'attachment':
+            shared_key = file_aliases[key]
+            if shared_key in records:
+                save(shared_key)
+            return
         if key in matches:
             match = matches[key]
             if match['target'] != key and match['target'] in records:
@@ -534,19 +539,24 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             changes[key] = duplicates.apply_match(dst, original, match, mode, allowed, enrich)
             return
         parent = original.get('parentItem')
+        redirected_annotation = original['itemType'] == 'annotation' and parent in file_aliases
+        if redirected_annotation:
+            parent = original['parentItem'] = file_aliases[parent]
         if parent in matches:
             parent = original['parentItem'] = matches[parent]['target']
-        if parent and not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
+        if parent and parent not in known_files and not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
             save(parent)
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         parent_data = (
             dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone() if parent else None
         )
-        parent_removed = parent and (not parent_data or json.loads(parent_data[0]).get('deleted'))
+        parent_removed = parent and ((not parent_data and parent not in known_files) or (parent_data and json.loads(parent_data[0]).get('deleted')))
         legacy_child = bool(
             parent and parent == records[key]['parent'] and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
         )
         if row:
+            if redirected_annotation and json.loads(row[0]).get('parentItem') == records[key]['parent']:
+                dst.execute("UPDATE items SET data=json_set(data,'$.parentItem',?),version=version+1 WHERE id=?", (parent,key))
             if ('item', key) not in owned:
                 # Older versions promote edited child notes on first edit.
                 local = json.loads(row[0])
@@ -558,7 +568,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             return
         if (
             key in deleted
-            or ('item', key) in owned
+            or (('item', key) in owned and not redirected_annotation)
             or parent_removed
             or (('attachment', key) in owned and key not in known_files)
             or (
@@ -591,7 +601,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             'INSERT INTO items(id,data,updated) VALUES(?,?,?)',
             (key, json.dumps(value, ensure_ascii=False), value['dateModified']),
         )
-        shared.mark(dst, 'item', key)
+        if ('item', key) not in owned:
+            shared.mark(dst, 'item', key)
         if key not in embedded and key not in known_files:
             inserted.add(key)
 
@@ -646,7 +657,7 @@ def verify_note_rows(dst, data_by_key, inserted, report, held):
         parent = source.get('parentItem')
         if same and parent:
             parent_row = dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone()
-            same = bool(parent_row and not json.loads(parent_row[0]).get('deleted'))
+            same = (not json.loads(parent_row[0]).get('deleted') if parent_row else bool(dst.execute('SELECT 1 FROM attachments WHERE id=?', (parent,)).fetchone()))
         if key in inserted and not same:
             raise Problem('verification', 'Note or annotation verification failed for ' + key + '.')
         audit(
@@ -724,18 +735,19 @@ def snapshot_matches(path, expected):
         return member_digests(members, saved.open) == expected
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases):
     for key, spec in files.items():
         if key in held:
             audit(report, 'files', key, 'preserved', name=spec['name'], reason='Ambiguous parent DOI')
             continue
-        current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
+        target = file_aliases.get(key, key)
+        current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (target,)).fetchone()
         if current:
             # Locally uploaded bytes on an imported placeholder also belong to its existing item.
-            if ('attachment', key) not in owned and ('item', key) not in owned:
+            if target == key and ('attachment', key) not in owned and ('item', key) not in owned:
                 raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
             relative = current[1]
-            actual = managed_digest(dst, root, key, relative)
+            actual = managed_digest(dst, root, target, relative)
         original_parent = records[key]['parent']
         source_parent = matches.get(original_parent, {}).get('target', original_parent)
         if 'source' not in spec:
@@ -751,6 +763,11 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             if current:
                 record['destinationSHA256'] = actual
             report['records'].append(record)
+            continue
+        if target != key:
+            audit(report, 'files', key, 'verified' if current and actual == spec['sha256'] else 'preserved',
+                  name=spec['name'], parent=source_parent, targetKey=target, sourceSHA256=spec['sha256'],
+                  destinationSHA256=actual if current else None, reason='Reused merged attachment ' + target)
             continue
         data_row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         data = json.loads(data_row[0]) if data_row else {}
@@ -868,11 +885,12 @@ def execute(command, source, data, manifest):
                 current = index.plan(refs)
                 check_review(current, matches)
                 matches = current
+                file_aliases = duplicates.attachment_redirects(dst)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
                 dst.commit()

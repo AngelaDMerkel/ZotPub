@@ -96,6 +96,19 @@ class DirectoryImport(unittest.TestCase):
         self.manifest['duplicateReview'] = {d['key']: {'target':d['target'], 'fields': list(d['fields'])} for d in result}
         return result
 
+    def test_new_annotation_routes_to_manually_consolidated_file(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE attachments SET id='KEEPFILE' WHERE id='ATTACH01'")
+            self.dst.execute("UPDATE items SET id='KEEPFILE',data=json_set(data,'$.relations',json(?)) WHERE id='ATTACH01'",
+                             (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/ATTACH01'}),))
+            self.dst.execute("DELETE FROM items WHERE id='ANNOT001'")
+            # Older import workers marked this incoming annotation as deleted.
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ATTACH01'").fetchone())
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')
