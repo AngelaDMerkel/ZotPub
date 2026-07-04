@@ -83,6 +83,8 @@ def remember_metadata(db, key, incoming):
 
 
 def metadata_delta(db, incoming, local, key, target, enrich):
+    if incoming['itemType'] != local.get('itemType'):
+        return {}
     fields = missing_fields(incoming, local, key, target)
     if enrich:
         received = previous(db, key, 'scalars')
@@ -199,7 +201,10 @@ class MatchIndex:
             target, reason = next(iter(candidates)), 'doi'
         if target in self.proposed:
             local = self.proposed[target]
-        elif self.refs[target] == kind:
+        elif self.refs[target] == kind or reason in ('previous', 'merge') or (
+            reason == 'key' and has_table(self.db, 'zotero_imported') and self.db.execute(
+                "SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone()
+        ):
             local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
         else:
             return None
@@ -228,7 +233,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         data.update(fields, dateModified=now)
         db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
                    (json.dumps(data, ensure_ascii=False), now, target))
-    if enrich:
+    if enrich and data.get('itemType') == incoming['itemType']:
         remember_metadata(db, key, incoming)
     return list(fields)
 

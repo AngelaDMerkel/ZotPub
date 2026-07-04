@@ -109,6 +109,23 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ATTACH01'").fetchone())
 
+    def test_known_alias_routes_children_after_type_change(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.itemType','book') WHERE id='DEST0001'")
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(72,3,1,'NEWNOTE2','2025-04-01','2025-04-01')")
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(72,1,'New note','New note')")
+        for f in self.manifest['files']:
+            if f['path']=='zotero.sqlite': f['size']=self.fixture.input.stat().st_size
+        match, = self.review_duplicates()
+        self.assertEqual((match['target'], match['fields']), ('DEST0001', {}))
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='NEWNOTE2'").fetchone()[0],'DEST0001')
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')
