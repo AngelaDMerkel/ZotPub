@@ -126,6 +126,22 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='NEWNOTE2'").fetchone()[0],'DEST0001')
 
+    def test_pre_receipt_upgrade_preserves_local_removals(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute('DROP TABLE zotero_import_values')
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.tags','$.abstractNote') WHERE id='PAPER001'")
+            self.dst.execute("DELETE FROM memberships WHERE item_id='PAPER001'")
+        for _ in range(2):
+            match, = self.review_duplicates()
+            self.assertEqual(match['fields'],{})
+            self.run_job('import')
+            data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()[0])
+            self.assertNotIn('abstractNote',data)
+            self.assertNotIn('tags',data)
+            self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='PAPER001'").fetchone())
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')

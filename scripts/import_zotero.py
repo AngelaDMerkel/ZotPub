@@ -281,9 +281,11 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
                 continue
             enrich = enabled is True and duplicate_mode == 'fill-missing'
             changed = duplicates.apply_match(dst, fields, match, duplicate_mode, enrich=enrich)
-            if enrich:
+            if enrich or match.get('baseline'):
                 for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
-                    if imported(dst, 'collection', c) and duplicates.add_collection(dst, key, match['target'], c):
+                    if match.get('baseline'):
+                        duplicates.remember(dst, key, 'collections', [c])
+                    elif imported(dst, 'collection', c) and duplicates.add_collection(dst, key, match['target'], c):
                         changed.append('collections')
             outcome = 'filled_duplicate_records' if changed else 'skipped_duplicates'
             counts[outcome] = counts.get(outcome, 0) + 1
@@ -301,6 +303,9 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
             for group, kind in [('notes', 'note'), ('annotations', 'annotation')]:
                 known = {c.get('key') for c in local.get(group, []) if isinstance(c, dict)}
                 known.update(duplicates.previous(dst, key, group + '-keys'))
+                if match.get('baseline'):
+                    # Old mounted snapshots had no child-key history. Preserve local removals.
+                    known.update(child['key'] for child in fields.get(group, []))
                 for child in fields.get(group, []):
                     child_key = key_of(child['key'])
                     redirected = kind == 'annotation' and child.get('parentItem') in file_aliases

@@ -76,6 +76,7 @@ def scalar_receipt(field, value):
 
 
 def remember_metadata(db, key, incoming):
+    remember(db, key, 'baseline', ['1'])
     fields = SCHEMA.get(incoming.get('itemType'), {}).get('fields', [])
     remember(db, key, 'scalars', [scalar_receipt(f, incoming[f]) for f in fields if populated(incoming, f)])
     for field in ('tags', 'creators'):
@@ -155,8 +156,12 @@ class MatchIndex:
                     self.replaced[match[1]].add(key)
         if has_table(db, 'web_deleted'):
             self.reserved.update(r[0] for r in db.execute("SELECT key FROM web_deleted WHERE kind='items'"))
-        if has_table(db, 'zotero_imported'):
-            self.reserved.update(r[0] for r in db.execute("SELECT id FROM zotero_imported WHERE kind='item'"))
+        self.tracked = ({r[0] for r in db.execute("SELECT id FROM zotero_imported WHERE kind='item'")}
+                        if has_table(db, 'zotero_imported') else set())
+        self.reserved.update(self.tracked)
+        self.legacy = self.tracked.copy()
+        if has_table(db, 'zotero_import_values'):
+            self.legacy.difference_update(r[0] for r in db.execute('SELECT DISTINCT source FROM zotero_import_values'))
 
     def plan(self, references):
         # A known Zotero key can identify the owner even when the DOI is new
@@ -202,15 +207,15 @@ class MatchIndex:
         if target in self.proposed:
             local = self.proposed[target]
         elif self.refs[target] == kind or reason in ('previous', 'merge') or (
-            reason == 'key' and has_table(self.db, 'zotero_imported') and self.db.execute(
-                "SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone()
+            reason == 'key' and key in self.tracked
         ):
             local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
         else:
             return None
-        fields = metadata_delta(self.db, incoming, local, key, target, self.enabled)
+        baseline = key in self.legacy
+        fields = {} if baseline else metadata_delta(self.db, incoming, local, key, target, self.enabled)
         return dict(key=key, target=target, reason=reason, title=local.get('title') or target,
-                    incomingTitle=incoming.get('title') or key,
+                    incomingTitle=incoming.get('title') or key, baseline=baseline,
                     identifier=doi(incoming.get('DOI')) if reason == 'doi' else None,
                     fields={name: field_preview(value) for name, value in fields.items()})
 
@@ -222,6 +227,12 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         db.execute('INSERT INTO zotero_import_matches VALUES(?,?) ON CONFLICT(source) DO UPDATE SET target=excluded.target',
                    (key, target))
     db.execute("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)", (key,))
+    if match.get('baseline'):
+        # This source predates value receipts. Its first snapshot establishes a
+        # baseline, so an old export cannot undo a removal or edit on the NAS.
+        remember_metadata(db, key, incoming)
+        return []
+    remember(db, key, 'baseline', ['1'])
     if mode == 'skip':
         return []
     data = json.loads(db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])

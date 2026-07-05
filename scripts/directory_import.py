@@ -619,6 +619,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             continue
         if item in inserted:
             duplicates.add_collection(dst, item, item, collection)
+        elif item in matches and matches[item].get('baseline'):
+            duplicates.remember(dst, item, 'collections', [collection])
         elif enrich and item in matches and duplicates.add_collection(dst, item, matches[item]['target'], collection):
             if 'collections' not in changes[item]:
                 changes[item].append('collections')
