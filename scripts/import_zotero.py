@@ -336,7 +336,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
                 duplicates.remember(dst, key, group + '-keys', [''] + [child['key'] for child in fields.get(group, [])])
         for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
             if imported(dst, 'collection', c):
-                dst.execute('INSERT INTO memberships(item_id,collection_id) SELECT ?,id FROM collections WHERE id=?', (key, c))
+                duplicates.add_collection(dst, key, key, c)
         counts['items'] += 1
     return targets
 

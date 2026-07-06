@@ -126,6 +126,13 @@ class LibraryImport(unittest.TestCase):
         again = self.run_import(); self.assertEqual((again['attachments'],again['items'],again['collections']), (0,0,0))
         self.assertEqual(self.dst.execute('SELECT data FROM items').fetchone()[0],'{}'); self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(),[])
 
+    def test_cli_membership_removed_locally_stays_removed(self):
+        self.run_import()
+        with self.dst:
+            self.dst.execute("DELETE FROM memberships WHERE item_id='PAPER001'")
+        self.run_import()
+        self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(), [])
+
     def test_duplicate_cli_fills_missing_fields_and_reparents_new_files(self):
         with sqlite3.connect(self.input) as db:
             db.executescript("""
