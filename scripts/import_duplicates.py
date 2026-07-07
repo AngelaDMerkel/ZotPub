@@ -75,12 +75,16 @@ def scalar_receipt(field, value):
     return field + ':' + hashlib.sha256(str(value).encode()).hexdigest()
 
 
-def remember_metadata(db, key, incoming):
+def remember_metadata(db, key, incoming, accepted=None):
     remember(db, key, 'baseline', ['1'])
     fields = SCHEMA.get(incoming.get('itemType'), {}).get('fields', [])
-    remember(db, key, 'scalars', [scalar_receipt(f, incoming[f]) for f in fields if populated(incoming, f)])
+    remember(db, key, 'scalars', [scalar_receipt(f, incoming[f]) for f in fields
+                                 if populated(incoming, f) and (accepted is None or accepted.get(f) == incoming[f])])
     for field in ('tags', 'creators'):
-        remember(db, key, field, [identity(field, v) for v in incoming.get(field, [])])
+        values = {identity(field, v) for v in incoming.get(field, [])}
+        if accepted is not None:
+            values.intersection_update(identity(field, v) for v in accepted.get(field, []) or [])
+        remember(db, key, field, values)
 
 
 def metadata_delta(db, incoming, local, key, target, enrich):
@@ -245,7 +249,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
                    (json.dumps(data, ensure_ascii=False), now, target))
     if enrich and data.get('itemType') == incoming['itemType']:
-        remember_metadata(db, key, incoming)
+        remember_metadata(db, key, incoming, accepted=data)
     return list(fields)
 
 

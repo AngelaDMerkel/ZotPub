@@ -142,6 +142,17 @@ class DirectoryImport(unittest.TestCase):
             self.assertNotIn('tags',data)
             self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='PAPER001'").fetchone())
 
+    def test_unreviewed_same_key_arrival_can_be_enriched_on_next_import(self):
+        self.manifest['allowMissing'] = True
+        self.assertEqual(self.review_duplicates(), [])
+        self.local_reference('PAPER001')
+        self.run_job('import')
+        match, = self.review_duplicates()
+        self.assertIn('abstractNote', match['fields'])
+        self.assertIn('tags', match['fields'])
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0],'Abstract text')
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')
