@@ -167,6 +167,16 @@ class MatchIndex:
         if has_table(db, 'zotero_import_values'):
             self.legacy.difference_update(r[0] for r in db.execute('SELECT DISTINCT source FROM zotero_import_values'))
 
+    def redirects(self, matches, files):
+        targets = {old: next(iter(ids)) for old, ids in self.replaced.items()
+                   if len(ids) == 1 and old not in self.refs}
+        for old, target in self.aliases.items():
+            target = targets.get(target, target)
+            if target in self.refs and old not in self.refs:
+                targets[old] = target
+        targets.update({key: m['target'] for key, m in matches.items() if m['target'] and m['target'] != key})
+        return {**targets, **files}
+
     def plan(self, references):
         # A known Zotero key can identify the owner even when the DOI is new
         # to the destination and that source row comes later in the snapshot.
@@ -271,3 +281,19 @@ def attachment_redirects(db):
             if match:
                 targets[match[1]].add(key)
     return {key: next(iter(values)) for key, values in targets.items() if key not in active and len(values) == 1}
+
+_NOTE_ITEM = re.compile(
+    r'(https?://zotero\.org/users/1/items/|zotero://(?:select|open-pdf)/library/items/|'
+    r'https?%3a%2f%2fzotero\.org%2fusers%2f1%2fitems%2f|zotero%3a%2f%2f(?:select|open-pdf)%2flibrary%2fitems%2f)'
+    r'([a-z0-9_-]+)', re.I)
+
+
+def rewrite_note(data, redirects):
+    original = data.get('note')
+    if not isinstance(original, str) or not redirects:
+        return False
+    rewritten = _NOTE_ITEM.sub(lambda m: m[1] + redirects.get(m[2], m[2]), original)
+    if rewritten == original:
+        return False
+    data['note'] = rewritten
+    return True

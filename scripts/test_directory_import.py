@@ -153,6 +153,19 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0],'Abstract text')
 
+    def test_remapped_note_links_and_encoded_citations(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+            db.execute("UPDATE itemNotes SET note=? WHERE itemID=5",
+                       ('<a href="zotero://select/library/items/PAPER001">Ref</a> http%3A%2F%2Fzotero.org%2Fusers%2F1%2Fitems%2FPAPER001 https://zotero.org/groups/1/items/PAPER001',))
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        text = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='CHILD001'").fetchone()[0]
+        self.assertIn('/items/DEST0001', text)
+        self.assertIn('%2Fitems%2FDEST0001',text)
+        self.assertIn('/groups/1/items/PAPER001',text)
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')

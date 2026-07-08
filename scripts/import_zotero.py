@@ -272,7 +272,11 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
     file_aliases = duplicates.attachment_redirects(dst)
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
+    redirects = index.redirects(matches, file_aliases)
     for key, (item, fields) in incoming.items():
+        duplicates.rewrite_note(fields, redirects)
+        for child in fields.get('notes', []):
+            duplicates.rewrite_note(child, redirects)
         match = matches.get(key)
         if match:
             targets[key] = match['target']

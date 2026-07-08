@@ -496,7 +496,7 @@ def held_records(records, matches):
     return held
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases):
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
@@ -520,6 +520,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             return
         processed.add(key)
         original = data_by_key[key]
+        duplicates.rewrite_note(original, redirects)
         if key in held:
             if key in matches:
                 report['duplicateResults']['skipped'] += 1
@@ -555,6 +556,9 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             parent and parent == records[key]['parent'] and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
         )
         if row:
+            existing = json.loads(row[0])
+            if duplicates.rewrite_note(existing, redirects):
+                dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
             if redirected_annotation and json.loads(row[0]).get('parentItem') == records[key]['parent']:
                 dst.execute("UPDATE items SET data=json_set(data,'$.parentItem',?),version=version+1 WHERE id=?", (parent,key))
             if ('item', key) not in owned:
@@ -588,6 +592,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             shared.mark(dst, 'attachment', key)
             owned.add(('attachment', key))
         value = embedded.get(key, original)
+        duplicates.rewrite_note(value, redirects)
         if key in known_files:
             # A partial replay can encounter the old CLI's repackaged snapshot before it receives a source ZIP.
             name, mime = dst.execute('SELECT name,mime FROM attachments WHERE id=?', (key,)).fetchone()
@@ -889,7 +894,7 @@ def execute(command, source, data, manifest):
                 matches = current
                 file_aliases = duplicates.attachment_redirects(dst)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, index.redirects(matches, file_aliases)
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases
