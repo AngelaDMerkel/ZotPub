@@ -297,3 +297,123 @@ def rewrite_note(data, redirects):
         return False
     data['note'] = rewritten
     return True
+
+
+class FileCopies:
+    """Find equal files for merged parents without scanning the library for each incoming file."""
+    def __init__(self, db, owners, resolve):
+        self.db = db
+        self.owners = set(owners)
+        self.resolve = resolve
+        self.by_owner = defaultdict(list)
+        self.hashes = {}
+        self.version = None
+
+    def added(self, parent, key, relative):
+        if parent in self.owners:
+            self.by_owner[parent].append((key, relative))
+
+    def find(self, parent, size, sha256):
+        if parent not in self.owners:
+            return None
+        version = self.db.execute('PRAGMA data_version').fetchone()[0]
+        if self.version != version:
+            self.by_owner.clear()
+            rows = self.db.execute("""
+                SELECT a.id,a.path,CASE WHEN json_type(f.data,'$.parentItem') IS NOT NULL
+                                      THEN coalesce(nullif(nullif(json_extract(f.data,'$.parentItem'),0),''),a.id)
+                                WHEN json_type(i.data,'$.parentItem') IS NOT NULL
+                                      THEN coalesce(nullif(nullif(json_extract(i.data,'$.parentItem'),0),''),a.id)
+                                ELSE a.item_id END AS owner
+                FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
+                WHERE NOT coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)
+                ORDER BY a.rowid""")
+            for key, relative, owner in rows:
+                self.added(owner, key, relative)
+            self.version = version
+        for key, relative in self.by_owner[parent]:
+            if not relative.startswith('files/'):
+                raise ValueError('Invalid managed attachment path.')
+            try:
+                path = self.resolve(relative)
+                if path.resolve() != path:
+                    raise ValueError('Invalid managed attachment path.')
+                info = path.stat()
+                if info.st_size != size:
+                    continue
+                stamp = (relative, info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns)
+                if stamp not in self.hashes:
+                    digest = hashlib.sha256()
+                    with path.open('rb') as handle:
+                        while block := handle.read(1024 * 1024):
+                            digest.update(block)
+                    after = path.stat()
+                    if (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns) != (info.st_dev, info.st_ino, size, info.st_ctime_ns):
+                        raise ValueError('An attachment changed during comparison. Retry the import.')
+                    self.hashes[stamp] = digest.hexdigest()
+                if self.hashes[stamp] == sha256:
+                    return key
+            except FileNotFoundError:
+                continue
+        return None
+
+
+def remember_file(db, key, target, incoming):
+    """Keep the survivor's identity and record replacement provenance for later snapshots."""
+    row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
+    overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (target,)).fetchone()
+    data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
+    original = dict(data)
+    relations = dict(data.get('relations') or {})
+    replaced = relations.get('dc:replaces', [])
+    urls = list(replaced) if isinstance(replaced, list) else [replaced]
+    uri = 'http://zotero.org/users/1/items/' + key
+    if uri not in urls:
+        urls.append(uri)
+    relations['dc:replaces'] = urls[0] if len(urls) == 1 else urls
+    data['relations'] = relations
+    for field in ('url', 'accessDate', 'rights'):
+        if not data.get(field) and incoming.get(field):
+            data[field] = incoming[field]
+    note = incoming.get('note')
+    if note:
+        fingerprint = scalar_receipt('note', note)
+        if note != data.get('note') and fingerprint not in previous(db, key, 'attachment-note'):
+            data['note'] = '\n'.join(filter(None, [data.get('note'), note]))
+        remember(db, key, 'attachment-note', [fingerprint])
+    tags = list(data.get('tags') or [])
+    seen = {identity('tags', tag) for tag in tags}
+    for tag in incoming.get('tags') or []:
+        if identity('tags', tag) not in seen:
+            tags.append(tag)
+            seen.add(identity('tags', tag))
+    if tags:
+        data['tags'] = tags
+    if data != original:
+        encoded = json.dumps(data, ensure_ascii=False)
+        if len(encoded.encode()) > 1048576:
+            raise ValueError('Merged attachment metadata is too large.')
+        if row:
+            db.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (encoded,target))
+            db.execute('DELETE FROM web_file_data WHERE key=?', (target,))
+        else:
+            db.execute('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data', (target,encoded))
+    db.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
+
+
+def route_stored_file_links(db, old, new):
+    # Mounted imports publish files after reference metadata. Resolve links
+    # and annotations in the transaction that first recognizes identical bytes.
+    for key, raw in db.execute("SELECT id,data FROM items WHERE instr(data,?)>0", (old,)).fetchall():
+        data = json.loads(raw)
+        changed = rewrite_note(data, {old:new})
+        for child in [data, *(data.get('annotations') or []), *(data.get('notes') or [])]:
+            if not isinstance(child, dict):
+                continue
+            if child.get('parentItem') == old:
+                child['parentItem'] = new
+                changed = True
+            if rewrite_note(child, {old:new}):
+                changed = True
+        if changed:
+            db.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(data,ensure_ascii=False), key))

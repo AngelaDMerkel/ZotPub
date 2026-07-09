@@ -365,13 +365,17 @@ def finish_pdf_naming(dst, root, keys):
         raise ImportProblem(f"PDF placement failed for {first['key']}: {first['error']}")
 
 
-def copy_files(options, src, dst, library, counts, rename_pdfs, targets):
+def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled):
     source_keys = set()
+    shared_parents = set(targets.values()) if enabled is not False else set()
+    copies = duplicates.FileCopies(dst, shared_parents, lambda rel: confined(options.data, rel))
     file_aliases = duplicates.attachment_redirects(dst)
     records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
         FROM itemAttachments a JOIN items i USING(itemID) LEFT JOIN items p ON p.itemID=a.parentItemID
         WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
-        AND COALESCE(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)''', (library,))
+        AND COALESCE(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)
+        ORDER BY COALESCE(p.key,i.key) IN (SELECT value FROM json_each(?)), i.itemID''',
+        (library, json.dumps([k for k, target in targets.items() if target and target != k])))
     deleted = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                if pdf_naming.has_table(dst, 'web_deleted') else set())
     for key, parent, path, mode, mime in records:
@@ -408,6 +412,21 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets):
                         continue
                     if not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
                         continue
+                    if parent in shared_parents:
+                        row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+                        placeholder = json.loads(row[0]) if row else None
+                        if placeholder is not None and (placeholder.get('deleted') or placeholder.get('itemType') != 'attachment'
+                                                        or placeholder.get('parentItem') != parent):
+                            continue
+                        target = copies.find(parent, staged.stat().st_size, digest.hexdigest())
+                        if target:
+                            note = src.execute('SELECT n.note FROM itemNotes n JOIN items i USING(itemID) WHERE i.key=? AND i.libraryID=?', (key, library)).fetchone()
+                            incoming = placeholder if placeholder is not None else ({'note': note[0]} if note else {})
+                            duplicates.remember_file(dst, key, target, incoming)
+                            duplicates.route_stored_file_links(dst, key, target)
+                            if placeholder is not None:
+                                dst.execute('DELETE FROM items WHERE id=?', (key,))
+                            continue
                     relative = publish_import_file(options.files, staged, key, digest.hexdigest())
                     try:
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
@@ -417,6 +436,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets):
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise
+                    copies.added(parent, key, relative)
                     counts['attachments'] += 1
             finally:
                 staged.unlink(missing_ok=True)
@@ -473,7 +493,7 @@ def run(opts):
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
             targets = copy_metadata(src, dst, library[0], counts, mode, enabled)
-        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets)
+        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled)
         finish_pdf_naming(dst, opts.data, source_keys)
         return counts
 

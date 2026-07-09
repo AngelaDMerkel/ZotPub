@@ -166,6 +166,35 @@ class DirectoryImport(unittest.TestCase):
         self.assertIn('%2Fitems%2FDEST0001',text)
         self.assertIn('/groups/1/items/PAPER001',text)
 
+    def test_mounted_duplicate_reuses_content_and_routes_annotation(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        stored = self.data/'files'/'kept.pdf'
+        stored.parent.mkdir(exist_ok=True)
+        stored.write_bytes((self.source/'storage'/'ATTACH01'/'paper.pdf').read_bytes())
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('KEEPFILE','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
+        self.fixture.options.duplicates = 'fill-missing'
+        self.fixture.run_import()
+        self.assertFalse(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
+
+    def test_duplicate_import_reuses_managed_file_and_routes_highlight(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        original = self.source/'storage'/'ATTACH01'/'paper.pdf'
+        stored = self.data/'files'/'kept.pdf'
+        stored.parent.mkdir(exist_ok=True)
+        stored.write_bytes(original.read_bytes())
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('KEEPFILE','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
+        self.manifest.update(allowMissing=True,renameSourceFiles=False)
+        for _ in range(2):
+            self.review_duplicates()
+            self.run_job('import')
+            self.assertEqual(self.dst.execute("SELECT id FROM attachments WHERE item_id='DEST0001'").fetchall(), [('KEEPFILE',)])
+            self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')

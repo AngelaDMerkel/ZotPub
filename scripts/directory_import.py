@@ -592,6 +592,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             shared.mark(dst, 'attachment', key)
             owned.add(('attachment', key))
         value = embedded.get(key, original)
+        if redirected_annotation:
+            value['parentItem'] = parent
         duplicates.rewrite_note(value, redirects)
         if key in known_files:
             # A partial replay can encounter the old CLI's repackaged snapshot before it receives a source ZIP.
@@ -742,8 +744,40 @@ def snapshot_matches(path, expected):
         return member_digests(members, saved.open) == expected
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases):
-    for key, spec in files.items():
+def match_import_files(dst, root, available, records, matches, aliases):
+    owners = {m['target'] for m in matches.values() if m['target']}
+    if not owners:
+        return
+    reserved = {r[0] for r in dst.execute('SELECT id FROM attachments')}
+    reserved.update(r[0] for r in dst.execute("SELECT id FROM zotero_imported WHERE kind='attachment'"))
+    if pdf_naming.has_table(dst, 'web_deleted'):
+        reserved.update(r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
+    staged = {}
+    copies = duplicates.FileCopies(dst, owners, lambda relative: shared.confined(root, relative))
+    for key in sorted(available, key=lambda k: records[k]['parent'] in matches):
+        original = records[key]['parent']
+        parent = matches.get(original, {}).get('target', original)
+        if parent not in owners or key in reserved or key in aliases:
+            continue
+        local = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        if local:
+            data = json.loads(local[0])
+            if data.get('deleted') or data.get('itemType') != 'attachment' or data.get('parentItem') != parent:
+                continue
+        elif dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone():
+            continue
+        spec = available[key]
+        identity = (parent, spec['sha256'])
+        target = staged.get(identity) or copies.find(parent, spec['temp'].stat().st_size, spec['sha256'])
+        if target:
+            aliases[key] = target
+        else:
+            staged[identity] = key
+
+
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key):
+    for key in sorted(files, key=lambda k: k in file_aliases):
+        spec = files[key]
         if key in held:
             audit(report, 'files', key, 'preserved', name=spec['name'], reason='Ambiguous parent DOI')
             continue
@@ -772,6 +806,13 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             report['records'].append(record)
             continue
         if target != key:
+            if current:
+                placeholder = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+                metadata = json.loads(placeholder[0]) if placeholder else data_by_key[key]
+                duplicates.remember_file(dst, key, target, metadata)
+                if placeholder:
+                    duplicates.route_stored_file_links(dst, key, target)
+                    dst.execute('DELETE FROM items WHERE id=?', (key,))
             audit(report, 'files', key, 'verified' if current and actual == spec['sha256'] else 'preserved',
                   name=spec['name'], parent=source_parent, targetKey=target, sourceSHA256=spec['sha256'],
                   destinationSHA256=actual if current else None, reason='Reused merged attachment ' + target)
@@ -892,12 +933,15 @@ def execute(command, source, data, manifest):
                 current = index.plan(refs)
                 check_review(current, matches)
                 matches = current
+                ensure_tracking(dst)
                 file_aliases = duplicates.attachment_redirects(dst)
+                if enabled is not False:
+                    match_import_files(dst, data, available, records, matches, file_aliases)
                 owned, inserted, preserved_deletes = materialize(
                     src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, index.redirects(matches, file_aliases)
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
                 dst.commit()
