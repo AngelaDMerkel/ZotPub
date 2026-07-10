@@ -13,6 +13,7 @@ subset = {
     'itemTypes': {
         item['itemType']: {
             'fields': [f['field'] for f in item['fields']],
+            **{'titleField': f['field'] for f in item['fields'] if f.get('baseField') == 'title'},
             'creators': [c['creatorType'] for c in item['creatorTypes']],
         } for item in schema['itemTypes']
     },

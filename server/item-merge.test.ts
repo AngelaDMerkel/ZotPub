@@ -293,3 +293,18 @@ test('moving a managed attachment protects it from merges of its former parent',
   assert.equal(db.prepare("SELECT item_id FROM attachments WHERE id='Q'").get()?.item_id, 'C');
   assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
 });
+
+test('mapped title choices also update the canonical title used for naming', async (t) => {
+  const { db, dir, add, selection, item } = fixture(t);
+  for (const [type, field] of [['case', 'caseName'], ['email', 'subject'], ['statute', 'nameOfAct']]) {
+    const a = type + 'A', b = type + 'B';
+    add(a, { itemType: type, title: 'Before', [field]: 'Before' });
+    add(b, { itemType: type, title: 'After', [field]: 'After' });
+    await mergeItems(db, { items: selection(a, b), fields: { [field]: b } }, dir);
+    assert.equal(item(a)[field], 'After');
+    assert.equal(
+      JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get(a)?.data)).title,
+      'After',
+    );
+  }
+});

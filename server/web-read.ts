@@ -7,7 +7,7 @@ type Fields = Record<string, any>;
 type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string };
 type Entity = { key: string; version: number; data: Fields; updated: string };
 type Schema = {
-  itemTypes: Record<string, { fields: string[]; creators: string[] }>;
+  itemTypes: Record<string, { fields: string[]; titleField?: string; creators: string[] }>;
   labels: {
     itemTypes: Record<string, string>;
     fields: Record<string, string>;
@@ -120,6 +120,8 @@ function indexLibrary(db: DatabaseSync) {
     }
     // Connector-provided attachments describe intermediate upload requests. The attachments table is authoritative.
     delete data.attachments;
+    const titleField = schema.itemTypes[data.itemType]?.titleField;
+    if (titleField) data.title = data[titleField] = data[titleField] || data.title || '';
     data.collections = [];
     data.tags = normalizedTags(data.tags);
     data.relations ||= {};

@@ -229,6 +229,7 @@
         "rights",
         "extra"
       ],
+      "titleField": "caseName",
       "creators": [
         "author",
         "counsel",
@@ -411,6 +412,7 @@
         "rights",
         "extra"
       ],
+      "titleField": "subject",
       "creators": [
         "author",
         "translator",
@@ -1039,6 +1041,7 @@
         "rights",
         "extra"
       ],
+      "titleField": "nameOfAct",
       "creators": [
         "author",
         "contributor"

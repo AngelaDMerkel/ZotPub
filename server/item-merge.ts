@@ -41,7 +41,16 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
   if (sources.some(source => source.data.itemType !== type)) {
     throw new RequestError(400, 'Select records of the same item type.');
   }
-  const fields = new Set(['title', 'creators', ...schema.itemTypes[type].fields]);
+  const titleField = schema.itemTypes[type].titleField ?? 'title';
+  if (titleField !== 'title') {
+    for (const source of sources) source.data[titleField] ||= source.data.title || '';
+    if (Object.hasOwn(choices, 'title')) {
+      if (choices[titleField] && choices[titleField] !== choices.title) throw new RequestError(400, 'Conflicting title choices.');
+      choices = { ...choices, [titleField]: choices.title };
+      delete choices.title;
+    }
+  }
+  const fields = new Set([titleField, 'creators', ...schema.itemTypes[type].fields]);
   const data = { ...keep.data };
   for (const field of Object.keys(choices)) {
     if (!fields.has(field)) throw new RequestError(400, 'Unknown merge field.');
@@ -58,6 +67,7 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
     else if (Object.hasOwn(choices, field)) throw new RequestError(400, 'Invalid source for ' + field + '.');
   }
 
+  if (titleField !== 'title') data.title = data[titleField];
   Object.assign(data, combineTagsAndRelations(sources));
   if (sources.some(source => source.data.inPublications)) data.inPublications = true;
   return data;
