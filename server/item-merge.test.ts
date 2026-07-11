@@ -308,3 +308,11 @@ test('mapped title choices also update the canonical title used for naming', asy
     );
   }
 });
+
+test('a nameless template creator is filled from the other source', async (t) => {
+  const { db, dir, add, selection, item } = fixture(t);
+  add('A', { itemType: 'book', creators: [{ creatorType: 'author', firstName: ' ', lastName: '' }] });
+  add('B', { itemType: 'book', creators: [{ creatorType: 'author', name: 'A. Research Group' }] });
+  await mergeItems(db, { items: selection('A', 'B') }, dir);
+  assert.deepEqual(item('A').creators, [{ creatorType: 'author', name: 'A. Research Group' }]);
+});

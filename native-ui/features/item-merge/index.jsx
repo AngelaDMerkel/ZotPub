@@ -51,7 +51,7 @@ function fieldOptions(records, field) {
   const values = [];
   for (const record of records) {
     const value = record[field];
-    if (!hasValue(value)) continue;
+    if (!hasValue(value, field)) continue;
     if (!values.some(option => deepEqual(option.value, value))) values.push({ key: record.key, value });
   }
   return values;
@@ -104,7 +104,7 @@ function MergeReview({ keys, queryOrder, close }) {
   ];
   const rows = fields.map(field => {
     const options = fieldOptions(ordered, field.field);
-    const different = options.length > 1 || (options.length > 0 && records.some(r => !hasValue(r[field.field])));
+    const different = options.length > 1 || (options.length > 0 && records.some(r => !hasValue(r[field.field], field.field)));
     return { ...field, options, different };
   }).filter(row => row.different);
   const conflicts = rows.filter(row => row.options.length > 1);

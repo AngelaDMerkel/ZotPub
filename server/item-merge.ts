@@ -58,7 +58,9 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
   for (const field of fields) {
     const available = sources.filter(source => {
       const value = source.data[field];
-      return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
+      if (field === 'creators') return Array.isArray(value) && value.some(person =>
+        [person?.name, person?.firstName, person?.lastName].some(name => typeof name === 'string' && name.trim()));
+      return typeof value === 'string' ? !!value.trim() : value != null;
     });
     const chosen = Object.hasOwn(choices, field)
       ? available.find(source => source.key === choices[field])

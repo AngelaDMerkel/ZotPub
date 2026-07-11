@@ -6,8 +6,10 @@ export function displayValue(value) {
   }).join(', ');
 }
 
-export function hasValue(value) {
-  return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
+export function hasValue(value, field) {
+  if (field === 'creators') return Array.isArray(value) && value.some(person =>
+    [person?.name, person?.firstName, person?.lastName].some(name => typeof name === 'string' && name.trim()));
+  return typeof value === 'string' ? !!value.trim() : value != null;
 }
 
 export default function Comparison({ records, rows, titleField, keep, changeKeeper, choices, choose, saving }) {
@@ -34,9 +36,9 @@ export default function Comparison({ records, rows, titleField, keep, changeKeep
             <th scope="row">{localized}</th>
             {records.map(record => {
               const value = record[field];
-              const text = hasValue(value) ? displayValue(value) : '';
+              const text = hasValue(value, field) ? displayValue(value) : '';
               return <td key={record.key}>
-                {!hasValue(value) ? <span className="merge-empty" aria-label="Empty">—</span> :
+                {!hasValue(value, field) ? <span className="merge-empty" aria-label="Empty">—</span> :
                   conflict ? <label><input type="radio" name={'merge-' + field} checked={record.key === selected}
                     disabled={saving} onChange={() => choose(field, record.key)}
                     aria-label={localized + ': ' + text + ' (' + record.key + ')'} /><span>{text}</span></label> : text}
