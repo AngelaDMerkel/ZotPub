@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { cleanDeletedFiles } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
+import { connector } from './connector.ts';
 import { mergeItems } from './item-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
 import { webEntity } from './web-read.ts';
@@ -315,4 +316,40 @@ test('a nameless template creator is filled from the other source', async (t) =>
   add('B', { itemType: 'book', creators: [{ creatorType: 'author', name: 'A. Research Group' }] });
   await mergeItems(db, { items: selection('A', 'B') }, dir);
   assert.deepEqual(item('A').creators, [{ creatorType: 'author', name: 'A. Research Group' }]);
+});
+
+test('connector session edits its promoted note on the surviving record', async (t) => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const send = (route: string, body: unknown) =>
+    connector(
+      new Request('http://example/connector/' + route, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      db,
+      dir,
+    );
+  assert.equal(
+    (await send('saveItems', {
+      sessionID: 'notes',
+      items: [{ id: '1', itemType: 'book', title: 'Imported' }],
+    })).status,
+    201,
+  );
+  const source = String(db.prepare('SELECT id FROM items').get()!.id);
+  const edit = (note: string) => send('updateSession', { sessionID: 'notes', target: 'L1', note });
+  await edit('First');
+  add('KEEP', { itemType: 'book', title: 'Keep' });
+  await mergeItems(db, { items: selection('KEEP', source) }, dir);
+  const key = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
+  await edit('Second');
+  assert.equal(item(key).note, 'Second');
+  assert.equal(item(key).parentItem, 'KEEP');
+  assert.equal(item('KEEP').notes, undefined);
+  await edit('');
+  assert.equal(item(key).deleted, 1);
+  await edit('Third');
+  const next = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
+  assert.equal(item(next).note, 'Third');
 });

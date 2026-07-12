@@ -50,6 +50,67 @@ function parse(value: string): unknown {
   }
 }
 
+function ensurePromotedNotes(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS connector_promoted_notes(
+    session_id TEXT NOT NULL, source TEXT NOT NULL, note_key TEXT UNIQUE REFERENCES items(id) ON DELETE SET NULL,
+    PRIMARY KEY(session_id,source), FOREIGN KEY(session_id,source) REFERENCES connector_items(session_id,source) ON DELETE CASCADE)`);
+}
+
+export function bindPromotedNotes(db: DatabaseSync, owner: string, notes: { key: string; note: string }[]) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_items'").get()) return;
+  ensurePromotedNotes(db);
+  const insert = db.prepare('INSERT INTO connector_promoted_notes VALUES(?,?,?)');
+  const sessions = db.prepare(`SELECT c.session_id,c.source,c.added_note FROM connector_items c
+    WHERE c.item_id=? AND NOT EXISTS(SELECT 1 FROM connector_promoted_notes n WHERE n.session_id=c.session_id AND n.source=c.source)`)
+    .all(owner);
+  for (const session of sessions) {
+    const index = notes.findLastIndex((note) => note.note && note.note === session.added_note);
+    const key = index < 0 ? null : notes.splice(index, 1)[0].key;
+    insert.run(session.session_id, session.source, key);
+  }
+}
+
+function updatePromotedNote(db: DatabaseSync, session: string, row: SavedItem, note: string) {
+  const link = db.prepare('SELECT note_key FROM connector_promoted_notes WHERE session_id=? AND source=?')
+    .get(session, row.source);
+  if (!link) return false;
+  if (note === row.added_note) return true;
+  const now = new Date().toISOString();
+  const old = link.note_key ? db.prepare('SELECT data FROM items WHERE id=?').get(link.note_key) : undefined;
+  const data = old && JSON.parse(String(old.data));
+  let key = null;
+  if (data && !data.deleted && data.parentItem === row.item_id && data.note === row.added_note) {
+    if (note) data.note = note;
+    else data.deleted = 1;
+    data.dateModified = now;
+    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(
+      JSON.stringify(data),
+      now,
+      link.note_key,
+    );
+    if (note) key = link.note_key;
+  } else if (note) {
+    key = newKey(db);
+    db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(
+      key,
+      JSON.stringify({
+        itemType: 'note',
+        parentItem: row.item_id,
+        note,
+        dateAdded: now,
+        dateModified: now,
+      }),
+      now,
+    );
+  }
+  db.prepare('UPDATE connector_promoted_notes SET note_key=? WHERE session_id=? AND source=?').run(
+    key,
+    session,
+    row.source,
+  );
+  return true;
+}
+
 function init(db: DatabaseSync) {
   if (initialized.has(db)) return;
   db.exec(`
@@ -70,6 +131,7 @@ function init(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS connector_settings (id INTEGER PRIMARY KEY CHECK(id = 1), target TEXT NOT NULL);
     INSERT OR IGNORE INTO connector_settings VALUES (1, 'L1');
   `);
+  ensurePromotedNotes(db);
   initialized.add(db);
 }
 
@@ -255,7 +317,7 @@ function updateSession(db: DatabaseSync, data: Fields) {
       const retained = new Set(base.map(tagName));
       const addedTags = requestedTags.filter((tag) => !retained.has(tag));
       if (previous.size || addedTags.length) item.tags = [...base, ...addedTags.map((tag) => ({ tag }))];
-      if (row.added_note || note) {
+      if ((row.added_note || note) && !updatePromotedNote(db, id, row, note)) {
         const notes: unknown[] = Array.isArray(item.notes) ? [...item.notes] : [];
         const index = row.added_note
           ? notes.findLastIndex((entry) =>

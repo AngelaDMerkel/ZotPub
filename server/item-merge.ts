@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey, object, RequestError, transaction } from './library.ts';
+import { bindPromotedNotes } from './connector.ts';
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
@@ -107,6 +108,7 @@ function promoteChildren(db: DatabaseSync, source: Source, keep: string) {
   const insert = db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING');
   const imported = db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_imported'").get() &&
     db.prepare("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?").get(source.key);
+  const notes: { key: string; note: string }[] = [];
   for (const [field, itemType] of [['notes', 'note'], ['annotations', 'annotation']]) {
     if (!Array.isArray(source.data[field])) continue;
     for (const child of source.data[field]) {
@@ -118,10 +120,12 @@ function promoteChildren(db: DatabaseSync, source: Source, keep: string) {
       if (!result.changes) {
         throw new RequestError(409, 'An embedded child and another item share a key. Both records were preserved.');
       }
+      if (itemType === 'note') notes.push({ key, note: data.note });
       if (imported && data.key) db.prepare("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)").run(key);
     }
     delete source.data[field];
   }
+  bindPromotedNotes(db, source.key, notes);
 }
 
 // Zotero stores Related links on both items. Only rewrite canonical links in
