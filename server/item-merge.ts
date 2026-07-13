@@ -181,8 +181,8 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
         if (table === 'items') {
           data.dateAdded ||= row.updated;
           data.dateModified = now;
-          update.run(JSON.stringify(data), now, row.key);
-        } else update.run(JSON.stringify(data), row.key);
+          update.run(encodeMergedItem(data), now, row.key);
+        } else update.run(encodeMergedItem(data), row.key);
       }
     }
   }
@@ -198,14 +198,22 @@ function reparentChildren(db: DatabaseSync, ids: string, target: string, now: st
   db.prepare(`UPDATE attachments SET item_id=? WHERE item_id IN ${selected}`).run(target, ids);
 }
 
+function encodeMergedItem(data: Data) {
+  const encoded = JSON.stringify(data);
+  if (Buffer.byteLength(encoded) > 1048576) throw new RequestError(413, 'Merged item metadata is too large.');
+  return encoded;
+}
+
 function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string) {
-  const lookup = db.prepare(`SELECT a.name,i.data AS base,i.updated,f.data AS overlay FROM attachments a
+  const lookup = db.prepare(`SELECT a.name,a.mime,a.item_id,i.data AS base,i.updated,f.data AS overlay FROM attachments a
     LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
   const copies = files.map(file => {
     const row = lookup.get(file.id)!;
     return {
       key: file.id, updated: String(row.updated || now), hasItem: !!row.base,
-      data: { title: row.name, ...JSON.parse(String(row.base || '{}')), ...JSON.parse(String(row.overlay || '{}')) },
+      data: { title: row.name, ...(row.base ? {} : {
+        itemType: 'attachment', filename: row.name, contentType: row.mime, linkMode: 'imported_file', parentItem: row.item_id,
+      }), ...JSON.parse(String(row.base || '{}')), ...JSON.parse(String(row.overlay || '{}')) },
     };
   });
   const [keep, ...others] = copies;
@@ -219,12 +227,13 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   }
   keep.data.dateAdded ||= keep.updated;
   keep.data.dateModified = now;
+  const encoded = encodeMergedItem(keep.data);
   if (keep.hasItem) {
-    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(JSON.stringify(keep.data), now, keep.key);
+    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(encoded, now, keep.key);
     db.prepare('DELETE FROM web_file_data WHERE key=?').run(keep.key);
   } else {
     db.prepare('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data')
-      .run(keep.key, JSON.stringify(keep.data));
+      .run(keep.key, encoded);
   }
   const ids = JSON.stringify(others.map(copy => copy.key));
   reparentChildren(db, ids, keep.key, now);
@@ -265,11 +274,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
       if (source !== keep) source.data.deleted = 1;
       source.data.dateAdded ||= source.updated;
       source.data.dateModified = now;
-      const encoded = JSON.stringify(source.data);
-      if (source === keep && Buffer.byteLength(encoded) > 1048576) {
-        throw new RequestError(413, 'Merged item metadata is too large.');
-      }
-      write.run(encoded, now, source.key);
+      write.run(source === keep ? encodeMergedItem(source.data) : JSON.stringify(source.data), now, source.key);
     }
     const selected = '(SELECT value FROM json_each(?))';
     db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)

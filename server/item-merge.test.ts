@@ -353,3 +353,23 @@ test('connector session edits its promoted note on the surviving record', async 
   const next = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
   assert.equal(item(next).note, 'Third');
 });
+
+test('oversized combined attachment notes roll back without removing either file', async (t) => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const k of ['A', 'B']) {
+    add(k, { itemType: 'book', title: k });
+    add(k + 'PDF', { itemType: 'attachment', parentItem: k, note: k.repeat(580000) });
+    writeFileSync(join(dir, 'files', k), 'PDF');
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(
+      k + 'PDF',
+      k,
+      k + '.pdf',
+      'application/pdf',
+      'files/' + k,
+    );
+  }
+  await assert.rejects(mergeItems(db, { items: selection('A', 'B') }, dir), { status: 413 });
+  assert.equal(item('B').deleted, undefined);
+  assert.equal(item('BPDF').parentItem, 'B');
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+});
