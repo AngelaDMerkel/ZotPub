@@ -69,3 +69,12 @@ export function cleanDeletedFiles(db: DatabaseSync, root: string) {
     }
   });
 }
+
+/** Cleanup is retryable. An already-committed library write must return its success. */
+export function retryFileCleanup(db: DatabaseSync, root: string) {
+  try {
+    cleanDeletedFiles(db, root);
+  } catch {
+    console.warn('Managed file cleanup is pending; a later write or restart will retry.');
+  }
+}

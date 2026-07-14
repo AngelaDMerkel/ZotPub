@@ -19,7 +19,7 @@ import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
 import { createPdfNaming } from './pdf-naming.ts';
-import { cleanDeletedFiles, existingManagedFile } from './managed-files.ts';
+import { retryFileCleanup, existingManagedFile } from './managed-files.ts';
 import { changeFeed } from './changes.ts';
 import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
@@ -40,7 +40,7 @@ const keyDigest = digest(token);
 const db = openLibrary(dataDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
-cleanDeletedFiles(db, dataDir);
+retryFileCleanup(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
 const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(dataDir, {
@@ -205,7 +205,7 @@ const server = createServer(async (req, res) => {
       if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir);
       else {
         const registration = await webUpload(apiReq, db, dataDir, async () => {
-          cleanDeletedFiles(db, dataDir);
+          retryFileCleanup(db, dataDir);
           await naming.flush();
         });
         result = registration ?? await webWrite(apiReq, db, dataDir);
@@ -234,7 +234,7 @@ const server = createServer(async (req, res) => {
     if (path === '/api/items' && method === 'GET') return json(res, 200, listItems(db, url.searchParams));
     if (path === '/api/items/merge' && method === 'POST') {
       const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir);
-      cleanDeletedFiles(db, dataDir);
+      retryFileCleanup(db, dataDir);
       await naming.flush();
       return json(res, 200, { ...merged, version: webVersion(db) });
     }

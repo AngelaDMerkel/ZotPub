@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openLibrary, transaction } from './library.ts';
-import { cleanDeletedFiles, queueFileRemoval } from './managed-files.ts';
+import { cleanDeletedFiles, queueFileRemoval, retryFileCleanup } from './managed-files.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
 test('deferred cleanup preserves replacement files and unverifiable legacy receipts', () => {
@@ -39,4 +39,22 @@ test('deferred cleanup preserves replacement files and unverifiable legacy recei
     db.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a failed post-commit cleanup leaves the receipt for retry', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'zotero-cleanup-')), db = openLibrary(root);
+  t.after(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  ensureWebVersions(db);
+  db.exec(
+    "INSERT INTO web_pending_unlinks VALUES('files/test'); CREATE TRIGGER fail_cleanup BEFORE DELETE ON web_pending_unlinks BEGIN SELECT raise(ABORT,'busy'); END;",
+  );
+  t.mock.method(console, 'warn', () => {});
+  retryFileCleanup(db, root);
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 1);
+  db.exec('DROP TRIGGER fail_cleanup');
+  retryFileCleanup(db, root);
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
 });

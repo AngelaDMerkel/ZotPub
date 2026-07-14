@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { cleanDeletedFiles, queueFileRemoval } from './managed-files.ts';
+import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
@@ -371,10 +371,7 @@ export async function webWrite(
         db.prepare('INSERT INTO web_write_tokens VALUES(?,unixepoch())').run(writeToken);
       }
       db.exec('UPDATE web_clock SET batch=NULL WHERE id=1; COMMIT');
-      // File cleanup has its own transaction; the completed API write must stay committed.
-      try {
-        cleanDeletedFiles(db, dataDir);
-      } catch { /* retry on the next write */ }
+      retryFileCleanup(db, dataDir);
       return result;
     } catch (err) {
       db.exec('ROLLBACK');
