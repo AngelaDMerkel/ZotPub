@@ -177,7 +177,7 @@ class MatchIndex:
         targets.update({key: m['target'] for key, m in matches.items() if m['target'] and m['target'] != key})
         return {**targets, **files}
 
-    def plan(self, references):
+    def plan(self, references, *, details=True):
         # A known Zotero key can identify the owner even when the DOI is new
         # to the destination and that source row comes later in the snapshot.
         if self.enabled:
@@ -189,9 +189,9 @@ class MatchIndex:
                 identifier = doi(data.get('DOI'))
                 if identifier and self.refs.get(target) == kind and self.ref_doi.get(target, identifier) == identifier:
                     self.dois[kind, identifier].add(target)
-        return {k: match for k, data in references.items() if (match := self.match(k, data))}
+        return {k: match for k, data in references.items() if (match := self.match(k, data, details=details))}
 
-    def match(self, key, incoming):
+    def match(self, key, incoming, *, details=True):
         kind = incoming['itemType']
         if kind in CHILD_TYPES or incoming.get('parentItem'):
             return None
@@ -223,10 +223,12 @@ class MatchIndex:
         elif self.refs[target] == kind or reason in ('previous', 'merge') or (
             reason == 'key' and key in self.tracked
         ):
-            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
+            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0]) if details else {}
         else:
             return None
         baseline = key in self.legacy
+        if not details:
+            return dict(key=key, target=target, reason=reason, baseline=baseline)
         fields = {} if baseline else metadata_delta(self.db, incoming, local, key, target, self.enabled)
         return dict(key=key, target=target, reason=reason, title=local.get('title') or target,
                     incomingTitle=incoming.get('title') or key, baseline=baseline,

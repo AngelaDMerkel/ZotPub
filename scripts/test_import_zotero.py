@@ -126,6 +126,24 @@ class LibraryImport(unittest.TestCase):
         again = self.run_import(); self.assertEqual((again['attachments'],again['items'],again['collections']), (0,0,0))
         self.assertEqual(self.dst.execute('SELECT data FROM items').fetchone()[0],'{}'); self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(),[])
 
+    def test_mounted_import_releases_full_metadata_between_references(self):
+        import weakref
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            for n in range(20,45):
+                src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(?,1,1,?,'2025-01-01','2025-01-01')",
+                            (n, f'{n:08d}'))
+        metadata = imp.metadata
+        live = weakref.WeakValueDictionary()
+        class Payload(dict):
+            pass
+        def track(src, item, *args, **kwargs):
+            result = Payload(metadata(src,item,*args,**kwargs))
+            live[item['key']] = result
+            self.assertLessEqual(len(live), 2)
+            return result
+        with mock.patch.object(imp,'metadata', side_effect=track):
+            self.assertGreaterEqual(self.run_import()['items'],25)
+
     def test_cli_membership_removed_locally_stays_removed(self):
         self.run_import()
         with self.dst:

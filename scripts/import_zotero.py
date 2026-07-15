@@ -260,20 +260,29 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
         mark(dst, 'collection', key)
         counts['collections'] += 1
 
-    records = src.execute('''SELECT i.*, COALESCE(tc.typeName,t.typeName) AS itemType FROM items i
+    source_items = """SELECT i.*, COALESCE(tc.typeName,t.typeName) AS itemType FROM items i
         LEFT JOIN itemTypesCombined tc USING(itemTypeID) LEFT JOIN itemTypes t USING(itemTypeID)
         LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID)
         WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems) AND
-        COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL''', (library,))
+        COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL
+        ORDER BY i.itemID"""
+    dois = dict(src.execute("""SELECT d.itemID,v.value FROM itemData d JOIN items i USING(itemID)
+        JOIN itemDataValues v USING(valueID) LEFT JOIN fieldsCombined fc USING(fieldID) LEFT JOIN fields f USING(fieldID)
+        WHERE i.libraryID=? AND coalesce(fc.fieldName,f.fieldName)='DOI'""", (library,)))
     index = duplicates.MatchIndex(dst, enabled)
-    incoming = {key_of(item['key']): (item, metadata(src, item, 'itemAnnotations' in table_names)) for item in records}
-    matches = index.plan({k: fields for k, (_, fields) in incoming.items()})
-    targets = {}
+    identities = {key_of(r['key']): {'itemType': r['itemType'], 'DOI': dois.get(r['itemID'])}
+                  for r in src.execute(source_items, (library,))}
+    matches = index.plan(identities, details=False)
     file_aliases = duplicates.attachment_redirects(dst)
+    redirects = index.redirects(matches, file_aliases)
+    targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
-    redirects = index.redirects(matches, file_aliases)
-    for key, (item, fields) in incoming.items():
+    for item in src.execute(source_items, (library,)):
+        key = item['key']
+        if key not in matches and (key in index.reserved or key in index.aliases):
+            continue
+        fields = metadata(src, item, 'itemAnnotations' in table_names)
         duplicates.rewrite_note(fields, redirects)
         for child in fields.get('notes', []):
             duplicates.rewrite_note(child, redirects)
@@ -329,8 +338,6 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
                     dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)", (child_key,))
                     index.reserved.add(child_key)
                 duplicates.remember(dst, key, group + '-keys', [''] + [child['key'] for child in fields.get(group, [])])
-            continue
-        if key in index.reserved or key in index.aliases:
             continue
         dst.execute('INSERT INTO items(id,data,updated,version) VALUES(?,?,?,1)', (key, json.dumps(fields, ensure_ascii=False), fields['dateModified']))
         mark(dst, 'item', key)
