@@ -109,6 +109,13 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ATTACH01'").fetchone())
 
+    def test_retired_file_key_reused_by_a_book_is_preserved(self):
+        self.test_new_annotation_routes_to_manually_consolidated_file()
+        self.local_reference('ATTACH01', itemType='book', title='Independent')
+        with self.assertRaisesRegex(engine.Problem, 'ATTACH01'):
+            self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.title') FROM items WHERE id='ATTACH01'").fetchone()[0], 'Independent')
+
     def test_known_alias_routes_children_after_type_change(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')

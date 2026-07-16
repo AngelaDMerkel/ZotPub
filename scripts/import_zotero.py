@@ -419,12 +419,12 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         continue
                     if not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
                         continue
+                    row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+                    placeholder = json.loads(row[0]) if row else None
+                    if placeholder is not None and (placeholder.get('deleted') or placeholder.get('itemType') != 'attachment'
+                                                    or (placeholder.get('parentItem') or key) != parent):
+                        continue
                     if parent in shared_parents:
-                        row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
-                        placeholder = json.loads(row[0]) if row else None
-                        if placeholder is not None and (placeholder.get('deleted') or placeholder.get('itemType') != 'attachment'
-                                                        or placeholder.get('parentItem') != parent):
-                            continue
                         target = copies.find(parent, staged.stat().st_size, digest.hexdigest())
                         if target:
                             note = src.execute('SELECT n.note FROM itemNotes n JOIN items i USING(itemID) WHERE i.key=? AND i.libraryID=?', (key, library)).fetchone()

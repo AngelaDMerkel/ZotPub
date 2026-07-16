@@ -557,6 +557,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         )
         if row:
             existing = json.loads(row[0])
+            if original['itemType'] == 'attachment' and existing.get('itemType') != 'attachment':
+                raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             if duplicates.rewrite_note(existing, redirects):
                 dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
             if redirected_annotation and json.loads(row[0]).get('parentItem') == records[key]['parent']:
@@ -809,6 +811,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             if current:
                 placeholder = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
                 metadata = json.loads(placeholder[0]) if placeholder else data_by_key[key]
+                if placeholder and (metadata.get('itemType') != 'attachment' or metadata.get('deleted')
+                                    or metadata.get('parentItem') != source_parent
+                                    or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
+                    raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
                 duplicates.remember_file(dst, key, target, metadata)
                 if placeholder:
                     duplicates.route_stored_file_links(dst, key, target)
