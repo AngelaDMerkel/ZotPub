@@ -42,16 +42,9 @@ def output_json(path, report):
             temp.unlink(missing_ok=True)
 
 
-def digest_stream(handle, algorithm='sha256'):
-    digest = hashlib.new(algorithm)
-    while chunk := handle.read(256 * 1024):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
 def digest_file(path, algorithm='sha256'):
     with path.open('rb') as handle:
-        return digest_stream(handle, algorithm)
+        return shared.digest_stream(handle, algorithm)
 
 
 def manifest_input(manifest):
@@ -331,7 +324,7 @@ def member_digests(entries, opener):
     checks = {}
     for name, source in entries.items():
         with opener(source) as reader:
-            checks[name] = digest_stream(reader)
+            checks[name] = shared.digest_stream(reader)
     return checks
 
 
@@ -484,13 +477,13 @@ def check_review(matches, reviewed):
             raise Problem('duplicates_changed', 'Duplicate matches changed. Review the library import again.')
 
 
-def held_records(records, matches):
-    held = {key for key, match in matches.items() if match['reason'] == 'ambiguous'}
+def held_records(records, reasons):
+    held = dict(reasons)
     for key, row in records.items():
         parent = row['parent']
         while parent:
             if parent in held:
-                held.add(key)
+                held[key] = held[parent]
                 break
             parent = records[parent]['parent']
     return held
@@ -660,7 +653,7 @@ def verify_note_rows(dst, data_by_key, inserted, report, held):
         if kind not in ('note', 'annotation'):
             continue
         if key in held:
-            audit(report, 'notes' if kind == 'note' else 'annotations', key, 'preserved', reason='Ambiguous parent DOI')
+            audit(report, 'notes' if kind == 'note' else 'annotations', key, 'preserved', reason=held[key])
             continue
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         dest = json.loads(row[0]) if row else {}
@@ -778,10 +771,11 @@ def match_import_files(dst, root, available, records, matches, aliases):
 
 
 def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key):
+    missing = {entry['key'] for entry in report['missing']}
     for key in sorted(files, key=lambda k: k in file_aliases):
         spec = files[key]
-        if key in held:
-            audit(report, 'files', key, 'preserved', name=spec['name'], reason='Ambiguous parent DOI')
+        if key in held and key not in missing:
+            audit(report, 'files', key, 'preserved', name=spec['name'], reason=held[key])
             continue
         target = file_aliases.get(key, key)
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (target,)).fetchone()
@@ -808,6 +802,8 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             report['records'].append(record)
             continue
         if target != key:
+            if not current or actual != spec['sha256']:
+                raise Problem('verification', 'Merged attachment changed during import: ' + target)
             if current:
                 placeholder = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
                 metadata = json.loads(placeholder[0]) if placeholder else data_by_key[key]
@@ -910,7 +906,8 @@ def execute(command, source, data, manifest):
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
                 if not row['parent'] and row['itemType'] not in duplicates.CHILD_TYPES}
         matches = duplicates.MatchIndex(dst, enabled).plan(refs)
-        held = held_records(records, matches)
+        held = held_records(records, {key: 'Ambiguous parent DOI' for key, match in matches.items()
+                                      if match['reason'] == 'ambiguous'})
         if held:
             needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
             report['needed'] = [f for f in report['needed'] if f['path'] in needed]
@@ -941,8 +938,16 @@ def execute(command, source, data, manifest):
                 matches = current
                 ensure_tracking(dst)
                 file_aliases = duplicates.attachment_redirects(dst)
+                for key in file_aliases.keys() & attachments.keys():
+                    target = file_aliases[key]
+                    row = dst.execute('SELECT path FROM attachments WHERE id=?', (target,)).fetchone()
+                    spec = available.get(key)
+                    if not row or not spec or managed_digest(dst, data, target, row[0]) != spec['sha256']:
+                        held[key] = 'Source file could not be verified against merged attachment ' + target
+                        del file_aliases[key]
+                held = held_records(records, held)
                 if enabled is not False:
-                    match_import_files(dst, data, available, records, matches, file_aliases)
+                    match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
                 owned, inserted, preserved_deletes = materialize(
                     src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, index.redirects(matches, file_aliases)
                 )

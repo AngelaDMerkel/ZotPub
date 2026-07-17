@@ -68,6 +68,13 @@ def dav_headers(url):
     return {'Authorization': f'Basic {auth}'}
 
 
+def digest_stream(handle, algorithm='sha256'):
+    digest = hashlib.new(algorithm)
+    while chunk := handle.read(256 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def bounded_copy(reader, writer, limit, *, digest=None):
     size = 0
     while chunk := reader.read(1024 * 1024):
@@ -241,7 +248,29 @@ def mark(dst, kind, key):
     dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
 
 
-def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
+def source_aliases(src, library, aliases):
+    return src.execute("""SELECT i.key,a.path,a.contentType FROM itemAttachments a
+        JOIN items i USING(itemID) WHERE i.libraryID=? AND i.key IN (SELECT value FROM json_each(?))
+        AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library, json.dumps(list(aliases))))
+
+
+def alias_checksums(options, src, dst, library):
+    digests = {}
+    for key, path, mime in source_aliases(src, library, duplicates.attachment_redirects(dst)):
+        digests[key] = None
+        if not (path or '').startswith('storage:'):
+            continue
+        try:
+            with tempfile.TemporaryFile(dir=options.files) as staged:
+                file_bytes(options, key, safe_name(path[8:]), mime, staged)
+                staged.seek(0)
+                digests[key] = digest_stream(staged)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
+            print(f'{key}: {exc}', file=sys.stderr)
+    return digests
+
+
+def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, digests):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
     # Traverse roots first, ignoring descendants of trashed collections as Zotero does.
@@ -274,6 +303,20 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
                   for r in src.execute(source_items, (library,))}
     matches = index.plan(identities, details=False)
     file_aliases = duplicates.attachment_redirects(dst)
+    held = set()
+    for key, _, _ in source_aliases(src, library, file_aliases):
+        target = file_aliases[key]
+        row = dst.execute('SELECT path FROM attachments WHERE id=?', (target,)).fetchone()
+        if row and digests.get(key) and row[0].startswith('files/'):
+            path = confined(options.data, row[0])
+            if path.is_file():
+                with path.open('rb') as handle:
+                    if digest_stream(handle) == digests[key]:
+                        continue
+        held.add(key)
+        del file_aliases[key]
+        counts['attachment_errors'] += 1
+        print(f'{key}: source file could not be verified against merged attachment {target}', file=sys.stderr)
     redirects = index.redirects(matches, file_aliases)
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
@@ -283,6 +326,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled):
         if key not in matches and (key in index.reserved or key in index.aliases):
             continue
         fields = metadata(src, item, 'itemAnnotations' in table_names)
+        if fields.get('annotations') and held:
+            fields['annotations'] = [a for a in fields['annotations'] if a['parentItem'] not in held]
         duplicates.rewrite_note(fields, redirects)
         for child in fields.get('notes', []):
             duplicates.rewrite_note(child, redirects)
@@ -495,11 +540,12 @@ def run(opts):
         counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
         pdf_naming.initialize(dst)
         rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
+        digests = alias_checksums(opts, src, dst, library[0])
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
-            targets = copy_metadata(src, dst, library[0], counts, mode, enabled)
+            targets = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, digests)
         source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled)
         finish_pdf_naming(dst, opts.data, source_keys)
         return counts

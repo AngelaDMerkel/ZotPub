@@ -96,7 +96,7 @@ class DirectoryImport(unittest.TestCase):
         self.manifest['duplicateReview'] = {d['key']: {'target':d['target'], 'fields': list(d['fields'])} for d in result}
         return result
 
-    def test_new_annotation_routes_to_manually_consolidated_file(self):
+    def consolidate_imported_file(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
         with self.dst:
@@ -105,16 +105,40 @@ class DirectoryImport(unittest.TestCase):
                              (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/ATTACH01'}),))
             self.dst.execute("DELETE FROM items WHERE id='ANNOT001'")
             # Older import workers marked this incoming annotation as deleted.
+
+    def test_new_annotation_routes_to_manually_consolidated_file(self):
+        self.consolidate_imported_file()
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ATTACH01'").fetchone())
 
     def test_retired_file_key_reused_by_a_book_is_preserved(self):
-        self.test_new_annotation_routes_to_manually_consolidated_file()
+        self.consolidate_imported_file()
         self.local_reference('ATTACH01', itemType='book', title='Independent')
         with self.assertRaisesRegex(engine.Problem, 'ATTACH01'):
             self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.title') FROM items WHERE id='ATTACH01'").fetchone()[0], 'Independent')
+
+    def test_changed_retired_file_holds_annotations_in_both_importers(self):
+        self.consolidate_imported_file()
+        pdf = self.source / 'storage' / 'ATTACH01' / 'paper.pdf'
+        relative = pdf.relative_to(self.source).as_posix()
+        entry = next(f for f in self.manifest['files'] if f['path'] == relative)
+        self.manifest['files'].remove(entry)
+        pdf.unlink()
+        partial = self.run_job('import')
+        self.assertEqual(partial['preserved']['annotations'], 1)
+        self.assertEqual(partial['verified']['files'] + partial['preserved']['files'] + len(partial['missing']),
+                         partial['counts']['documents'] + partial['counts']['embeddedImages'])
+        self.manifest['files'].append(entry)
+        pdf.write_bytes(b'%PDF-other')
+        report = self.run_job('import')
+        self.assertEqual(report['preserved']['annotations'], 1)
+        self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+        pdf.write_bytes(b'%PDF-local')
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0], 'KEEPFILE')
 
     def test_known_alias_routes_children_after_type_change(self):
         self.set_source_doi()
