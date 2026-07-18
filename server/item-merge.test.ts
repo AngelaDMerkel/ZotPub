@@ -354,6 +354,23 @@ test('connector session edits its promoted note on the surviving record', async 
   assert.equal(item(next).note, 'Third');
 });
 
+test('connector updates preserve tags and collections contributed by the other merged record', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const send = (route: string, body: unknown) => connector(new Request('http://test/connector/' + route,
+    { method: 'POST', body: JSON.stringify(body) }), db, dir);
+  await send('saveItems', { sessionID: 'capture', items: [{ id: '1', itemType: 'book', title: 'Copy' }] });
+  const copy = String(db.prepare('SELECT id FROM items').get()!.id);
+  add('KEEP', { itemType: 'book', tags: ['shared'] });
+  db.exec("INSERT INTO collections VALUES('old','Old',NULL),('new','New',NULL); INSERT INTO memberships VALUES('KEEP','old'),('KEEP','new')");
+  const update = (target: string, tags: string[]) => send('updateSession', { sessionID: 'capture', target, tags });
+  await update('Cold', ['shared', 'temporary']);
+  await mergeItems(db, { items: selection('KEEP', copy) }, dir);
+  await update('Cnew', []);
+  await update('L1', []);
+  assert.deepEqual(item('KEEP').tags, [{ tag: 'shared' }]);
+  assert.deepEqual(new Set(item('KEEP').collections), new Set(['old', 'new']));
+});
+
 test('oversized combined attachment notes roll back without removing either file', async (t) => {
   const { db, dir, add, item, selection } = fixture(t);
   for (const k of ['A', 'B']) {

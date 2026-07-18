@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey, object, RequestError, transaction } from './library.ts';
-import { bindPromotedNotes } from './connector.ts';
+import { bindPromotedNotes, mergeConnectorItems } from './connector.ts';
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
@@ -269,8 +269,9 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
       .run(selection, selection);
     const write = db.prepare('UPDATE items SET data=?,version=version+1,updated=? WHERE id=?');
     keep.data = data;
+    for (const source of sources) promoteChildren(db, source, keep.key);
+    mergeConnectorItems(db, sources.map(source => source.key), keep.key);
     for (const source of sources) {
-      promoteChildren(db, source, keep.key);
       if (source !== keep) source.data.deleted = 1;
       source.data.dateAdded ||= source.updated;
       source.data.dateModified = now;
@@ -280,10 +281,6 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)
       .run(keep.key, ids);
     reparentChildren(db, ids, keep.key, now);
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_items'").get()) {
-      // Delayed uploads from an open Connector save must follow the surviving record.
-      db.prepare(`UPDATE connector_items SET item_id=? WHERE item_id IN ${selected}`).run(keep.key, ids);
-    }
     const redirects = new Map(retired.map(key => [key, keep.key]));
     for (const copies of files.duplicates) {
       mergeAttachmentCopies(db, dataDir, copies, now);

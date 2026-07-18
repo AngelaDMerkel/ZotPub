@@ -9,7 +9,7 @@ import { key as newKey, transaction } from './library.ts';
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
 type Session = { id: string; fingerprint: string; target: string; tags: string; note: string };
-type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string };
+type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string; owns_membership: number };
 type Target = { id: string; name: string; level: number; filesEditable: boolean };
 const version = {
   'X-Zotero-Version': 'NAS-1',
@@ -47,6 +47,35 @@ function parse(value: string): unknown {
     return JSON.parse(value);
   } catch {
     throw new BadRequest('INVALID_JSON');
+  }
+}
+
+function ensureMembershipOwnership(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('connector_items') WHERE name='owns_membership'").get()) {
+    db.exec('ALTER TABLE connector_items ADD COLUMN owns_membership INTEGER NOT NULL DEFAULT 1');
+  }
+}
+
+export function mergeConnectorItems(db: DatabaseSync, keys: string[], keeper: string) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_items'").get()) return;
+  ensureMembershipOwnership(db);
+  const selected = '(SELECT value FROM json_each(?))';
+  const ids = JSON.stringify(keys);
+  const sessions = db.prepare(`SELECT c.*,s.target FROM connector_items c JOIN connector_sessions s ON s.id=c.session_id
+    WHERE c.item_id IN ${selected}`).all(ids);
+  if (!sessions.length) return;
+  // A session may remove only values that it contributed exclusively to the merged record.
+  const sharedTags = new Set(db.prepare(`SELECT CASE WHEN t.type='object' THEN t.value->>'$.tag' ELSE t.atom END AS tag
+    FROM items i,json_each(i.data,'$.tags') t WHERE i.id IN ${selected}
+    GROUP BY tag HAVING count(DISTINCT i.id)>1`)
+    .all(ids).map(row => row.tag));
+  const sharedCollections = new Set(db.prepare(`SELECT collection_id FROM memberships WHERE item_id IN ${selected}
+    GROUP BY collection_id HAVING count(*)>1`).all(ids).map(row => row.collection_id));
+  const update = db.prepare('UPDATE connector_items SET item_id=?,added_tags=?,owns_membership=? WHERE session_id=? AND source=?');
+  for (const row of sessions) {
+    const tags = JSON.parse(String(row.added_tags)).filter((tag: string) => !sharedTags.has(tag));
+    const shared = sharedCollections.has(String(row.target).slice(1));
+    update.run(keeper, JSON.stringify(tags), shared ? 0 : row.owns_membership, row.session_id, row.source);
   }
 }
 
@@ -131,6 +160,7 @@ function init(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS connector_settings (id INTEGER PRIMARY KEY CHECK(id = 1), target TEXT NOT NULL);
     INSERT OR IGNORE INTO connector_settings VALUES (1, 'L1');
   `);
+  ensureMembershipOwnership(db);
   ensurePromotedNotes(db);
   initialized.add(db);
 }
@@ -291,18 +321,17 @@ function updateSession(db: DatabaseSync, data: Fields) {
     const rows = db.prepare('SELECT * FROM connector_items WHERE session_id=?').all(id) as SavedItem[];
     for (const row of rows) {
       const { item_id } = row;
+      let ownsMembership = row.owns_membership;
       if (dest !== s.target) {
-        if (s.target !== rootTarget) {
+        if (ownsMembership && s.target !== rootTarget) {
           db.prepare('DELETE FROM memberships WHERE item_id=? AND collection_id=?').run(
             item_id,
             s.target.slice(1),
           );
         }
         if (dest !== rootTarget) {
-          db.prepare('INSERT OR IGNORE INTO memberships(item_id,collection_id) VALUES(?,?)').run(
-            item_id,
-            dest.slice(1),
-          );
+          ownsMembership = Number(db.prepare('INSERT OR IGNORE INTO memberships(item_id,collection_id) VALUES(?,?)')
+            .run(item_id, dest.slice(1)).changes);
         }
       }
       const original = db.prepare('SELECT data FROM items WHERE id=?').get(item_id)?.data as
@@ -336,7 +365,8 @@ function updateSession(db: DatabaseSync, data: Fields) {
           item_id,
         );
       }
-      db.prepare('UPDATE connector_items SET added_tags=?,added_note=? WHERE session_id=? AND source=?').run(
+      db.prepare('UPDATE connector_items SET owns_membership=?,added_tags=?,added_note=? WHERE session_id=? AND source=?').run(
+        ownsMembership,
         JSON.stringify(addedTags),
         note,
         id,
