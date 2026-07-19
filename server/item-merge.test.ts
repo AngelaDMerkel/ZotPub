@@ -339,10 +339,11 @@ test('connector session edits its promoted note on the surviving record', async 
   );
   const source = String(db.prepare('SELECT id FROM items').get()!.id);
   const edit = (note: string) => send('updateSession', { sessionID: 'notes', target: 'L1', note });
-  await edit('First');
+  await edit('zotero://select/library/items/' + source);
   add('KEEP', { itemType: 'book', title: 'Keep' });
   await mergeItems(db, { items: selection('KEEP', source) }, dir);
   const key = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
+  assert.equal(item(key).note, 'zotero://select/library/items/KEEP');
   await edit('Second');
   assert.equal(item(key).note, 'Second');
   assert.equal(item(key).parentItem, 'KEEP');

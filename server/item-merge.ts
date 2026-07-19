@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey, object, RequestError, transaction } from './library.ts';
-import { bindPromotedNotes, mergeConnectorItems } from './connector.ts';
+import { bindPromotedNotes, mergeConnectorItems, rewritePromotedNote } from './connector.ts';
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
@@ -169,7 +169,11 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
     for (const row of rows) {
       const data = JSON.parse(String(row.data));
       let changed = redirectRelated(data, String(row.key), replacements, survivors);
-      if (redirectNote(data, redirects)) changed = true;
+      const originalNote = data.note;
+      if (redirectNote(data, redirects)) {
+        if (table === 'items' && data.itemType === 'note') rewritePromotedNote(db, String(row.key), originalNote, data.note);
+        changed = true;
+      }
       for (const children of [data.notes, data.annotations]) {
         if (!Array.isArray(children)) continue;
         for (const child of children) {

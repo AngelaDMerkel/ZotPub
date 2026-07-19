@@ -99,6 +99,16 @@ export function bindPromotedNotes(db: DatabaseSync, owner: string, notes: { key:
   }
 }
 
+export function rewritePromotedNote(db: DatabaseSync, key: string, original: string, rewritten: string) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_promoted_notes'").get()) return;
+  const bound = db.prepare(`SELECT c.session_id,c.source FROM connector_items c JOIN connector_promoted_notes n
+    USING(session_id,source) WHERE n.note_key=? AND c.added_note=?`).get(key, original);
+  if (!bound) return;
+  db.prepare('UPDATE connector_items SET added_note=? WHERE session_id=? AND source=?')
+    .run(rewritten, bound.session_id, bound.source);
+  db.prepare('UPDATE connector_sessions SET note=? WHERE id=? AND note=?').run(rewritten, bound.session_id, original);
+}
+
 function updatePromotedNote(db: DatabaseSync, session: string, row: SavedItem, note: string) {
   const link = db.prepare('SELECT note_key FROM connector_promoted_notes WHERE session_id=? AND source=?')
     .get(session, row.source);
