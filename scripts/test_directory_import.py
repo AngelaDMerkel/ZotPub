@@ -140,6 +140,20 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0], 'KEEPFILE')
 
+    def test_nested_existing_children_are_adopted_only_under_their_matching_parent(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("DELETE FROM zotero_imported WHERE kind='item' AND id IN ('PAPER001','CHILD001','IMG00001','ATTACH01','ANNOT001')")
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.parentItem','OTHER') WHERE id='IMG00001'")
+        with self.assertRaisesRegex(engine.Problem, 'IMG00001'):
+            self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.parentItem','CHILD001') WHERE id='IMG00001'")
+        self.run_job('import')
+        for key in ['CHILD001', 'IMG00001', 'ATTACH01', 'ANNOT001']:
+            self.assertTrue(self.dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone())
+
     def test_known_alias_routes_children_after_type_change(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')

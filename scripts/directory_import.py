@@ -538,7 +538,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             parent = original['parentItem'] = file_aliases[parent]
         if parent in matches:
             parent = original['parentItem'] = matches[parent]['target']
-        if parent and parent not in known_files and not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
+        if parent in records:
             save(parent)
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         parent_data = (
@@ -554,16 +554,18 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             if duplicates.rewrite_note(existing, redirects):
                 dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
-            if redirected_annotation and json.loads(row[0]).get('parentItem') == records[key]['parent']:
+            if redirected_annotation and existing.get('itemType') == 'annotation' and existing.get('parentItem') == records[key]['parent']:
+                existing['parentItem'] = parent
                 dst.execute("UPDATE items SET data=json_set(data,'$.parentItem',?),version=version+1 WHERE id=?", (parent,key))
+            same_child = (parent and existing.get('parentItem') == parent and existing.get('itemType') == original['itemType'])
             if ('item', key) not in owned:
                 # Older versions promote edited child notes on first edit.
-                local = json.loads(row[0])
-                same_child = (parent and local.get('parentItem') == parent and local.get('itemType') == original['itemType'])
                 if not (same_child and (legacy_child or parent in matched_parents)):
                     raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
                 shared.mark(dst, 'item', key)
                 owned.add(('item', key))
+            if same_child and parent in matched_parents and not existing.get('deleted'):
+                matched_parents.add(key)
             return
         if (
             key in deleted
@@ -586,6 +588,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 raise Problem('verification', 'A NAS attachment already uses source key ' + key + '.')
             shared.mark(dst, 'attachment', key)
             owned.add(('attachment', key))
+        if parent in matched_parents:
+            matched_parents.add(key)
         value = embedded.get(key, original)
         if redirected_annotation:
             value['parentItem'] = parent
