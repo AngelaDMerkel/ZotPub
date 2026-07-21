@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from pdf_naming import has_table
+from pdf_naming import has_table, queue_owner_files
 
 
 CHILD_TYPES = {'note', 'attachment', 'annotation'}
@@ -260,6 +260,8 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         data.update(fields, dateModified=now)
         db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
                    (json.dumps(data, ensure_ascii=False), now, target))
+        if fields.keys() & {'title', 'date', 'creators', SCHEMA[incoming['itemType']].get('titleField')}:
+            queue_owner_files(db, target)
     if enrich and data.get('itemType') == incoming['itemType']:
         remember_metadata(db, key, incoming, accepted=data)
     return list(fields)

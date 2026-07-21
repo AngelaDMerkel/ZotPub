@@ -94,6 +94,18 @@ def queue_import(db, key, enabled):
         db.execute('UPDATE pdf_naming_queue SET enabled=? WHERE id=?', (int(enabled), key))
 
 
+def queue_owner_files(db, owner):
+    if not db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]:
+        return
+    rows = db.execute("""SELECT a.id,a.name FROM attachments a LEFT JOIN items i ON i.id=a.id
+        LEFT JOIN web_file_data f ON f.key=a.id WHERE a.item_id=?
+        AND NOT coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)""", (owner,))
+    for key, name in rows:
+        db.execute('INSERT OR IGNORE INTO pdf_naming_originals VALUES(?,?)', (key, name))
+        db.execute('INSERT INTO pdf_naming_queue VALUES(?,1,0) ON CONFLICT(id) DO UPDATE SET enabled=1,existing=0', (key,))
+        db.execute('UPDATE pdf_naming_moves SET enabled=-1 WHERE id=?', (key,))
+
+
 def set_setting(db, enabled):
     with locked(db):
         before = db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]

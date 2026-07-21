@@ -434,6 +434,21 @@ class DirectoryImport(unittest.TestCase):
         with zipfile.ZipFile(archive_path) as archive:
             self.assertEqual(set(engine.shared.zip_members(archive)), set(expected))
 
+    def test_filling_citation_metadata_renames_an_existing_file(self):
+        self.local_reference('PAPER001', title='Paper')
+        engine.pdf_naming.initialize(self.dst)
+        stored = self.data / 'files' / 'before.pdf'
+        stored.parent.mkdir(exist_ok=True)
+        stored.write_bytes(b'previously saved bytes')
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('PRIORPDF','PAPER001','old.pdf','application/pdf','files/before.pdf')")
+        engine.pdf_naming.drain(self.dst, self.data)
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        name = self.dst.execute("SELECT path FROM attachments WHERE id='PRIORPDF'").fetchone()[0]
+        self.assertTrue(name.startswith('files/2024/Smith'), name)
+        self.assertEqual((self.data / name).read_bytes(), b'previously saved bytes')
+
     def test_pdf_naming_override_uses_real_paths_and_survives_reimport(self):
         self.resolve()
         self.manifest['renameSourceFiles'] = False
