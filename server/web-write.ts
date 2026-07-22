@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { webEntity } from './web-read.ts';
+import { syncMappedTitle, webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
 
 type Data = Record<string, unknown>;
@@ -127,6 +127,7 @@ function itemWrite(
   delete data.version;
   delete data.key;
   if (typeof data.itemType !== 'string' || !data.itemType.trim()) reject(400, 'An itemType is required');
+  syncMappedTitle(data, change);
   if (file && data.itemType !== 'attachment') reject(400, 'A file must remain an attachment');
   for (const prop of ['tags', 'creators']) {
     if (prop in data && !Array.isArray(data[prop])) reject(400, prop + ' must be an array');

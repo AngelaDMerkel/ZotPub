@@ -84,6 +84,11 @@ function append(map: Map<string, string[]>, id: string, value: string) {
   else map.set(id, [value]);
 }
 
+export function syncMappedTitle(data: Fields, change: Fields = data) {
+  const field = schema.itemTypes[data.itemType]?.titleField;
+  if (field) data.title = data[field] = change[field] ?? change.title ?? data[field] ?? data.title ?? '';
+}
+
 function indexLibrary(db: DatabaseSync) {
   const items = new Map<string, Entity>();
   const collections = new Map<string, Entity>();
@@ -120,8 +125,7 @@ function indexLibrary(db: DatabaseSync) {
     }
     // Connector-provided attachments describe intermediate upload requests. The attachments table is authoritative.
     delete data.attachments;
-    const titleField = schema.itemTypes[data.itemType]?.titleField;
-    if (titleField) data.title = data[titleField] = data[titleField] || data.title || '';
+    syncMappedTitle(data);
     data.collections = [];
     data.tags = normalizedTags(data.tags);
     data.relations ||= {};

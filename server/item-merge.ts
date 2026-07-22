@@ -4,7 +4,7 @@ import { bindPromotedNotes, mergeConnectorItems, rewritePromotedNote } from './c
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
-import { normalizedTags, schema } from './web-read.ts';
+import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
@@ -44,7 +44,7 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
   }
   const titleField = schema.itemTypes[type].titleField ?? 'title';
   if (titleField !== 'title') {
-    for (const source of sources) source.data[titleField] ||= source.data.title || '';
+    for (const source of sources) syncMappedTitle(source.data);
     if (Object.hasOwn(choices, 'title')) {
       if (choices[titleField] && choices[titleField] !== choices.title) throw new RequestError(400, 'Conflicting title choices.');
       choices = { ...choices, [titleField]: choices.title };

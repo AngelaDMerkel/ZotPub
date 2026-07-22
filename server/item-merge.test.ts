@@ -307,6 +307,12 @@ test('mapped title choices also update the canonical title used for naming', asy
       JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get(a)?.data)).title,
       'After',
     );
+    const cleared = await webWrite(new Request('http://test/users/1/items/' + a, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [field]: '', version: item(a).version }),
+    }), db, dir);
+    assert.equal(cleared?.status, 204);
+    assert.equal(item(a)[field], '');
+    assert.equal(JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get(a)?.data)).title, '');
   }
 });
 

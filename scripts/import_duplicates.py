@@ -36,9 +36,13 @@ def missing_fields(incoming, existing, key, target):
     if incoming['itemType'] != existing.get('itemType'):
         return {}
     schema = SCHEMA.get(incoming['itemType'], {})
-    fields = dict.fromkeys(['title', 'creators', *schema.get('fields', [])])
-    return {f: incoming[f] for f in fields if populated(incoming, f) and (not populated(existing, f) or (f == 'title' and existing.get(f) == target))
-            and not (f == 'title' and incoming[f] == key)}
+    title = schema.get('titleField', 'title')
+    if title != 'title':
+        incoming = {**incoming, title: incoming.get(title, incoming.get('title'))}
+        existing = {**existing, title: existing.get(title, existing.get('title'))}
+    fields = dict.fromkeys([title, 'creators', *schema.get('fields', [])])
+    return {f: incoming[f] for f in fields if populated(incoming, f) and (not populated(existing, f) or (f == title and existing.get(f) == target))
+            and not (f == title and incoming[f] == key)}
 
 
 def policy(db, mode=None, enabled=None):
@@ -258,9 +262,12 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     if fields:
         now = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         data.update(fields, dateModified=now)
+        title = SCHEMA.get(data['itemType'], {}).get('titleField')
+        if title in fields:
+            data['title'] = fields[title]
         db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
                    (json.dumps(data, ensure_ascii=False), now, target))
-        if fields.keys() & {'title', 'date', 'creators', SCHEMA[incoming['itemType']].get('titleField')}:
+        if fields.keys() & {'title', 'date', 'creators', title}:
             queue_owner_files(db, target)
     if enrich and data.get('itemType') == incoming['itemType']:
         remember_metadata(db, key, incoming, accepted=data)
