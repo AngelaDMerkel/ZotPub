@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey, object, RequestError, transaction } from './library.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewritePromotedNote } from './connector.ts';
@@ -208,6 +209,22 @@ function encodeMergedItem(data: Data) {
   return encoded;
 }
 
+// Share the importers' per-source value receipts so replay respects later library edits.
+function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], merged: Data) {
+  db.exec('CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))');
+  const insert = db.prepare('INSERT OR IGNORE INTO zotero_import_values VALUES(?,?,?)');
+  for (const { key, data } of copies) {
+    for (const { tag } of normalizedTags(data.tags)) insert.run(key, 'tags', tag.trim());
+    for (const field of ['note', 'url', 'accessDate', 'rights']) {
+      const value = data[field];
+      if (typeof value === 'string' && value && (field === 'note' || value === merged[field])) {
+        const receipt = field + ':' + createHash('sha256').update(value).digest('hex');
+        insert.run(key, field === 'note' ? 'attachment-note' : 'scalars', receipt);
+      }
+    }
+  }
+}
+
 function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string) {
   const lookup = db.prepare(`SELECT a.name,a.mime,a.item_id,i.data AS base,i.updated,f.data AS overlay FROM attachments a
     LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
@@ -232,6 +249,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   keep.data.dateAdded ||= keep.updated;
   keep.data.dateModified = now;
   const encoded = encodeMergedItem(keep.data);
+  rememberAttachmentContributions(db, others, keep.data);
   if (keep.hasItem) {
     db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(encoded, now, keep.key);
     db.prepare('DELETE FROM web_file_data WHERE key=?').run(keep.key);

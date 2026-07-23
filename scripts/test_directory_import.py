@@ -154,6 +154,19 @@ class DirectoryImport(unittest.TestCase):
         for key in ['CHILD001', 'IMG00001', 'ATTACH01', 'ANNOT001']:
             self.assertTrue(self.dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone())
 
+    def test_consolidated_attachment_contributions_respect_subsequent_edits(self):
+        self.consolidate_imported_file()
+        incoming = {'note': 'Copy note', 'tags': [{'tag': 'Source'}], 'rights': 'License'}
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='KEEPFILE'", ('Main note\nCopy note',))
+            engine.duplicates.remember_file(self.dst, 'ATTACH01', 'KEEPFILE', incoming)
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.tags','$.rights') WHERE id='KEEPFILE'")
+            engine.duplicates.remember_file(self.dst, 'ATTACH01', 'KEEPFILE', incoming)
+        data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='KEEPFILE'").fetchone()[0])
+        self.assertEqual(data['note'], 'Main note\nCopy note')
+        self.assertNotIn('tags', data)
+        self.assertNotIn('rights', data)
+
     def test_known_alias_routes_children_after_type_change(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')

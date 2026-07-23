@@ -383,21 +383,31 @@ def remember_file(db, key, target, incoming):
         urls.append(uri)
     relations['dc:replaces'] = urls[0] if len(urls) == 1 else urls
     data['relations'] = relations
+    received = previous(db, key, 'scalars')
     for field in ('url', 'accessDate', 'rights'):
-        if not data.get(field) and incoming.get(field):
-            data[field] = incoming[field]
+        value = incoming.get(field)
+        if value:
+            receipt = scalar_receipt(field, value)
+            if not data.get(field) and receipt not in received:
+                data[field] = value
+            if data.get(field) == value:
+                remember(db, key, 'scalars', [receipt])
     note = incoming.get('note')
     if note:
         fingerprint = scalar_receipt('note', note)
-        if note != data.get('note') and fingerprint not in previous(db, key, 'attachment-note'):
+        # Older manual merges joined whole notes with a newline before receipts existed.
+        already_joined = '\n' + note + '\n' in '\n' + (data.get('note') or '') + '\n'
+        if not already_joined and fingerprint not in previous(db, key, 'attachment-note'):
             data['note'] = '\n'.join(filter(None, [data.get('note'), note]))
         remember(db, key, 'attachment-note', [fingerprint])
     tags = list(data.get('tags') or [])
-    seen = {identity('tags', tag) for tag in tags}
+    seen = {identity('tags', tag) for tag in tags} | {t.casefold() for t in previous(db, key, 'tags')}
     for tag in incoming.get('tags') or []:
-        if identity('tags', tag) not in seen:
+        value = identity('tags', tag)
+        if value and value not in seen:
             tags.append(tag)
-            seen.add(identity('tags', tag))
+            seen.add(value)
+    remember(db, key, 'tags', [identity('tags', t) for t in incoming.get('tags') or []])
     if tags:
         data['tags'] = tags
     if data != original:

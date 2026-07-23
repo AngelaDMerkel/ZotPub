@@ -190,6 +190,7 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   assert.equal(item('KEEP').title, 'Main PDF');
   assert.deepEqual(item('KEEP').tags.map((t: { tag: string }) => t.tag).sort(), ['from A', 'from B']);
   assert.equal(item('KEEP').note, '<p>Main note</p>\n<p>Other note</p>');
+  assert.deepEqual(db.prepare("SELECT field FROM zotero_import_values WHERE source='COPY' ORDER BY field").all().map(r => r.field), ['attachment-note', 'tags']);
   assert.equal(item('KEEP').relations['dc:replaces'], uri('COPY'));
   assert.equal(item('RELATED').relations['dc:relation'], uri('KEEP'));
   for (const key of ['MARK1', 'MARK2', 'LEGACY']) assert.equal(item(key).parentItem, 'KEEP');
