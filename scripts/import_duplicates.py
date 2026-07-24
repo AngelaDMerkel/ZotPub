@@ -369,20 +369,7 @@ class FileCopies:
         return None
 
 
-def remember_file(db, key, target, incoming):
-    """Keep the survivor's identity and record replacement provenance for later snapshots."""
-    row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
-    overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (target,)).fetchone()
-    data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
-    original = dict(data)
-    relations = dict(data.get('relations') or {})
-    replaced = relations.get('dc:replaces', [])
-    urls = list(replaced) if isinstance(replaced, list) else [replaced]
-    uri = 'http://zotero.org/users/1/items/' + key
-    if uri not in urls:
-        urls.append(uri)
-    relations['dc:replaces'] = urls[0] if len(urls) == 1 else urls
-    data['relations'] = relations
+def add_file_metadata(db, key, data, incoming):
     received = previous(db, key, 'scalars')
     for field in ('url', 'accessDate', 'rights'):
         value = incoming.get(field)
@@ -410,6 +397,25 @@ def remember_file(db, key, target, incoming):
     remember(db, key, 'tags', [identity('tags', t) for t in incoming.get('tags') or []])
     if tags:
         data['tags'] = tags
+
+
+def remember_file(db, key, target, *contributions):
+    """Keep the survivor's identity and record replacement provenance for later snapshots."""
+    row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
+    overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (target,)).fetchone()
+    data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
+    original = dict(data)
+    relations = dict(data.get('relations') or {})
+    replaced = relations.get('dc:replaces', [])
+    urls = list(replaced) if isinstance(replaced, list) else [replaced]
+    uri = 'http://zotero.org/users/1/items/' + key
+    if uri not in urls:
+        urls.append(uri)
+    relations['dc:replaces'] = urls[0] if len(urls) == 1 else urls
+    data['relations'] = relations
+    for incoming in contributions:
+        if incoming:
+            add_file_metadata(db, key, data, incoming)
     if data != original:
         encoded = json.dumps(data, ensure_ascii=False)
         if len(encoded.encode()) > 1048576:

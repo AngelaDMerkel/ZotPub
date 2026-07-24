@@ -808,20 +808,19 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         if target != key:
             if not current or actual != spec['sha256']:
                 raise Problem('verification', 'Merged attachment changed during import: ' + target)
-            if current:
-                placeholder = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
-                metadata = json.loads(placeholder[0]) if placeholder else data_by_key[key]
-                if placeholder and (metadata.get('itemType') != 'attachment' or metadata.get('deleted')
-                                    or metadata.get('parentItem') != source_parent
-                                    or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
-                    raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
-                duplicates.remember_file(dst, key, target, metadata)
-                if placeholder:
-                    duplicates.route_stored_file_links(dst, key, target)
-                    dst.execute('DELETE FROM items WHERE id=?', (key,))
-            audit(report, 'files', key, 'verified' if current and actual == spec['sha256'] else 'preserved',
+            row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+            placeholder = json.loads(row[0]) if row else None
+            if row and (placeholder.get('itemType') != 'attachment' or placeholder.get('deleted')
+                        or placeholder.get('parentItem') != source_parent
+                        or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
+                raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
+            duplicates.remember_file(dst, key, target, placeholder, data_by_key[key])
+            if row:
+                duplicates.route_stored_file_links(dst, key, target)
+                dst.execute('DELETE FROM items WHERE id=?', (key,))
+            audit(report, 'files', key, 'verified',
                   name=spec['name'], parent=source_parent, targetKey=target, sourceSHA256=spec['sha256'],
-                  destinationSHA256=actual if current else None, reason='Reused merged attachment ' + target)
+                  destinationSHA256=actual, reason='Reused merged attachment ' + target)
             continue
         data_row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         data = json.loads(data_row[0]) if data_row else {}

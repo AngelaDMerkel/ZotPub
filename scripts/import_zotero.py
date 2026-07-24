@@ -248,6 +248,11 @@ def mark(dst, kind, key):
     dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
 
 
+def attachment_metadata(src, library, key):
+    item = src.execute("SELECT *, 'attachment' AS itemType FROM items WHERE libraryID=? AND key=?", (library, key)).fetchone()
+    return metadata(src, item, False, include_children=False)
+
+
 def source_aliases(src, library, aliases):
     return src.execute("""SELECT i.key,a.path,a.contentType FROM itemAttachments a
         JOIN items i USING(itemID) WHERE i.libraryID=? AND i.key IN (SELECT value FROM json_each(?))
@@ -318,6 +323,10 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
         counts['attachment_errors'] += 1
         print(f'{key}: source file could not be verified against merged attachment {target}', file=sys.stderr)
     redirects = index.redirects(matches, file_aliases)
+    for key in digests.keys() & file_aliases.keys():
+        incoming = attachment_metadata(src, library, key)
+        duplicates.rewrite_note(incoming, redirects)
+        duplicates.remember_file(dst, key, file_aliases[key], incoming)
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
@@ -472,9 +481,8 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                     if parent in shared_parents:
                         target = copies.find(parent, staged.stat().st_size, digest.hexdigest())
                         if target:
-                            note = src.execute('SELECT n.note FROM itemNotes n JOIN items i USING(itemID) WHERE i.key=? AND i.libraryID=?', (key, library)).fetchone()
-                            incoming = placeholder if placeholder is not None else ({'note': note[0]} if note else {})
-                            duplicates.remember_file(dst, key, target, incoming)
+                            incoming = attachment_metadata(src, library, key)
+                            duplicates.remember_file(dst, key, target, placeholder, incoming)
                             duplicates.route_stored_file_links(dst, key, target)
                             if placeholder is not None:
                                 dst.execute('DELETE FROM items WHERE id=?', (key,))

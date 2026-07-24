@@ -232,8 +232,19 @@ class DirectoryImport(unittest.TestCase):
         stored.write_bytes((self.source/'storage'/'ATTACH01'/'paper.pdf').read_bytes())
         with self.dst:
             self.dst.execute("INSERT INTO attachments VALUES('KEEPFILE','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
         self.fixture.options.duplicates = 'fill-missing'
         self.fixture.run_import()
+        def saved():
+            return json.loads(self.dst.execute("SELECT data FROM web_file_data WHERE key='KEEPFILE'").fetchone()[0])
+        self.assertEqual(saved()['tags'], [{'tag': 'Research', 'type': 0}])
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
+            src.execute("INSERT INTO itemDataValues(valueID,value) VALUES(21,'Source license')")
+            src.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(2,11,21)')
+        self.fixture.run_import()
+        self.assertEqual(saved()['rights'], 'Source license')
         self.assertFalse(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
 
