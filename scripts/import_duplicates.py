@@ -240,6 +240,13 @@ class MatchIndex:
                     fields={name: field_preview(value) for name, value in fields.items()})
 
 
+def encode_merged(data, kind):
+    encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+    if len(encoded.encode()) > 1048576:
+        raise ValueError(f'Merged {kind} metadata is too large.')
+    return encoded
+
+
 def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     key, target = match['key'], match['target']
     if key != target:
@@ -266,7 +273,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         if title in fields:
             data['title'] = fields[title]
         db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
-                   (json.dumps(data, ensure_ascii=False), now, target))
+                   (encode_merged(data, 'reference'), now, target))
         if fields.keys() & {'title', 'date', 'creators', title}:
             queue_owner_files(db, target)
     if enrich and data.get('itemType') == incoming['itemType']:
@@ -417,9 +424,7 @@ def remember_file(db, key, target, *contributions):
         if incoming:
             add_file_metadata(db, key, data, incoming)
     if data != original:
-        encoded = json.dumps(data, ensure_ascii=False)
-        if len(encoded.encode()) > 1048576:
-            raise ValueError('Merged attachment metadata is too large.')
+        encoded = encode_merged(data, 'attachment')
         if row:
             db.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (encoded,target))
             db.execute('DELETE FROM web_file_data WHERE key=?', (target,))

@@ -264,6 +264,17 @@ class DirectoryImport(unittest.TestCase):
             self.assertEqual(self.dst.execute("SELECT id FROM attachments WHERE item_id='DEST0001'").fetchall(), [('KEEPFILE',)])
             self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
 
+    def test_oversized_reference_enrichment_rolls_back(self):
+        self.local_reference('PAPER001', extra='€' * 200000)
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("UPDATE itemDataValues SET value=? WHERE valueID=3", ('水' * 200000,))
+        self.manifest['allowMissing'] = True
+        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+        with self.assertRaisesRegex(ValueError, 'reference metadata is too large'):
+            self.run_job('import')
+        self.assertFalse(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0])
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM attachments').fetchone()[0], 0)
+
     def test_new_snapshot_skip_then_fill_empty_fields(self):
         self.manifest.update(allowMissing=True, duplicateMode='skip')
         self.local_reference('PAPER001', abstractNote='Local abstract')
