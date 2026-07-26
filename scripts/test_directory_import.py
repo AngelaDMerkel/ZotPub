@@ -205,10 +205,12 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.review_duplicates(), [])
         self.local_reference('PAPER001')
         self.run_job('import')
+        self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='PAPER001'").fetchone())
         match, = self.review_duplicates()
         self.assertIn('abstractNote', match['fields'])
         self.assertIn('tags', match['fields'])
         self.run_job('import')
+        self.assertTrue(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='PAPER001' AND collection_id='COLLECT2'").fetchone())
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0],'Abstract text')
 
     def test_remapped_note_links_and_encoded_citations(self):
