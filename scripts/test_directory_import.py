@@ -211,6 +211,7 @@ class DirectoryImport(unittest.TestCase):
         self.assertIn('tags', match['fields'])
         self.run_job('import')
         self.assertTrue(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='PAPER001' AND collection_id='COLLECT2'").fetchone())
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.dateAdded') FROM items WHERE id='PAPER001'").fetchone()[0], '2025')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0],'Abstract text')
 
     def test_remapped_note_links_and_encoded_citations(self):

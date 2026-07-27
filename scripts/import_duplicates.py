@@ -262,13 +262,15 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     remember(db, key, 'baseline', ['1'])
     if mode == 'skip':
         return []
-    data = json.loads(db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
+    raw, updated = db.execute('SELECT data,updated FROM items WHERE id=?', (target,)).fetchone()
+    data = json.loads(raw)
     fields = metadata_delta(db, incoming, data, key, target, enrich)
     if allowed_fields is not None:
         fields = {k: v for k, v in fields.items() if k in allowed_fields}
     if fields:
         now = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         data.update(fields, dateModified=now)
+        data['dateAdded'] = data.get('dateAdded') or updated
         title = SCHEMA.get(data['itemType'], {}).get('titleField')
         if title in fields:
             data['title'] = fields[title]
