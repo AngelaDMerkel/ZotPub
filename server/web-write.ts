@@ -1,3 +1,4 @@
+import { ensureAttachmentOwner } from './library.ts';
 import { randomBytes } from 'node:crypto';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
@@ -177,7 +178,10 @@ function itemWrite(
   }
   if (file && (replace || 'parentItem' in change)) {
     const owner = String(parent || key);
-    if (file.item_id !== owner) db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(owner, key);
+    if (file.item_id !== owner) {
+      if (!ensureAttachmentOwner(db, owner)) reject(409, 'The destination note could not be identified.');
+      db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(owner, key);
+    }
     db.prepare("UPDATE web_file_data SET data=json_remove(data,'$.parentItem') WHERE key=? AND json_type(data,'$.parentItem') IS NOT NULL")
       .run(key);
   }

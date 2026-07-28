@@ -11,6 +11,23 @@ export class RequestError extends Error {
   }
 }
 
+// SQLite needs a real item row when a managed image moves under a legacy embedded note.
+export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
+  if (db.prepare('SELECT 1 FROM items WHERE id=?').get(key)) return true;
+  const notes = db.prepare(`SELECT i.id,i.updated,n.key AS position,n.value AS data
+    FROM items i,json_each(i.data,'$.notes') n
+    WHERE CASE WHEN n.type='object' THEN json_extract(n.value,'$.key') END=? LIMIT 2`).all(key);
+  if (notes.length !== 1) return false;
+  const row = notes[0];
+  const note = JSON.parse(String(row.data));
+  note.itemType = 'note';
+  note.parentItem ||= row.id;
+  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(note), note.dateModified || row.updated);
+  db.prepare("UPDATE items SET data=json_remove(data,?),version=version+1 WHERE id=?")
+    .run('$.notes[' + row.position + ']', row.id);
+  return true;
+}
+
 export function openLibrary(root: string) {
   mkdirSync(join(root, 'files'), { recursive: true });
   const db = new DatabaseSync(join(root, 'library.sqlite'));

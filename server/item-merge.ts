@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { key as newKey, object, RequestError, transaction } from './library.ts';
+import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewritePromotedNote } from './connector.ts';
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
@@ -283,12 +283,6 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);
     db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
-    // Repair historical reparent operations before moving children or trashing their old owner.
-    const selection = JSON.stringify(sources.map(source => source.key));
-    db.prepare(`UPDATE attachments AS a SET item_id=o.owner FROM web_attachment_owners o
-      WHERE o.id=a.id AND o.owner!=o.stored_owner AND
-      (o.owner IN (SELECT value FROM json_each(?)) OR o.stored_owner IN (SELECT value FROM json_each(?)))`)
-      .run(selection, selection);
     const write = db.prepare('UPDATE items SET data=?,version=version+1,updated=? WHERE id=?');
     keep.data = data;
     for (const source of sources) promoteChildren(db, source, keep.key);
@@ -300,6 +294,13 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
       write.run(source === keep ? encodeMergedItem(source.data) : JSON.stringify(source.data), now, source.key);
     }
     const selected = '(SELECT value FROM json_each(?))';
+    const selection = JSON.stringify(sources.map(source => source.key));
+    const moves = db.prepare(`SELECT id,owner FROM web_attachment_owners WHERE owner!=stored_owner
+      AND (owner IN ${selected} OR stored_owner IN ${selected})`).all(selection, selection);
+    for (const move of moves) {
+      if (!ensureAttachmentOwner(db, String(move.owner))) throw new RequestError(409, 'The attachment owner could not be identified.');
+      db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(move.owner, move.id);
+    }
     db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)
       .run(keep.key, ids);
     reparentChildren(db, ids, keep.key, now);

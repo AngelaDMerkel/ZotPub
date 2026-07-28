@@ -296,6 +296,23 @@ test('moving a managed attachment protects it from merges of its former parent',
   assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
 });
 
+test('moving an embedded image materializes its legacy parent note', async t => {
+  const { db, dir, add, item } = fixture(t);
+  add('PARENT', { itemType: 'book', notes: [{ key: 'NOTE', note: 'Manuscript', tags: ['draft'] }] });
+  add('IMAGE', { itemType: 'attachment', linkMode: 'embedded_image', parentItem: 'PARENT' });
+  db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run('IMAGE', 'PARENT', 'image.png', 'image/png', 'files/image.png');
+  const response = await webWrite(new Request('http://test/users/1/items/IMAGE', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version: item('IMAGE').version, parentItem: 'NOTE' }),
+  }), db, dir);
+  assert.equal(response?.status, 204);
+  assert.equal(db.prepare("SELECT item_id FROM attachments WHERE id='IMAGE'").get()?.item_id, 'NOTE');
+  assert.equal(item('NOTE').parentItem, 'PARENT');
+  assert.equal(item('NOTE').note, 'Manuscript');
+  assert.deepEqual(item('NOTE').tags, [{ tag: 'draft' }]);
+  assert.deepEqual(JSON.parse(String(db.prepare("SELECT data FROM items WHERE id='PARENT'").get()?.data)).notes, []);
+});
+
 test('mapped title choices also update the canonical title used for naming', async (t) => {
   const { db, dir, add, selection, item } = fixture(t);
   for (const [type, field] of [['case', 'caseName'], ['email', 'subject'], ['statute', 'nameOfAct']]) {
