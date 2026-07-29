@@ -183,11 +183,17 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
         }
       }
       if (changed) {
+        const previousBytes = Buffer.byteLength(String(row.data));
         if (table === 'items') {
-          data.dateAdded ||= row.updated;
-          data.dateModified = now;
-          update.run(encodeMergedItem(data), now, row.key);
-        } else update.run(encodeMergedItem(data), row.key);
+          // Preserve legacy timestamps when adding them would grow an already oversized record.
+          if (previousBytes > maxItemBytes) {
+            update.run(encodeMergedItem(data, previousBytes), row.updated, row.key);
+          } else {
+            data.dateAdded ||= row.updated;
+            data.dateModified = now;
+            update.run(encodeMergedItem(data), now, row.key);
+          }
+        } else update.run(encodeMergedItem(data, previousBytes), row.key);
       }
     }
   }
@@ -203,9 +209,10 @@ function reparentChildren(db: DatabaseSync, ids: string, target: string, now: st
   db.prepare(`UPDATE attachments SET item_id=? WHERE item_id IN ${selected}`).run(target, ids);
 }
 
-function encodeMergedItem(data: Data) {
+const maxItemBytes = 1048576;
+function encodeMergedItem(data: Data, previousBytes = 0) {
   const encoded = JSON.stringify(data);
-  if (Buffer.byteLength(encoded) > 1048576) throw new RequestError(413, 'Merged item metadata is too large.');
+  if (Buffer.byteLength(encoded) > Math.max(maxItemBytes, previousBytes)) throw new RequestError(413, 'Merged item metadata is too large.');
   return encoded;
 }
 

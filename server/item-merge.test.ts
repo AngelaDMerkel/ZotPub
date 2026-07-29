@@ -396,6 +396,18 @@ test('connector updates preserve tags and collections contributed by the other m
   assert.deepEqual(new Set(item('KEEP').collections), new Set(['old', 'new']));
 });
 
+test('link repairs in oversized legacy notes allow equal or shorter content', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const key of ['A', 'B', 'LONGER']) add(key, { itemType: 'book' });
+  const prefix = 'x'.repeat(1048576) + ' zotero://select/library/items/';
+  add('NOTE', { itemType: 'note', note: prefix + 'B' });
+  await assert.rejects(mergeItems(db, { items: selection('LONGER', 'B') }, dir), { status: 413 });
+  assert.equal(item('NOTE').note, prefix + 'B');
+  await mergeItems(db, { items: selection('A', 'B') }, dir);
+  assert.equal(item('NOTE').note, prefix + 'A');
+  assert.equal(item('NOTE').dateAdded, '2025-01-01');
+});
+
 test('oversized combined attachment notes roll back without removing either file', async (t) => {
   const { db, dir, add, item, selection } = fixture(t);
   for (const k of ['A', 'B']) {
