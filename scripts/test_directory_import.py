@@ -119,6 +119,18 @@ class DirectoryImport(unittest.TestCase):
             self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.title') FROM items WHERE id='ATTACH01'").fetchone()[0], 'Independent')
 
+    def test_same_key_different_pdf_holds_annotations_in_both_importers(self):
+        self.local_reference('PAPER001')
+        path = self.data / 'files' / 'nas.pdf'
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'different PDF')
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','PAPER001','nas.pdf','application/pdf','files/nas.pdf')")
+        self.manifest['allowMissing'] = True
+        self.assertEqual(self.run_job('import')['preserved']['annotations'], 1)
+        self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
+        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+
     def test_changed_retired_file_holds_annotations_in_both_importers(self):
         self.consolidate_imported_file()
         pdf = self.source / 'storage' / 'ATTACH01' / 'paper.pdf'

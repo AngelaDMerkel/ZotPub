@@ -943,13 +943,24 @@ def execute(command, source, data, manifest):
                 matches = current
                 ensure_tracking(dst)
                 file_aliases = duplicates.attachment_redirects(dst)
-                for key in file_aliases.keys() & attachments.keys():
-                    target = file_aliases[key]
+                existing = duplicates.file_targets(dst, file_aliases)
+                for key in existing.keys() & attachments.keys():
+                    target = existing[key]
                     row = dst.execute('SELECT path FROM attachments WHERE id=?', (target,)).fetchone()
                     spec = available.get(key)
-                    if not row or not spec or managed_digest(dst, data, target, row[0]) != spec['sha256']:
-                        held[key] = 'Source file could not be verified against merged attachment ' + target
-                        del file_aliases[key]
+                    reason = 'Source file could not be verified against attachment ' + target
+                    if key == target and not spec:
+                        for child, record in records.items():
+                            if record['parent'] == key and record['itemType'] == 'annotation':
+                                held[child] = reason
+                        continue
+                    if row and spec:
+                        actual = managed_digest(dst, data, target, row[0])
+                        if actual == spec['sha256'] or (key == target and spec.get('snapshotMembers') and
+                                snapshot_matches(shared.confined(data, row[0]), spec['snapshotMembers'])):
+                            continue
+                    held[key] = reason
+                    file_aliases.pop(key, None)
                 held = held_records(records, held)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)

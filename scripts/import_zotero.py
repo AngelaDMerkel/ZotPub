@@ -259,9 +259,9 @@ def source_aliases(src, library, aliases):
         AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library, json.dumps(list(aliases))))
 
 
-def alias_checksums(options, src, dst, library):
+def source_checksums(options, src, dst, library):
     digests = {}
-    for key, path, mime in source_aliases(src, library, duplicates.attachment_redirects(dst)):
+    for key, path, mime in source_aliases(src, library, duplicates.file_targets(dst, duplicates.attachment_redirects(dst))):
         digests[key] = None
         if not (path or '').startswith('storage:'):
             continue
@@ -309,8 +309,9 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
     matches = index.plan(identities, details=False)
     file_aliases = duplicates.attachment_redirects(dst)
     held = set()
-    for key, _, _ in source_aliases(src, library, file_aliases):
-        target = file_aliases[key]
+    existing = duplicates.file_targets(dst, file_aliases)
+    for key, _, _ in source_aliases(src, library, existing):
+        target = existing[key]
         row = dst.execute('SELECT path FROM attachments WHERE id=?', (target,)).fetchone()
         if row and digests.get(key) and row[0].startswith('files/'):
             path = confined(options.data, row[0])
@@ -319,9 +320,9 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
                     if digest_stream(handle) == digests[key]:
                         continue
         held.add(key)
-        del file_aliases[key]
+        file_aliases.pop(key, None)
         counts['attachment_errors'] += 1
-        print(f'{key}: source file could not be verified against merged attachment {target}', file=sys.stderr)
+        print(f'{key}: source file could not be verified against attachment {target}', file=sys.stderr)
     redirects = index.redirects(matches, file_aliases)
     for key in digests.keys() & file_aliases.keys():
         incoming = attachment_metadata(src, library, key)
@@ -548,7 +549,7 @@ def run(opts):
         counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
         pdf_naming.initialize(dst)
         rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
-        digests = alias_checksums(opts, src, dst, library[0])
+        digests = source_checksums(opts, src, dst, library[0])
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')

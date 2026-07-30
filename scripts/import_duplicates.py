@@ -302,6 +302,10 @@ def attachment_redirects(db):
     return {key: next(iter(values)) for key, values in targets.items()
             if len(values) == 1 and not db.execute(occupied, (key, key)).fetchone()}
 
+def file_targets(db, aliases):
+    return {**{key: key for key, in db.execute('SELECT id FROM attachments')}, **aliases}
+
+
 _NOTE_ITEM = re.compile(
     r'(https?://zotero\.org/users/1/items/|zotero://(?:select|open-pdf)/library/items/|'
     r'https?%3a%2f%2fzotero\.org%2fusers%2f1%2fitems%2f|zotero%3a%2f%2f(?:select|open-pdf)%2flibrary%2fitems%2f)'
