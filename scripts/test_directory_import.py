@@ -119,6 +119,22 @@ class DirectoryImport(unittest.TestCase):
             self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.title') FROM items WHERE id='ATTACH01'").fetchone()[0], 'Independent')
 
+    def test_consolidating_placeholder_redirects_both_related_links(self):
+        uri = 'http://zotero.org/users/1/items/'
+        self.local_reference('PAPER001')
+        self.local_reference('ATTACH01', itemType='attachment', parentItem='PAPER001', relations={'dc:relation': uri + 'OTHER001'})
+        self.local_reference('OTHER001', relations={'dc:relation': uri + 'ATTACH01'})
+        path = self.data / 'files' / 'kept.pdf'
+        path.parent.mkdir(exist_ok=True)
+        shutil.copyfile(self.source / 'storage' / 'ATTACH01' / 'paper.pdf', path)
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('KEEPFILE','PAPER001','kept.pdf','application/pdf','files/kept.pdf')")
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        for query, other in [("SELECT data FROM items WHERE id='OTHER001'", 'KEEPFILE'),
+                             ("SELECT data FROM web_file_data WHERE key='KEEPFILE'", 'OTHER001')]:
+            self.assertEqual(json.loads(self.dst.execute(query).fetchone()[0])['relations']['dc:relation'], uri + other)
+
     def test_same_key_different_pdf_holds_annotations_in_both_importers(self):
         self.local_reference('PAPER001')
         path = self.data / 'files' / 'nas.pdf'

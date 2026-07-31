@@ -419,12 +419,13 @@ def remember_file(db, key, target, *contributions):
     data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
     original = dict(data)
     relations = dict(data.get('relations') or {})
-    replaced = relations.get('dc:replaces', [])
-    urls = list(replaced) if isinstance(replaced, list) else [replaced]
-    uri = 'http://zotero.org/users/1/items/' + key
-    if uri not in urls:
-        urls.append(uri)
-    relations['dc:replaces'] = urls[0] if len(urls) == 1 else urls
+    for contribution in (*contributions, {'relations': {'dc:replaces': 'http://zotero.org/users/1/items/' + key}}):
+        for name, urls in (contribution or {}).get('relations', {}).items():
+            prior = relations.get(name, [])
+            values = list(dict.fromkeys((prior if isinstance(prior, list) else [prior]) +
+                                        (urls if isinstance(urls, list) else [urls])))
+            if values:
+                relations[name] = values[0] if len(values) == 1 else values
     data['relations'] = relations
     for incoming in contributions:
         if incoming:
@@ -442,16 +443,32 @@ def remember_file(db, key, target, *contributions):
 def route_stored_file_links(db, old, new):
     # Mounted imports publish files after reference metadata. Resolve links
     # and annotations in the transaction that first recognizes identical bytes.
-    for key, raw in db.execute("SELECT id,data FROM items WHERE instr(data,?)>0", (old,)).fetchall():
-        data = json.loads(raw)
-        changed = rewrite_note(data, {old:new})
-        for child in [data, *(data.get('annotations') or []), *(data.get('notes') or [])]:
-            if not isinstance(child, dict):
-                continue
-            if child.get('parentItem') == old:
-                child['parentItem'] = new
-                changed = True
-            if rewrite_note(child, {old:new}):
-                changed = True
-        if changed:
-            db.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(data,ensure_ascii=False), key))
+    for table, column in [('items', 'id'), ('web_file_data', 'key')]:
+        for key, raw in db.execute(f'SELECT {column},data FROM {table} WHERE instr(data,?)>0', (old,)):
+            data = json.loads(raw)
+            for child in [data, *(data.get('annotations') or []), *(data.get('notes') or [])]:
+                if not isinstance(child, dict):
+                    continue
+                if child.get('parentItem') == old:
+                    child['parentItem'] = new
+                rewrite_note(child, {old: new})
+                relations = child.get('relations') or {}
+                related = relations.get('dc:relation')
+                if related:
+                    urls = []
+                    for url in related if isinstance(related, list) else [related]:
+                        match = ITEM_URI.fullmatch(url)
+                        target = new if match and match[1] == old else (match[1] if match else None)
+                        if target == child.get('key', key):
+                            continue
+                        if match and match[1] == old:
+                            url = 'http://zotero.org/users/1/items/' + new
+                        if url not in urls:
+                            urls.append(url)
+                    if urls:
+                        relations['dc:relation'] = urls[0] if len(urls) == 1 else urls
+                    else:
+                        del relations['dc:relation']
+            if data != json.loads(raw):
+                version = ',version=version+1' if table == 'items' else ''
+                db.execute(f'UPDATE {table} SET data=?{version} WHERE {column}=?', (json.dumps(data, ensure_ascii=False), key))
