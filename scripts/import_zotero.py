@@ -324,10 +324,12 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
         counts['attachment_errors'] += 1
         print(f'{key}: source file could not be verified against attachment {target}', file=sys.stderr)
     redirects = index.redirects(matches, file_aliases)
-    for key in digests.keys() & file_aliases.keys():
+    for key in digests.keys() & existing.keys() - held:
+        if key not in file_aliases and enabled is not True:
+            continue
         incoming = attachment_metadata(src, library, key)
         duplicates.rewrite_note(incoming, redirects)
-        duplicates.remember_file(dst, key, file_aliases[key], incoming)
+        duplicates.remember_file(dst, key, existing[key], incoming)
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
@@ -494,6 +496,8 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
                         mark(dst, 'attachment', key)
+                        if enabled is True:
+                            duplicates.remember_file(dst, key, key, attachment_metadata(src, library, key))
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise

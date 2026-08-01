@@ -776,7 +776,7 @@ def match_import_files(dst, root, available, records, matches, aliases):
             staged[identity] = key
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich):
     missing = {entry['key'] for entry in report['missing']}
     for key in sorted(files, key=lambda k: k in file_aliases):
         spec = files[key]
@@ -865,6 +865,8 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             and not data.get('deleted')
             and data.get('parentItem') == source_parent
         )
+        if same and enrich:
+            duplicates.remember_file(dst, key, key, data_by_key[key])
         audit(
             report,
             'files',
@@ -968,7 +970,7 @@ def execute(command, source, data, manifest):
                     src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, index.redirects(matches, file_aliases)
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
                 dst.commit()

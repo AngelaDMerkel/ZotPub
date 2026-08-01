@@ -135,6 +135,24 @@ class DirectoryImport(unittest.TestCase):
                              ("SELECT data FROM web_file_data WHERE key='KEEPFILE'", 'OTHER001')]:
             self.assertEqual(json.loads(self.dst.execute(query).fetchone()[0])['relations']['dc:relation'], uri + other)
 
+    def test_same_key_attachment_accepts_new_metadata_once(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'New PDF note','')")
+            src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
+        self.fixture.run_import()
+        def attachment():
+            return json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()[0])
+        self.assertEqual(attachment()['note'], 'New PDF note')
+        self.assertEqual(attachment()['tags'][0]['tag'], 'Research')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.note','$.tags') WHERE id='ATTACH01'")
+        self.run_job('import')
+        self.assertNotIn('note', attachment())
+        self.assertNotIn('tags', attachment())
+        self.assertNotIn('dc:replaces', attachment().get('relations', {}))
+
     def test_same_key_different_pdf_holds_annotations_in_both_importers(self):
         self.local_reference('PAPER001')
         path = self.data / 'files' / 'nas.pdf'

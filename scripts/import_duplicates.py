@@ -419,14 +419,16 @@ def remember_file(db, key, target, *contributions):
     data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
     original = dict(data)
     relations = dict(data.get('relations') or {})
-    for contribution in (*contributions, {'relations': {'dc:replaces': 'http://zotero.org/users/1/items/' + key}}):
+    provenance = {'dc:replaces': 'http://zotero.org/users/1/items/' + key} if key != target else {}
+    for contribution in (*contributions, {'relations': provenance}):
         for name, urls in (contribution or {}).get('relations', {}).items():
             prior = relations.get(name, [])
             values = list(dict.fromkeys((prior if isinstance(prior, list) else [prior]) +
                                         (urls if isinstance(urls, list) else [urls])))
             if values:
                 relations[name] = values[0] if len(values) == 1 else values
-    data['relations'] = relations
+    if relations:
+        data['relations'] = relations
     for incoming in contributions:
         if incoming:
             add_file_metadata(db, key, data, incoming)
