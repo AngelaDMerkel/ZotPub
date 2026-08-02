@@ -165,6 +165,15 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
+    def test_mounted_import_ignores_metadata_from_trashed_source_parent(self):
+        self.consolidate_imported_file()
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Discarded','')")
+        self.fixture.run_import()
+        data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='KEEPFILE'").fetchone()[0])
+        self.assertFalse(data.get('note'))
+
     def test_changed_retired_file_holds_annotations_in_both_importers(self):
         self.consolidate_imported_file()
         pdf = self.source / 'storage' / 'ATTACH01' / 'paper.pdf'

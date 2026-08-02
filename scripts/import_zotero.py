@@ -253,10 +253,16 @@ def attachment_metadata(src, library, key):
     return metadata(src, item, False, include_children=False)
 
 
-def source_aliases(src, library, aliases):
-    return src.execute("""SELECT i.key,a.path,a.contentType FROM itemAttachments a
-        JOIN items i USING(itemID) WHERE i.libraryID=? AND i.key IN (SELECT value FROM json_each(?))
-        AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library, json.dumps(list(aliases))))
+LIVE_FILES = """FROM itemAttachments a JOIN items i USING(itemID)
+    LEFT JOIN items p ON p.itemID=a.parentItemID LEFT JOIN itemNotes n ON n.itemID=p.itemID
+    WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+    AND coalesce(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)
+    AND coalesce(n.parentItemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)"""
+
+
+def source_aliases(src, library, targets):
+    return src.execute(f"""SELECT i.key,a.path,a.contentType {LIVE_FILES}
+        AND i.key IN (SELECT value FROM json_each(?))""", (library, json.dumps(list(targets))))
 
 
 def source_checksums(options, src, dst, library):
@@ -434,10 +440,8 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
     shared_parents = set(targets.values()) if enabled is not False else set()
     copies = duplicates.FileCopies(dst, shared_parents, lambda rel: confined(options.data, rel))
     file_aliases = duplicates.attachment_redirects(dst)
-    records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
-        FROM itemAttachments a JOIN items i USING(itemID) LEFT JOIN items p ON p.itemID=a.parentItemID
-        WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
-        AND COALESCE(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)
+    records = src.execute(f'''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
+        {LIVE_FILES}
         ORDER BY COALESCE(p.key,i.key) IN (SELECT value FROM json_each(?)), i.itemID''',
         (library, json.dumps([k for k, target in targets.items() if target and target != k])))
     deleted = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
