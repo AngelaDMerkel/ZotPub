@@ -778,6 +778,7 @@ def match_import_files(dst, root, available, records, matches, aliases):
 
 def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich):
     missing = {entry['key'] for entry in report['missing']}
+    retired = {}
     for key in sorted(files, key=lambda k: k in file_aliases):
         spec = files[key]
         if key in held and key not in missing:
@@ -817,8 +818,8 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.remember_file(dst, key, target, placeholder, data_by_key[key])
+            retired[key] = target
             if row:
-                duplicates.route_stored_file_links(dst, key, target)
                 dst.execute('DELETE FROM items WHERE id=?', (key,))
             audit(report, 'files', key, 'verified',
                   name=spec['name'], parent=source_parent, targetKey=target, sourceSHA256=spec['sha256'],
@@ -880,6 +881,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         )
         dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
         dst.execute('INSERT OR IGNORE INTO zotero_directory_files VALUES(?,?,?)', (key, relative, actual))
+    duplicates.route_stored_file_links(dst, retired)
 
 
 def execute(command, source, data, manifest):

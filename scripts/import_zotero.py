@@ -336,6 +336,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
         incoming = attachment_metadata(src, library, key)
         duplicates.rewrite_note(incoming, redirects)
         duplicates.remember_file(dst, key, existing[key], incoming)
+    duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in digests.keys() & file_aliases.keys()})
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
@@ -490,7 +491,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         if target:
                             incoming = attachment_metadata(src, library, key)
                             duplicates.remember_file(dst, key, target, placeholder, incoming)
-                            duplicates.route_stored_file_links(dst, key, target)
+                            duplicates.route_stored_file_links(dst, {key: target})
                             if placeholder is not None:
                                 dst.execute('DELETE FROM items WHERE id=?', (key,))
                             continue

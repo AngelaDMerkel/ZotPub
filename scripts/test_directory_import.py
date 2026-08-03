@@ -122,7 +122,7 @@ class DirectoryImport(unittest.TestCase):
     def test_consolidating_placeholder_redirects_both_related_links(self):
         uri = 'http://zotero.org/users/1/items/'
         self.local_reference('PAPER001')
-        self.local_reference('ATTACH01', itemType='attachment', parentItem='PAPER001', relations={'dc:relation': uri + 'OTHER001'})
+        self.local_reference('ATTACH01', itemType='attachment', parentItem='PAPER001', relations={'dc:relation': [uri + 'OTHER001', uri + 'KEEPFILE']})
         self.local_reference('OTHER001', relations={'dc:relation': uri + 'ATTACH01'})
         path = self.data / 'files' / 'kept.pdf'
         path.parent.mkdir(exist_ok=True)
@@ -176,6 +176,9 @@ class DirectoryImport(unittest.TestCase):
 
     def test_changed_retired_file_holds_annotations_in_both_importers(self):
         self.consolidate_imported_file()
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(80,3,1,'NEWNOTE1','2025-01-01','2025-01-01')")
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(80,1,'zotero://open-pdf/library/items/ATTACH01','New')")
         pdf = self.source / 'storage' / 'ATTACH01' / 'paper.pdf'
         relative = pdf.relative_to(self.source).as_posix()
         entry = next(f for f in self.manifest['files'] if f['path'] == relative)
@@ -192,6 +195,8 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
         pdf.write_bytes(b'%PDF-local')
+        self.assertEqual(self.fixture.run_import()['attachment_errors'], 0)
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='NEWNOTE1'").fetchone()[0], 'zotero://open-pdf/library/items/KEEPFILE')
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0], 'KEEPFILE')
 

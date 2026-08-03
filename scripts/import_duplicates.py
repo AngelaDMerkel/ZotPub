@@ -442,35 +442,57 @@ def remember_file(db, key, target, *contributions):
     db.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
 
 
-def route_stored_file_links(db, old, new):
-    # Mounted imports publish files after reference metadata. Resolve links
-    # and annotations in the transaction that first recognizes identical bytes.
+def redirect_related(data, owner, redirects, survivors):
+    relations = data.get('relations') or {}
+    related = relations.get('dc:relation')
+    if not related:
+        return False
+    original = related if isinstance(related, list) else [related]
+    urls = []
+    for url in original:
+        match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+        if match and match[1] == owner and owner in survivors:
+            continue
+        if match and match[1] in redirects:
+            target = redirects[match[1]]
+            if target == owner:
+                continue
+            url = 'http://zotero.org/users/1/items/' + target
+        if url not in urls:
+            urls.append(url)
+    if urls == original:
+        return False
+    if urls:
+        relations['dc:relation'] = urls[0] if len(urls) == 1 else urls
+    else:
+        del relations['dc:relation']
+    return True
+
+
+def route_stored_file_links(db, redirects):
+    if not redirects:
+        return
+    survivors = set(redirects.values())
+    where = """instr(data,'"note"') OR instr(data,'"dc:relation"') OR instr(data,'"parentItem"')
+               OR instr(data,'"annotations"')"""
+    args = ()
+    if len(redirects) == 1:
+        where, args = 'instr(data,?)', tuple(redirects)
     for table, column in [('items', 'id'), ('web_file_data', 'key')]:
-        for key, raw in db.execute(f'SELECT {column},data FROM {table} WHERE instr(data,?)>0', (old,)):
+        # A single pass also fixes notes saved by a partial import before verification succeeded.
+        rows = db.execute(f'SELECT {column},data FROM {table} WHERE {where} ORDER BY rowid', args)
+        for key, raw in rows:
             data = json.loads(raw)
+            changed = False
             for child in [data, *(data.get('annotations') or []), *(data.get('notes') or [])]:
                 if not isinstance(child, dict):
                     continue
-                if child.get('parentItem') == old:
-                    child['parentItem'] = new
-                rewrite_note(child, {old: new})
-                relations = child.get('relations') or {}
-                related = relations.get('dc:relation')
-                if related:
-                    urls = []
-                    for url in related if isinstance(related, list) else [related]:
-                        match = ITEM_URI.fullmatch(url)
-                        target = new if match and match[1] == old else (match[1] if match else None)
-                        if target == child.get('key', key):
-                            continue
-                        if match and match[1] == old:
-                            url = 'http://zotero.org/users/1/items/' + new
-                        if url not in urls:
-                            urls.append(url)
-                    if urls:
-                        relations['dc:relation'] = urls[0] if len(urls) == 1 else urls
-                    else:
-                        del relations['dc:relation']
-            if data != json.loads(raw):
+                parent = child.get('parentItem')
+                if parent in redirects:
+                    child['parentItem'] = redirects[parent]
+                    changed = True
+                changed |= rewrite_note(child, redirects)
+                changed |= redirect_related(child, child.get('key', key), redirects, survivors)
+            if changed:
                 version = ',version=version+1' if table == 'items' else ''
                 db.execute(f'UPDATE {table} SET data=?{version} WHERE {column}=?', (json.dumps(data, ensure_ascii=False), key))
