@@ -347,6 +347,12 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
         fields = metadata(src, item, 'itemAnnotations' in table_names)
         if fields.get('annotations') and held:
             fields['annotations'] = [a for a in fields['annotations'] if a['parentItem'] not in held]
+        redirected_annotations = set()
+        for annotation in fields.get('annotations', []):
+            parent = annotation.get('parentItem')
+            if parent in file_aliases:
+                annotation['parentItem'] = file_aliases[parent]
+                redirected_annotations.add(annotation['key'])
         duplicates.rewrite_note(fields, redirects)
         for child in fields.get('notes', []):
             duplicates.rewrite_note(child, redirects)
@@ -369,14 +375,6 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
             # Older CLI imports store child notes and annotations in the parent JSON.
             # Import only previously unseen child keys into the matched reference.
             local = json.loads(dst.execute('SELECT data FROM items WHERE id=?', (match['target'],)).fetchone()[0])
-            moved = False
-            for annotation in local.get('annotations', []):
-                if annotation.get('parentItem') in file_aliases:
-                    annotation['parentItem'] = file_aliases[annotation['parentItem']]
-                    moved = True
-            if moved:
-                dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?',
-                            (json.dumps(local, ensure_ascii=False), match['target']))
             for group, kind in [('notes', 'note'), ('annotations', 'annotation')]:
                 known = {c.get('key') for c in local.get(group, []) if isinstance(c, dict)}
                 known.update(duplicates.previous(dst, key, group + '-keys'))
@@ -385,16 +383,10 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
                     known.update(child['key'] for child in fields.get(group, []))
                 for child in fields.get(group, []):
                     child_key = key_of(child['key'])
-                    redirected = kind == 'annotation' and child.get('parentItem') in file_aliases
-                    if redirected:
-                        old = child['parentItem']
-                        child = {**child, 'parentItem': file_aliases[old]}
-                        dst.execute("UPDATE items SET data=json_set(data,'$.parentItem',?),version=version+1 WHERE id=? AND json_extract(data,'$.parentItem')=?",
-                                    (child['parentItem'], child_key, old))
                     if child_key in known:
                         continue
                     if child_key in index.reserved:
-                        if not redirected or child_key in tombstones or dst.execute('SELECT 1 FROM items WHERE id=?',(child_key,)).fetchone():
+                        if child_key not in redirected_annotations or child_key in tombstones or dst.execute('SELECT 1 FROM items WHERE id=?',(child_key,)).fetchone():
                             continue
                     data = {**child, 'itemType': kind, 'parentItem': child.get('parentItem') or match['target']}
                     dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)',

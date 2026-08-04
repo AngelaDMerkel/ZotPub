@@ -165,6 +165,15 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
+    def test_new_mounted_reference_points_highlights_at_verified_file(self):
+        self.consolidate_imported_file()
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(80,1,1,'NEWPAPER','2025-01-01','2025-01-01')")
+            src.execute('UPDATE itemAttachments SET parentItemID=80 WHERE itemID=2')
+        self.fixture.run_import()
+        data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='NEWPAPER'").fetchone()[0])
+        self.assertEqual(data['annotations'][0]['parentItem'], 'KEEPFILE')
+
     def test_mounted_import_ignores_metadata_from_trashed_source_parent(self):
         self.consolidate_imported_file()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
