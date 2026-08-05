@@ -165,6 +165,18 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
+    def test_import_respects_note_receipt_after_a_merge_rewrites_its_links(self):
+        self.consolidate_imported_file()
+        note = 'zotero://open-pdf/library/items/ATTACH01'
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,?,'')", (note,))
+        with self.dst:
+            engine.duplicates.remember(self.dst, 'ATTACH01', 'attachment-note', [engine.duplicates.scalar_receipt('note', note)])
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.note','Local edit') WHERE id='KEEPFILE'")
+        self.run_job('import')
+        self.fixture.run_import()
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='KEEPFILE'").fetchone()[0], 'Local edit')
+
     def test_new_mounted_reference_points_highlights_at_verified_file(self):
         self.consolidate_imported_file()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:

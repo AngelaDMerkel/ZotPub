@@ -382,7 +382,7 @@ class FileCopies:
         return None
 
 
-def add_file_metadata(db, key, data, incoming):
+def add_file_metadata(db, key, data, incoming, redirects):
     received = previous(db, key, 'scalars')
     for field in ('url', 'accessDate', 'rights'):
         value = incoming.get(field)
@@ -394,12 +394,18 @@ def add_file_metadata(db, key, data, incoming):
                 remember(db, key, 'scalars', [receipt])
     note = incoming.get('note')
     if note:
-        fingerprint = scalar_receipt('note', note)
+        # Identify the contribution by the source text, even if this library repairs its links.
+        fingerprints = {scalar_receipt('note', note)}
+        if redirects:
+            linked = {'note': note}
+            rewrite_note(linked, redirects)
+            note = linked['note']
+            fingerprints.add(scalar_receipt('note', note))
         # Older manual merges joined whole notes with a newline before receipts existed.
         already_joined = '\n' + note + '\n' in '\n' + (data.get('note') or '') + '\n'
-        if not already_joined and fingerprint not in previous(db, key, 'attachment-note'):
+        if not already_joined and fingerprints.isdisjoint(previous(db, key, 'attachment-note')):
             data['note'] = '\n'.join(filter(None, [data.get('note'), note]))
-        remember(db, key, 'attachment-note', [fingerprint])
+        remember(db, key, 'attachment-note', fingerprints)
     tags = list(data.get('tags') or [])
     seen = {identity('tags', tag) for tag in tags} | {t.casefold() for t in previous(db, key, 'tags')}
     for tag in incoming.get('tags') or []:
@@ -412,7 +418,7 @@ def add_file_metadata(db, key, data, incoming):
         data['tags'] = tags
 
 
-def remember_file(db, key, target, *contributions):
+def remember_file(db, key, target, *contributions, redirects=None):
     """Keep the survivor's identity and record replacement provenance for later snapshots."""
     row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
     overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (target,)).fetchone()
@@ -431,7 +437,7 @@ def remember_file(db, key, target, *contributions):
         data['relations'] = relations
     for incoming in contributions:
         if incoming:
-            add_file_metadata(db, key, data, incoming)
+            add_file_metadata(db, key, data, incoming, redirects)
     if data != original:
         encoded = encode_merged(data, 'attachment')
         if row:

@@ -513,6 +513,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             return
         processed.add(key)
         original = data_by_key[key]
+        if original['itemType'] == 'attachment':
+            original = original.copy()
         duplicates.rewrite_note(original, redirects)
         if key in held:
             if key in matches:
@@ -776,7 +778,7 @@ def match_import_files(dst, root, available, records, matches, aliases):
             staged[identity] = key
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects):
     missing = {entry['key'] for entry in report['missing']}
     retired = {}
     for key in sorted(files, key=lambda k: k in file_aliases):
@@ -817,7 +819,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or placeholder.get('parentItem') != source_parent
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
-            duplicates.remember_file(dst, key, target, placeholder, data_by_key[key])
+            duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects)
             retired[key] = target
             if row:
                 dst.execute('DELETE FROM items WHERE id=?', (key,))
@@ -867,7 +869,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             and data.get('parentItem') == source_parent
         )
         if same and enrich:
-            duplicates.remember_file(dst, key, key, data_by_key[key])
+            duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects)
         audit(
             report,
             'files',
@@ -968,11 +970,12 @@ def execute(command, source, data, manifest):
                 held = held_records(records, held)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
+                redirects = index.redirects(matches, file_aliases)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, index.redirects(matches, file_aliases)
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
                 dst.commit()

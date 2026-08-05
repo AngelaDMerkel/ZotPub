@@ -334,8 +334,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
         if key not in file_aliases and enabled is not True:
             continue
         incoming = attachment_metadata(src, library, key)
-        duplicates.rewrite_note(incoming, redirects)
-        duplicates.remember_file(dst, key, existing[key], incoming)
+        duplicates.remember_file(dst, key, existing[key], incoming, redirects=redirects)
     duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in digests.keys() & file_aliases.keys()})
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
