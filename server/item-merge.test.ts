@@ -364,10 +364,18 @@ test('connector session edits its promoted note on the surviving record', async 
   const source = String(db.prepare('SELECT id FROM items').get()!.id);
   const edit = (note: string) => send('updateSession', { sessionID: 'notes', target: 'L1', note });
   await edit('zotero://select/library/items/' + source);
+  await send('saveItems', { sessionID: 'other', items: [{ id: '2', itemType: 'book', title: 'Other' }] });
+  const other = String(db.prepare("SELECT item_id FROM connector_items WHERE session_id='other'").get()!.item_id);
+  const editOther = (note: string) => send('updateSession', { sessionID: 'other', target: 'L1', note });
+  await editOther('zotero://select/library/items/' + source);
   add('KEEP', { itemType: 'book', title: 'Keep' });
   await mergeItems(db, { items: selection('KEEP', source) }, dir);
   const key = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
   assert.equal(item(key).note, 'zotero://select/library/items/KEEP');
+  await editOther('Edited unrelated note');
+  assert.deepEqual(item(other).notes, undefined);
+  const raw = JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get(other)?.data));
+  assert.deepEqual(raw.notes.map((n: { note: string }) => n.note), ['Edited unrelated note']);
   await edit('Second');
   assert.equal(item(key).note, 'Second');
   assert.equal(item(key).parentItem, 'KEEP');

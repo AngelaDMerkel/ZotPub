@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
-import { bindPromotedNotes, mergeConnectorItems, rewritePromotedNote } from './connector.ts';
+import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
@@ -172,13 +172,17 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
       let changed = redirectRelated(data, String(row.key), replacements, survivors);
       const originalNote = data.note;
       if (redirectNote(data, redirects)) {
-        if (table === 'items' && data.itemType === 'note') rewritePromotedNote(db, String(row.key), originalNote, data.note);
+        if (table === 'items' && data.itemType === 'note') rewriteConnectorNote(db, String(row.key), originalNote, data.note);
         changed = true;
       }
       for (const children of [data.notes, data.annotations]) {
         if (!Array.isArray(children)) continue;
         for (const child of children) {
-          if (child && redirectNote(child, redirects)) changed = true;
+          const previous = child?.note;
+          if (child && redirectNote(child, redirects)) {
+            if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, true);
+            changed = true;
+          }
           if (child?.key && redirectRelated(child, child.key, replacements, survivors)) changed = true;
         }
       }
