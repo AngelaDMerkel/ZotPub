@@ -404,6 +404,30 @@ test('connector updates preserve tags and collections contributed by the other m
   assert.deepEqual(new Set(item('KEEP').collections), new Set(['old', 'new']));
 });
 
+test('two Connector sessions retain shared contributions until both release them', async t => {
+  const { db, dir, item, selection } = fixture(t);
+  const send = (route: string, body: unknown) => connector(new Request('http://test/connector/' + route,
+    { method: 'POST', body: JSON.stringify(body) }), db, dir);
+  db.exec("INSERT INTO collections VALUES('x','X',NULL),('y','Y',NULL)");
+  const update = (sessionID: string, target: string, tags: string[]) => send('updateSession', { sessionID, target, tags });
+  for (const sessionID of ['first', 'second']) {
+    await send('saveItems', { sessionID, items: [{ id: '1', itemType: 'book', title: sessionID }] });
+    await update(sessionID, 'Cx', ['initial']);
+  }
+  const keys = db.prepare('SELECT item_id FROM connector_items ORDER BY rowid').all().map(row => String(row.item_id));
+  await mergeItems(db, { items: selection(...keys) }, dir);
+  for (const [target, tag] of [['Cx','initial'], ['Cy','later']]) {
+    await update('first', target, [tag]);
+    await update('second', target, [tag]);
+    await update('first', 'L1', []);
+    assert.deepEqual(item(keys[0]).tags, [{ tag }]);
+    assert.deepEqual(item(keys[0]).collections, [target.slice(1)]);
+    await update('second', 'L1', []);
+    assert.deepEqual(item(keys[0]).tags, []);
+    assert.deepEqual(item(keys[0]).collections, []);
+  }
+});
+
 test('link repairs in oversized legacy notes allow equal or shorter content', async t => {
   const { db, dir, add, item, selection } = fixture(t);
   for (const key of ['A', 'B', 'LONGER']) add(key, { itemType: 'book' });

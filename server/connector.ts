@@ -65,16 +65,17 @@ export function mergeConnectorItems(db: DatabaseSync, keys: string[], keeper: st
     WHERE c.item_id IN ${selected}`).all(ids);
   if (!sessions.length) return;
   // A session may remove only values that it contributed exclusively to the merged record.
-  const sharedTags = new Set(db.prepare(`SELECT CASE WHEN t.type='object' THEN t.value->>'$.tag' ELSE t.atom END AS tag
+  const independentTags = new Set(db.prepare(`SELECT i.id,CASE WHEN t.type='object' THEN t.value->>'$.tag' ELSE t.atom END AS tag
     FROM items i,json_each(i.data,'$.tags') t WHERE i.id IN ${selected}
-    GROUP BY tag HAVING count(DISTINCT i.id)>1`)
-    .all(ids).map(row => row.tag));
-  const sharedCollections = new Set(db.prepare(`SELECT collection_id FROM memberships WHERE item_id IN ${selected}
-    GROUP BY collection_id HAVING count(*)>1`).all(ids).map(row => row.collection_id));
+    EXCEPT SELECT c.item_id,t.value FROM connector_items c,json_each(c.added_tags) t WHERE c.item_id IN ${selected}`)
+    .all(ids, ids).map(row => row.tag));
+  const independentCollections = new Set(db.prepare(`SELECT item_id,collection_id FROM memberships WHERE item_id IN ${selected}
+    EXCEPT SELECT c.item_id,substr(s.target,2) FROM connector_items c JOIN connector_sessions s ON s.id=c.session_id
+    WHERE c.item_id IN ${selected} AND c.owns_membership AND s.target LIKE 'C%'`).all(ids, ids).map(row => row.collection_id));
   const update = db.prepare('UPDATE connector_items SET item_id=?,added_tags=?,owns_membership=? WHERE session_id=? AND source=?');
   for (const row of sessions) {
-    const tags = JSON.parse(String(row.added_tags)).filter((tag: string) => !sharedTags.has(tag));
-    const shared = sharedCollections.has(String(row.target).slice(1));
+    const tags = JSON.parse(String(row.added_tags)).filter((tag: string) => !independentTags.has(tag));
+    const shared = independentCollections.has(String(row.target).slice(1));
     update.run(keeper, JSON.stringify(tags), shared ? 0 : row.owns_membership, row.session_id, row.source);
   }
 }
@@ -332,9 +333,13 @@ function updateSession(db: DatabaseSync, data: Fields) {
     const rows = db.prepare('SELECT * FROM connector_items WHERE session_id=?').all(id) as SavedItem[];
     for (const row of rows) {
       const { item_id } = row;
+      const peers = db.prepare(`SELECT c.added_tags,c.owns_membership,s.target FROM connector_items c
+        JOIN connector_sessions s ON s.id=c.session_id WHERE c.item_id=? AND c.session_id!=?`).all(item_id, id);
+      const peerTags = new Set<string>(peers.flatMap(peer => JSON.parse(String(peer.added_tags))));
+      const peerOwns = (target: string) => peers.some(peer => peer.owns_membership && peer.target === target);
       let ownsMembership = row.owns_membership;
       if (dest !== s.target) {
-        if (ownsMembership && s.target !== rootTarget) {
+        if (ownsMembership && s.target !== rootTarget && !peerOwns(s.target)) {
           db.prepare('DELETE FROM memberships WHERE item_id=? AND collection_id=?').run(
             item_id,
             s.target.slice(1),
@@ -342,7 +347,7 @@ function updateSession(db: DatabaseSync, data: Fields) {
         }
         if (dest !== rootTarget) {
           ownsMembership = Number(db.prepare('INSERT OR IGNORE INTO memberships(item_id,collection_id) VALUES(?,?)')
-            .run(item_id, dest.slice(1)).changes);
+            .run(item_id, dest.slice(1)).changes || peerOwns(dest));
         }
       }
       const original = db.prepare('SELECT data FROM items WHERE id=?').get(item_id)?.data as
@@ -352,11 +357,11 @@ function updateSession(db: DatabaseSync, data: Fields) {
       const item = JSON.parse(original);
       const previous = new Set<string>(JSON.parse(row.added_tags));
       const base = (Array.isArray(item.tags) ? item.tags : []).filter((tag: unknown) =>
-        !previous.has(String(tagName(tag)))
+        !previous.has(String(tagName(tag))) || peerTags.has(String(tagName(tag)))
       );
       const retained = new Set(base.map(tagName));
-      const addedTags = requestedTags.filter((tag) => !retained.has(tag));
-      if (previous.size || addedTags.length) item.tags = [...base, ...addedTags.map((tag) => ({ tag }))];
+      const addedTags = requestedTags.filter((tag) => !retained.has(tag) || peerTags.has(tag));
+      if (previous.size || addedTags.length) item.tags = [...base, ...addedTags.filter(tag => !retained.has(tag)).map(tag => ({ tag }))];
       if ((row.added_note || note) && !updatePromotedNote(db, id, row, note)) {
         const notes: unknown[] = Array.isArray(item.notes) ? [...item.notes] : [];
         const index = row.added_note
