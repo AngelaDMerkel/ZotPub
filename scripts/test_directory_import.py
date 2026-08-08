@@ -177,6 +177,15 @@ class DirectoryImport(unittest.TestCase):
         self.fixture.run_import()
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='KEEPFILE'").fetchone()[0], 'Local edit')
 
+    def test_missing_survivor_holds_only_its_file_family(self):
+        self.consolidate_imported_file()
+        path, = self.dst.execute("SELECT path FROM attachments WHERE id='KEEPFILE'").fetchone()
+        (self.data / path).unlink()
+        report = self.run_job('import')
+        self.assertTrue(report['verified']['notes'])
+        self.assertEqual(report['preserved']['annotations'], 1)
+        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+
     def test_new_mounted_reference_points_highlights_at_verified_file(self):
         self.consolidate_imported_file()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:

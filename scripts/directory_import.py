@@ -681,11 +681,13 @@ def verify_note_rows(dst, data_by_key, inserted, report, held):
         )
 
 
-def managed_digest(dst, root, key, relative):
+def managed_digest(dst, root, key, relative, *, missing_ok=False):
     if not relative.startswith('files/'):
         raise Problem('verification', 'Invalid managed file path for ' + key + '.')
     dest = shared.confined(root, relative)
     if not dest.is_file():
+        if missing_ok and not dest.exists():
+            return None
         raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
     actual = digest_file(dest)
     initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
@@ -793,7 +795,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             if target == key and ('attachment', key) not in owned and ('item', key) not in owned:
                 raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
             relative = current[1]
-            actual = managed_digest(dst, root, target, relative)
+            actual = managed_digest(dst, root, target, relative, missing_ok=key in missing)
         original_parent = records[key]['parent']
         source_parent = matches.get(original_parent, {}).get('target', original_parent)
         if 'source' not in spec:
@@ -806,7 +808,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 item=records[original_parent or key]['title'],
                 reason='source unavailable',
             )
-            if current:
+            if current and actual is not None:
                 record['destinationSHA256'] = actual
             report['records'].append(record)
             continue
@@ -961,7 +963,7 @@ def execute(command, source, data, manifest):
                                 held[child] = reason
                         continue
                     if row and spec:
-                        actual = managed_digest(dst, data, target, row[0])
+                        actual = managed_digest(dst, data, target, row[0], missing_ok=True)
                         if actual == spec['sha256'] or (key == target and spec.get('snapshotMembers') and
                                 snapshot_matches(shared.confined(data, row[0]), spec['snapshotMembers'])):
                             continue
