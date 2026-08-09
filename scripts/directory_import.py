@@ -318,16 +318,6 @@ def copy_and_hash(reader, writer):
     return digest.hexdigest()
 
 
-def member_digests(entries, opener):
-    if len(entries) > 100000:
-        raise Problem('invalid', 'A snapshot contains too many files.')
-    checks = {}
-    for name, source in entries.items():
-        with opener(source) as reader:
-            checks[name] = shared.digest_stream(reader)
-    return checks
-
-
 def pack_snapshot(entries, opener, writer):
     # Hash each member as it is copied, then independently read back the resulting ZIP.
     if len(entries) > 100000:
@@ -387,7 +377,7 @@ def prepare_files(root, attachments, records, needed, temp):
         if isinstance(original, dict):
             spec['snapshotMembers'] = original
             with zipfile.ZipFile(path) as packed:
-                if member_digests(shared.zip_members(packed), packed.open) != original:
+                if shared.member_digests(shared.zip_members(packed), packed.open) != original:
                     raise Problem('verification', 'Snapshot contents differ for ' + key + '.')
             original = digest_file(path)
         if name != spec['name'] or mime != spec['mime']:
@@ -738,17 +728,6 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     return relative, actual
 
 
-def snapshot_matches(path, expected):
-    # Old CLI snapshots can contain identical files in a different ZIP member order.
-    if not zipfile.is_zipfile(path):
-        return False
-    with zipfile.ZipFile(path) as saved:
-        members = shared.zip_members(saved)
-        if set(members) != set(expected) or sum(member.file_size for member in members.values()) > MAX_BYTES:
-            return False
-        return member_digests(members, saved.open) == expected
-
-
 def match_import_files(dst, root, available, records, matches, aliases):
     owners = {m['target'] for m in matches.values() if m['target']}
     if not owners:
@@ -813,7 +792,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             report['records'].append(record)
             continue
         if target != key:
-            if not current or actual != spec['sha256']:
+            if not current or not shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES):
                 raise Problem('verification', 'Merged attachment changed during import: ' + target)
             row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
             placeholder = json.loads(row[0]) if row else None
@@ -855,15 +834,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 )
                 continue
             relative, actual = install_file(dst, root, key, spec, data, created, rename_pdfs)
-        identical = actual == spec['sha256']
+        identical = shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES)
         details = {}
-        if not identical and spec.get('snapshotMembers'):
-            identical = snapshot_matches(shared.confined(root, relative), spec['snapshotMembers'])
-            if identical:
-                details = {
-                    'comparison': 'snapshot-member-checksums',
-                    'memberCount': len(spec['snapshotMembers']),
-                }
+        if identical and actual != spec['sha256']:
+            details = {'comparison': 'snapshot-member-checksums', 'memberCount': len(spec['snapshotMembers'])}
         same = (
             identical
             and (not current or current[0] == (source_parent or key))
@@ -964,8 +938,7 @@ def execute(command, source, data, manifest):
                         continue
                     if row and spec:
                         actual = managed_digest(dst, data, target, row[0], missing_ok=True)
-                        if actual == spec['sha256'] or (key == target and spec.get('snapshotMembers') and
-                                snapshot_matches(shared.confined(data, row[0]), spec['snapshotMembers'])):
+                        if shared.file_matches(shared.confined(data, row[0]), actual, spec, MAX_BYTES):
                             continue
                     held[key] = reason
                     file_aliases.pop(key, None)

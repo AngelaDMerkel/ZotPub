@@ -177,6 +177,22 @@ class DirectoryImport(unittest.TestCase):
         self.fixture.run_import()
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='KEEPFILE'").fetchone()[0], 'Local edit')
 
+    def test_repacked_merged_snapshot_verifies_by_member_contents(self):
+        self.resolve()
+        self.manifest['resolutions'].pop('LINKED01')
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            path, = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH03'").fetchone()
+            self.dst.execute("UPDATE attachments SET id='KEEPHTML',path='files/legacy.zip' WHERE id='ATTACH03'")
+            self.dst.execute("UPDATE items SET id='KEEPHTML',data=json_set(data,'$.relations',json(?)) WHERE id='ATTACH03'",
+                             (json.dumps({'dc:replaces': 'http://zotero.org/users/1/items/ATTACH03'}),))
+        with zipfile.ZipFile(self.data / path) as src, zipfile.ZipFile(self.data / 'files/legacy.zip', 'w') as dst:
+            for name in reversed(src.namelist()):
+                dst.writestr(name, src.read(name))
+        self.assertEqual(self.run_job('import')['verified']['files'], 4)
+        self.assertEqual(self.fixture.run_import()['attachment_errors'], 0)
+
     def test_missing_survivor_holds_only_its_file_family(self):
         self.consolidate_imported_file()
         path, = self.dst.execute("SELECT path FROM attachments WHERE id='KEEPFILE'").fetchone()

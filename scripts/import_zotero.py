@@ -137,6 +137,28 @@ def zip_members(archive):
     return names
 
 
+def member_digests(entries, opener):
+    if len(entries) > 100000:
+        raise ImportProblem('A snapshot contains too many files.')
+    checks = {}
+    for name, entry in entries.items():
+        with opener(entry) as reader:
+            checks[name] = digest_stream(reader)
+    return checks
+
+
+def file_matches(path, actual, spec, limit):
+    if actual == spec['sha256']:
+        return True
+    expected = spec.get('snapshotMembers')
+    if actual is None or not expected or not zipfile.is_zipfile(path):
+        return False
+    with zipfile.ZipFile(path) as archive:
+        members = zip_members(archive)
+        return (members.keys() == expected.keys() and sum(m.file_size for m in members.values()) <= limit
+                and member_digests(members, archive.open) == expected)
+
+
 def snapshot_zip(entries, open_file, writer, limit, *, record_hashes=False):
     hashes = {}
     size = 0
@@ -273,9 +295,14 @@ def source_checksums(options, src, dst, library):
             continue
         try:
             with tempfile.TemporaryFile(dir=options.files) as staged:
-                file_bytes(options, key, safe_name(path[8:]), mime, staged)
+                relative = safe_name(path[8:])
+                name, saved_mime = file_bytes(options, key, relative, mime, staged)
                 staged.seek(0)
-                digests[key] = digest_stream(staged)
+                spec = {'sha256': digest_stream(staged)}
+                if saved_mime == 'application/zip' and name == PurePosixPath(relative).name + '.zip':
+                    with zipfile.ZipFile(staged) as archive:
+                        spec['snapshotMembers'] = member_digests(zip_members(archive), archive.open)
+                digests[key] = spec
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
             print(f'{key}: {exc}', file=sys.stderr)
     return digests
@@ -323,7 +350,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
             path = confined(options.data, row[0])
             if path.is_file():
                 with path.open('rb') as handle:
-                    if digest_stream(handle) == digests[key]:
+                    if file_matches(path, digest_stream(handle), digests[key], options.limit):
                         continue
         held.add(key)
         file_aliases.pop(key, None)
