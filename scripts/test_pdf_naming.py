@@ -101,6 +101,14 @@ class PDFNaming(unittest.TestCase):
         self.assertEqual(self.drain()['renamed'], 1)
         self.assertEqual(self.path('PDF00002'), 'files/2024/Patel - 2024 - Shade survey.pdf')
 
+    def test_extensionless_connector_label_keeps_the_managed_extension(self):
+        naming.initialize(self.db)
+        self.add('EPUB0001', name='Full Text', mime='application/epub+zip', path='files/abc.epub', item=False)
+        with self.db:
+            naming.queue_owner_files(self.db, 'PARENT01')
+        self.assertFalse(self.drain()['errors'])
+        self.assertTrue(self.path('EPUB0001').endswith('.epub'))
+
     def test_pending_import_keeps_its_override_when_library_setting_changes(self):
         naming.initialize(self.db)
         naming.set_setting(self.db, False)

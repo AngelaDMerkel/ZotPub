@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import errno
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -329,6 +330,8 @@ def plan(db, root, key, index=None):
             dev, ino = identity(entry(fd, name))
         year, stem = name_parts(db, key, owner, original, enabled, mime)
         extension = '.pdf' if mime.lower() == 'application/pdf' else Path(clean_component(original)).suffix
+        if not extension:
+            extension = Path(source).suffix or mimetypes.guess_extension(mime.lower(), strict=False) or ''
         if len(extension.encode()) > 80:
             extension = ''
         target = choose_path(db, root, key, source, year, stem, index, extension)
