@@ -446,12 +446,12 @@ def publish_import_file(files, staged, key, digest):
             name = stem + '-' + uuid4().hex
 
 
-def finish_pdf_naming(dst, root, keys):
-    results = pdf_naming.drain(dst, root)
-    failed = [entry for entry in results['errors'] if entry['key'] in keys]
-    if failed:
-        first = failed[0]
-        raise ImportProblem(f"PDF placement failed for {first['key']}: {first['error']}")
+def finish_pdf_naming(dst, root, keys, owners):
+    for entry in pdf_naming.drain(dst, root)['errors']:
+        key = entry['key']
+        owner = dst.execute('SELECT item_id FROM attachments WHERE id=?', (key,)).fetchone()
+        if key in keys or (owner and owner[0] in owners):
+            raise ImportProblem(f"Import saved. File placement failed for {key}: {entry['error']}")
 
 
 def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled):
@@ -583,7 +583,7 @@ def run(opts):
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
             targets = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, digests)
         source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled)
-        finish_pdf_naming(dst, opts.data, source_keys)
+        finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts
 
 

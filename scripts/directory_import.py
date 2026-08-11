@@ -960,7 +960,7 @@ def execute(command, source, data, manifest):
                     path.unlink(missing_ok=True)
                 dst.rollback()
                 raise
-        shared.finish_pdf_naming(dst, data, attachments)
+        shared.finish_pdf_naming(dst, data, attachments, {match['target'] for match in matches.values()})
         return report
 
 

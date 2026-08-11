@@ -578,6 +578,15 @@ class DirectoryImport(unittest.TestCase):
         with zipfile.ZipFile(archive_path) as archive:
             self.assertEqual(set(engine.shared.zip_members(archive)), set(expected))
 
+    def test_placement_failure_on_a_matched_records_existing_file_is_reported(self):
+        self.local_reference('PAPER001', title='Paper')
+        engine.pdf_naming.initialize(self.dst)
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('PRIORPDF','PAPER001','prior.pdf','application/pdf','files/unavailable.pdf')")
+        self.manifest['allowMissing'] = True
+        with self.assertRaisesRegex(engine.shared.ImportProblem, 'Import saved.*PRIORPDF'):
+            self.run_job('import')
+
     def test_filling_citation_metadata_renames_an_existing_file(self):
         self.local_reference('PAPER001', title='Paper')
         engine.pdf_naming.initialize(self.dst)
