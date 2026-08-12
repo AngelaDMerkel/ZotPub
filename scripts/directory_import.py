@@ -769,12 +769,18 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             continue
         target = file_aliases.get(key, key)
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (target,)).fetchone()
+        verified = spec.get('verifiedFile')
         if current:
             # Locally uploaded bytes on an imported placeholder also belong to its existing item.
             if target == key and ('attachment', key) not in owned and ('item', key) not in owned:
                 raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
             relative = current[1]
-            actual = managed_digest(dst, root, target, relative, missing_ok=key in missing)
+            if verified:
+                if verified[:2] != (relative, shared.managed_stamp(root, relative)):
+                    raise Problem('verification', 'Attachment changed during import: ' + target)
+                actual = verified[2]
+            else:
+                actual = managed_digest(dst, root, target, relative, missing_ok=key in missing)
         original_parent = records[key]['parent']
         source_parent = matches.get(original_parent, {}).get('target', original_parent)
         if 'source' not in spec:
@@ -792,7 +798,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             report['records'].append(record)
             continue
         if target != key:
-            if not current or not shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES):
+            if not current or (not verified and actual != spec['sha256']):
                 raise Problem('verification', 'Merged attachment changed during import: ' + target)
             row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
             placeholder = json.loads(row[0]) if row else None
@@ -834,7 +840,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 )
                 continue
             relative, actual = install_file(dst, root, key, spec, data, created, rename_pdfs)
-        identical = shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES)
+        identical = bool(verified) or shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES)
         details = {}
         if identical and actual != spec['sha256']:
             details = {'comparison': 'snapshot-member-checksums', 'memberCount': len(spec['snapshotMembers'])}
@@ -925,23 +931,26 @@ def execute(command, source, data, manifest):
                 matches = current
                 ensure_tracking(dst)
                 file_aliases = duplicates.attachment_redirects(dst)
-                existing = duplicates.file_targets(dst, file_aliases)
-                for key in existing.keys() & attachments.keys():
-                    target = existing[key]
-                    row = dst.execute('SELECT path FROM attachments WHERE id=?', (target,)).fetchone()
+                paths = duplicates.managed_paths(dst)
+                missing_sources = {}
+                for key in attachments.keys() & (file_aliases.keys() | paths.keys()):
+                    target = file_aliases.get(key, key)
+                    path = paths.get(target)
                     spec = available.get(key)
                     reason = 'Source file could not be verified against attachment ' + target
                     if key == target and not spec:
-                        for child, record in records.items():
-                            if record['parent'] == key and record['itemType'] == 'annotation':
-                                held[child] = reason
+                        missing_sources[key] = reason
                         continue
-                    if row and spec:
-                        actual = managed_digest(dst, data, target, row[0], missing_ok=True)
-                        if shared.file_matches(shared.confined(data, row[0]), actual, spec, MAX_BYTES):
+                    if path and spec:
+                        stamp = shared.managed_stamp(data, path)
+                        actual = managed_digest(dst, data, target, path, missing_ok=True)
+                        if shared.file_matches(shared.confined(data, path), actual, spec, MAX_BYTES):
+                            spec['verifiedFile'] = (path, stamp, actual)
                             continue
                     held[key] = reason
                     file_aliases.pop(key, None)
+                held.update({key: missing_sources[r['parent']] for key, r in records.items()
+                             if r['itemType'] == 'annotation' and r['parent'] in missing_sources and key not in held})
                 held = held_records(records, held)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)

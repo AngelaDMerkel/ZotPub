@@ -282,18 +282,37 @@ LIVE_FILES = """FROM itemAttachments a JOIN items i USING(itemID)
     AND coalesce(n.parentItemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)"""
 
 
-def source_aliases(src, library, targets):
-    return src.execute(f"""SELECT i.key,a.path,a.contentType {LIVE_FILES}
-        AND i.key IN (SELECT value FROM json_each(?))""", (library, json.dumps(list(targets))))
+def existing_source_files(src, library, aliases, paths):
+    for key, path, mime in src.execute('SELECT i.key,a.path,a.contentType ' + LIVE_FILES, (library,)):
+        if key in paths or key in aliases:
+            yield key, path, mime, aliases.get(key, key)
 
 
-def source_checksums(options, src, dst, library):
-    digests = {}
-    for key, path, mime in source_aliases(src, library, duplicates.file_targets(dst, duplicates.attachment_redirects(dst))):
-        digests[key] = None
-        if not (path or '').startswith('storage:'):
+def managed_stamp(root, relative):
+    if not relative or not relative.startswith('files/'):
+        return None
+    try:
+        info = confined(root, relative).stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def verify_source_files(options, src, dst, library):
+    aliases = duplicates.attachment_redirects(dst)
+    paths = duplicates.managed_paths(dst)
+    verified = {}
+    hashes = {}
+    for key, path, mime, target in existing_source_files(src, library, aliases, paths):
+        stored = paths.get(target)
+        stamp = managed_stamp(options.data, stored)
+        if stamp is None or not (path or '').startswith('storage:'):
             continue
         try:
+            dest = confined(options.data, stored)
+            if stamp not in hashes:
+                with dest.open('rb') as handle:
+                    hashes[stamp] = digest_stream(handle)
             with tempfile.TemporaryFile(dir=options.files) as staged:
                 relative = safe_name(path[8:])
                 name, saved_mime = file_bytes(options, key, relative, mime, staged)
@@ -302,13 +321,14 @@ def source_checksums(options, src, dst, library):
                 if saved_mime == 'application/zip' and name == PurePosixPath(relative).name + '.zip':
                     with zipfile.ZipFile(staged) as archive:
                         spec['snapshotMembers'] = member_digests(zip_members(archive), archive.open)
-                digests[key] = spec
+                if file_matches(dest, hashes[stamp], spec, options.limit):
+                    verified[key] = (target, stored, stamp)
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
             print(f'{key}: {exc}', file=sys.stderr)
-    return digests
+    return verified
 
 
-def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, digests):
+def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, verified):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
     # Traverse roots first, ignoring descendants of trashed collections as Zotero does.
@@ -342,27 +362,30 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, d
     matches = index.plan(identities, details=False)
     file_aliases = duplicates.attachment_redirects(dst)
     held = set()
-    existing = duplicates.file_targets(dst, file_aliases)
-    for key, _, _ in source_aliases(src, library, existing):
-        target = existing[key]
-        row = dst.execute('SELECT path FROM attachments WHERE id=?', (target,)).fetchone()
-        if row and digests.get(key) and row[0].startswith('files/'):
-            path = confined(options.data, row[0])
-            if path.is_file():
-                with path.open('rb') as handle:
-                    if file_matches(path, digest_stream(handle), digests[key], options.limit):
-                        continue
+    paths = duplicates.managed_paths(dst)
+    # The write lock protects the mapping. Recheck the path and identity after hashing outside it.
+    checked = {}
+    for key, source_path, _, target in existing_source_files(src, library, file_aliases, paths):
+        stored = paths.get(target)
+        if stored and verified.get(key) == (target, stored, managed_stamp(options.data, stored)):
+            checked[key] = target
+            continue
         held.add(key)
         file_aliases.pop(key, None)
-        counts['attachment_errors'] += 1
-        print(f'{key}: source file could not be verified against attachment {target}', file=sys.stderr)
+        if (source_path or '').startswith('storage:'):
+            counts['attachment_errors'] += 1
+            print(f'{key}: source file could not be verified against attachment {target}', file=sys.stderr)
+        else:
+            counts['linked_or_unstored'] += 1
+    if verified.keys() - checked.keys() - held:
+        raise ImportProblem('An attachment was removed during verification. Retry the import.')
     redirects = index.redirects(matches, file_aliases)
-    for key in digests.keys() & existing.keys() - held:
+    for key, target in checked.items():
         if key not in file_aliases and enabled is not True:
             continue
         incoming = attachment_metadata(src, library, key)
-        duplicates.remember_file(dst, key, existing[key], incoming, redirects=redirects)
-    duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in digests.keys() & file_aliases.keys()})
+        duplicates.remember_file(dst, key, target, incoming, redirects=redirects)
+    duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in checked.keys() & file_aliases.keys()})
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
@@ -576,12 +599,12 @@ def run(opts):
         counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
         pdf_naming.initialize(dst)
         rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
-        digests = source_checksums(opts, src, dst, library[0])
+        verified = verify_source_files(opts, src, dst, library[0])
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
-            targets = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, digests)
+            targets = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified)
         source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled)
         finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts

@@ -302,8 +302,11 @@ def attachment_redirects(db):
     return {key: next(iter(values)) for key, values in targets.items()
             if len(values) == 1 and not db.execute(occupied, (key, key)).fetchone()}
 
-def file_targets(db, aliases):
-    return {**{key: key for key, in db.execute('SELECT id FROM attachments')}, **aliases}
+def managed_paths(db):
+    # Keep trashed keys reserved while withholding their bytes from import matches.
+    return dict(db.execute("""SELECT a.id,CASE WHEN NOT coalesce(json_extract(f.data,'$.deleted'),
+        json_extract(i.data,'$.deleted'),0) THEN a.path END FROM attachments a
+        LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id"""))
 
 
 _NOTE_ITEM = re.compile(

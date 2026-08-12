@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import unittest
 import zipfile
+from unittest.mock import patch
 
 import directory_import as engine
 import test_import_zotero as legacy
@@ -200,6 +201,32 @@ class DirectoryImport(unittest.TestCase):
         report = self.run_job('import')
         self.assertTrue(report['verified']['notes'])
         self.assertEqual(report['preserved']['annotations'], 1)
+        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+
+    def test_mounted_verification_rechecks_file_identity_after_hashing(self):
+        self.consolidate_imported_file()
+        original = engine.shared.verify_source_files
+        def replace_after_check(options, src, dst, library):
+            self.assertFalse(dst.in_transaction)
+            checked = original(options, src, dst, library)
+            _, path, _ = checked['ATTACH01']
+            (self.data / path).write_bytes(b'changed after comparison')
+            return checked
+        with patch.object(engine.shared, 'verify_source_files', replace_after_check):
+            self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
+        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+
+    def test_mounted_import_retries_if_verified_alias_disappears(self):
+        self.consolidate_imported_file()
+        verify = engine.shared.verify_source_files
+        def remove_alias(options, src, dst, library):
+            checked = verify(options, src, dst, library)
+            with self.dst:
+                self.dst.execute("UPDATE items SET data=json_remove(data,'$.relations') WHERE id='KEEPFILE'")
+            return checked
+        with patch.object(engine.shared, 'verify_source_files', remove_alias):
+            with self.assertRaisesRegex(engine.shared.ImportProblem, 'Retry the import'):
+                self.fixture.run_import()
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
     def test_new_mounted_reference_points_highlights_at_verified_file(self):
