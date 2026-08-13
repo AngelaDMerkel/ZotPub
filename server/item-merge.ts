@@ -166,7 +166,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
       ? 'UPDATE items SET data=?,version=version+1,updated=? WHERE id=?'
       : 'UPDATE web_file_data SET data=? WHERE key=?');
     const updated = table === 'items' ? 'updated' : 'NULL';
-    const rows = db.prepare(`SELECT ${id} AS key,data,${updated} AS updated FROM ${table} WHERE instr(data,'"dc:relation"')>0 OR instr(data,'"note"')>0`).all();
+    const rows = db.prepare(`SELECT ${id} AS key,data,${updated} AS updated FROM ${table} WHERE instr(data,'"dc:relation"')>0 OR instr(data,'"note"')>0 ORDER BY rowid`).iterate();
     for (const row of rows) {
       const data = JSON.parse(String(row.data));
       let changed = redirectRelated(data, String(row.key), replacements, survivors);

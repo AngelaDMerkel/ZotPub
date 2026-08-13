@@ -440,6 +440,17 @@ test('link repairs in oversized legacy notes allow equal or shorter content', as
   assert.equal(item('NOTE').dateAdded, '2025-01-01');
 });
 
+test('link repair visits every affected note while streaming updates', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  add('A', { itemType: 'book' });
+  add('B', { itemType: 'book' });
+  for (let i = 0; i < 150; i++) add('note' + i, { itemType: 'note', note: 'zotero://select/library/items/' + (i % 2 ? 'B' : 'C') });
+  await mergeItems(db, { items: selection('A', 'B') }, dir);
+  const count = db.prepare("SELECT count(*) n FROM items WHERE json_extract(data,'$.note')=?");
+  assert.equal(count.get('zotero://select/library/items/A')?.n, 75);
+  assert.equal(count.get('zotero://select/library/items/C')?.n, 75);
+});
+
 test('oversized combined attachment notes roll back without removing either file', async (t) => {
   const { db, dir, add, item, selection } = fixture(t);
   for (const k of ['A', 'B']) {
