@@ -68,9 +68,10 @@ Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage
 
 | Component | Where the pin lives | How to verify an update |
 |---|---|---|
-| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the UI patches for importing, filename settings, and merging sources. Their components live in `native-ui/features/`. |
+| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the two UI mount patches. Import and filename components live in `native-ui/features/`. |
 | Chrome Connector and translators | `connector/Dockerfile` pins each repository. | Build and pair an unpacked extension, capture a citation and PDF, then verify collection assignment. |
 | Zotero Desktop compatibility | `scripts/test-desktop-compat.py` pins the release schema and its checksum. | Run that script and the importer tests on a closed copy before migrating an existing library. |
+| Source-record merge | `native-ui/item-merge.patch` mounts the merge dialog on the same Web Library revision. | Merge two sources with identical PDFs and open their highlights on the surviving attachment. |
 
 ```sh
 node --test server/*.test.ts native-ui/tests/*.test.mjs
