@@ -96,7 +96,7 @@ def item_graph(src, library):
         {db_hash} AS storageHash, d.itemID IS NOT NULL AS trashed, n.title AS noteTitle
         FROM items i LEFT JOIN itemTypesCombined tc USING(itemTypeID) LEFT JOIN itemTypes t USING(itemTypeID)
         LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID) {annotation_join}
-        LEFT JOIN deletedItems d USING(itemID) WHERE i.libraryID=?""",
+        LEFT JOIN deletedItems d USING(itemID) WHERE i.libraryID=? ORDER BY i.itemID""",
         (library,),
     )
     records = {row['itemID']: dict(row) for row in rows}
