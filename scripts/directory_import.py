@@ -510,7 +510,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             if key in matches:
                 report['duplicateResults']['skipped'] += 1
                 report['records'].append(dict(kind='reference', key=key, name=matches[key]['title'], status='skipped',
-                                              reason='Multiple existing records share DOI ' + matches[key]['identifier']))
+                                              reason=matches[key].get('ambiguousReason') or 'Multiple existing records share DOI ' + matches[key]['identifier']))
             return
         if key in file_aliases and original['itemType'] == 'attachment':
             shared_key = file_aliases[key]
@@ -898,8 +898,13 @@ def execute(command, source, data, manifest):
         enrich = enabled is True and duplicate_mode == 'fill-missing'
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
                 if not row['parent'] and row['itemType'] not in duplicates.CHILD_TYPES}
-        matches = duplicates.MatchIndex(dst, enabled).plan(refs)
-        held = held_records(records, {key: 'Ambiguous parent DOI' for key, match in matches.items()
+        library, = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchone()
+        history = duplicates.desktop_replacements(src, library)
+        for key, retired in history.items():
+            if key in refs:
+                duplicates.include_history(refs[key], retired - records.keys())
+        matches = duplicates.MatchIndex(dst, enabled).plan(refs, history=history)
+        held = held_records(records, {key: match.get('ambiguousReason', 'Ambiguous parent DOI') for key, match in matches.items()
                                       if match['reason'] == 'ambiguous'})
         if held:
             needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
@@ -926,7 +931,7 @@ def execute(command, source, data, manifest):
             dst.execute('BEGIN IMMEDIATE')
             try:
                 index = duplicates.MatchIndex(dst, enabled)
-                current = index.plan(refs)
+                current = index.plan(refs, history=history)
                 check_review(current, matches)
                 matches = current
                 ensure_tracking(dst)

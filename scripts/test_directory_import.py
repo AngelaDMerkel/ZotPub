@@ -515,6 +515,23 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],2)
 
+    def test_incoming_desktop_merge_reuses_the_previously_imported_record(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
+            src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(83,1,1,'DESKKEEP','2025-11-01','2025-11-01')")
+            src.execute("INSERT INTO relationPredicates VALUES(1,'dc:replaces')")
+            src.execute("INSERT INTO itemRelations VALUES(83,1,'http://zotero.org/users/1/items/PAPER001')")
+            src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+        match, = self.review_duplicates()
+        self.assertEqual((match['key'], match['target']), ('DESKKEEP', 'PAPER001'))
+        self.fixture.run_import()
+        self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT id FROM items WHERE id='DESKKEEP'").fetchone())
+
     def test_deduplicate_matches_two_references_in_first_snapshot(self):
         self.set_source_doi()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:

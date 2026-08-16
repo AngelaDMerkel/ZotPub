@@ -134,6 +134,28 @@ def field_preview(value):
     return text if len(text) <= 180 else text[:179] + '…'
 
 
+def desktop_replacements(src, library):
+    """Read personal-library replacement keys in the Desktop schema."""
+    history = defaultdict(set)
+    if not has_table(src, 'itemRelations'):
+        return history
+    account = dict(src.execute("SELECT key,value FROM settings WHERE setting='account'")) if has_table(src, 'settings') else {}
+    owners = {str(account.get('userID') or '1')}
+    if account.get('localUserKey'):
+        owners.add('local/' + account['localUserKey'])
+    for key, uri in src.execute("""SELECT i.key,r.object FROM itemRelations r JOIN items i USING(itemID)
+        JOIN relationPredicates p USING(predicateID) WHERE p.predicate='dc:replaces' AND i.libraryID=?""", (library,)):
+        match = re.fullmatch(r'https?://zotero\.org/users/(local/[A-Za-z0-9]+|[0-9]+)/items/([A-Z0-9]{8})', uri)
+        if match and match[1] in owners and match[2] != key:
+            history[key].add(match[2])
+    return history
+
+
+def include_history(data, keys):
+    if keys:
+        data['relations'] = {'dc:replaces': ['http://zotero.org/users/1/items/' + k for k in sorted(keys)]}
+
+
 class MatchIndex:
     def __init__(self, db, enabled=None):
         self.enabled = enabled
@@ -181,7 +203,22 @@ class MatchIndex:
         targets.update({key: m['target'] for key, m in matches.items() if m['target'] and m['target'] != key})
         return {**targets, **files}
 
-    def plan(self, references, *, details=True):
+    def plan(self, references, *, details=True, history=None):
+        self.desktop = {}
+        for key, retired in (history or {}).items():
+            if key not in references or (key in self.reserved and key not in self.refs):
+                continue
+            owners = set()
+            for old in retired:
+                if old in references:
+                    continue
+                target = self.aliases.get(old, old)
+                candidates = {target} if target in self.refs else self.replaced.get(target, ())
+                owners.update(k for k in candidates if self.refs[k] == references[key]['itemType'])
+            if owners:
+                prior = key if key in self.refs else self.aliases.get(key, key)
+                owners.update({prior} if prior in self.refs else self.replaced.get(prior, ()))
+                self.desktop[key] = owners
         # A known Zotero key can identify the owner even when the DOI is new
         # to the destination and that source row comes later in the snapshot.
         if self.enabled:
@@ -190,6 +227,8 @@ class MatchIndex:
                 target = self.aliases.get(key, key)
                 if target not in self.refs and len(self.replaced.get(target, ())) == 1:
                     target = next(iter(self.replaced[target]))
+                if len(self.desktop.get(key, ())) == 1:
+                    target = next(iter(self.desktop[key]))
                 identifier = doi(data.get('DOI'))
                 if identifier and self.refs.get(target) == kind and self.ref_doi.get(target, identifier) == identifier:
                     self.dois[kind, identifier].add(target)
@@ -201,12 +240,19 @@ class MatchIndex:
             return None
         prior = self.aliases.get(key, key)
         identifier = doi(incoming.get('DOI'))
+        desktop = self.desktop.get(key, ())
+        if len(desktop) > 1:
+            return dict(key=key, target='', reason='ambiguous', title=incoming.get('title') or key,
+                        incomingTitle=incoming.get('title') or key, identifier=identifier,
+                        ambiguousReason='Multiple existing records match Desktop merge history', fields={})
         if key in self.refs:
             target, reason = key, 'key'
         elif prior in self.refs:
             target, reason = prior, 'previous'
         elif len(self.replaced.get(prior, ())) == 1:
             target, reason = next(iter(self.replaced[prior])), 'merge'
+        elif desktop:
+            target, reason = next(iter(desktop)), 'merge'
         elif self.enabled is False or key in self.reserved or key in self.aliases or prior in self.replaced or not identifier:
             return None
         else:
@@ -249,10 +295,18 @@ def encode_merged(data, kind):
 
 def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     key, target = match['key'], match['target']
-    if key != target:
+    retired = []
+    for uri in incoming.get('relations', {}).get('dc:replaces', []):
+        old = ITEM_URI.fullmatch(uri)[1]
+        if old != target and not db.execute('SELECT 1 FROM items WHERE id=? UNION ALL SELECT 1 FROM attachments WHERE id=?',
+                                            (old, old)).fetchone():
+            retired.append(old)
+    if key != target or retired:
         db.execute('CREATE TABLE IF NOT EXISTS zotero_import_matches(source TEXT PRIMARY KEY,target TEXT NOT NULL)')
-        db.execute('INSERT INTO zotero_import_matches VALUES(?,?) ON CONFLICT(source) DO UPDATE SET target=excluded.target',
-                   (key, target))
+        if key != target:
+            db.execute('INSERT INTO zotero_import_matches VALUES(?,?) ON CONFLICT(source) DO UPDATE SET target=excluded.target',
+                       (key, target))
+        db.executemany('INSERT OR IGNORE INTO zotero_import_matches VALUES(?,?)', ((old, target) for old in retired))
     db.execute("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)", (key,))
     if match.get('baseline'):
         # This source predates value receipts. Its first snapshot establishes a

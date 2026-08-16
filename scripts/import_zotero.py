@@ -359,7 +359,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     index = duplicates.MatchIndex(dst, enabled)
     identities = {key_of(r['key']): {'itemType': r['itemType'], 'DOI': dois.get(r['itemID'])}
                   for r in src.execute(source_items, (library,))}
-    matches = index.plan(identities, details=False)
+    history = duplicates.desktop_replacements(src, library)
+    matches = index.plan(identities, history=history, details=False)
     file_aliases = duplicates.attachment_redirects(dst)
     held = set()
     paths = duplicates.managed_paths(dst)
@@ -402,6 +403,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             if parent in file_aliases:
                 annotation['parentItem'] = file_aliases[parent]
                 redirected_annotations.add(annotation['key'])
+        if key in history:
+            duplicates.include_history(fields, history[key] - identities.keys())
         duplicates.rewrite_note(fields, redirects)
         for child in fields.get('notes', []):
             duplicates.rewrite_note(child, redirects)
