@@ -390,13 +390,18 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
+    invalid_parents = {key for key, in dst.execute("""SELECT id FROM items WHERE
+        coalesce(json_extract(data,'$.itemType'),'')!='attachment' OR coalesce(json_extract(data,'$.deleted'),0)""")}
+    invalid_parents.update(tombstones)
+    invalid_parents.update(key for key, in dst.execute("SELECT id FROM zotero_imported WHERE kind='attachment'") if key not in paths)
     for item in src.execute(source_items, (library,)):
         key = item['key']
         if key not in matches and (key in index.reserved or key in index.aliases):
             continue
         fields = metadata(src, item, 'itemAnnotations' in table_names)
-        if fields.get('annotations') and held:
-            fields['annotations'] = [a for a in fields['annotations'] if a['parentItem'] not in held]
+        if fields.get('annotations'):
+            fields['annotations'] = [a for a in fields['annotations'] if a['parentItem'] not in held
+                                     and file_aliases.get(a['parentItem'], a['parentItem']) not in invalid_parents]
         redirected_annotations = set()
         for annotation in fields.get('annotations', []):
             parent = annotation.get('parentItem')

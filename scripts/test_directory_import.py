@@ -247,6 +247,16 @@ class DirectoryImport(unittest.TestCase):
         data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='KEEPFILE'").fetchone()[0])
         self.assertFalse(data.get('note'))
 
+    def test_mounted_highlights_cannot_attach_to_a_book_with_a_retired_pdf_key(self):
+        self.consolidate_imported_file()
+        self.local_reference('ATTACH01', itemType='book')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(81,4,1,'FRESHANN','2025-01-01','2025-01-01')")
+            src.execute("UPDATE items SET key='OLDANNOT' WHERE itemID=9")
+            src.execute("UPDATE itemAnnotations SET itemID=81 WHERE itemID=9")
+        self.fixture.run_import()
+        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='FRESHANN'").fetchone())
+
     def test_changed_retired_file_holds_annotations_in_both_importers(self):
         self.consolidate_imported_file()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
