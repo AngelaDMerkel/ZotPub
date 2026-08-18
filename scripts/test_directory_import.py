@@ -465,6 +465,20 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
 
+    def test_ambiguous_mounted_parent_holds_even_a_verified_pdf(self):
+        self.set_source_doi()
+        for key in ['DEST0001', 'DEST0002']:
+            self.local_reference(key, DOI='10.1234/canopy')
+        dest = self.data / 'files' / 'kept.pdf'
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copyfile(self.source / 'storage' / 'ATTACH01' / 'paper.pdf', dest)
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Ambiguous','')")
+        self.assertEqual(self.fixture.run_import()['ambiguous_duplicates'], 1)
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM web_file_data WHERE key='ATTACH01' AND json_extract(data,'$.note') IS NOT NULL").fetchone())
+
     def test_prior_merge_and_ambiguous_doi(self):
         self.set_source_doi()
         self.local_reference('DEST0001',DOI='10.1234/canopy')

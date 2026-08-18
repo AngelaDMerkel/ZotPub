@@ -277,15 +277,16 @@ def attachment_metadata(src, library, key):
 
 LIVE_FILES = """FROM itemAttachments a JOIN items i USING(itemID)
     LEFT JOIN items p ON p.itemID=a.parentItemID LEFT JOIN itemNotes n ON n.itemID=p.itemID
+    LEFT JOIN items grandparent ON grandparent.itemID=n.parentItemID
     WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
     AND coalesce(p.itemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)
     AND coalesce(n.parentItemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)"""
 
 
 def existing_source_files(src, library, aliases, paths):
-    for key, path, mime in src.execute('SELECT i.key,a.path,a.contentType ' + LIVE_FILES, (library,)):
+    for key, path, mime, owner in src.execute('SELECT i.key,a.path,a.contentType,coalesce(grandparent.key,p.key,i.key) ' + LIVE_FILES, (library,)):
         if key in paths or key in aliases:
-            yield key, path, mime, aliases.get(key, key)
+            yield key, path, mime, aliases.get(key, key), owner
 
 
 def managed_stamp(root, relative):
@@ -303,7 +304,7 @@ def verify_source_files(options, src, dst, library):
     paths = duplicates.managed_paths(dst)
     verified = {}
     hashes = {}
-    for key, path, mime, target in existing_source_files(src, library, aliases, paths):
+    for key, path, mime, target, _ in existing_source_files(src, library, aliases, paths):
         stored = paths.get(target)
         stamp = managed_stamp(options.data, stored)
         if stamp is None or not (path or '').startswith('storage:'):
@@ -366,7 +367,14 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     paths = duplicates.managed_paths(dst)
     # The write lock protects the mapping. Recheck the path and identity after hashing outside it.
     checked = {}
-    for key, source_path, _, target in existing_source_files(src, library, file_aliases, paths):
+    excluded = {key for key, match in matches.items() if not match['target']}
+    excluded.update(key for key, identity in identities.items() if key not in matches
+                    and identity['itemType'] not in duplicates.CHILD_TYPES and (key in index.reserved or key in index.aliases))
+    for key, source_path, _, target, owner in existing_source_files(src, library, file_aliases, paths):
+        if owner in excluded:
+            held.add(key)
+            file_aliases.pop(key, None)
+            continue
         stored = paths.get(target)
         if stored and verified.get(key) == (target, stored, managed_stamp(options.data, stored)):
             checked[key] = target
@@ -462,7 +470,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             if imported(dst, 'collection', c):
                 duplicates.add_collection(dst, key, key, c)
         counts['items'] += 1
-    return targets
+    return targets, excluded
 
 
 def publish_import_file(files, staged, key, digest):
@@ -485,18 +493,20 @@ def finish_pdf_naming(dst, root, keys, owners):
             raise ImportProblem(f"Import saved. File placement failed for {key}: {entry['error']}")
 
 
-def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled):
+def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, excluded):
     source_keys = set()
     shared_parents = set(targets.values()) if enabled is not False else set()
     copies = duplicates.FileCopies(dst, shared_parents, lambda rel: confined(options.data, rel))
     file_aliases = duplicates.attachment_redirects(dst)
-    records = src.execute(f'''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
+    records = src.execute(f'''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType,coalesce(grandparent.key,p.key,i.key)
         {LIVE_FILES}
         ORDER BY COALESCE(p.key,i.key) IN (SELECT value FROM json_each(?)), i.itemID''',
         (library, json.dumps([k for k, target in targets.items() if target and target != k])))
     deleted = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                if pdf_naming.has_table(dst, 'web_deleted') else set())
-    for key, parent, path, mode, mime in records:
+    for key, parent, path, mode, mime, owner in records:
+        if owner in excluded:
+            continue
         source_keys.add(key_of(key))
         if key in deleted or key in file_aliases:
             continue
@@ -612,8 +622,8 @@ def run(opts):
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
-            targets = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified)
-        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled)
+            targets, excluded = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified)
+        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, excluded)
         finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts
 
