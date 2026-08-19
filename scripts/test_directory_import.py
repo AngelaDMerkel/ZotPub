@@ -911,6 +911,20 @@ class DirectoryImport(unittest.TestCase):
             self.run_job('import')
         self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
 
+    def test_missing_source_does_not_adopt_file_only_metadata(self):
+        self.local_reference('PAPER001')
+        path = self.data / 'files' / 'other.pdf'
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'Another paper')
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','PAPER001','other.pdf','application/pdf','files/other.pdf')")
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Unverified','')")
+        self.manifest.update(allowMissing=True,files=[f for f in self.manifest['files'] if 'ATTACH01' not in f['path']])
+        self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ATTACH01'").fetchone())
+        self.assertEqual(path.read_bytes(), b'Another paper')
+
     def test_partial_checks_existing_bytes_even_when_source_is_missing(self):
         self.resolve()
         self.run_job('import')
@@ -959,9 +973,9 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(partial['verified']['files'], 2)
         self.assertEqual({r['key'] for r in partial['missing']}, {'ATTACH02', 'ATTACH03', 'LINKED01'})
         self.assertEqual(partial['verified']['notes'], 2)
-        snapshot = json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH03'").fetchone()[0])
-        self.assertEqual(snapshot['contentType'], 'application/zip')
-        self.assertEqual(snapshot['filename'], 'index.html.zip')
+        self.assertEqual(self.dst.execute("SELECT name,mime FROM attachments WHERE id='ATTACH03'").fetchone(),
+                         ('index.html.zip', 'application/zip'))
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ATTACH03'").fetchone())
         self.resolve()
         full = self.run_job('import')
         self.assertEqual(full['verified'], {'files': 5, 'notes': 2, 'annotations': 1})

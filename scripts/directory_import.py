@@ -772,7 +772,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         verified = spec.get('verifiedFile')
         if current:
             # Locally uploaded bytes on an imported placeholder also belong to its existing item.
-            if target == key and ('attachment', key) not in owned and ('item', key) not in owned:
+            if key not in held and target == key and ('attachment', key) not in owned and ('item', key) not in owned:
                 raise Problem('verification', 'A NAS file already uses source key ' + key + '.')
             relative = current[1]
             if verified:
@@ -937,15 +937,11 @@ def execute(command, source, data, manifest):
                 ensure_tracking(dst)
                 file_aliases = duplicates.attachment_redirects(dst)
                 paths = duplicates.managed_paths(dst)
-                missing_sources = {}
                 for key in attachments.keys() & (file_aliases.keys() | paths.keys()):
                     target = file_aliases.get(key, key)
                     path = paths.get(target)
                     spec = available.get(key)
                     reason = 'Source file could not be verified against attachment ' + target
-                    if key == target and not spec:
-                        missing_sources[key] = reason
-                        continue
                     if path and spec:
                         stamp = shared.managed_stamp(data, path)
                         actual = managed_digest(dst, data, target, path, missing_ok=True)
@@ -954,8 +950,6 @@ def execute(command, source, data, manifest):
                             continue
                     held[key] = reason
                     file_aliases.pop(key, None)
-                held.update({key: missing_sources[r['parent']] for key, r in records.items()
-                             if r['itemType'] == 'annotation' and r['parent'] in missing_sources and key not in held})
                 held = held_records(records, held)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
