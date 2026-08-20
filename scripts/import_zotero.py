@@ -470,7 +470,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             if imported(dst, 'collection', c):
                 duplicates.add_collection(dst, key, key, c)
         counts['items'] += 1
-    return targets, excluded
+    return targets, excluded, redirects
 
 
 def publish_import_file(files, staged, key, digest):
@@ -493,7 +493,7 @@ def finish_pdf_naming(dst, root, keys, owners):
             raise ImportProblem(f"Import saved. File placement failed for {key}: {entry['error']}")
 
 
-def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, excluded):
+def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, excluded, redirects):
     source_keys = set()
     shared_parents = set(targets.values()) if enabled is not False else set()
     copies = duplicates.FileCopies(dst, shared_parents, lambda rel: confined(options.data, rel))
@@ -549,10 +549,11 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         target = copies.find(parent, staged.stat().st_size, digest.hexdigest())
                         if target:
                             incoming = attachment_metadata(src, library, key)
-                            duplicates.remember_file(dst, key, target, placeholder, incoming)
+                            duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, key: target})
                             duplicates.route_stored_file_links(dst, {key: target})
                             if placeholder is not None:
                                 dst.execute('DELETE FROM items WHERE id=?', (key,))
+                            redirects[key] = target
                             continue
                     relative = publish_import_file(options.files, staged, key, digest.hexdigest())
                     try:
@@ -561,7 +562,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                             pdf_naming.queue_import(dst, key, rename_pdfs)
                         mark(dst, 'attachment', key)
                         if enabled is True:
-                            duplicates.remember_file(dst, key, key, attachment_metadata(src, library, key))
+                            duplicates.remember_file(dst, key, key, attachment_metadata(src, library, key), redirects=redirects)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise
@@ -622,8 +623,8 @@ def run(opts):
             dst.execute('BEGIN IMMEDIATE')
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
-            targets, excluded = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified)
-        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, excluded)
+            targets, excluded, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified)
+        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, excluded, redirects)
         finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts
 

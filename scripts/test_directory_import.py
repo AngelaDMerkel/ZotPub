@@ -357,6 +357,16 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.dateAdded') FROM items WHERE id='PAPER001'").fetchone()[0], '2025')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0],'Abstract text')
 
+    def test_new_mounted_pdf_note_uses_surviving_reference_key(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'zotero://select/library/items/PAPER001','')")
+        for _ in range(2):
+            self.fixture.run_import()
+            note, = self.dst.execute("SELECT json_extract(data,'$.note') FROM web_file_data WHERE key='ATTACH01'").fetchone()
+            self.assertEqual(note, 'zotero://select/library/items/DEST0001')
+
     def test_remapped_note_links_and_encoded_citations(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')
