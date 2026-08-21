@@ -578,7 +578,6 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         if key in known_files and ('attachment', key) not in owned:
             if original['itemType'] != 'attachment' or parent not in matched_parents or known_files[key] != parent:
                 raise Problem('verification', 'A NAS attachment already uses source key ' + key + '.')
-            shared.mark(dst, 'attachment', key)
             owned.add(('attachment', key))
         if parent in matched_parents:
             matched_parents.add(key)
@@ -603,6 +602,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             shared.mark(dst, 'item', key)
         if key not in embedded and key not in known_files:
             inserted.add(key)
+            if original['itemType'] == 'attachment':
+                duplicates.baseline_file(dst, key, data_by_key[key], redirects)
 
     for key in records:
         save(key)

@@ -560,9 +560,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
-                        mark(dst, 'attachment', key)
-                        if enabled is True:
-                            duplicates.remember_file(dst, key, key, attachment_metadata(src, library, key), redirects=redirects)
+                        duplicates.remember_file(dst, key, key, attachment_metadata(src, library, key), redirects=redirects)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise

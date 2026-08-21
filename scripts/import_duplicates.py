@@ -475,8 +475,21 @@ def add_file_metadata(db, key, data, incoming, redirects):
         data['tags'] = tags
 
 
+def baseline_file(db, key, incoming, redirects):
+    add_file_metadata(db, key, {}, incoming, redirects)
+    remember(db, key, 'attachment-baseline', ['1'])
+
+
 def remember_file(db, key, target, *contributions, redirects=None):
     """Keep the survivor's identity and record replacement provenance for later snapshots."""
+    if key == target:
+        tracked = db.execute("SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
+        receipts = has_table(db, 'zotero_import_values') and db.execute("""SELECT 1 FROM zotero_import_values
+            WHERE source=? AND field IN ('attachment-baseline','attachment-note','tags','scalars') LIMIT 1""", (key,)).fetchone()
+        if tracked and not receipts:
+            baseline_file(db, key, contributions[-1], redirects)
+            return
+        remember(db, key, 'attachment-baseline', ['1'])
     row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
     overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (target,)).fetchone()
     data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}

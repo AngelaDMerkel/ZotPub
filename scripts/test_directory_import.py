@@ -136,6 +136,23 @@ class DirectoryImport(unittest.TestCase):
                              ("SELECT data FROM web_file_data WHERE key='KEEPFILE'", 'OTHER001')]:
             self.assertEqual(json.loads(self.dst.execute(query).fetchone()[0])['relations']['dc:relation'], uri + other)
 
+    def test_attachment_baseline_preserves_removals_on_enable_and_upgrade(self):
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Original','')")
+            src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
+        self.manifest.update(allowMissing=True, deduplicateImports=False)
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.note','$.tags') WHERE id='ATTACH01'")
+        self.manifest['deduplicateImports'] = True
+        for legacy in [False, True]:
+            if legacy:
+                with self.dst:
+                    self.dst.execute("DELETE FROM zotero_import_values WHERE source='ATTACH01'")
+            self.run_job('import')
+            data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()[0])
+            self.assertFalse(data.get('note') or data.get('tags'))
+
     def test_same_key_attachment_accepts_new_metadata_once(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
