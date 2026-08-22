@@ -776,6 +776,20 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
         self.assertFalse(list((self.data / 'files').iterdir()))
 
+    def test_new_mounted_note_keeps_its_tags_and_dates(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(81,3,1,'NEWNOTE1','2026-09-01 12:00:00','2026-09-02 12:00:00')")
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(81,1,'body','Note')")
+            src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(81,1,0)')
+        self.fixture.run_import()
+        raw, updated = self.dst.execute("SELECT data,updated FROM items WHERE id='NEWNOTE1'").fetchone()
+        data = json.loads(raw)
+        self.assertEqual(data['tags'], [{'tag': 'Research', 'type': 0}])
+        self.assertEqual(data['dateAdded'], '2026-09-01T12:00:00Z')
+        self.assertEqual(updated, '2026-09-02T12:00:00Z')
+
     def test_new_note_after_a_mounted_import_is_merged_once(self):
         self.fixture.run_import()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:

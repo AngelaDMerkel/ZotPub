@@ -270,9 +270,14 @@ def mark(dst, kind, key):
     dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
 
 
-def attachment_metadata(src, library, key):
-    item = src.execute("SELECT *, 'attachment' AS itemType FROM items WHERE libraryID=? AND key=?", (library, key)).fetchone()
-    return metadata(src, item, False, include_children=False)
+def child_metadata(src, library, key, kind='attachment'):
+    item = src.execute("SELECT *, ? AS itemType FROM items WHERE libraryID=? AND key=?", (kind, library, key)).fetchone()
+    data = metadata(src, item, False, include_children=False)
+    if kind == 'annotation':
+        row = src.execute('SELECT * FROM itemAnnotations WHERE itemID=?', (item['itemID'],)).fetchone()
+        if 'isExternal' in row.keys():
+            data['annotationIsExternal'] = bool(row['isExternal'])
+    return data
 
 
 LIVE_FILES = """FROM itemAttachments a JOIN items i USING(itemID)
@@ -392,7 +397,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     for key, target in checked.items():
         if key not in file_aliases and enabled is not True:
             continue
-        incoming = attachment_metadata(src, library, key)
+        incoming = child_metadata(src, library, key)
         duplicates.remember_file(dst, key, target, incoming, redirects=redirects)
     duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in checked.keys() & file_aliases.keys()})
     targets = {}
@@ -453,9 +458,10 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                     if child_key in index.reserved:
                         if child_key not in redirected_annotations or child_key in tombstones or dst.execute('SELECT 1 FROM items WHERE id=?',(child_key,)).fetchone():
                             continue
-                    data = {**child, 'itemType': kind, 'parentItem': child.get('parentItem') or match['target']}
+                    data = child_metadata(src, library, child_key, kind)
+                    data.update(child, parentItem=child.get('parentItem') or match['target'])
                     dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)',
-                                (child_key, json.dumps(data, ensure_ascii=False), fields['dateModified']))
+                                (child_key, json.dumps(data, ensure_ascii=False), data['dateModified']))
                     dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('item',?)", (child_key,))
                     index.reserved.add(child_key)
                 duplicates.remember(dst, key, group + '-keys', [''] + [child['key'] for child in fields.get(group, [])])
@@ -548,7 +554,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                     if parent in shared_parents:
                         target = copies.find(parent, staged.stat().st_size, digest.hexdigest())
                         if target:
-                            incoming = attachment_metadata(src, library, key)
+                            incoming = child_metadata(src, library, key)
                             duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, key: target})
                             duplicates.route_stored_file_links(dst, {key: target})
                             if placeholder is not None:
@@ -560,7 +566,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
-                        duplicates.remember_file(dst, key, key, attachment_metadata(src, library, key), redirects=redirects)
+                        duplicates.remember_file(dst, key, key, child_metadata(src, library, key), redirects=redirects)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise
