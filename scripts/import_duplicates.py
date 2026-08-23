@@ -380,6 +380,27 @@ def rewrite_note(data, redirects):
     return True
 
 
+def rewrite_stored_note(db, data, redirects, owner, *, embedded=False):
+    original = data.get('note')
+    if not rewrite_note(data, redirects):
+        return False
+    if (embedded or data.get('itemType') == 'note') and has_table(db, 'connector_items'):
+        if has_table(db, 'connector_promoted_notes'):
+            binding = 'c.item_id=? AND n.session_id IS NULL' if embedded else 'n.note_key=?'
+            receipt = db.execute(f"""SELECT c.session_id,c.source FROM connector_items c
+                LEFT JOIN connector_promoted_notes n USING(session_id,source)
+                WHERE {binding} AND c.added_note=?""", (owner, original)).fetchone()
+        else:
+            receipt = db.execute('SELECT session_id,source FROM connector_items WHERE item_id=? AND added_note=?',
+                                 (owner, original)).fetchone() if embedded else None
+        if receipt:
+            db.execute('UPDATE connector_items SET added_note=? WHERE session_id=? AND source=?',
+                       (data['note'], *receipt))
+            db.execute('UPDATE connector_sessions SET note=? WHERE id=? AND note=?',
+                       (data['note'], receipt[0], original))
+    return True
+
+
 class FileCopies:
     """Find equal files for merged parents without scanning the library for each incoming file."""
     def __init__(self, db, owners, resolve):
@@ -560,15 +581,19 @@ def route_stored_file_links(db, redirects):
         for key, raw in rows:
             data = json.loads(raw)
             changed = False
-            for child in [data, *(data.get('annotations') or []), *(data.get('notes') or [])]:
-                if not isinstance(child, dict):
-                    continue
-                parent = child.get('parentItem')
-                if parent in redirects:
-                    child['parentItem'] = redirects[parent]
-                    changed = True
-                changed |= rewrite_note(child, redirects)
-                changed |= redirect_related(child, child.get('key', key), redirects, survivors)
+            for children, embedded in [([data], False), (data.get('annotations') or [], False), (data.get('notes') or [], True)]:
+                for child in children:
+                    if not isinstance(child, dict):
+                        continue
+                    parent = child.get('parentItem')
+                    if parent in redirects:
+                        child['parentItem'] = redirects[parent]
+                        changed = True
+                    if table == 'items':
+                        changed |= rewrite_stored_note(db, child, redirects, key, embedded=embedded)
+                    else:
+                        changed |= rewrite_note(child, redirects)
+                    changed |= redirect_related(child, child.get('key', key), redirects, survivors)
             if changed:
                 version = ',version=version+1' if table == 'items' else ''
                 db.execute(f'UPDATE {table} SET data=?{version} WHERE {column}=?', (json.dumps(data, ensure_ascii=False), key))

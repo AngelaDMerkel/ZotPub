@@ -544,7 +544,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             existing = json.loads(row[0])
             if original['itemType'] == 'attachment' and existing.get('itemType') != 'attachment':
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
-            if duplicates.rewrite_note(existing, redirects):
+            if duplicates.rewrite_stored_note(dst, existing, redirects, key):
                 dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
             if redirected_annotation and existing.get('itemType') == 'annotation' and existing.get('parentItem') == records[key]['parent']:
                 existing['parentItem'] = parent

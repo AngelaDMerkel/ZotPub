@@ -374,6 +374,20 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.dateAdded') FROM items WHERE id='PAPER001'").fetchone()[0], '2025')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0],'Abstract text')
 
+    def test_import_repairs_the_live_connector_note_receipt(self):
+        self.local_reference('CAPTURE1', notes=[{'note': 'zotero://open-pdf/library/items/OLDPDF01'}])
+        engine.pdf_naming.initialize(self.dst)
+        old = 'zotero://open-pdf/library/items/OLDPDF01'
+        new = 'zotero://open-pdf/library/items/KEEPFILE'
+        with self.dst:
+            self.dst.execute('CREATE TABLE connector_items(session_id TEXT,source TEXT,item_id TEXT,added_note TEXT)')
+            self.dst.execute('CREATE TABLE connector_sessions(id TEXT,note TEXT)')
+            self.dst.execute("INSERT INTO connector_items VALUES('s','1','CAPTURE1',?)", (old,))
+            self.dst.execute("INSERT INTO connector_sessions VALUES('s',?)", (old,))
+            engine.duplicates.route_stored_file_links(self.dst, {'OLDPDF01': 'KEEPFILE'})
+        self.assertEqual(self.dst.execute('SELECT added_note FROM connector_items').fetchone()[0], new)
+        self.assertEqual(self.dst.execute('SELECT note FROM connector_sessions').fetchone()[0], new)
+
     def test_new_mounted_pdf_note_uses_surviving_reference_key(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')
