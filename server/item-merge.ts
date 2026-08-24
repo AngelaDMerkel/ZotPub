@@ -189,14 +189,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
       if (changed) {
         const previousBytes = Buffer.byteLength(String(row.data));
         if (table === 'items') {
-          // Preserve legacy timestamps when adding them would grow an already oversized record.
-          if (previousBytes > maxItemBytes) {
-            update.run(encodeMergedItem(data, previousBytes), row.updated, row.key);
-          } else {
-            data.dateAdded ||= row.updated;
-            data.dateModified = now;
-            update.run(encodeMergedItem(data), now, row.key);
-          }
+          update.run(...encodeUpdatedItem(data, previousBytes, String(row.updated), now), row.key);
         } else update.run(encodeMergedItem(data, previousBytes), row.key);
       }
     }
@@ -234,6 +227,13 @@ function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], mer
       }
     }
   }
+}
+
+// A mechanical link or parent change can fit even when inserting both timestamps would exceed the limit.
+function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, now: string): [string, string] {
+  const stamped = JSON.stringify({ ...data, dateAdded: data.dateAdded || updated, dateModified: now });
+  if (Buffer.byteLength(stamped) <= Math.max(maxItemBytes, previousBytes)) return [stamped, now];
+  return [encodeMergedItem(data, previousBytes), updated];
 }
 
 function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string) {

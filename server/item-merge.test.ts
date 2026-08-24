@@ -440,6 +440,17 @@ test('link repairs in oversized legacy notes allow equal or shorter content', as
   assert.equal(item('NOTE').dateAdded, '2025-01-01');
 });
 
+test('a near-limit note can repair a link without adding timestamps', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  for (const key of ['A','B']) add(key, { itemType: 'book' });
+  const note = { itemType: 'note', note: 'zotero://select/library/items/B ' };
+  note.note += 'x'.repeat(1048575 - Buffer.byteLength(JSON.stringify(note)));
+  add('NOTE', note);
+  await mergeItems(db, { items: selection('A','B') }, dir);
+  assert.ok(item('NOTE').note.startsWith('zotero://select/library/items/A '));
+  assert.equal(db.prepare("SELECT length(CAST(data AS BLOB)) n FROM items WHERE id='NOTE'").get()?.n, 1048575);
+});
+
 test('link repair visits every affected note while streaming updates', async t => {
   const { db, dir, add, selection } = fixture(t);
   add('A', { itemType: 'book' });
