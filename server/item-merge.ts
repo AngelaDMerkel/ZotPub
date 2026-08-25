@@ -198,11 +198,20 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
 
 function reparentChildren(db: DatabaseSync, ids: string, target: string, now: string) {
   const selected = '(SELECT value FROM json_each(?))';
-  db.prepare(`UPDATE items SET data=json_set(data,'$.parentItem',?,'$.dateModified',?,
-      '$.dateAdded',coalesce(nullif(json_extract(data,'$.dateAdded'),''),updated)),updated=?,version=version+1
-      WHERE json_extract(data,'$.parentItem') IN ${selected}`).run(target, now, now, ids);
-  db.prepare(`UPDATE web_file_data SET data=json_set(data,'$.parentItem',?)
-      WHERE json_extract(data,'$.parentItem') IN ${selected}`).run(target, ids);
+  for (const [table, column] of [['items', 'id'], ['web_file_data', 'key']]) {
+    const updated = table === 'items' ? 'updated' : 'NULL';
+    const children = db.prepare(`SELECT ${column} AS key,data,${updated} AS updated FROM ${table}
+      WHERE json_extract(data,'$.parentItem') IN ${selected} ORDER BY rowid`);
+    const write = db.prepare(table === 'items'
+      ? 'UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?'
+      : 'UPDATE web_file_data SET data=? WHERE key=?');
+    for (const row of children.iterate(ids)) {
+      const raw = String(row.data);
+      const data = { ...JSON.parse(raw), parentItem: target };
+      if (table === 'items') write.run(...encodeUpdatedItem(data, Buffer.byteLength(raw), String(row.updated), now), row.key);
+      else write.run(encodeMergedItem(data, Buffer.byteLength(raw)), row.key);
+    }
+  }
   db.prepare(`UPDATE attachments SET item_id=? WHERE item_id IN ${selected}`).run(target, ids);
 }
 

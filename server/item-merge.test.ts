@@ -451,6 +451,19 @@ test('a near-limit note can repair a link without adding timestamps', async t =>
   assert.equal(db.prepare("SELECT length(CAST(data AS BLOB)) n FROM items WHERE id='NOTE'").get()?.n, 1048575);
 });
 
+test('reparenting keeps a valid large child editable and rolls back oversized growth', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  for (const key of ['A','B','LONGER']) add(key, { itemType: 'book' });
+  const note = { itemType: 'note', parentItem: 'A', note: '' };
+  note.note = 'x'.repeat(1048575 - Buffer.byteLength(JSON.stringify(note)));
+  add('CHILD', note);
+  await assert.rejects(mergeItems(db, { items: selection('LONGER','A') }, dir), { status: 413 });
+  assert.equal(item('CHILD').parentItem, 'A');
+  await mergeItems(db, { items: selection('B','A') }, dir);
+  assert.equal(item('CHILD').parentItem, 'B');
+  assert.equal(db.prepare("SELECT length(CAST(data AS BLOB)) n FROM items WHERE id='CHILD'").get()?.n, 1048575);
+});
+
 test('link repair visits every affected note while streaming updates', async t => {
   const { db, dir, add, selection } = fixture(t);
   add('A', { itemType: 'book' });
