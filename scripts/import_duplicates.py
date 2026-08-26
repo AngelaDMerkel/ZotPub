@@ -454,7 +454,7 @@ class FileCopies:
                         raise ValueError('An attachment changed during comparison. Retry the import.')
                     self.hashes[stamp] = digest.hexdigest()
                 if self.hashes[stamp] == sha256:
-                    return key
+                    return key, relative, stamp[1:]
             except FileNotFoundError:
                 continue
         return None

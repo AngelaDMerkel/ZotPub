@@ -534,34 +534,34 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                 with staged.open('wb') as f:
                     name, mime = file_bytes(options, key, relative, mime, f)
                 # Address by content so an interrupted import can safely reuse its file.
-                digest = hashlib.sha256()
                 with staged.open('rb') as f:
-                    while chunk := f.read(1024 * 1024):
-                        digest.update(chunk)
+                    digest = digest_stream(f)
+                candidate = copies.find(parent, staged.stat().st_size, digest)
                 with dst:
                     dst.execute('BEGIN IMMEDIATE')
                     if not dst.execute("SELECT 1 FROM items WHERE id=? AND NOT coalesce(json_extract(data,'$.deleted'),0)", (parent,)).fetchone():
                         continue
                     if imported(dst, 'attachment', key) or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone():
                         continue
-                    if not dst.execute('SELECT 1 FROM items WHERE id=?', (parent,)).fetchone():
-                        continue
+                    if parent in shared_parents and copies.version != dst.execute('PRAGMA data_version').fetchone()[0]:
+                        raise ImportProblem('Library changed during file comparison. Retry the import.')
                     row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
                     placeholder = json.loads(row[0]) if row else None
                     if placeholder is not None and (placeholder.get('deleted') or placeholder.get('itemType') != 'attachment'
                                                     or (placeholder.get('parentItem') or key) != parent):
                         continue
-                    if parent in shared_parents:
-                        target = copies.find(parent, staged.stat().st_size, digest.hexdigest())
-                        if target:
-                            incoming = child_metadata(src, library, key)
-                            duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, key: target})
-                            duplicates.route_stored_file_links(dst, {key: target})
-                            if placeholder is not None:
-                                dst.execute('DELETE FROM items WHERE id=?', (key,))
-                            redirects[key] = target
-                            continue
-                    relative = publish_import_file(options.files, staged, key, digest.hexdigest())
+                    if candidate:
+                        target, stored, stamp = candidate
+                        if managed_stamp(options.data, stored) != stamp:
+                            raise ImportProblem('Attachment changed during file comparison. Retry the import.')
+                        incoming = child_metadata(src, library, key)
+                        duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, key: target})
+                        duplicates.route_stored_file_links(dst, {key: target})
+                        if placeholder is not None:
+                            dst.execute('DELETE FROM items WHERE id=?', (key,))
+                        redirects[key] = target
+                        continue
+                    relative = publish_import_file(options.files, staged, key, digest)
                     try:
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
                         if mime.lower() == 'application/pdf':

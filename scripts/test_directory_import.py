@@ -422,7 +422,12 @@ class DirectoryImport(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
             src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
         self.fixture.options.duplicates = 'fill-missing'
-        self.fixture.run_import()
+        find = engine.duplicates.FileCopies.find
+        def check_lock(copies, *args):
+            self.assertFalse(copies.db.in_transaction)
+            return find(copies, *args)
+        with patch.object(engine.duplicates.FileCopies, 'find', check_lock):
+            self.fixture.run_import()
         def saved():
             return json.loads(self.dst.execute("SELECT data FROM web_file_data WHERE key='KEEPFILE'").fetchone()[0])
         self.assertEqual(saved()['tags'], [{'tag': 'Research', 'type': 0}])

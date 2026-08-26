@@ -753,7 +753,9 @@ def match_import_files(dst, root, available, records, matches, aliases):
             continue
         spec = available[key]
         identity = (parent, spec['sha256'])
-        target = staged.get(identity) or copies.find(parent, spec['temp'].stat().st_size, spec['sha256'])
+        target = staged.get(identity)
+        if not target and (existing := copies.find(parent, spec['temp'].stat().st_size, spec['sha256'])):
+            target = existing[0]
         if target:
             aliases[key] = target
         else:
