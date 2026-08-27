@@ -369,6 +369,10 @@ _NOTE_ITEM = re.compile(
     r'([a-z0-9_-]+)', re.I)
 
 
+def note_keys(note):
+    return (m[2] for m in _NOTE_ITEM.finditer(note or ''))
+
+
 def rewrite_note(data, redirects):
     original = data.get('note')
     if not isinstance(original, str) or not redirects:
@@ -494,6 +498,23 @@ def add_file_metadata(db, key, data, incoming, redirects):
     remember(db, key, 'tags', [identity('tags', t) for t in incoming.get('tags') or []])
     if tags:
         data['tags'] = tags
+
+
+def pending_file_metadata(db, key, target, incoming):
+    note = incoming.get('note')
+    if note and scalar_receipt('note', note) not in previous(db, key, 'attachment-note'):
+        return True
+    tags = {identity('tags', tag) for tag in incoming.get('tags', [])}
+    if tags - {v.casefold() for v in previous(db, key, 'tags')}:
+        return True
+    scalars = previous(db, key, 'scalars')
+    missing = [f for f in ('url','accessDate','rights') if incoming.get(f) and scalar_receipt(f, incoming[f]) not in scalars]
+    if missing:
+        row = db.execute("""SELECT i.data,f.data FROM attachments a LEFT JOIN items i ON i.id=a.id
+            LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?""", (target,)).fetchone()
+        local = {k: v for raw in row or () for k, v in json.loads(raw or '{}').items()}
+        return any(not local.get(f) for f in missing)
+    return False
 
 
 def baseline_file(db, key, incoming, redirects):

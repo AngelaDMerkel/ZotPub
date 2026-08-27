@@ -103,6 +103,14 @@ class LibraryImport(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return imp.run(self.options)
 
+    def test_unchanged_mounted_replay_needs_no_webdav_files(self):
+        self.run_import()
+        self.options.webdav_dir = None
+        for mode in ('skip', None):
+            self.options.duplicates = mode
+            counts = self.run_import()
+            self.assertEqual((counts['attachments'], counts['attachment_errors'], counts['missing_files']), (0, 0, 0))
+
     def test_personal_library_and_repeat(self):
         before = hashlib.sha256(self.input.read_bytes()).digest()
         result = self.run_import()

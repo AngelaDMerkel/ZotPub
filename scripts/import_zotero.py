@@ -304,12 +304,66 @@ def managed_stamp(root, relative):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def pending_file_dependencies(src, dst, library, aliases):
+    # Existing children and local removals require no incoming file bytes.
+    known = {key for key, in dst.execute("""SELECT id FROM items UNION
+        SELECT j.value->>'$.key' FROM items i,json_each(i.data,'$.annotations') j WHERE j.type='object' UNION
+        SELECT j.value->>'$.key' FROM items i,json_each(i.data,'$.notes') j WHERE j.type='object'""")}
+    if pdf_naming.has_table(dst, 'web_deleted'):
+        known.update(k for k, in dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
+    if pdf_naming.has_table(dst, 'zotero_import_values'):
+        known.update(k for k, in dst.execute("SELECT value FROM zotero_import_values WHERE field IN ('notes-keys','annotations-keys')"))
+    needed = set()
+    if pdf_naming.has_table(src, 'itemAnnotations'):
+        marks = src.execute("""SELECT i.key,p.key FROM itemAnnotations n JOIN items i USING(itemID)
+            JOIN items p ON p.itemID=n.parentItemID WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,))
+        needed.update(parent for key, parent in marks if key not in known)
+    if aliases:
+        for key, note, attachment in src.execute("""SELECT i.key,n.note,a.itemID FROM itemNotes n JOIN items i USING(itemID)
+                LEFT JOIN itemAttachments a USING(itemID) WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
+            links = aliases.keys() & set(duplicates.note_keys(note))
+            if links and (key not in known or attachment is not None) and (
+                    not attachment or duplicates.scalar_receipt('note', note) not in duplicates.previous(dst, key, 'attachment-note')):
+                needed.update(links)
+        # A note from an earlier partial import may still need its first successful redirect.
+        for table in ('items', 'web_file_data'):
+            for raw, in dst.execute(f"""SELECT data FROM {table} WHERE instr(data,'"note"') OR
+                    instr(data,'"parentItem"') OR instr(data,'"dc:relation"') OR instr(data,'"annotations"')"""):
+                data = json.loads(raw)
+                for child in [data, *(data.get('notes') or []), *(data.get('annotations') or [])]:
+                    if isinstance(child, dict):
+                        if child.get('parentItem') in aliases:
+                            needed.add(child['parentItem'])
+                        needed.update(k for k in duplicates.note_keys(child.get('note')) if k in aliases)
+                        related = (child.get('relations') or {}).get('dc:relation', [])
+                        for uri in related if isinstance(related, list) else [related]:
+                            if isinstance(uri, str) and (m := duplicates.ITEM_URI.fullmatch(uri)) and m[1] in aliases:
+                                needed.add(m[1])
+    return needed
+
+
+def file_work(src, dst, library, aliases, paths, enabled):
+    needed = pending_file_dependencies(src, dst, library, aliases)
+    for key, _, _, target, _ in existing_source_files(src, library, aliases, paths):
+        if key not in needed and (enabled is True or key in aliases):
+            if duplicates.pending_file_metadata(dst, key, target, child_metadata(src, library, key)):
+                needed.add(key)
+    return needed
+
+
 def verify_source_files(options, src, dst, library):
     aliases = duplicates.attachment_redirects(dst)
     paths = duplicates.managed_paths(dst)
+    if not (aliases or paths):
+        return {}
+    _, enabled = duplicates.policy(dst, getattr(options, 'duplicates', None))
+    needed = file_work(src, dst, library, aliases, paths, enabled)
     verified = {}
     hashes = {}
     for key, path, mime, target, _ in existing_source_files(src, library, aliases, paths):
+        if key not in needed:
+            verified[key] = False
+            continue
         stored = paths.get(target)
         stamp = managed_stamp(options.data, stored)
         if stamp is None or not (path or '').startswith('storage:'):
@@ -334,7 +388,7 @@ def verify_source_files(options, src, dst, library):
     return verified
 
 
-def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, verified):
+def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, verified, recheck):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
     # Traverse roots first, ignoring descendants of trashed collections as Zotero does.
@@ -375,8 +429,12 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     excluded = {key for key, match in matches.items() if not match['target']}
     excluded.update(key for key, identity in identities.items() if key not in matches
                     and identity['itemType'] not in duplicates.CHILD_TYPES and (key in index.reserved or key in index.aliases))
+    if recheck:
+        idle = {key for key, stamp in verified.items() if stamp is False}
+        if idle and idle & file_work(src, dst, library, file_aliases, paths, enabled):
+            raise ImportProblem('File dependencies changed during verification. Retry the import.')
     for key, source_path, _, target, owner in existing_source_files(src, library, file_aliases, paths):
-        if owner in excluded:
+        if owner in excluded or verified.get(key) is False:
             held.add(key)
             file_aliases.pop(key, None)
             continue
@@ -391,7 +449,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             print(f'{key}: source file could not be verified against attachment {target}', file=sys.stderr)
         else:
             counts['linked_or_unstored'] += 1
-    if verified.keys() - checked.keys() - held:
+    if {key for key, stamp in verified.items() if stamp} - checked.keys() - held:
         raise ImportProblem('An attachment was removed during verification. Retry the import.')
     redirects = index.redirects(matches, file_aliases)
     for key, target in checked.items():
@@ -622,12 +680,14 @@ def run(opts):
         counts = dict(collections=0, items=0, attachments=0, linked_or_unstored=0, missing_files=0, attachment_errors=0)
         pdf_naming.initialize(dst)
         rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
+        before = dst.execute('PRAGMA data_version').fetchone()[0]
         verified = verify_source_files(opts, src, dst, library[0])
         with dst:
             dst.execute('BEGIN IMMEDIATE')
+            recheck = dst.execute('PRAGMA data_version').fetchone()[0] != before
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
             mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
-            targets, excluded, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified)
+            targets, excluded, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified, recheck)
         source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, excluded, redirects)
         finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts
