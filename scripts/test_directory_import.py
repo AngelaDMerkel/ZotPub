@@ -264,6 +264,18 @@ class DirectoryImport(unittest.TestCase):
         data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='KEEPFILE'").fetchone()[0])
         self.assertFalse(data.get('note'))
 
+    def test_mounted_highlight_waits_for_the_correct_placeholder_owner(self):
+        self.local_reference('PAPER001')
+        self.local_reference('OTHER001')
+        self.local_reference('ATTACH01', itemType='attachment', parentItem='OTHER001')
+        self.fixture.run_import()
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.parentItem','PAPER001') WHERE id='ATTACH01'")
+        self.fixture.run_import()
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
+
     def test_mounted_highlights_cannot_attach_to_a_book_with_a_retired_pdf_key(self):
         self.consolidate_imported_file()
         self.local_reference('ATTACH01', itemType='book')

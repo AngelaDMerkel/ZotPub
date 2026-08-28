@@ -388,6 +388,11 @@ def verify_source_files(options, src, dst, library):
     return verified
 
 
+def accepts_placeholder(data, key, owner):
+    return (not data.get('deleted') and data.get('itemType') == 'attachment'
+            and (data.get('parentItem') or key) == owner)
+
+
 def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, verified, recheck):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
@@ -471,6 +476,12 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             continue
         fields = metadata(src, item, 'itemAnnotations' in table_names)
         if fields.get('annotations'):
+            owner = matches.get(key, {}).get('target', key)
+            for parent in {a['parentItem'] for a in fields['annotations']} - paths.keys() - invalid_parents:
+                if parent in index.reserved and parent not in file_aliases:
+                    row = dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone()
+                    if row and not accepts_placeholder(json.loads(row[0]), parent, owner):
+                        held.add(parent)
             fields['annotations'] = [a for a in fields['annotations'] if a['parentItem'] not in held
                                      and file_aliases.get(a['parentItem'], a['parentItem']) not in invalid_parents]
         redirected_annotations = set()
@@ -605,8 +616,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         raise ImportProblem('Library changed during file comparison. Retry the import.')
                     row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
                     placeholder = json.loads(row[0]) if row else None
-                    if placeholder is not None and (placeholder.get('deleted') or placeholder.get('itemType') != 'attachment'
-                                                    or (placeholder.get('parentItem') or key) != parent):
+                    if placeholder is not None and not accepts_placeholder(placeholder, key, parent):
                         continue
                     if candidate:
                         target, stored, stamp = candidate
