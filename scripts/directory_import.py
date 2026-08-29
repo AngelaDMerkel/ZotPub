@@ -510,7 +510,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             if key in matches:
                 report['duplicateResults']['skipped'] += 1
                 report['records'].append(dict(kind='reference', key=key, name=matches[key]['title'], status='skipped',
-                                              reason=matches[key].get('ambiguousReason') or 'Multiple existing records share DOI ' + matches[key]['identifier']))
+                                              reason=matches[key]['holdReason']))
             return
         if key in file_aliases and original['itemType'] == 'attachment':
             shared_key = file_aliases[key]
@@ -907,8 +907,7 @@ def execute(command, source, data, manifest):
             if key in refs:
                 duplicates.include_history(refs[key], retired - records.keys())
         matches = duplicates.MatchIndex(dst, enabled).plan(refs, history=history)
-        held = held_records(records, {key: match.get('ambiguousReason', 'Ambiguous parent DOI') for key, match in matches.items()
-                                      if match['reason'] == 'ambiguous'})
+        held = held_records(records, {key: match['holdReason'] for key, match in matches.items() if not match['target']})
         if held:
             needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
             report['needed'] = [f for f in report['needed'] if f['path'] in needed]

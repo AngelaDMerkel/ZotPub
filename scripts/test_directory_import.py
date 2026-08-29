@@ -597,9 +597,7 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],2)
 
-    def test_incoming_desktop_merge_reuses_the_previously_imported_record(self):
-        self.manifest['allowMissing'] = True
-        self.run_job('import')
+    def add_desktop_merge(self):
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
             src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
             src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
@@ -608,6 +606,28 @@ class DirectoryImport(unittest.TestCase):
             src.execute("INSERT INTO itemRelations VALUES(83,1,'http://zotero.org/users/1/items/PAPER001')")
             src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
         next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+
+    def test_desktop_merge_preserves_a_removed_predecessor(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        self.add_desktop_merge()
+        self.run_job('import')  # The survivor may already be an alias when its local record goes to Trash.
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='PAPER001'")
+        for hard_delete in [False, True]:
+            if hard_delete:
+                with self.dst:
+                    self.dst.execute("DELETE FROM items WHERE id='PAPER001'")
+            match, = self.review_duplicates()
+            self.assertEqual(match['reason'], 'deleted')
+            self.assertEqual(self.fixture.run_import()['preserved_deletions'], 1)
+            self.assertEqual(self.run_job('import')['duplicateResults']['skipped'], 1)
+            self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='DESKKEEP'").fetchone())
+
+    def test_incoming_desktop_merge_reuses_the_previously_imported_record(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        self.add_desktop_merge()
         match, = self.review_duplicates()
         self.assertEqual((match['key'], match['target']), ('DESKKEEP', 'PAPER001'))
         self.fixture.run_import()

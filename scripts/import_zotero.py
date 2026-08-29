@@ -499,7 +499,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
         if match:
             targets[key] = match['target']
             if not match['target']:
-                counts['ambiguous_duplicates'] = counts.get('ambiguous_duplicates', 0) + 1
+                outcome = 'preserved_deletions' if match['reason'] == 'deleted' else 'ambiguous_duplicates'
+                counts[outcome] = counts.get(outcome, 0) + 1
                 continue
             enrich = enabled is True and duplicate_mode == 'fill-missing'
             changed = duplicates.apply_match(dst, fields, match, duplicate_mode, enrich=enrich)

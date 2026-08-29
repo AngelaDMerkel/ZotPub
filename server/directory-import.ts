@@ -605,8 +605,8 @@ export function createDirectoryImports(
       for (const entry of duplicates) {
         const d = obj(entry);
         const key = text(d.key), target = text(d.target);
-        if (!/^[A-Z0-9]{8}$/.test(key) || (!target && d.reason !== 'ambiguous') || typeof d.title !== 'string' ||
-            typeof d.incomingTitle !== 'string' || !['key', 'doi', 'merge', 'previous', 'ambiguous'].includes(text(d.reason)) ||
+        if (!/^[A-Z0-9]{8}$/.test(key) || (!target && !['ambiguous', 'deleted'].includes(text(d.reason))) || typeof d.title !== 'string' ||
+            typeof d.incomingTitle !== 'string' || !['key', 'doi', 'merge', 'previous', 'ambiguous', 'deleted'].includes(text(d.reason)) ||
             Object.values(obj(d.fields)).some(value => typeof value !== 'string')) {
           return bad('Invalid duplicate review record.');
         }

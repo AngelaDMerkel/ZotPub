@@ -205,16 +205,26 @@ class MatchIndex:
 
     def plan(self, references, *, details=True, history=None):
         self.desktop = {}
+        self.deleted_predecessors = set()
         for key, retired in (history or {}).items():
-            if key not in references or (key in self.reserved and key not in self.refs):
+            if key not in references or references[key]['itemType'] in CHILD_TYPES:
+                continue
+            if key in self.reserved and key not in self.refs and key not in self.aliases:
                 continue
             owners = set()
+            removed = False
             for old in retired:
                 if old in references:
                     continue
                 target = self.aliases.get(old, old)
                 candidates = {target} if target in self.refs else self.replaced.get(target, ())
                 owners.update(k for k in candidates if self.refs[k] == references[key]['itemType'])
+                if not candidates and target in self.reserved:
+                    row = self.db.execute("SELECT json_extract(data,'$.deleted'),json_extract(data,'$.itemType') FROM items WHERE id=?", (target,)).fetchone()
+                    removed |= bool(row and row[0] and row[1] == references[key]['itemType']) or (
+                        row is None and not self.db.execute('SELECT 1 FROM attachments WHERE id=?', (target,)).fetchone())
+            if removed and not owners:
+                self.deleted_predecessors.add(key)
             if owners:
                 prior = key if key in self.refs else self.aliases.get(key, key)
                 owners.update({prior} if prior in self.refs else self.replaced.get(prior, ()))
@@ -244,7 +254,7 @@ class MatchIndex:
         if len(desktop) > 1:
             return dict(key=key, target='', reason='ambiguous', title=incoming.get('title') or key,
                         incomingTitle=incoming.get('title') or key, identifier=identifier,
-                        ambiguousReason='Multiple existing records match Desktop merge history', fields={})
+                        holdReason='Multiple existing records match Desktop merge history', fields={})
         if key in self.refs:
             target, reason = key, 'key'
         elif prior in self.refs:
@@ -253,6 +263,10 @@ class MatchIndex:
             target, reason = next(iter(self.replaced[prior])), 'merge'
         elif desktop:
             target, reason = next(iter(desktop)), 'merge'
+        elif key in self.deleted_predecessors:
+            return dict(key=key, target='', reason='deleted', title=incoming.get('title') or key,
+                        incomingTitle=incoming.get('title') or key, identifier=identifier,
+                        holdReason='Desktop merge predecessor was removed from the NAS library', fields={})
         elif self.enabled is False or key in self.reserved or key in self.aliases or prior in self.replaced or not identifier:
             return None
         else:
@@ -266,7 +280,8 @@ class MatchIndex:
                 if not self.enabled:
                     return None
                 return dict(key=key, target='', reason='ambiguous', title=incoming.get('title') or key,
-                            incomingTitle=incoming.get('title') or key, identifier=identifier, fields={})
+                            incomingTitle=incoming.get('title') or key, identifier=identifier,
+                            holdReason='Multiple existing records share DOI ' + identifier, fields={})
             target, reason = next(iter(candidates)), 'doi'
         if target in self.proposed:
             local = self.proposed[target]
