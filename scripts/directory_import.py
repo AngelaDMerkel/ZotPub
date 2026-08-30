@@ -902,7 +902,8 @@ def execute(command, source, data, manifest):
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
                 if not row['parent'] and row['itemType'] not in duplicates.CHILD_TYPES}
         library, = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchone()
-        history = duplicates.desktop_replacements(src, library)
+        owners = duplicates.desktop_owners(src)
+        history = duplicates.desktop_replacements(src, library, owners)
         for key, retired in history.items():
             if key in refs:
                 duplicates.include_history(refs[key], retired - records.keys())
@@ -955,7 +956,7 @@ def execute(command, source, data, manifest):
                 held = held_records(records, held)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
-                redirects = index.redirects(matches, file_aliases)
+                redirects = index.redirects(matches, file_aliases, owners)
                 owned, inserted, preserved_deletes = materialize(
                     src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects
                 )

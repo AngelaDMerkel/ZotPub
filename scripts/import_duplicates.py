@@ -134,20 +134,34 @@ def field_preview(value):
     return text if len(text) <= 180 else text[:179] + '…'
 
 
-def desktop_replacements(src, library):
-    """Read personal-library replacement keys in the Desktop schema."""
-    history = defaultdict(set)
-    if not has_table(src, 'itemRelations'):
-        return history
+def desktop_owners(src):
     account = dict(src.execute("SELECT key,value FROM settings WHERE setting='account'")) if has_table(src, 'settings') else {}
     owners = {str(account.get('userID') or '1')}
     if account.get('localUserKey'):
         owners.add('local/' + account['localUserKey'])
+    return owners
+
+
+def desktop_replacements(src, library, owners):
+    """Read personal-library replacement keys in the Desktop schema."""
+    history = defaultdict(set)
+    if not has_table(src, 'itemRelations'):
+        return history
+    retired_keys = set()
     for key, uri in src.execute("""SELECT i.key,r.object FROM itemRelations r JOIN items i USING(itemID)
-        JOIN relationPredicates p USING(predicateID) WHERE p.predicate='dc:replaces' AND i.libraryID=?""", (library,)):
+        JOIN relationPredicates p USING(predicateID) WHERE p.predicate='dc:replaces' AND i.libraryID=?
+        AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
         match = re.fullmatch(r'https?://zotero\.org/users/(local/[A-Za-z0-9]+|[0-9]+)/items/([A-Z0-9]{8})', uri)
         if match and match[1] in owners and match[2] != key:
             history[key].add(match[2])
+            retired_keys.add(match[2])
+    if retired_keys:
+        # A restored note or file can still be a valid link destination in this snapshot.
+        live = {key for key, in src.execute("""SELECT key FROM items WHERE libraryID=?
+            AND key IN (SELECT value FROM json_each(?)) AND itemID NOT IN (SELECT itemID FROM deletedItems)""",
+            (library, json.dumps(sorted(retired_keys))))}
+        for keys in history.values():
+            keys.difference_update(live)
     return history
 
 
@@ -193,7 +207,7 @@ class MatchIndex:
         if has_table(db, 'zotero_import_values'):
             self.legacy.difference_update(r[0] for r in db.execute('SELECT DISTINCT source FROM zotero_import_values'))
 
-    def redirects(self, matches, files):
+    def redirects(self, matches, files, owners=()):
         targets = {old: next(iter(ids)) for old, ids in self.replaced.items()
                    if len(ids) == 1 and old not in self.refs}
         for old, target in self.aliases.items():
@@ -201,10 +215,22 @@ class MatchIndex:
             if target in self.refs and old not in self.refs:
                 targets[old] = target
         targets.update({key: m['target'] for key, m in matches.items() if m['target'] and m['target'] != key})
-        return {**targets, **files}
+        for old, successors in self.incoming.items():
+            resolved = {matches.get(k, {}).get('target', k if k not in self.reserved else '') for k in successors}
+            if old in targets:
+                resolved.add(targets[old])
+            if len(resolved) == 1 and '' not in resolved:
+                target, = resolved
+                if target != old:
+                    targets[old] = target
+        targets.update(files)
+        # Desktop citation URIs identify their source account. Keep other libraries' links intact.
+        qualified = {(owner, key): target for owner in owners if owner != '1' for key, target in targets.items()}
+        return {**targets, **qualified}
 
     def plan(self, references, *, details=True, history=None):
         self.desktop = {}
+        self.incoming = defaultdict(set)
         self.deleted_predecessors = set()
         for key, retired in (history or {}).items():
             if key not in references or references[key]['itemType'] in CHILD_TYPES:
@@ -216,6 +242,8 @@ class MatchIndex:
             for old in retired:
                 if old in references:
                     continue
+                if old not in self.reserved:
+                    self.incoming[old].add(key)
                 target = self.aliases.get(old, old)
                 candidates = {target} if target in self.refs else self.replaced.get(target, ())
                 owners.update(k for k in candidates if self.refs[k] == references[key]['itemType'])
@@ -379,20 +407,36 @@ def managed_paths(db):
 
 
 _NOTE_ITEM = re.compile(
-    r'(https?://zotero\.org/users/1/items/|zotero://(?:select|open-pdf)/library/items/|'
-    r'https?%3a%2f%2fzotero\.org%2fusers%2f1%2fitems%2f|zotero%3a%2f%2f(?:select|open-pdf)%2flibrary%2fitems%2f)'
-    r'([a-z0-9_-]+)', re.I)
+    r'(https?://zotero\.org/users/(?P<user>(?:local/[a-z0-9]+|\d+))/items/|zotero://(?:select|open-pdf)/library/items/|'
+    r'https?%3a%2f%2fzotero\.org%2fusers%2f(?P<encoded_user>(?:local%2f[a-z0-9]+|\d+))%2fitems%2f|'
+    r'zotero%3a%2f%2f(?:select|open-pdf)%2flibrary%2fitems%2f)'
+    r'(?P<key>[a-z0-9_-]+)', re.I)
 
 
-def note_keys(note):
-    return (m[2] for m in _NOTE_ITEM.finditer(note or ''))
+def link_owner(match):
+    return re.sub('%2f', '/', match['user'] or match['encoded_user'] or '1', flags=re.I)
+
+
+def note_keys(note, owners=('1',)):
+    return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if link_owner(m) in owners)
 
 
 def rewrite_note(data, redirects):
     original = data.get('note')
     if not isinstance(original, str) or not redirects:
         return False
-    rewritten = _NOTE_ITEM.sub(lambda m: m[1] + redirects.get(m[2], m[2]), original)
+    def replace(match):
+        owner = link_owner(match)
+        key = match['key']
+        target = redirects.get(key if owner == '1' else (owner, key))
+        if not target:
+            return match[0]
+        prefix = match[1]
+        if owner != '1':
+            start, end = match.span('user' if match['user'] else 'encoded_user')
+            prefix = prefix[:start-match.start()] + '1' + prefix[end-match.start():]
+        return prefix + target
+    rewritten = _NOTE_ITEM.sub(replace, original)
     if rewritten == original:
         return False
     data['note'] = rewritten

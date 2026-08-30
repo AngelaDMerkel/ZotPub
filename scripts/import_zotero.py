@@ -319,9 +319,10 @@ def pending_file_dependencies(src, dst, library, aliases):
             JOIN items p ON p.itemID=n.parentItemID WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,))
         needed.update(parent for key, parent in marks if key not in known)
     if aliases:
+        owners = duplicates.desktop_owners(src) | {'1'}
         for key, note, attachment in src.execute("""SELECT i.key,n.note,a.itemID FROM itemNotes n JOIN items i USING(itemID)
                 LEFT JOIN itemAttachments a USING(itemID) WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
-            links = aliases.keys() & set(duplicates.note_keys(note))
+            links = aliases.keys() & set(duplicates.note_keys(note, owners))
             if links and (key not in known or attachment is not None) and (
                     not attachment or duplicates.scalar_receipt('note', note) not in duplicates.previous(dst, key, 'attachment-note')):
                 needed.update(links)
@@ -424,7 +425,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     index = duplicates.MatchIndex(dst, enabled)
     identities = {key_of(r['key']): {'itemType': r['itemType'], 'DOI': dois.get(r['itemID'])}
                   for r in src.execute(source_items, (library,))}
-    history = duplicates.desktop_replacements(src, library)
+    owners = duplicates.desktop_owners(src)
+    history = duplicates.desktop_replacements(src, library, owners)
     matches = index.plan(identities, history=history, details=False)
     file_aliases = duplicates.attachment_redirects(dst)
     held = set()
@@ -456,7 +458,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             counts['linked_or_unstored'] += 1
     if {key for key, stamp in verified.items() if stamp} - checked.keys() - held:
         raise ImportProblem('An attachment was removed during verification. Retry the import.')
-    redirects = index.redirects(matches, file_aliases)
+    redirects = index.redirects(matches, file_aliases, owners)
     for key, target in checked.items():
         if key not in file_aliases and enabled is not True:
             continue
