@@ -153,6 +153,21 @@ class DirectoryImport(unittest.TestCase):
             data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()[0])
             self.assertFalse(data.get('note') or data.get('tags'))
 
+    def test_mounted_replay_remembers_an_already_matching_license(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.rights','License') WHERE id='ATTACH01'")
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
+            src.execute("INSERT INTO itemDataValues(valueID,value) VALUES(21,'License')")
+            src.execute("INSERT INTO itemData(itemID,fieldID,valueID) VALUES(2,11,21)")
+        self.fixture.run_import()
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.rights') WHERE id='ATTACH01'")
+        self.fixture.run_import()
+        self.assertIsNone(self.dst.execute("SELECT json_extract(data,'$.rights') FROM items WHERE id='ATTACH01'").fetchone()[0])
+
     def test_same_key_attachment_accepts_new_metadata_once(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')

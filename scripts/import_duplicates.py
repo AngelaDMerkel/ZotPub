@@ -572,7 +572,7 @@ def pending_file_metadata(db, key, target, incoming):
         row = db.execute("""SELECT i.data,f.data FROM attachments a LEFT JOIN items i ON i.id=a.id
             LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?""", (target,)).fetchone()
         local = {k: v for raw in row or () for k, v in json.loads(raw or '{}').items()}
-        return any(not local.get(f) for f in missing)
+        return any(not local.get(f) or local[f] == incoming[f] for f in missing)
     return False
 
 
