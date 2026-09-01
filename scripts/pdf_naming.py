@@ -141,6 +141,20 @@ def managed_name(stem, extra='', extension='.pdf'):
     return stem + extra + extension
 
 
+def file_extension(source, original, mime):
+    mime = mime.partition(';')[0].strip().lower()
+    if mime == 'application/pdf':
+        return '.pdf'
+    stored, label = Path(source).suffix, Path(clean_component(original)).suffix
+    valid = mimetypes.guess_all_extensions(mime, strict=False)
+    for suffix in (stored, label):
+        if suffix.lower() in valid:
+            return suffix
+    if valid and mime != 'application/octet-stream':
+        return mimetypes.guess_extension(mime, strict=False) or valid[0]
+    return stored or label or (valid[0] if valid else '')
+
+
 def json_object(value):
     data = json.loads(value or '{}')
     return data if isinstance(data, dict) else {}
@@ -329,9 +343,7 @@ def plan(db, root, key, index=None):
         with parent_fd(root, source) as (fd, name):
             dev, ino = identity(entry(fd, name))
         year, stem = name_parts(db, key, owner, original, enabled, mime)
-        extension = '.pdf' if mime.lower() == 'application/pdf' else Path(clean_component(original)).suffix
-        if not extension:
-            extension = Path(source).suffix or mimetypes.guess_extension(mime.lower(), strict=False) or ''
+        extension = file_extension(source, original, mime)
         if len(extension.encode()) > 80:
             extension = ''
         target = choose_path(db, root, key, source, year, stem, index, extension)

@@ -108,6 +108,12 @@ class PDFNaming(unittest.TestCase):
             naming.queue_owner_files(self.db, 'PARENT01')
         self.assertFalse(self.drain()['errors'])
         self.assertTrue(self.path('EPUB0001').endswith('.epub'))
+        self.add('EPUB0002', name='Full Text v2.0', mime='application/epub+zip', path='files/other.epub', item=False)
+        with self.db:
+            naming.queue_owner_files(self.db, 'PARENT01')
+        self.drain()
+        self.assertTrue(self.path('EPUB0002').endswith('Full Text v2.0.epub'))
+        self.assertEqual(naming.file_extension('files/import-by-hash', 'Full Text v2.0', 'application/epub+zip'), '.epub')
 
     def test_pending_import_keeps_its_override_when_library_setting_changes(self):
         naming.initialize(self.db)
