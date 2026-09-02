@@ -238,9 +238,9 @@ class DirectoryImport(unittest.TestCase):
     def test_mounted_verification_rechecks_file_identity_after_hashing(self):
         self.consolidate_imported_file()
         original = engine.shared.verify_source_files
-        def replace_after_check(options, src, dst, library):
+        def replace_after_check(options, src, dst, library, plan):
             self.assertFalse(dst.in_transaction)
-            checked = original(options, src, dst, library)
+            checked = original(options, src, dst, library, plan)
             _, path, _ = checked['ATTACH01']
             (self.data / path).write_bytes(b'changed after comparison')
             return checked
@@ -251,8 +251,8 @@ class DirectoryImport(unittest.TestCase):
     def test_mounted_import_retries_if_verified_alias_disappears(self):
         self.consolidate_imported_file()
         verify = engine.shared.verify_source_files
-        def remove_alias(options, src, dst, library):
-            checked = verify(options, src, dst, library)
+        def remove_alias(options, src, dst, library, plan):
+            checked = verify(options, src, dst, library, plan)
             with self.dst:
                 self.dst.execute("UPDATE items SET data=json_remove(data,'$.relations') WHERE id='KEEPFILE'")
             return checked
@@ -549,7 +549,9 @@ class DirectoryImport(unittest.TestCase):
             self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Ambiguous','')")
-        self.assertEqual(self.fixture.run_import()['ambiguous_duplicates'], 1)
+        with patch.object(engine.shared, 'file_bytes', wraps=engine.shared.file_bytes) as read_file:
+            self.assertEqual(self.fixture.run_import()['ambiguous_duplicates'], 1)
+        self.assertNotIn('ATTACH01', [call.args[1] for call in read_file.call_args_list])
         self.assertIsNone(self.dst.execute("SELECT 1 FROM web_file_data WHERE key='ATTACH01' AND json_extract(data,'$.note') IS NOT NULL").fetchone())
 
     def test_prior_merge_and_ambiguous_doi(self):

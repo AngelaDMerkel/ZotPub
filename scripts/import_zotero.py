@@ -288,9 +288,9 @@ LIVE_FILES = """FROM itemAttachments a JOIN items i USING(itemID)
     AND coalesce(n.parentItemID,i.itemID) NOT IN (SELECT itemID FROM deletedItems)"""
 
 
-def existing_source_files(src, library, aliases, paths):
+def existing_source_files(src, library, aliases, paths, excluded=()):
     for key, path, mime, owner in src.execute('SELECT i.key,a.path,a.contentType,coalesce(grandparent.key,p.key,i.key) ' + LIVE_FILES, (library,)):
-        if key in paths or key in aliases:
+        if owner not in excluded and (key in paths or key in aliases):
             yield key, path, mime, aliases.get(key, key), owner
 
 
@@ -343,25 +343,24 @@ def pending_file_dependencies(src, dst, library, aliases):
     return needed
 
 
-def file_work(src, dst, library, aliases, paths, enabled):
+def file_work(src, dst, library, aliases, paths, plan):
     needed = pending_file_dependencies(src, dst, library, aliases)
-    for key, _, _, target, _ in existing_source_files(src, library, aliases, paths):
-        if key not in needed and (enabled is True or key in aliases):
+    for key, _, _, target, _ in existing_source_files(src, library, aliases, paths, plan.excluded):
+        if key not in needed and (plan.index.enabled is True or key in aliases):
             if duplicates.pending_file_metadata(dst, key, target, child_metadata(src, library, key)):
                 needed.add(key)
     return needed
 
 
-def verify_source_files(options, src, dst, library):
+def verify_source_files(options, src, dst, library, plan):
     aliases = duplicates.attachment_redirects(dst)
     paths = duplicates.managed_paths(dst)
     if not (aliases or paths):
         return {}
-    _, enabled = duplicates.policy(dst, getattr(options, 'duplicates', None))
-    needed = file_work(src, dst, library, aliases, paths, enabled)
+    needed = file_work(src, dst, library, aliases, paths, plan)
     verified = {}
     hashes = {}
-    for key, path, mime, target, _ in existing_source_files(src, library, aliases, paths):
+    for key, path, mime, target, _ in existing_source_files(src, library, aliases, paths, plan.excluded):
         if key not in needed:
             verified[key] = False
             continue
@@ -389,12 +388,38 @@ def verify_source_files(options, src, dst, library):
     return verified
 
 
+SOURCE_ITEMS = """SELECT i.*, COALESCE(tc.typeName,t.typeName) AS itemType FROM items i
+        LEFT JOIN itemTypesCombined tc USING(itemTypeID) LEFT JOIN itemTypes t USING(itemTypeID)
+        LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID)
+        WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems) AND
+        COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL
+        ORDER BY i.itemID"""
+
+
+class MountedReferences:
+    def __init__(self, src, dst, library, enabled):
+        dois = dict(src.execute("""SELECT d.itemID,v.value FROM itemData d JOIN items i USING(itemID)
+            JOIN itemDataValues v USING(valueID) LEFT JOIN fieldsCombined fc USING(fieldID) LEFT JOIN fields f USING(fieldID)
+            WHERE i.libraryID=? AND coalesce(fc.fieldName,f.fieldName)='DOI'""", (library,)))
+        index = duplicates.MatchIndex(dst, enabled)
+        identities = {key_of(r['key']): {'itemType': r['itemType'], 'DOI': dois.get(r['itemID'])}
+                      for r in src.execute(SOURCE_ITEMS, (library,))}
+        owners = duplicates.desktop_owners(src)
+        history = duplicates.desktop_replacements(src, library, owners)
+        matches = index.plan(identities, history=history, details=False)
+        excluded = {key for key, match in matches.items() if not match['target']}
+        excluded.update(key for key, identity in identities.items() if key not in matches
+                        and identity['itemType'] not in duplicates.CHILD_TYPES and (key in index.reserved or key in index.aliases))
+        self.index, self.matches, self.excluded = index, matches, excluded
+        self.keys, self.owners, self.history = identities.keys(), owners, history
+
+
 def accepts_placeholder(data, key, owner):
     return (not data.get('deleted') and data.get('itemType') == 'attachment'
             and (data.get('parentItem') or key) == owner)
 
 
-def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, verified, recheck):
+def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, verified, recheck, plan):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
     # Traverse roots first, ignoring descendants of trashed collections as Zotero does.
@@ -413,32 +438,15 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
         mark(dst, 'collection', key)
         counts['collections'] += 1
 
-    source_items = """SELECT i.*, COALESCE(tc.typeName,t.typeName) AS itemType FROM items i
-        LEFT JOIN itemTypesCombined tc USING(itemTypeID) LEFT JOIN itemTypes t USING(itemTypeID)
-        LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID)
-        WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems) AND
-        COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL
-        ORDER BY i.itemID"""
-    dois = dict(src.execute("""SELECT d.itemID,v.value FROM itemData d JOIN items i USING(itemID)
-        JOIN itemDataValues v USING(valueID) LEFT JOIN fieldsCombined fc USING(fieldID) LEFT JOIN fields f USING(fieldID)
-        WHERE i.libraryID=? AND coalesce(fc.fieldName,f.fieldName)='DOI'""", (library,)))
-    index = duplicates.MatchIndex(dst, enabled)
-    identities = {key_of(r['key']): {'itemType': r['itemType'], 'DOI': dois.get(r['itemID'])}
-                  for r in src.execute(source_items, (library,))}
-    owners = duplicates.desktop_owners(src)
-    history = duplicates.desktop_replacements(src, library, owners)
-    matches = index.plan(identities, history=history, details=False)
+    index, matches, excluded = plan.index, plan.matches, plan.excluded
     file_aliases = duplicates.attachment_redirects(dst)
     held = set()
     paths = duplicates.managed_paths(dst)
     # The write lock protects the mapping. Recheck the path and identity after hashing outside it.
     checked = {}
-    excluded = {key for key, match in matches.items() if not match['target']}
-    excluded.update(key for key, identity in identities.items() if key not in matches
-                    and identity['itemType'] not in duplicates.CHILD_TYPES and (key in index.reserved or key in index.aliases))
     if recheck:
         idle = {key for key, stamp in verified.items() if stamp is False}
-        if idle and idle & file_work(src, dst, library, file_aliases, paths, enabled):
+        if idle and idle & file_work(src, dst, library, file_aliases, paths, plan):
             raise ImportProblem('File dependencies changed during verification. Retry the import.')
     for key, source_path, _, target, owner in existing_source_files(src, library, file_aliases, paths):
         if owner in excluded or verified.get(key) is False:
@@ -458,7 +466,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             counts['linked_or_unstored'] += 1
     if {key for key, stamp in verified.items() if stamp} - checked.keys() - held:
         raise ImportProblem('An attachment was removed during verification. Retry the import.')
-    redirects = index.redirects(matches, file_aliases, owners)
+    redirects = index.redirects(matches, file_aliases, plan.owners)
     for key, target in checked.items():
         if key not in file_aliases and enabled is not True:
             continue
@@ -472,7 +480,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
         coalesce(json_extract(data,'$.itemType'),'')!='attachment' OR coalesce(json_extract(data,'$.deleted'),0)""")}
     invalid_parents.update(tombstones)
     invalid_parents.update(key for key, in dst.execute("SELECT id FROM zotero_imported WHERE kind='attachment'") if key not in paths)
-    for item in src.execute(source_items, (library,)):
+    for item in src.execute(SOURCE_ITEMS, (library,)):
         key = item['key']
         if key not in matches and (key in index.reserved or key in index.aliases):
             continue
@@ -492,8 +500,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             if parent in file_aliases:
                 annotation['parentItem'] = file_aliases[parent]
                 redirected_annotations.add(annotation['key'])
-        if key in history:
-            duplicates.include_history(fields, history[key] - identities.keys())
+        if key in plan.history:
+            duplicates.include_history(fields, plan.history[key] - plan.keys)
         duplicates.rewrite_note(fields, redirects)
         for child in fields.get('notes', []):
             duplicates.rewrite_note(child, redirects)
@@ -694,13 +702,17 @@ def run(opts):
         pdf_naming.initialize(dst)
         rename_pdfs = bool(dst.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0])
         before = dst.execute('PRAGMA data_version').fetchone()[0]
-        verified = verify_source_files(opts, src, dst, library[0])
+        mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
+        plan = MountedReferences(src, dst, library[0], enabled)
+        verified = verify_source_files(opts, src, dst, library[0], plan)
         with dst:
             dst.execute('BEGIN IMMEDIATE')
             recheck = dst.execute('PRAGMA data_version').fetchone()[0] != before
             dst.execute('CREATE TABLE IF NOT EXISTS zotero_imported (kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))')
-            mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
-            targets, excluded, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified, recheck)
+            if recheck:
+                mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
+                plan = MountedReferences(src, dst, library[0], enabled)
+            targets, excluded, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified, recheck, plan)
         source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, excluded, redirects)
         finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts
