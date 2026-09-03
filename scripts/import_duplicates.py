@@ -329,6 +329,10 @@ class MatchIndex:
                     fields={name: field_preview(value) for name, value in fields.items()})
 
 
+def modification_time():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
 def encode_merged(data, kind):
     encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
     if len(encoded.encode()) > 1048576:
@@ -365,7 +369,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     if allowed_fields is not None:
         fields = {k: v for k, v in fields.items() if k in allowed_fields}
     if fields:
-        now = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        now = modification_time()
         data.update(fields, dateModified=now)
         data['dateAdded'] = data.get('dateAdded') or updated
         title = SCHEMA.get(data['itemType'], {}).get('titleField')
@@ -591,7 +595,7 @@ def remember_file(db, key, target, *contributions, redirects=None):
             baseline_file(db, key, contributions[-1], redirects)
             return
         remember(db, key, 'attachment-baseline', ['1'])
-    row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
+    row = db.execute('SELECT data,updated FROM items WHERE id=?', (target,)).fetchone()
     overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (target,)).fetchone()
     data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
     original = dict(data)
@@ -610,9 +614,13 @@ def remember_file(db, key, target, *contributions, redirects=None):
         if incoming:
             add_file_metadata(db, key, data, incoming, redirects)
     if data != original:
+        now = modification_time()
+        data['dateModified'] = now
+        if row:
+            data['dateAdded'] = data.get('dateAdded') or row[1]
         encoded = encode_merged(data, 'attachment')
         if row:
-            db.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (encoded,target))
+            db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?', (encoded,now,target))
             db.execute('DELETE FROM web_file_data WHERE key=?', (target,))
         else:
             db.execute('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data', (target,encoded))

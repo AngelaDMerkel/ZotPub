@@ -177,6 +177,11 @@ class DirectoryImport(unittest.TestCase):
         self.fixture.run_import()
         def attachment():
             return json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()[0])
+        modified = attachment()['dateModified']
+        self.assertGreater(modified, '2024-07-02T14:00:00Z')
+        self.assertEqual(self.dst.execute("SELECT updated FROM items WHERE id='ATTACH01'").fetchone(), (modified,))
+        self.fixture.run_import()
+        self.assertEqual(attachment()['dateModified'], modified)
         self.assertEqual(attachment()['note'], 'New PDF note')
         self.assertEqual(attachment()['tags'][0]['tag'], 'Research')
         with self.dst:
