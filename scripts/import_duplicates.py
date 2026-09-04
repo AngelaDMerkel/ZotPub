@@ -246,10 +246,10 @@ class MatchIndex:
                     self.incoming[old].add(key)
                 target = self.aliases.get(old, old)
                 candidates = {target} if target in self.refs else self.replaced.get(target, ())
-                owners.update(k for k in candidates if self.refs[k] == references[key]['itemType'])
+                owners.update(k for k in candidates if k in self.tracked or self.refs[k] == references[key]['itemType'])
                 if not candidates and target in self.reserved:
                     row = self.db.execute("SELECT json_extract(data,'$.deleted'),json_extract(data,'$.itemType') FROM items WHERE id=?", (target,)).fetchone()
-                    removed |= bool(row and row[0] and row[1] == references[key]['itemType']) or (
+                    removed |= bool(row and row[0] and (target in self.tracked or row[1] == references[key]['itemType'])) or (
                         row is None and not self.db.execute('SELECT 1 FROM attachments WHERE id=?', (target,)).fetchone())
             if removed and not owners:
                 self.deleted_predecessors.add(key)

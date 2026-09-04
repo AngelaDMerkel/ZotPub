@@ -671,6 +671,17 @@ class DirectoryImport(unittest.TestCase):
             self.assertEqual(self.run_job('import')['duplicateResults']['skipped'], 1)
             self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='DESKKEEP'").fetchone())
 
+    def test_desktop_merge_respects_a_type_edit_and_trash_before_first_replay(self):
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.itemType','book','$.deleted',1) WHERE id='PAPER001'")
+        self.add_desktop_merge()
+        self.assertEqual(self.review_duplicates()[0]['reason'], 'deleted')
+        self.assertEqual(self.run_job('import')['duplicateResults']['skipped'], 1)
+        self.assertEqual(self.fixture.run_import()['preserved_deletions'], 1)
+        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='DESKKEEP'").fetchone())
+
     def test_incoming_desktop_merge_reuses_the_previously_imported_record(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
