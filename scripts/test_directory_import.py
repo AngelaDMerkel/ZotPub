@@ -635,7 +635,7 @@ class DirectoryImport(unittest.TestCase):
             src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
             src.execute("INSERT INTO settings(setting,key,value) VALUES('account','userID','42')")
             src.execute("UPDATE itemRelations SET object='http://zotero.org/users/42/items/PAPER001'")
-            note = 'zotero://select/library/items/PAPER001 http%3A%2F%2Fzotero.org%2Fusers%2F42%2Fitems%2FPAPER001 https://zotero.org/users/99/items/PAPER001'
+            note = 'zotero://select/library/items/PAPER001 http%3A%2F%2Fzotero.org%2Fusers%2F42%2Fitems%2FPAPER001 https://zotero.org/users/1/items/PAPER001 https://zotero.org/users/99/items/PAPER001'
             src.execute("UPDATE itemNotes SET parentItemID=83,note=? WHERE itemID=5", (note,))
         if mounted:
             self.fixture.run_import()
@@ -646,7 +646,7 @@ class DirectoryImport(unittest.TestCase):
             next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
             self.run_job('import')
             actual, = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='CHILD001'").fetchone()
-        self.assertEqual(actual, 'zotero://select/library/items/DESKKEEP http%3A%2F%2Fzotero.org%2Fusers%2F1%2Fitems%2FDESKKEEP https://zotero.org/users/99/items/PAPER001')
+        self.assertEqual(actual, 'zotero://select/library/items/DESKKEEP http%3A%2F%2Fzotero.org%2Fusers%2F1%2Fitems%2FDESKKEEP https://zotero.org/users/1/items/PAPER001 https://zotero.org/users/99/items/PAPER001')
 
     def test_first_folder_import_repairs_desktop_note_links(self):
         self.check_first_desktop_note_links(False)

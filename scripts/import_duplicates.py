@@ -225,8 +225,7 @@ class MatchIndex:
                     targets[old] = target
         targets.update(files)
         # Desktop citation URIs identify their source account. Keep other libraries' links intact.
-        qualified = {(owner, key): target for owner in owners if owner != '1' for key, target in targets.items()}
-        return {**targets, **qualified}
+        return note_redirects(targets, owners)
 
     def plan(self, references, *, details=True, history=None):
         self.desktop = {}
@@ -417,12 +416,18 @@ _NOTE_ITEM = re.compile(
     r'(?P<key>[a-z0-9_-]+)', re.I)
 
 
+def note_redirects(targets, owners=('1',)):
+    qualified = {(owner, key): target for owner in owners for key, target in targets.items()}
+    return {**targets, **qualified}
+
+
 def link_owner(match):
-    return re.sub('%2f', '/', match['user'] or match['encoded_user'] or '1', flags=re.I)
+    owner = match['user'] or match['encoded_user']
+    return re.sub('%2f', '/', owner, flags=re.I) if owner else None
 
 
 def note_keys(note, owners=('1',)):
-    return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if link_owner(m) in owners)
+    return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
 
 
 def rewrite_note(data, redirects):
@@ -432,11 +437,11 @@ def rewrite_note(data, redirects):
     def replace(match):
         owner = link_owner(match)
         key = match['key']
-        target = redirects.get(key if owner == '1' else (owner, key))
+        target = redirects.get(key if owner is None else (owner, key))
         if not target:
             return match[0]
         prefix = match[1]
-        if owner != '1':
+        if owner not in (None, '1'):
             start, end = match.span('user' if match['user'] else 'encoded_user')
             prefix = prefix[:start-match.start()] + '1' + prefix[end-match.start():]
         return prefix + target
@@ -658,6 +663,7 @@ def route_stored_file_links(db, redirects):
     if not redirects:
         return
     survivors = set(redirects.values())
+    links = note_redirects(redirects)
     where = """instr(data,'"note"') OR instr(data,'"dc:relation"') OR instr(data,'"parentItem"')
                OR instr(data,'"annotations"')"""
     args = ()
@@ -678,9 +684,9 @@ def route_stored_file_links(db, redirects):
                         child['parentItem'] = redirects[parent]
                         changed = True
                     if table == 'items':
-                        changed |= rewrite_stored_note(db, child, redirects, key, embedded=embedded)
+                        changed |= rewrite_stored_note(db, child, links, key, embedded=embedded)
                     else:
-                        changed |= rewrite_note(child, redirects)
+                        changed |= rewrite_note(child, links)
                     changed |= redirect_related(child, child.get('key', key), redirects, survivors)
             if changed:
                 version = ',version=version+1' if table == 'items' else ''

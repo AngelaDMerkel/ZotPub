@@ -319,7 +319,7 @@ def pending_file_dependencies(src, dst, library, aliases):
             JOIN items p ON p.itemID=n.parentItemID WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,))
         needed.update(parent for key, parent in marks if key not in known)
     if aliases:
-        owners = duplicates.desktop_owners(src) | {'1'}
+        owners = duplicates.desktop_owners(src)
         for key, note, attachment in src.execute("""SELECT i.key,n.note,a.itemID FROM itemNotes n JOIN items i USING(itemID)
                 LEFT JOIN itemAttachments a USING(itemID) WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
             links = aliases.keys() & set(duplicates.note_keys(note, owners))
