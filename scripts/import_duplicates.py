@@ -221,7 +221,7 @@ class MatchIndex:
                 resolved.add(targets[old])
             if len(resolved) == 1 and '' not in resolved:
                 target, = resolved
-                if target != old:
+                if target == old or old not in self.refs:
                     targets[old] = target
         targets.update(files)
         # Desktop citation URIs identify their source account. Keep other libraries' links intact.
@@ -241,7 +241,7 @@ class MatchIndex:
             for old in retired:
                 if old in references:
                     continue
-                if old not in self.reserved:
+                if old not in self.reserved or old in self.refs:
                     self.incoming[old].add(key)
                 target = self.aliases.get(old, old)
                 candidates = {target} if target in self.refs else self.replaced.get(target, ())
