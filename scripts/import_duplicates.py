@@ -430,6 +430,44 @@ def note_keys(note, owners=('1',)):
     return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
 
 
+def note_account_receipts(note, owners):
+    for match in _NOTE_ITEM.finditer(note or ''):
+        owner = link_owner(match)
+        if owner and ((owner == '1' and owner not in owners) or (owner != '1' and owner in owners)):
+            yield owner + '/' + match['key']
+
+
+def remember_note_accounts(db, key, note, owners):
+    if owners != {'1'} and note:
+        remember(db, key, 'note-accounts', set(note_account_receipts(note, owners)))
+
+
+def stored_note_targets(src, dst, library, owners, key, note, targets):
+    """Resolve qualified links using their source note; NAS-authored notes use account 1."""
+    links = {}
+    original = None
+    for match in _NOTE_ITEM.finditer(note or ''):
+        item = match['key']
+        if item not in targets:
+            continue
+        owner = link_owner(match)
+        if owner is None:
+            links[item] = targets[item]
+            continue
+        if original is None:
+            row = src.execute("""SELECT n.note FROM itemNotes n JOIN items i USING(itemID)
+                WHERE i.libraryID=? AND i.key=?""", (library, key)).fetchone() if owners != {'1'} else None
+            original = previous(dst, key, 'note-accounts')
+            if row:
+                original.update(note_account_receipts(row[0], owners))
+        # Account 1 is local by default; its presence in a foreign source note makes it external.
+        recorded = owner + '/' + item in original
+        allowed = not recorded if owner == '1' else recorded
+        if allowed:
+            links[owner, item] = targets[item]
+    return links
+
+
 def rewrite_note(data, redirects):
     original = data.get('note')
     if not isinstance(original, str) or not redirects:
@@ -590,7 +628,7 @@ def baseline_file(db, key, incoming, redirects):
     remember(db, key, 'attachment-baseline', ['1'])
 
 
-def remember_file(db, key, target, *contributions, redirects=None):
+def remember_file(db, key, target, *contributions, redirects=None, owners=frozenset({'1'})):
     """Keep the survivor's identity and record replacement provenance for later snapshots."""
     if key == target:
         tracked = db.execute("SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
@@ -618,6 +656,10 @@ def remember_file(db, key, target, *contributions, redirects=None):
     for incoming in contributions:
         if incoming:
             add_file_metadata(db, key, data, incoming, redirects)
+    if key != target:
+        remember(db, target, 'note-accounts', previous(db, key, 'note-accounts'))
+    if contributions and contributions[-1] and data.get('note') != original.get('note'):
+        remember_note_accounts(db, target, contributions[-1].get('note'), owners)
     if data != original:
         now = modification_time()
         data['dateModified'] = now
@@ -659,7 +701,7 @@ def redirect_related(data, owner, redirects, survivors):
     return True
 
 
-def route_stored_file_links(db, redirects):
+def route_stored_file_links(db, redirects, note_scope=None):
     if not redirects:
         return
     survivors = set(redirects.values())
@@ -683,10 +725,11 @@ def route_stored_file_links(db, redirects):
                     if parent in redirects:
                         child['parentItem'] = redirects[parent]
                         changed = True
+                    scoped = note_scope(child.get('key', key) if embedded else key, child.get('note'), redirects) if note_scope else links
                     if table == 'items':
-                        changed |= rewrite_stored_note(db, child, links, key, embedded=embedded)
+                        changed |= rewrite_stored_note(db, child, scoped, key, embedded=embedded)
                     else:
-                        changed |= rewrite_note(child, links)
+                        changed |= rewrite_note(child, scoped)
                     changed |= redirect_related(child, child.get('key', key), redirects, survivors)
             if changed:
                 version = ',version=version+1' if table == 'items' else ''

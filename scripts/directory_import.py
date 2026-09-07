@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 import contextlib
+from functools import partial
 import hashlib
 import json
 import mimetypes
@@ -479,7 +480,7 @@ def held_records(records, reasons):
     return held
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects):
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
@@ -503,6 +504,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             return
         processed.add(key)
         original = data_by_key[key]
+        source_note = original.get('note')
         if original['itemType'] == 'attachment':
             original = original.copy()
         duplicates.rewrite_note(original, redirects)
@@ -602,6 +604,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             shared.mark(dst, 'item', key)
         if key not in embedded and key not in known_files:
             inserted.add(key)
+            duplicates.remember_note_accounts(dst, key, source_note, owners)
             if original['itemType'] == 'attachment':
                 duplicates.baseline_file(dst, key, data_by_key[key], redirects)
 
@@ -762,7 +765,7 @@ def match_import_files(dst, root, available, records, matches, aliases):
             staged[identity] = key
 
 
-def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects):
+def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners, note_scope):
     missing = {entry['key'] for entry in report['missing']}
     retired = {}
     for key in sorted(files, key=lambda k: k in file_aliases):
@@ -809,7 +812,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or placeholder.get('parentItem') != source_parent
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
-            duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects)
+            duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects, owners=owners)
             retired[key] = target
             if row:
                 dst.execute('DELETE FROM items WHERE id=?', (key,))
@@ -854,7 +857,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             and data.get('parentItem') == source_parent
         )
         if same and enrich:
-            duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects)
+            duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects, owners=owners)
         audit(
             report,
             'files',
@@ -868,7 +871,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         )
         dst.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
         dst.execute('INSERT OR IGNORE INTO zotero_directory_files VALUES(?,?,?)', (key, relative, actual))
-    duplicates.route_stored_file_links(dst, retired)
+    duplicates.route_stored_file_links(dst, retired, note_scope)
 
 
 def execute(command, source, data, manifest):
@@ -958,10 +961,11 @@ def execute(command, source, data, manifest):
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
                 redirects = index.redirects(matches, file_aliases, owners)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners
                 )
                 assemble_files(
-                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects
+                    dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
+                    partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
                 dst.commit()

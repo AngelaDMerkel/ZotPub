@@ -453,6 +453,10 @@ class DirectoryImport(unittest.TestCase):
             self.dst.execute("INSERT INTO attachments VALUES('KEEPFILE','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
             src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
+            src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            src.execute("INSERT INTO settings(setting,key,value) VALUES('account','userID','42')")
+            src.execute("UPDATE itemNotes SET note='http://zotero.org/users/42/items/ATTACH01 https://zotero.org/users/1/items/ATTACH01' WHERE itemID=5")
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) SELECT 2,NULL,note,'PDF note' FROM itemNotes WHERE itemID=5")
         self.fixture.options.duplicates = 'fill-missing'
         find = engine.duplicates.FileCopies.find
         def check_lock(copies, *args):
@@ -462,6 +466,12 @@ class DirectoryImport(unittest.TestCase):
             self.fixture.run_import()
         def saved():
             return json.loads(self.dst.execute("SELECT data FROM web_file_data WHERE key='KEEPFILE'").fetchone()[0])
+        def check_links():
+            note, = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='CHILD001'").fetchone()
+            expected = 'http://zotero.org/users/1/items/KEEPFILE https://zotero.org/users/1/items/ATTACH01'
+            self.assertEqual(note, expected)
+            self.assertEqual(saved()['note'], expected)
+        check_links()
         self.assertEqual(saved()['tags'], [{'tag': 'Research', 'type': 0}])
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
             src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
@@ -469,6 +479,7 @@ class DirectoryImport(unittest.TestCase):
             src.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(2,11,21)')
         self.fixture.run_import()
         self.assertEqual(saved()['rights'], 'Source license')
+        check_links()
         self.assertFalse(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0],'KEEPFILE')
 

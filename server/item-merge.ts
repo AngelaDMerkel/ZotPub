@@ -145,16 +145,29 @@ function redirectRelated(data: Data, owner: string, replacements: Map<string, st
 }
 
 // Notes can contain both plain Zotero links and percent-encoded annotation provenance.
-const noteItemURI = /(https?:\/\/zotero\.org\/users\/1\/items\/|zotero:\/\/(?:open-pdf|select)\/library\/items\/|https?%3a%2f%2fzotero\.org%2fusers%2f1%2fitems%2f|zotero%3a%2f%2f(?:open-pdf|select)%2flibrary%2fitems%2f)([a-z0-9_-]+)/gi;
-function redirectNote(data: Data, redirects: Map<string, string>) {
+const noteItemURI = /(https?:\/\/zotero\.org\/users\/(local\/[a-z0-9]+|\d+)\/items\/|zotero:\/\/(?:open-pdf|select)\/library\/items\/|https?%3a%2f%2fzotero\.org%2fusers%2f(local%2f[a-z0-9]+|\d+)%2fitems%2f|zotero%3a%2f%2f(?:open-pdf|select)%2flibrary%2fitems%2f)([a-z0-9_-]+)/gi;
+function redirectNote(data: Data, redirects: Map<string, string>, source: string,
+  recordedAccount: (source: string, accountKey: string) => boolean) {
   if (typeof data.note !== 'string') return false;
   const original = data.note;
-  data.note = original.replace(noteItemURI, (uri, prefix, key) =>
-    redirects.has(key) ? prefix + redirects.get(key) : uri);
+  data.note = original.replace(noteItemURI, (uri, prefix, user, encodedUser, key) => {
+    const target = redirects.get(key);
+    if (!target) return uri;
+    if (user || encodedUser) {
+      const account = user || encodedUser.replace(/%2f/gi, '/');
+      const recorded = recordedAccount(source, account + '/' + key);
+      if (account === '1' ? recorded : !recorded) return uri;
+      prefix = prefix.replace(/(\/users\/|%2fusers%2f).+(\/items\/|%2fitems%2f)$/i, (_match: string, users: string, items: string) => users + '1' + items);
+    }
+    return prefix + target;
+  });
   return data.note !== original;
 }
 
 function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: string) {
+  const account = db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_import_values'").get()
+    ? db.prepare("SELECT 1 FROM zotero_import_values WHERE source=? AND field='note-accounts' AND value=?") : null;
+  const recordedAccount = (source: string, accountKey: string) => !!account?.get(source, accountKey);
   const replacements = new Map<string, string>();
   const survivors = new Set(redirects.values());
   for (const [from, to] of redirects) {
@@ -171,7 +184,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
       const data = JSON.parse(String(row.data));
       let changed = redirectRelated(data, String(row.key), replacements, survivors);
       const originalNote = data.note;
-      if (redirectNote(data, redirects)) {
+      if (redirectNote(data, redirects, String(row.key), recordedAccount)) {
         if (table === 'items' && data.itemType === 'note') rewriteConnectorNote(db, String(row.key), originalNote, data.note);
         changed = true;
       }
@@ -179,7 +192,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
         if (!Array.isArray(children)) continue;
         for (const child of children) {
           const previous = child?.note;
-          if (child && redirectNote(child, redirects)) {
+          if (child && redirectNote(child, redirects, child.key || String(row.key), recordedAccount)) {
             if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, true);
             changed = true;
           }
@@ -223,10 +236,12 @@ function encodeMergedItem(data: Data, previousBytes = 0) {
 }
 
 // Share the importers' per-source value receipts so replay respects later library edits.
-function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], merged: Data) {
+function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], merged: Data, keeper: string) {
   db.exec('CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))');
   const insert = db.prepare('INSERT OR IGNORE INTO zotero_import_values VALUES(?,?,?)');
+  const transfer = db.prepare("INSERT OR IGNORE INTO zotero_import_values SELECT ?,field,value FROM zotero_import_values WHERE source=? AND field='note-accounts'");
   for (const { key, data } of copies) {
+    transfer.run(keeper, key);
     for (const { tag } of normalizedTags(data.tags)) insert.run(key, 'tags', tag.trim());
     for (const field of ['note', 'url', 'accessDate', 'rights']) {
       const value = data[field];
@@ -269,7 +284,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   keep.data.dateAdded ||= keep.updated;
   keep.data.dateModified = now;
   const encoded = encodeMergedItem(keep.data);
-  rememberAttachmentContributions(db, others, keep.data);
+  rememberAttachmentContributions(db, others, keep.data, keep.key);
   if (keep.hasItem) {
     db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(encoded, now, keep.key);
     db.prepare('DELETE FROM web_file_data WHERE key=?').run(keep.key);

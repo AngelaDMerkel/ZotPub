@@ -4,6 +4,7 @@ import argparse
 import base64
 import binascii
 import contextlib
+from functools import partial
 import hashlib
 import json
 import mimetypes
@@ -327,15 +328,16 @@ def pending_file_dependencies(src, dst, library, aliases):
                     not attachment or duplicates.scalar_receipt('note', note) not in duplicates.previous(dst, key, 'attachment-note')):
                 needed.update(links)
         # A note from an earlier partial import may still need its first successful redirect.
-        for table in ('items', 'web_file_data'):
-            for raw, in dst.execute(f"""SELECT data FROM {table} WHERE instr(data,'"note"') OR
+        for table, column in [('items', 'id'), ('web_file_data', 'key')]:
+            for item_key, raw in dst.execute(f"""SELECT {column},data FROM {table} WHERE instr(data,'"note"') OR
                     instr(data,'"parentItem"') OR instr(data,'"dc:relation"') OR instr(data,'"annotations"')"""):
                 data = json.loads(raw)
                 for child in [data, *(data.get('notes') or []), *(data.get('annotations') or [])]:
                     if isinstance(child, dict):
                         if child.get('parentItem') in aliases:
                             needed.add(child['parentItem'])
-                        needed.update(k for k in duplicates.note_keys(child.get('note')) if k in aliases)
+                        scoped = duplicates.stored_note_targets(src, dst, library, owners, child.get('key', item_key), child.get('note'), aliases)
+                        needed.update(k[1] if isinstance(k, tuple) else k for k in scoped)
                         related = (child.get('relations') or {}).get('dc:relation', [])
                         for uri in related if isinstance(related, list) else [related]:
                             if isinstance(uri, str) and (m := duplicates.ITEM_URI.fullmatch(uri)) and m[1] in aliases:
@@ -412,6 +414,7 @@ class MountedReferences:
                         and identity['itemType'] not in duplicates.CHILD_TYPES and (key in index.reserved or key in index.aliases))
         self.index, self.matches, self.excluded = index, matches, excluded
         self.keys, self.owners, self.history = identities.keys(), owners, history
+        self.note_scope = partial(duplicates.stored_note_targets, src, dst, library, owners)
 
 
 def accepts_placeholder(data, key, owner):
@@ -471,8 +474,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
         if key not in file_aliases and enabled is not True:
             continue
         incoming = child_metadata(src, library, key)
-        duplicates.remember_file(dst, key, target, incoming, redirects=redirects)
-    duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in checked.keys() & file_aliases.keys()})
+        duplicates.remember_file(dst, key, target, incoming, redirects=redirects, owners=plan.owners)
+    duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in checked.keys() & file_aliases.keys()}, plan.note_scope)
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                   if pdf_naming.has_table(dst, 'web_deleted') else set())
@@ -502,8 +505,12 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                 redirected_annotations.add(annotation['key'])
         if key in plan.history:
             duplicates.include_history(fields, plan.history[key] - plan.keys)
+        if key not in matches:
+            duplicates.remember_note_accounts(dst, key, fields.get('note'), plan.owners)
         duplicates.rewrite_note(fields, redirects)
         for child in fields.get('notes', []):
+            if key not in matches:
+                duplicates.remember_note_accounts(dst, child['key'], child.get('note'), plan.owners)
             duplicates.rewrite_note(child, redirects)
         match = matches.get(key)
         if match:
@@ -539,6 +546,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                         if child_key not in redirected_annotations or child_key in tombstones or dst.execute('SELECT 1 FROM items WHERE id=?',(child_key,)).fetchone():
                             continue
                     data = child_metadata(src, library, child_key, kind)
+                    duplicates.remember_note_accounts(dst, child_key, data.get('note'), plan.owners)
                     data.update(child, parentItem=child.get('parentItem') or match['target'])
                     dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)',
                                 (child_key, json.dumps(data, ensure_ascii=False), data['dateModified']))
@@ -556,7 +564,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             if imported(dst, 'collection', c):
                 duplicates.add_collection(dst, key, key, c)
         counts['items'] += 1
-    return targets, excluded, redirects
+    return targets, redirects
 
 
 def publish_import_file(files, staged, key, digest):
@@ -579,7 +587,7 @@ def finish_pdf_naming(dst, root, keys, owners):
             raise ImportProblem(f"Import saved. File placement failed for {key}: {entry['error']}")
 
 
-def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, excluded, redirects):
+def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, plan, redirects):
     source_keys = set()
     shared_parents = set(targets.values()) if enabled is not False else set()
     copies = duplicates.FileCopies(dst, shared_parents, lambda rel: confined(options.data, rel))
@@ -591,7 +599,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
     deleted = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
                if pdf_naming.has_table(dst, 'web_deleted') else set())
     for key, parent, path, mode, mime, owner in records:
-        if owner in excluded:
+        if owner in plan.excluded:
             continue
         source_keys.add(key_of(key))
         if key in deleted or key in file_aliases:
@@ -634,18 +642,20 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         if managed_stamp(options.data, stored) != stamp:
                             raise ImportProblem('Attachment changed during file comparison. Retry the import.')
                         incoming = child_metadata(src, library, key)
-                        duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, key: target})
-                        duplicates.route_stored_file_links(dst, {key: target})
+                        aliases = duplicates.note_redirects({key: target}, plan.owners)
+                        duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, **aliases}, owners=plan.owners)
+                        duplicates.route_stored_file_links(dst, {key: target}, plan.note_scope)
                         if placeholder is not None:
                             dst.execute('DELETE FROM items WHERE id=?', (key,))
-                        redirects[key] = target
+                        redirects.update(aliases)
                         continue
                     relative = publish_import_file(options.files, staged, key, digest)
                     try:
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
-                        duplicates.remember_file(dst, key, key, child_metadata(src, library, key), redirects=redirects)
+                        duplicates.remember_file(dst, key, key, child_metadata(src, library, key),
+                                                 redirects=redirects, owners=plan.owners)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise
@@ -712,8 +722,8 @@ def run(opts):
             if recheck:
                 mode, enabled = duplicates.policy(dst, getattr(opts, 'duplicates', None))
                 plan = MountedReferences(src, dst, library[0], enabled)
-            targets, excluded, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified, recheck, plan)
-        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, excluded, redirects)
+            targets, redirects = copy_metadata(src, dst, library[0], counts, mode, enabled, opts, verified, recheck, plan)
+        source_keys = copy_files(opts, src, dst, library[0], counts, rename_pdfs, targets, enabled, plan, redirects)
         finish_pdf_naming(dst, opts.data, source_keys, set(targets.values()))
         return counts
 

@@ -123,6 +123,16 @@ test('invalid and stale selections leave all records and the library clock intac
   assert.equal(db.prepare('SELECT batch FROM web_clock').get()?.batch, null);
 });
 
+test('manual merge respects the account of imported citation links', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const key of ['KEEP','COPY']) add(key, { itemType: 'book' });
+  const foreign = 'http://zotero.org/users/1/items/COPY';
+  add('NOTE', { itemType: 'note', note: foreign + ' ' + encodeURIComponent('http://zotero.org/users/42/items/COPY') });
+  db.exec("CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value)); INSERT INTO zotero_import_values VALUES('NOTE','note-accounts','1/COPY'),('NOTE','note-accounts','42/COPY')");
+  await mergeItems(db, { items: selection('KEEP','COPY') }, dir);
+  assert.equal(item('NOTE').note, foreign + ' ' + encodeURIComponent('http://zotero.org/users/1/items/KEEP'));
+});
+
 test('merge deduplicates managed bytes, transfers attachment metadata and renames surviving documents', async (t) => {
   const { db, dir, add, item, selection } = fixture(t);
   const naming = await createPdfNaming(db, dir);
