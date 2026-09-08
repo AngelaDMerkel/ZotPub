@@ -146,6 +146,8 @@ def file_extension(source, original, mime):
     if mime == 'application/pdf':
         return '.pdf'
     stored, label = Path(source).suffix, Path(clean_component(original)).suffix
+    if stored and (stored.lower() == label.lower() or mime in ('text/plain', 'application/octet-stream')):
+        return stored
     valid = mimetypes.guess_all_extensions(mime, strict=False)
     for suffix in (stored, label):
         if suffix.lower() in valid:
