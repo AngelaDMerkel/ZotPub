@@ -628,7 +628,7 @@ def baseline_file(db, key, incoming, redirects):
     remember(db, key, 'attachment-baseline', ['1'])
 
 
-def remember_file(db, key, target, *contributions, redirects=None, owners=frozenset({'1'})):
+def remember_file(db, key, target, *contributions, redirects=None, initial_copy=False, owners=frozenset({'1'})):
     """Keep the survivor's identity and record replacement provenance for later snapshots."""
     if key == target:
         tracked = db.execute("SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
@@ -660,14 +660,17 @@ def remember_file(db, key, target, *contributions, redirects=None, owners=frozen
         remember(db, target, 'note-accounts', previous(db, key, 'note-accounts'))
     if contributions and contributions[-1] and data.get('note') != original.get('note'):
         remember_note_accounts(db, target, contributions[-1].get('note'), owners)
+    if initial_copy:
+        source = contributions[-1]
+        data.update(dateAdded=source['dateAdded'], dateModified=source['dateModified'])
     if data != original:
-        now = modification_time()
-        data['dateModified'] = now
+        if not initial_copy:
+            data['dateModified'] = modification_time()
         if row:
             data['dateAdded'] = data.get('dateAdded') or row[1]
         encoded = encode_merged(data, 'attachment')
         if row:
-            db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?', (encoded,now,target))
+            db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?', (encoded,data['dateModified'],target))
             db.execute('DELETE FROM web_file_data WHERE key=?', (target,))
         else:
             db.execute('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data', (target,encoded))

@@ -655,7 +655,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
                         duplicates.remember_file(dst, key, key, child_metadata(src, library, key),
-                                                 redirects=redirects, owners=plan.owners)
+                                                 redirects=redirects, initial_copy=placeholder is None, owners=plan.owners)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
                         raise

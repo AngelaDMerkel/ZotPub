@@ -103,6 +103,21 @@ class LibraryImport(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return imp.run(self.options)
 
+    def test_first_mounted_file_preserves_desktop_dates_until_enrichment(self):
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Original note','')")
+        def attached():
+            return json.loads(self.dst.execute("SELECT data FROM web_file_data WHERE key='ATTACH01'").fetchone()[0])
+        for _ in range(2):
+            self.run_import()
+            self.assertEqual(attached()['dateAdded'], '2024-07-01T12:00:00Z')
+            self.assertEqual(attached()['dateModified'], '2024-07-02T14:00:00Z')
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
+        self.run_import()
+        self.assertEqual(attached()['dateAdded'], '2024-07-01T12:00:00Z')
+        self.assertGreater(attached()['dateModified'], '2024-07-02T14:00:00Z')
+
     def test_unchanged_mounted_replay_needs_no_webdav_files(self):
         self.run_import()
         self.options.webdav_dir = None
