@@ -1,0 +1,10 @@
+#nas-server-connection [role=status]::before {
+  content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 7px;
+  border-radius: 50%; background: #727984;
+}
+#nas-server-connection [data-connected=true]::before { background: #42704b; }
+#nas-server-connection output { margin-left: 8px; overflow-wrap: anywhere; }
+#nas-server-connection .nas-actions, #nas-server-connection form { margin-top: 10px; }
+#nas-server-connection fieldset { border: 0; border-top: 1px solid #9fa8b3; margin: 0; padding: 10px 0 0; }
+#nas-server-connection .nas-fields { display: grid; grid-template-columns: max-content minmax(0, 330px); gap: 8px 12px; align-items: center; margin-bottom: 10px; }
+#nas-server-connection .nas-fields input { width: 100%; box-sizing: border-box; padding: 4px; }

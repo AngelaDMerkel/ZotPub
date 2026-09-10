@@ -1,0 +1,101 @@
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+CHECK = Path(__file__).resolve().parents[1] / '.github/scripts/check-weekly-release.sh'
+DAY = 86400
+FIRST_RUN = 1_800_000_000
+
+
+class WeeklyRelease(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
+                        GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid',
+                        GIT_TEST_DATE_NOW=str(FIRST_RUN), GITHUB_REPOSITORY='test/repo',
+                        GITHUB_OUTPUT=str(self.root / 'output'), GITHUB_ENV=str(self.root / 'env'),
+                        PATH=str(self.root) + os.pathsep + os.environ['PATH'])
+        self.git('init', '-q', '-b', 'main')
+        self.git('init', '--bare', '-q', str(self.root / 'origin'))
+        self.git('remote', 'add', 'origin', str(self.root / 'origin'))
+        self.calls = self.root / 'calls'
+        self.env['CALLS'] = str(self.calls)
+        gh = self.root / 'gh'
+        gh.write_text("""#!/bin/sh
+set -eu
+test "$1" = api
+echo "$3" >> "$CALLS"
+if [ "${API_FAILURE:-}" = yes ]; then exit 1; fi
+if [ "$3" = "repos/test/repo/commits/${MERGED_COMMIT:-none}/pulls" ]; then echo 123; fi
+""")
+        gh.chmod(0o755)
+        self.commit('initial', FIRST_RUN - 14 * DAY)
+
+    def git(self, *args, timestamp=None):
+        env = self.env.copy()
+        if timestamp is not None:
+            env.update(GIT_COMMITTER_DATE=f'{timestamp} +0000', GIT_AUTHOR_DATE=f'{timestamp} +0000')
+        return subprocess.check_output(['git', *args], cwd=self.repo, env=env, text=True).strip()
+
+    def commit(self, message, timestamp=FIRST_RUN):
+        self.git('commit', '-q', '--allow-empty', '-m', message, timestamp=timestamp)
+        return self.git('rev-parse', 'HEAD')
+
+    def check(self, **env):
+        # Each hosted attempt checks out current main and fetches tags from the remote.
+        self.git('push', '-q', 'origin', 'main')
+        checkout = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(checkout.cleanup)
+        self.git('clone', '-q', '--branch', 'main', str(self.root / 'origin'), checkout.name)
+        self.calls.write_text('')
+        output = Path(self.env['GITHUB_OUTPUT'])
+        revision = Path(self.env['GITHUB_ENV'])
+        output.write_text('')
+        revision.write_text('')
+        subprocess.run(['bash', str(CHECK)], cwd=checkout.name, env=self.env | env,
+                       text=True, capture_output=True, check=True)
+        if output.read_text().strip() == 'publish=true':
+            self.assertEqual(revision.read_text().strip(), 'REVISION=' + self.git('rev-parse', 'HEAD'))
+            return True
+        self.assertEqual(revision.read_text(), '')
+        return False
+
+    def test_failed_first_build_and_superseded_retry(self):
+        self.git('switch', '-qc', 'feature')
+        self.commit('feature')
+        self.git('switch', '-q', 'main')
+        self.git('merge', '-q', '--no-ff', '-m', 'merge feature', 'feature', timestamp=FIRST_RUN)
+        self.git('push', '-q', 'origin', 'HEAD:refs/tags/weekly-backup')
+        self.assertTrue(self.check())
+        self.assertEqual(self.calls.read_text(), '')
+        self.assertTrue(self.check(GIT_TEST_DATE_NOW=str(FIRST_RUN + 14 * DAY)))
+        old_event_sha = self.git('rev-parse', 'HEAD')
+        newer = self.commit('new main revision', FIRST_RUN + 14 * DAY)
+        self.assertTrue(self.check())
+        self.git('push', '-q', 'origin', f'{newer}:refs/tags/weekly-{newer}')
+        self.assertFalse(self.check(GITHUB_SHA=old_event_sha))
+        self.assertEqual(self.calls.read_text(), '')
+
+    def test_idle_runs_only_check_new_commits(self):
+        first = self.commit('direct push')
+        self.assertFalse(self.check())
+        self.assertEqual(self.calls.read_text().splitlines(), [f'repos/test/repo/commits/{first}/pulls'])
+        self.assertFalse(self.check())
+        self.assertEqual(self.calls.read_text(), '')
+        squash = self.commit('squashed pull request')
+        self.assertTrue(self.check(MERGED_COMMIT=squash))
+        self.assertEqual(self.calls.read_text().splitlines(), [f'repos/test/repo/commits/{squash}/pulls'])
+
+    def test_api_error_keeps_the_range_pending(self):
+        squash = self.commit('rebased pull request')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.check(API_FAILURE='yes')
+        self.assertTrue(self.check(MERGED_COMMIT=squash, GIT_TEST_DATE_NOW=str(FIRST_RUN + 14 * DAY)))

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,22 +29,30 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
       throw new Error('Unexpected server output');
     }
     const origin = 'http://127.0.0.1:' + port[1];
+    const exited = once(child, 'exit');
     return {
       origin,
       stop: async () => {
-        const exited = once(child, 'exit');
-        child.kill('SIGTERM');
+        if (!child.killed) child.kill('SIGTERM');
         await exited;
       },
     };
   }
   let live = await start();
   try {
-    assert.equal((await fetch(live.origin + '/health')).status, 200);
+    const health = await fetch(live.origin + '/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get('Server'), 'zotpub');
     assert.equal((await fetch(live.origin + '/api/items')).status, 401);
     const denial = await fetch(live.origin + '/connector/ping', { headers: { authorization: basic } });
     assert.equal(denial.status, 401);
+    assert.equal(denial.headers.get('X-Zotero-Version'), 'zotpub');
     assert.equal(denial.headers.get('X-Zotero-Connector-API-Version'), '3');
+    const ping = await fetch(live.origin + '/connector/ping', { headers: { authorization: bearer } });
+    assert.equal(ping.status, 200);
+    assert.equal(ping.headers.get('X-Zotero-Version'), 'zotpub');
+    assert.equal(ping.headers.get('X-Zotero-Connector-API-Version'), '3');
+    assert.equal(await ping.text(), 'zotpub connector server is available');
     const httpPost = (path: string, auth: string, input: unknown, origin?: string) =>
       fetch(live.origin + path, {
         method: 'POST',
@@ -125,6 +135,47 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal(existsSync(oldPath), false);
     assert.deepEqual(await (await setNaming(false)).json(), { enabled: false });
     assert.ok(existsSync(named));
+
+    const desktop = '/api/desktop-exports';
+    assert.equal((await fetch(live.origin + desktop, { method: 'POST' })).status, 401);
+    assert.equal((await httpPost(desktop, basic, {}, 'https://other.example')).status, 403);
+    const prepared = await httpPost(desktop, basic, {}, live.origin);
+    assert.equal(prepared.status, 201);
+    const download = await prepared.json();
+    assert.equal(download.missing, 0);
+    assert.match(download.url, /^\/api\/desktop-exports\/[a-f0-9-]+$/);
+    assert.equal((await fetch(live.origin + download.url)).status, 401);
+    const next = await httpPost(desktop, basic, {}, live.origin);
+    assert.equal(next.status, 201);
+    assert.equal((await httpPost(desktop, basic, {}, live.origin)).status, 429);
+    const headers = { authorization: basic };
+    const head = await fetch(live.origin + download.url, { method: 'HEAD', headers });
+    assert.equal(head.status, 200);
+    const zip = await fetch(live.origin + download.url, { headers });
+    assert.equal(zip.headers.get('content-type'), 'application/zip');
+    const bytes = Buffer.from(await zip.arrayBuffer());
+    assert.equal(Number(head.headers.get('content-length')), bytes.length);
+    assert.ok(bytes.includes(Buffer.from('Zotero/zotero.sqlite')));
+    assert.ok(bytes.includes(payload));
+    // Leave the second completed ZIP unclaimed when stopping during the next preparation.
+    assert.equal((await fetch(live.origin + (await next.json()).url, { method: 'HEAD', headers })).status, 200);
+
+    const lock = new DatabaseSync(join(root, 'library.sqlite'));
+    try {
+      lock.exec('BEGIN IMMEDIATE'); // Hold the worker at its first database read.
+      const previous = new Set(readdirSync(root));
+      const pending = fetch(live.origin + desktop, {
+        method: 'POST', headers: { authorization: bearer }, signal: AbortSignal.timeout(8000),
+      });
+      const isPreparing = () => readdirSync(root).some(n => n.startsWith('.zotpub-desktop-export-') && !previous.has(n));
+      for (let i = 0; i < 200 && !isPreparing(); i++) await delay(10);
+      assert.ok(isPreparing());
+      const [cancelled] = await Promise.all([pending, live.stop()]);
+      assert.equal(cancelled.status, 503);
+      assert.deepEqual(readdirSync(root).filter(n => n.startsWith('.zotpub-desktop-export-')), []);
+    } finally {
+      lock.close();
+    }
   } finally {
     await live.stop();
     rmSync(root, { recursive: true, force: true });

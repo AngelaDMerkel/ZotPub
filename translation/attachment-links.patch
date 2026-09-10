@@ -1,0 +1,23 @@
+diff --git a/src/importEndpoint.js b/src/importEndpoint.js
+index 6e21e15..d021be0 100644
+--- a/src/importEndpoint.js
++++ b/src/importEndpoint.js
+@@ -46,7 +46,17 @@ module.exports = {
+ 		// Convert translator JSON to API JSON
+ 		var newItems = [];
+ 		items.forEach((item) => {
+-			newItems.push(...Zotero.Utilities.Item.itemToAPIJSON(item));
++			const records = Zotero.Utilities.Item.itemToAPIJSON(item);
++			newItems.push(...records);
++			// API conversion omits attachments. Preserve web links without fetching files.
++			for (const attachment of item.attachments || []) {
++				const url = attachment.url || attachment.path;
++				if (!/^https?:\/\//i.test(url)) continue;
++				newItems.push({
++					parentItem: records[0].key, itemType: 'attachment', linkMode: 'linked_url',
++					url, title: attachment.title || url, contentType: attachment.mimeType || ''
++				});
++			}
+ 		});
+ 		
+ 		ctx.response.body = JSON.stringify(newItems, null, 2);

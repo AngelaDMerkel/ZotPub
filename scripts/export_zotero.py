@@ -1,0 +1,296 @@
+"""Export the current NAS personal library to a new Zotero Desktop data directory or ZIP."""
+import argparse
+import contextlib
+import errno
+import gzip
+from html import unescape
+import json
+import os
+import re
+from pathlib import Path, PurePosixPath
+import shutil
+import sqlite3
+import stat
+import sys
+import tempfile
+import unicodedata
+import zipfile
+
+from desktop_export_data import DesktopLibrary, read_records
+from directory_import import MAX_BYTES
+from import_zotero import TYPE_DATES, bounded_copy, safe_name, source_date_values
+from pdf_naming import clean_component, has_table, parent_fd
+
+TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
+
+
+def pin_files(data, work):
+    """Hold the SQLite writer lock only while reading records and pinning immutable managed files."""
+    with contextlib.closing(sqlite3.connect((data / 'library.sqlite').as_uri() + '?mode=rw', uri=True, timeout=30)) as src:
+        src.row_factory = sqlite3.Row
+        src.execute('BEGIN IMMEDIATE')
+        records = read_records(src)
+        files = records[1]
+        source_dates = ({key: json.loads(fields) for key, fields in src.execute('SELECT id,fields FROM zotero_source_dates')}
+                        if has_table(src, 'zotero_source_dates') else {})
+        imported_files = set()
+        if has_table(src, 'zotero_imported'):
+            imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
+            # Untouched legacy rows still contain their imported values. For edited rows without a
+            # baseline, preserve the NAS text literally until the original source is supplied again.
+            imports = src.execute("SELECT id,version FROM items JOIN zotero_imported USING(id) WHERE kind='item'")
+            for key, version in imports:
+                item = records[0].get(key)
+                if (key not in source_dates and version == 1 and item and item.get('key') == key
+                        and item['itemType'] in TYPE_DATES):
+                    source_dates[key] = source_date_values(item)
+        formats = ({key: (primary, mime) for key, primary, mime in src.execute('SELECT * FROM zotero_zip_formats')}
+                   if has_table(src, 'zotero_zip_formats') else {})
+        for i, (key, file) in enumerate(files.items()):
+            target = work / f'file-{i}'
+            try:
+                with parent_fd(data, file['path']) as (fd, name):
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f'{key}: invalid managed file')
+                    os.link(name, target, src_dir_fd=fd, follow_symlinks=False)
+                    if not os.path.samestat(st, target.lstat()):
+                        raise ValueError(f'{key}: attachment changed during export')
+            except FileNotFoundError:
+                target = None
+            file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
+        src.rollback()
+        return (*records, source_dates)
+
+
+def portable_name(name, fallback):
+    name = clean_component(name) or fallback
+    if len(name.encode()) > 240:
+        suffix = Path(name).suffix
+        if len(suffix.encode()) > 32:
+            suffix = ''
+        name = name.encode()[:240-len(suffix.encode())].decode('utf8', 'ignore') + suffix
+    return name
+
+
+class Output:
+    def __init__(self, directory, archive):
+        self.directory, self.archive = directory, archive
+
+    def add(self, relative, source):
+        if self.archive:
+            self.archive.write(source, 'Zotero/' + relative)
+        else:
+            dest = self.directory / relative
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+
+    @contextlib.contextmanager
+    def member(self, relative):
+        if self.archive:
+            with self.archive.open('Zotero/' + relative, 'w', force_zip64=True) as handle:
+                yield handle
+        else:
+            dest = self.directory / relative
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with dest.open('xb') as handle:
+                yield handle
+
+
+def needs_original_layout(archive, entries):
+    """Keep nested snapshots with parent paths, escaped URLs, or executable content intact."""
+    opaque = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.woff', '.woff2', '.ttf', '.otf'}
+    uncertain = re.compile(rb'&#|&(?:Tab|NewLine);|\\|\x00|<script|\bon[a-z]+\s*=', re.I)
+    parent_path = re.compile(r"""(?<![.\w])\.\.(?:[/\\?#\s"'()<>]|%2f|%5c|$)|%2e|javascript:""", re.I | re.ASCII)
+    for info in entries:
+        ext = PurePosixPath(info.filename).suffix.lower()
+        if ext in opaque:
+            continue
+        if ext not in {'.html', '.htm', '.xhtml', '.svg', '.css', '.txt'}:
+            return True
+        with archive.open(info) as member:
+            tail = path_tail = b''
+            while chunk := member.read(65536):
+                block = tail + chunk
+                if uncertain.search(block):
+                    return True
+                # Browser URLs discard literal tabs and line breaks, and markup decodes character references.
+                paths = path_tail + chunk.translate(None, b'\t\r\n')
+                if b'&#' in paths:
+                    return True
+                decoded = unescape(paths.decode('latin-1'))
+                if parent_path.search(decoded):
+                    return True
+                # Keep enough raw URL bytes for a complete HTML5 named reference across a read boundary.
+                tail, path_tail = block[-64:], paths[-128:]
+    return False
+
+
+def restore_snapshot(output, prefix, file, primary, mime, warnings):
+    """Preflight the whole snapshot before emitting any member to a ZIP stream."""
+    def keep(reason):
+        warnings.append(f'{file["id"]}: original ZIP retained, {reason} ({file["name"]})')
+
+    with zipfile.ZipFile(file['pinned']) as archive:
+        entries = [i for i in archive.infolist() if not i.is_dir()]
+        if len(entries) > 100000 or sum(i.file_size for i in entries) > MAX_BYTES:
+            return keep('snapshot exceeds the safe expansion limit')
+
+        primary = PurePosixPath(safe_name(primary))
+        paths = {info.filename: PurePosixPath(safe_name(info.filename)) for info in entries}
+        if primary.as_posix() not in paths:
+            return keep('entry page unavailable')
+        if any(stat.S_ISLNK(i.external_attr >> 16) for i in entries):
+            raise ValueError(f'{prefix}: symbolic-link snapshot member')
+        if not all(path != primary.parent and path.is_relative_to(primary.parent) for path in paths.values()):
+            return keep('moving the nested entry page would break relative links')
+
+        if primary.parent != PurePosixPath('.') and needs_original_layout(archive, entries):
+            return keep('nested snapshot links may depend on the original directory')
+
+        seen = {}
+        for info in entries:
+            rel = paths[info.filename].relative_to(primary.parent)
+            for index, part in enumerate(rel.parts):
+                if (re.search(r'[<>:"|?*]', part) or part.endswith((' ', '.'))
+                        or re.fullmatch(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?: *\..*)?', part, re.I)
+                        or len(part.encode()) > 255):
+                    return keep('snapshot has a nonportable filename')
+                component = rel.parts[:index + 1]
+                folded = unicodedata.normalize('NFC', '/'.join(component)).casefold()
+                directory = index + 1 < len(rel.parts)
+                if folded in seen and (not directory or seen[folded] != (component, True)):
+                    return keep('snapshot paths collide on a case-insensitive filesystem')
+                seen[folded] = (component, directory)
+
+        for info in entries:
+            rel = paths[info.filename].relative_to(primary.parent)
+            with archive.open(info) as reader, output.member(prefix + rel.as_posix()) as dest:
+                bounded_copy(reader, dest, MAX_BYTES)
+        return primary.name, mime or 'text/html'
+
+
+def private_file(path):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    return os.fdopen(fd, 'wb')
+
+
+def publish_zip(archive, destination):
+    try:
+        os.link(archive, destination)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EOPNOTSUPP):
+            raise
+    with archive.open('r+b') as saved:
+        os.fsync(saved.fileno())
+    rename_new(archive, destination)
+
+
+def rename_new(archive, destination):
+    # Transfer drives may lack hard links. Publish in one no-replace rename, with no visible placeholder.
+    if os.name == 'nt':
+        os.rename(archive, destination)  # Windows rename refuses an existing destination.
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(archive), os.fsencode(destination)
+    if sys.platform == 'darwin' and hasattr(libc, 'renamex_np'):
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, 'Destination requires an atomic no-replace rename', destination)
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), destination)
+
+
+def export_library(data, output_path, *, zipped=False, work_dir=None):
+    data, output_path = Path(data).resolve(), Path(output_path).absolute()
+    if output_path.exists() or output_path.is_symlink():
+        raise ValueError('Choose a new output path; an export already exists there.')
+    with tempfile.TemporaryDirectory(prefix='.desktop-pins-', dir=work_dir or data) as pins, \
+            tempfile.TemporaryDirectory(prefix='.zotero-output-', dir=output_path.parent) as partial:
+        work, staging = Path(pins), Path(partial)
+        items, files, collections, memberships, settings, aliases, source_dates = pin_files(data, work)
+        root = staging / 'Zotero'
+        root.mkdir(mode=0o700)
+        (root / 'storage').mkdir(mode=0o700)
+        db_path = root / 'zotero.sqlite'
+        with gzip.open(TEMPLATE, 'rb') as src, db_path.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
+        warnings = []
+        archive_path = staging / 'archive.zip'
+        with contextlib.ExitStack() as stack:
+            archive = None
+            if zipped:
+                handle = stack.enter_context(private_file(archive_path))
+                archive = stack.enter_context(zipfile.ZipFile(handle, 'w', allowZip64=True))
+                archive.writestr('Zotero/storage/', b'')
+            output = Output(root, archive)
+            with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+                db.execute('PRAGMA foreign_keys=ON')
+                native = DesktopLibrary(db, items, collections, warnings, aliases, source_dates)
+                stored = {}
+                for key, file in files.items():
+                    if not file['pinned']:
+                        continue
+                    prefix = 'storage/' + native.item_keys[key] + '/'
+                    name = file['name']
+                    snapshot = None
+                    retained = False
+                    if file['zip_format']:
+                        primary, mime = file['zip_format']
+                        if primary:
+                            snapshot = restore_snapshot(output, prefix, file, primary, mime, warnings)
+                            retained = snapshot is None
+                    elif (file['imported'] and file['mime'] == 'application/zip'
+                          and name.lower().endswith(('.html.zip', '.htm.zip', '.xhtml.zip'))):
+                        retained = True
+                        warnings.append(f'{key}: original ZIP retained, legacy snapshot format is unknown ({name})')
+                    if snapshot:
+                        stored[key] = snapshot
+                    else:
+                        filename = portable_name(name if retained else items[key].get('filename') or name, native.item_keys[key])
+                        output.add(prefix + filename, file['pinned'])
+                        stored[key] = filename, file['mime'] if retained else (items[key].get('contentType') or file['mime'])
+                native.populate(memberships, settings, stored)
+                if db.execute('PRAGMA foreign_key_check').fetchone() or db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                    raise ValueError('Desktop database failed integrity verification')
+            if archive:
+                output.add('zotero.sqlite', db_path)
+            if warnings:
+                with output.member('export-report.txt') as report:
+                    report.write(('Attachments requiring attention\n' + '\n'.join(warnings) + '\n').encode())
+        if zipped:
+            publish_zip(archive_path, output_path)
+        else:
+            if output_path.exists() or output_path.is_symlink():
+                raise ValueError('The output path was created during the export.')
+            root.rename(output_path)
+        return len(items), len(collections), len(stored), warnings
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data', type=Path, default=Path('data'), help='NAS directory containing library.sqlite and files/')
+    parser.add_argument('--output', type=Path, required=True, help='new directory (or a new .zip file with --zip)')
+    parser.add_argument('--zip', action='store_true', help='package a single Zotero/ data directory in a ZIP')
+    parser.add_argument('--work-dir', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        items, collections, files, warnings = export_library(args.data, args.output, zipped=args.zip, work_dir=args.work_dir)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error, zipfile.BadZipFile) as exc:
+        parser.exit(1, f'Export failed: {exc}\n')
+    if args.json:
+        print(json.dumps(dict(items=items, collections=collections, files=files, missing=len(warnings))))
+        return
+    print(f'Exported {items} items, {collections} collections and {files} stored attachments.')
+    if warnings:
+        print(f'{len(warnings)} attachments require attention. See export-report.txt inside the export.')
+
+
+if __name__ == '__main__':
+    main()

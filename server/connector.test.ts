@@ -81,9 +81,13 @@ test('Connector saves citations, target changes and browser-supplied bytes exact
   };
   assert.equal((await post('updateSession', changed)).status, 200);
   assert.equal((await post('updateSession', changed)).status, 200);
+  const noteKey = db.prepare("SELECT json_extract(data,'$.notes[0].key') AS key FROM items").get()?.key;
+  assert.match(String(noteKey), /^[A-Z0-9]{8}$/);
   assert.equal(db.prepare('SELECT version FROM items').get()?.version, 2);
   assert.equal(db.prepare('SELECT collection_id FROM memberships').get()?.collection_id, 'BBBBBBBB');
   assert.equal((await (await post('getSelectedCollection', {})).json()).id, 'CBBBBBBBB');
+  assert.equal((await post('updateSession', { ...changed, note: 'Edited observation' })).status, 200);
+  assert.equal(db.prepare("SELECT json_extract(data,'$.notes[0].key') AS key FROM items").get()?.key, noteKey);
   assert.equal((await post('updateSession', { ...changed, target: 'L1', tags: [], note: '' })).status, 200);
   assert.equal(db.prepare('SELECT count(*) AS n FROM memberships').get()?.n, 0);
   const item = JSON.parse(db.prepare('SELECT data FROM items').get()!.data as string);
@@ -143,4 +147,125 @@ test('webpage snapshot and standalone PDF saves use stable session keys', async 
     })).status,
     400,
   );
+});
+
+test('citation import preserves translated fields, parent links, collection selection and retry receipts', async t => {
+  const f = fixture();
+  t.after(f.close);
+  const body = 'TY  - JOUR\nTI  - Birds\nER  -\n';
+  function send(text: string) {
+    return connector(new Request('http://nas/connector/import?session=import-1', {
+      method: 'POST', body: text,
+    }), f.db, f.dir);
+  }
+  const translate = t.mock.method(globalThis, 'fetch', async (url: URL, options: RequestInit) => {
+    assert.equal(url.pathname, '/import');
+    assert.equal(options.body, body);
+    assert.deepEqual(options.headers, { 'Content-Type': 'text/plain' });
+    return Response.json([
+      { key: 'TEMPKEY1', itemType: 'journalArticle', title: 'Birds', DOI: '10.1234/birds' },
+      { parentItem: 'TEMPKEY1', itemType: 'note', note: '<p>Field note</p>' },
+      { key: 'TEMPKEY2', itemType: 'book', title: 'Habitats' },
+    ]);
+  });
+  const [first, concurrent] = await Promise.all([send(body), send(body)]);
+  assert.equal(first.status, 201);
+  const receipt = await first.json();
+  assert.deepEqual(receipt.map((item: { title: string }) => item.title), ['Birds', 'Habitats']);
+  assert.deepEqual(await concurrent.json(), receipt);
+  const calls = translate.mock.callCount();
+  assert.deepEqual(await (await send(body)).json(), receipt);
+  assert.equal((await send(body + 'different')).status, 409);
+  assert.equal(translate.mock.callCount(), calls);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM items').get()?.n, 3);
+  assert.equal(f.db.prepare("SELECT json_extract(data,'$.parentItem') AS parent FROM items WHERE json_extract(data,'$.itemType')='note'").get()?.parent, receipt[0].id);
+  assert.equal(JSON.parse(String(f.db.prepare('SELECT data FROM items WHERE id=?').get(receipt[0].id)?.data)).DOI, '10.1234/birds');
+  assert.equal((await f.post('updateSession', { sessionID: 'import-1', target: 'CAAAAAAAA' })).status, 200);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM memberships').get()?.n, 2);
+});
+
+test('citation import errors leave no partial session or items', async t => {
+  const f = fixture();
+  t.after(f.close);
+  function send() {
+    return connector(new Request('http://nas/connector/import?session=retry', {
+      method: 'POST', body: 'sample',
+    }), f.db, f.dir);
+  }
+  const translate = t.mock.method(globalThis, 'fetch', async (): Promise<Response> => { throw new TypeError('offline'); });
+  assert.equal((await send()).status, 503);
+  translate.mock.mockImplementation(async () => new Response('No suitable translators found', { status: 500 }));
+  assert.equal((await send()).status, 422);
+  translate.mock.mockImplementation(async () => Response.json([
+    { itemType: 'book', key: 'TEMPKEY1', title: 'First' },
+    { itemType: 'note', parentItem: 'missing', note: 'Second' },
+  ]));
+  assert.equal((await send()).status, 422);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM items').get()?.n, 0);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM connector_sessions').get()?.n, 0);
+});
+
+test('imports retain their initial collection and discard results after cancellation', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.post('saveItems', { sessionID: 'other', items: [{ id: 'source', itemType: 'book', title: 'Other' }] });
+  await f.post('updateSession', { sessionID: 'other', target: 'CAAAAAAAA' });
+
+  for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const translate = t.mock.method(globalThis, 'fetch', async (_url: URL, options: RequestInit) => {
+      started.resolve();
+      await finish.promise;
+      assert.equal(options.signal?.aborted, cancel);
+      return Response.json([{ itemType: 'book', key: 'TEMP', title: 'Imported' }]);
+    });
+    const pending = connector(new Request('http://nas/connector/import?session=' + cancel, {
+      method: 'POST', body: 'sample', signal: controller.signal,
+    }), f.db, f.dir);
+    await started.promise;
+    await f.post('updateSession', { sessionID: 'other', target: 'CBBBBBBBB' });
+    if (cancel) controller.abort();
+    finish.resolve();
+    const response = await pending;
+    translate.mock.restore();
+    if (cancel) {
+      assert.equal(response.ok, false);
+      assert.equal(f.db.prepare("SELECT 1 FROM connector_sessions WHERE id='true'").get(), undefined);
+    } else {
+      assert.equal(response.status, 201);
+      const [saved] = await response.json();
+      assert.equal(f.db.prepare('SELECT collection_id FROM memberships WHERE item_id=?').get(saved.id)?.collection_id, 'AAAAAAAA');
+    }
+  }
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM items WHERE json_extract(data,'$.title')='Imported'").get()?.n, 1);
+});
+
+test('upstream translation server imports bibliography files through the connector protocol', {
+  skip: !process.env.TRANSLATION_SERVER_URL && 'Set TRANSLATION_SERVER_URL to run against Zotero translation-server',
+}, async t => {
+  const f = fixture();
+  t.after(f.close);
+  for (const [mime, text, title] of [
+    ['application/x-research-info-systems', 'TY  - JOUR\nTI  - RIS example\nAU  - Lee, Dana\nL1  - https://example.org/article.pdf\nER  -\n', 'RIS example'],
+    ['text/x-bibtex', '@article{example, title={BibTeX example}, author={Lee, Dana}, year={2025}}', 'BibTeX example'],
+    ['application/x-endnote-refer', '%0 Journal Article\n%T Refer example\n%A Lee, Dana\n', 'Refer example'],
+  ]) {
+    const response = await connector(new Request('http://nas/connector/import?session=' + encodeURIComponent(title), {
+      method: 'POST', headers: { 'Content-Type': mime }, body: text,
+    }), f.db, f.dir);
+    assert.equal(response.status, 201);
+    const [receipt] = await response.json();
+    assert.equal(receipt.title, title);
+    const saved = JSON.parse(String(f.db.prepare('SELECT data FROM items WHERE id=?').get(receipt.id)?.data));
+    assert.equal(saved.creators[0].lastName, 'Lee');
+    if (mime === 'application/x-research-info-systems') {
+      const child = f.db.prepare("SELECT data FROM items WHERE json_extract(data,'$.parentItem')=?").get(receipt.id);
+      const link = JSON.parse(String(child?.data));
+      assert.equal(link.itemType, 'attachment');
+      assert.equal(link.linkMode, 'linked_url');
+      assert.equal(link.url, 'https://example.org/article.pdf');
+    }
+  }
 });

@@ -11,8 +11,9 @@ type Collection = { id: string; name: string; parent_id: string | null };
 type Session = { id: string; fingerprint: string; target: string; tags: string; note: string };
 type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string; owns_membership: number };
 type Target = { id: string; name: string; level: number; filesEditable: boolean };
-const version = {
-  'X-Zotero-Version': 'NAS-1',
+export const serverName = 'zotpub';
+export const connectorHeaders = {
+  'X-Zotero-Version': serverName,
   'X-Zotero-Connector-API-Version': '3',
   'Cache-Control': 'no-store',
 };
@@ -29,7 +30,7 @@ class BadRequest extends Error {
 }
 
 function json(value: unknown, status = 200) {
-  return Response.json(value, { status, headers: version });
+  return Response.json(value, { status, headers: connectorHeaders });
 }
 
 function object(value: unknown): Fields {
@@ -226,7 +227,7 @@ function readSession(db: DatabaseSync, id: string): Session {
 }
 
 // Only session metadata is expirable. Items and attachment files belong to the library.
-function beginSession(db: DatabaseSync, id: string, fingerprint: string) {
+function beginSession(db: DatabaseSync, id: string, fingerprint: string, destination?: string) {
   db.prepare('DELETE FROM connector_sessions WHERE created < unixepoch() - 30*86400').run();
   const existing = db.prepare('SELECT fingerprint FROM connector_sessions WHERE id=?').get(id);
   if (existing && existing.fingerprint !== fingerprint) throw new BadRequest('SESSION_EXISTS', 409);
@@ -234,17 +235,19 @@ function beginSession(db: DatabaseSync, id: string, fingerprint: string) {
   db.prepare('INSERT INTO connector_sessions(id,fingerprint,target) VALUES(?,?,?)').run(
     id,
     fingerprint,
-    target(db),
+    destination ?? target(db),
   );
   return true;
 }
 
-function saveItem(db: DatabaseSync, session: Session, source: string, data: Fields) {
+function saveItem(db: DatabaseSync, session: Session, source: string | null, data: Fields) {
   const key = newKey(db);
   const captured = new Date().toISOString();
   const metadata = { ...data, dateAdded: data.dateAdded || captured };
   if (data.accessDate === 'CURRENT_TIMESTAMP') Object.assign(metadata, { accessDate: captured });
   db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(metadata), captured);
+  // Child records inherit their parent’s collection and are not separate session targets.
+  if (source === null) return key;
   db.prepare('INSERT INTO connector_items(session_id,source,item_id) VALUES(?,?,?)').run(
     session.id,
     source,
@@ -300,6 +303,70 @@ function saveItems(db: DatabaseSync, data: Fields, snapshot: boolean) {
     for (const { source, item } of entries) saveItem(db, session, source, item);
   });
   return json({}, 201);
+}
+
+async function importCitations(req: Request, db: DatabaseSync) {
+  const sessionID = textField(new URL(req.url).searchParams.get('session'), 'SESSION_ID_REQUIRED', 256);
+  const body = await req.text();
+  if (!body.trim()) throw new BadRequest('EMPTY_CITATION_FILE');
+  const fingerprint = hash('import\0' + body);
+  const receipt = () => json(db.prepare(`
+    SELECT i.id, json_extract(i.data, '$.itemType') AS itemType, json_extract(i.data, '$.title') AS title
+    FROM connector_items ci JOIN items i ON i.id=ci.item_id WHERE ci.session_id=? ORDER BY ci.rowid
+  `).all(sessionID), 201);
+  const existing = db.prepare('SELECT fingerprint FROM connector_sessions WHERE id=?').get(sessionID);
+  if (existing) {
+    if (existing.fingerprint !== fingerprint) throw new BadRequest('SESSION_EXISTS', 409);
+    return receipt();
+  }
+
+  const destination = target(db);
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30000)]);
+  const endpoint = new URL('/import', process.env.TRANSLATION_SERVER_URL || 'http://127.0.0.1:1969');
+  let records: unknown;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain' }, body,
+      redirect: 'error', signal,
+    });
+    if (!response.ok) {
+      if (response.status === 413) throw new BadRequest('CITATION_FILE_TOO_LARGE', 413);
+      if ((await response.text()).includes('No suitable translators found')) {
+        throw new BadRequest('UNRECOGNIZED_CITATION_FILE', 422);
+      }
+      throw new BadRequest('CITATION_TRANSLATION_FAILED', 502);
+    }
+    records = await response.json();
+    signal.throwIfAborted();
+  } catch (error) {
+    if (error instanceof BadRequest) throw error;
+    throw new BadRequest('CITATION_TRANSLATOR_UNAVAILABLE', 503);
+  }
+  if (!Array.isArray(records)) throw new BadRequest('INVALID_TRANSLATOR_RESPONSE', 502);
+  if (!records.length) throw new BadRequest('NO_CITATIONS_FOUND', 422);
+  const items = records;
+  return transaction(db, () => {
+    if (beginSession(db, sessionID, fingerprint, destination)) {
+      if (destination !== rootTarget && !db.prepare('SELECT 1 FROM collections WHERE id=?').get(destination.slice(1))) {
+        throw new BadRequest('COLLECTION_NOT_FOUND', 409);
+      }
+      const session = readSession(db, sessionID);
+      const keys = new Map<string, string>();
+      // Zotero API JSON emits each parent before its child notes and attachments.
+      for (const [index, record] of items.entries()) {
+        const { key, version: _version, collections: _collections, parentItem, ...data } = object(record);
+        textField(data.itemType, 'ITEM_TYPE_REQUIRED', 128);
+        if (parentItem !== undefined && parentItem !== false) {
+          const parent = keys.get(String(parentItem));
+          if (!parent) throw new BadRequest('INVALID_IMPORTED_PARENT', 422);
+          data.parentItem = parent;
+        }
+        const localKey = saveItem(db, session, data.parentItem ? null : String(index), data);
+        if (typeof key === 'string') keys.set(key, localKey);
+      }
+    }
+    return receipt();
+  });
 }
 
 function tags(value: unknown): string[] {
@@ -369,8 +436,8 @@ function updateSession(db: DatabaseSync, data: Fields) {
             entry && typeof entry === 'object' && (entry as Fields).note === row.added_note
           )
           : -1;
-        if (index !== -1) notes.splice(index, 1);
-        if (note) notes.push({ note });
+        const priorNote = index < 0 ? undefined : notes.splice(index, 1)[0] as Fields;
+        if (note) notes.push({ ...priorNote, key: priorNote?.key || newKey(db), note });
         item.notes = notes;
       }
       const updated = JSON.stringify(item);
@@ -563,7 +630,7 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
   try {
     init(db);
     if (request.method === 'GET' && action === 'ping') {
-      return new Response('Zotero Connector Server is Available', { headers: version });
+      return new Response(serverName + ' connector server is available', { headers: connectorHeaders });
     }
     if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
     if (action === 'saveAttachment' || action === 'saveStandaloneAttachment') {
@@ -588,9 +655,11 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
         return json([]);
       case 'delaySync':
       case 'getRecognizedItem':
-        return new Response(null, { status: 204, headers: version });
+        return new Response(null, { status: 204, headers: connectorHeaders });
       case 'hasAttachmentResolvers':
         return json(false);
+      case 'import':
+        return await importCitations(request, db);
       case 'saveItems':
       case 'saveSnapshot':
         return saveItems(db, object(parse(await request.text())), action === 'saveSnapshot');

@@ -524,6 +524,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             if match['target'] != key and match['target'] in records:
                 save(match['target'])
             allowed = None if reviewed is None else reviewed.get(key, {}).get('fields', [])
+            if key == match['target'] and ('item', key) in owned:
+                shared.remember_source_dates(dst, key, original, replay=True)
             changes[key] = duplicates.apply_match(dst, original, match, mode, allowed, enrich)
             return
         parent = original.get('parentItem')
@@ -560,6 +562,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 owned.add(('item', key))
             if same_child and parent in matched_parents and not existing.get('deleted'):
                 matched_parents.add(key)
+            shared.remember_source_dates(dst, key, original, replay=True)
             return
         if (
             key in deleted
@@ -602,6 +605,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         )
         if ('item', key) not in owned:
             shared.mark(dst, 'item', key)
+        shared.remember_source_dates(dst, key, original)
         if key not in embedded and key not in known_files:
             inserted.add(key)
             duplicates.remember_note_accounts(dst, key, source_note, owners)
@@ -712,6 +716,10 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     )
     if spec['mime'].lower() == 'application/pdf':
         pdf_naming.queue_import(dst, key, rename_pdfs)
+    if spec['mime'] == 'application/zip':
+        original = spec.get('sourceFormat', {})
+        shared.record_zip_format(dst, key, spec['relative'] if 'snapshotMembers' in spec else None,
+                                 original.get('contentType', spec['mime']))
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')

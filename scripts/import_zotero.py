@@ -271,6 +271,29 @@ def mark(dst, kind, key):
     dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
 
 
+# Unlike the base date, these Desktop fields retain their native sort prefix on NAS import.
+TYPE_DATES = {'patent': ('filingDate', 'issueDate'), 'case': ('dateDecided',), 'statute': ('dateEnacted',)}
+
+
+def source_date_values(data):
+    return {field: data[field] for field in TYPE_DATES.get(data['itemType'], ()) if field in data}
+
+
+def remember_source_dates(db, key, data, *, replay=False):
+    if data['itemType'] in TYPE_DATES:
+        if replay:
+            row = db.execute('SELECT data,version FROM items WHERE id=?', (key,)).fetchone()
+            if row is None:
+                return
+            if row[1] == 1:
+                current = json.loads(row[0])
+                if current.get('key') == key:
+                    data = current  # An untouched legacy row may predate the supplied Desktop copy.
+        db.execute("""CREATE TABLE IF NOT EXISTS zotero_source_dates(
+            id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)""")
+        db.execute('INSERT OR IGNORE INTO zotero_source_dates VALUES(?,?)', (key, json.dumps(source_date_values(data))))
+
+
 def child_metadata(src, library, key, kind='attachment'):
     item = src.execute("SELECT *, ? AS itemType FROM items WHERE libraryID=? AND key=?", (kind, library, key)).fetchone()
     data = metadata(src, item, False, include_children=False)
@@ -520,6 +543,8 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                 counts[outcome] = counts.get(outcome, 0) + 1
                 continue
             enrich = enabled is True and duplicate_mode == 'fill-missing'
+            if key == match['target'] and key in index.tracked:
+                remember_source_dates(dst, key, fields, replay=True)
             changed = duplicates.apply_match(dst, fields, match, duplicate_mode, enrich=enrich)
             if enrich or match.get('baseline'):
                 for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
@@ -560,6 +585,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
         if fields['itemType'] not in duplicates.CHILD_TYPES:
             for group in ('notes', 'annotations'):
                 duplicates.remember(dst, key, group + '-keys', [''] + [child['key'] for child in fields.get(group, [])])
+        remember_source_dates(dst, key, fields)
         for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
             if imported(dst, 'collection', c):
                 duplicates.add_collection(dst, key, key, c)
@@ -585,6 +611,13 @@ def finish_pdf_naming(dst, root, keys, owners):
         owner = dst.execute('SELECT item_id FROM attachments WHERE id=?', (key,)).fetchone()
         if key in keys or (owner and owner[0] in owners):
             raise ImportProblem(f"Import saved. File placement failed for {key}: {entry['error']}")
+
+
+def record_zip_format(dst, key, primary, content_type):
+    """Distinguish a packaged website from an ordinary ZIP when exporting back to Desktop."""
+    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_zip_formats(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primaryPath TEXT, contentType TEXT)""")
+    dst.execute('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)', (key, primary, content_type))
 
 
 def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, plan, redirects):
@@ -620,6 +653,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                 staged = Path(tmp.name)
             try:
                 with staged.open('wb') as f:
+                    source_mime = mime
                     name, mime = file_bytes(options, key, relative, mime, f)
                 # Address by content so an interrupted import can safely reuse its file.
                 with staged.open('rb') as f:
@@ -649,17 +683,20 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                             dst.execute('DELETE FROM items WHERE id=?', (key,))
                         redirects.update(aliases)
                         continue
-                    relative = publish_import_file(options.files, staged, key, digest)
+                    managed = publish_import_file(options.files, staged, key, digest)
                     try:
-                        dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
+                        dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, managed))
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
+                        if mime == 'application/zip':
+                            packed = name == PurePosixPath(relative).name + '.zip'
+                            record_zip_format(dst, key, relative if packed else None, source_mime)
                         duplicates.remember_file(dst, key, key, child_metadata(src, library, key),
                                                  redirects=redirects, initial_copy=placeholder is None, owners=plan.owners)
                     except BaseException:
-                        (options.data / relative).unlink(missing_ok=True)
+                        (options.data / managed).unlink(missing_ok=True)
                         raise
-                    copies.added(parent, key, relative)
+                    copies.added(parent, key, managed)
                     counts['attachments'] += 1
             finally:
                 staged.unlink(missing_ok=True)
