@@ -225,12 +225,13 @@ class NoteAttributes(HTMLParser):
 
 
 class DesktopLibrary:
-    def __init__(self, db, items, collections, warnings, aliases, source_dates=None):
+    def __init__(self, db, items, collections, warnings, aliases, source_dates=None, note_accounts=None):
         self.db = db
         self.items = items
         self.collections = collections
         self.item_keys = desktop_keys(items)
         self.source_dates = source_dates or {}
+        self.note_accounts = note_accounts or {}
         self.aliases_to_payload = aliases
         self.item_keys.update({alias: self.item_keys[key] for alias, key in aliases.items()})
         self.collection_keys = desktop_keys(collections)
@@ -251,16 +252,24 @@ class DesktopLibrary:
             UNION SELECT b.fieldID FROM baseFieldMappingsCombined b JOIN fieldsCombined f ON b.baseFieldID=f.fieldID
             WHERE f.fieldName='date'""")}
 
-    def uri(self, uri):
-        match = re.fullmatch(r'https?://zotero\.org/users/(?:1|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
+    def uri(self, uri, accounts=None):
+        match = re.fullmatch(r'https?://zotero\.org/users/(\d+|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
         if match:
-            kind, key = match.groups()
+            owner, kind, key = match.groups()
+            if accounts is None:
+                local = owner == '1' or owner.startswith('local/')
+            else:
+                recorded = owner + '/' + key in accounts
+                local = not recorded if owner == '1' else recorded
+            if not local:
+                return uri
             keys = self.item_keys if kind == 'items' else self.collection_keys
             if key in keys:
                 return f'http://zotero.org/users/local/{self.local}/{kind}/{keys[key]}'
         return uri
 
-    def note_links(self, note):
+    def note_links(self, note, key):
+        accounts = self.note_accounts.get(key)
         def remap(value, field=''):
             if isinstance(value, list):
                 return [remap(v, field) for v in value]
@@ -268,7 +277,7 @@ class DesktopLibrary:
                 return {k: remap(v, k) for k, v in value.items()}
             if isinstance(value, str):
                 if field in ('uris', 'uri', 'attachmentURI', 'id'):
-                    return self.uri(value)
+                    return self.uri(value, accounts)
                 if field in ('annotationKey', 'attachmentKey'):
                     return self.item_keys.get(value, value)
             return value
@@ -401,7 +410,7 @@ class DesktopLibrary:
                 VALUES(?,?,?,?,?,?)''', (id_, pid, LINK_MODES[mode], mime, charset[0] if charset else None, path))
         if kind == 'note' or (kind == 'attachment' and data.get('note')):
             note = str(data.get('note') or '')
-            note = self.note_links(note)
+            note = self.note_links(note, key)
             lines = re.sub(r'<(?:br\b[^>]*|/(?:p|div|h[1-6]|li))>', '\n', note, flags=re.I)
             title = html.unescape(re.sub(r'<[^>]*>', '', lines)).strip().splitlines()
             if not re.match(r'^<div class="zotero-note znv\d+">', note):

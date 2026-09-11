@@ -33,6 +33,10 @@ def pin_files(data, work):
         files = records[1]
         source_dates = ({key: json.loads(fields) for key, fields in src.execute('SELECT id,fields FROM zotero_source_dates')}
                         if has_table(src, 'zotero_source_dates') else {})
+        note_accounts = {}
+        if has_table(src, 'zotero_import_values'):
+            for key, account in src.execute("SELECT source,value FROM zotero_import_values WHERE field='note-accounts'"):
+                note_accounts.setdefault(key, set()).add(account)
         imported_files = set()
         if has_table(src, 'zotero_imported'):
             imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
@@ -60,7 +64,7 @@ def pin_files(data, work):
                 target = None
             file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
         src.rollback()
-        return (*records, source_dates)
+        return (*records, source_dates, note_accounts)
 
 
 def portable_name(name, fallback):
@@ -213,7 +217,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
     with tempfile.TemporaryDirectory(prefix='.desktop-pins-', dir=work_dir or data) as pins, \
             tempfile.TemporaryDirectory(prefix='.zotero-output-', dir=output_path.parent) as partial:
         work, staging = Path(pins), Path(partial)
-        items, files, collections, memberships, settings, aliases, source_dates = pin_files(data, work)
+        items, files, collections, memberships, settings, aliases, source_dates, note_accounts = pin_files(data, work)
         root = staging / 'Zotero'
         root.mkdir(mode=0o700)
         (root / 'storage').mkdir(mode=0o700)
@@ -231,7 +235,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
             output = Output(root, archive)
             with contextlib.closing(sqlite3.connect(db_path)) as db, db:
                 db.execute('PRAGMA foreign_keys=ON')
-                native = DesktopLibrary(db, items, collections, warnings, aliases, source_dates)
+                native = DesktopLibrary(db, items, collections, warnings, aliases, source_dates, note_accounts)
                 stored = {}
                 for key, file in files.items():
                     if not file['pinned']:

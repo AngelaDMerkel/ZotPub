@@ -144,6 +144,22 @@ class DesktopExportTest(unittest.TestCase):
             self.assertFalse(out.exists())
         self.assertFalse(list(self.nas.glob('.desktop-pins-*')))
 
+    def test_external_citation_survives_export_when_its_key_exists_locally(self):
+        foreign = 'http://zotero.org/users/1/items/PAPERABC'
+        own = 'http://zotero.org/users/42/items/PAPERABC'
+        value = quote(json.dumps({'citationItems': [{'uris': [foreign, own]}]}), safe='')
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='NTEABCDE'", (f'<span data-citation="{value}">cite</span>',))
+            db.execute('CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))')
+            db.executemany("INSERT INTO zotero_import_values VALUES('NTEABCDE','note-accounts',?)", [('1/PAPERABC',),('42/PAPERABC',)])
+        out = self.root/'scoped'
+        export_library(self.nas, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            note, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
+            local, = db.execute("SELECT value FROM settings WHERE setting='account' AND key='localUserKey'").fetchone()
+            citation = json.loads(unquote(re.search('data-citation="([^"]+)"', note)[1]))
+            self.assertEqual(citation['citationItems'][0]['uris'], [foreign, f'http://zotero.org/users/local/{local}/items/PAPERABC'])
+
     def test_standalone_connector_pdf_and_note_links(self):
         citation = {'citationItems': [{'uris': ['http://zotero.org/users/1/items/BOOKABCD']}]}
         annotation = {'attachmentURI': 'http://zotero.org/users/1/items/PDFWRAPX', 'annotationKey': 'bad-key'}
