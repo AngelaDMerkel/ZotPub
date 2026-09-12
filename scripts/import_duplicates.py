@@ -136,10 +136,10 @@ def field_preview(value):
 
 def desktop_owners(src):
     account = dict(src.execute("SELECT key,value FROM settings WHERE setting='account'")) if has_table(src, 'settings') else {}
-    owners = {str(account.get('userID') or '1')}
+    owners = {str(account['userID'])} if account.get('userID') else set()
     if account.get('localUserKey'):
         owners.add('local/' + account['localUserKey'])
-    return owners
+    return owners or {'1'}
 
 
 def desktop_replacements(src, library, owners):

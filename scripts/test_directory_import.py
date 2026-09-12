@@ -640,15 +640,17 @@ class DirectoryImport(unittest.TestCase):
             src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
         next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
 
-    def check_first_desktop_note_links(self, mounted, keeper='DESKKEEP'):
+    def check_first_desktop_note_links(self, mounted, keeper='DESKKEEP', unsynced=False):
         if keeper == 'PAPER001':
             self.local_reference(keeper)
         self.add_desktop_merge()
         with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
             src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
-            src.execute("INSERT INTO settings(setting,key,value) VALUES('account','userID','42')")
-            src.execute("UPDATE itemRelations SET object='http://zotero.org/users/42/items/PAPER001'")
+            setting, value, owner = ('localUserKey', 'LOCALKEY', 'local/LOCALKEY') if unsynced else ('userID', '42', '42')
+            src.execute("INSERT INTO settings(setting,key,value) VALUES('account',?,?)", (setting,value))
+            src.execute('UPDATE itemRelations SET object=?', (f'http://zotero.org/users/{owner}/items/PAPER001',))
             note = 'zotero://select/library/items/PAPER001 http%3A%2F%2Fzotero.org%2Fusers%2F42%2Fitems%2FPAPER001 https://zotero.org/users/1/items/PAPER001 https://zotero.org/users/99/items/PAPER001'
+            note = note.replace('%2F42%2F', '%2F' + owner.replace('/', '%2F') + '%2F')
             src.execute("UPDATE itemNotes SET parentItemID=83,note=? WHERE itemID=5", (note,))
         if mounted:
             self.fixture.run_import()
@@ -669,6 +671,12 @@ class DirectoryImport(unittest.TestCase):
 
     def test_first_mounted_import_repairs_desktop_note_links(self):
         self.check_first_desktop_note_links(True)
+
+    def test_unsynced_folder_import_preserves_external_account_one(self):
+        self.check_first_desktop_note_links(False, unsynced=True)
+
+    def test_unsynced_mounted_import_preserves_external_account_one(self):
+        self.check_first_desktop_note_links(True, unsynced=True)
 
     def test_folder_import_translates_account_when_retaining_predecessor_key(self):
         self.check_first_desktop_note_links(False, 'PAPER001')

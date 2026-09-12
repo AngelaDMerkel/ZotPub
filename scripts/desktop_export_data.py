@@ -252,7 +252,7 @@ class DesktopLibrary:
             UNION SELECT b.fieldID FROM baseFieldMappingsCombined b JOIN fieldsCombined f ON b.baseFieldID=f.fieldID
             WHERE f.fieldName='date'""")}
 
-    def uri(self, uri, accounts=None):
+    def uri(self, uri, accounts=None, *, replaced=False):
         match = re.fullmatch(r'https?://zotero\.org/users/(\d+|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
         if match:
             owner, kind, key = match.groups()
@@ -264,8 +264,11 @@ class DesktopLibrary:
             if not local:
                 return uri
             keys = self.item_keys if kind == 'items' else self.collection_keys
-            if key in keys:
-                return f'http://zotero.org/users/local/{self.local}/{kind}/{keys[key]}'
+            mapped = keys.get(key)
+            if mapped is None and replaced and kind == 'items' and re.fullmatch(r'[A-Z0-9]{8}', key):
+                mapped = key
+            if mapped:
+                return f'http://zotero.org/users/local/{self.local}/{kind}/{mapped}'
         return uri
 
     def note_links(self, note, key):
@@ -312,7 +315,7 @@ class DesktopLibrary:
             self.db.execute('INSERT OR IGNORE INTO relationPredicates(predicate) VALUES(?)', (predicate,))
             for uri in [objects] if isinstance(objects, str) else objects:
                 self.db.execute(f'''INSERT OR IGNORE INTO {table} SELECT ?,predicateID,? FROM relationPredicates
-                    WHERE predicate=?''', (id_, self.uri(uri), predicate))
+                    WHERE predicate=?''', (id_, self.uri(uri, replaced=predicate == 'dc:replaces'), predicate))
 
     def primary_rows(self):
         for key, data in self.collections.items():
