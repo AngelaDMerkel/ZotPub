@@ -1,6 +1,6 @@
 """Match incoming bibliographic references to the single-user NAS library."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -430,6 +430,56 @@ def note_keys(note, owners=('1',)):
     return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
 
 
+def qualified_links(note):
+    return (m for m in _NOTE_ITEM.finditer(note or '') if link_owner(m) is not None)
+
+
+def link_id(match):
+    return link_owner(match) + '/' + match['key']
+
+
+def ownership_flags(note, order, accounts=()):
+    """Classify each qualified URI. Older catalogs have only per-key account receipts."""
+    ids = [link_id(m) for m in qualified_links(note)]
+    counts = Counter(ids)
+    seen = Counter()
+    flags = []
+    for key in ids:
+        bits = order.get(key, '')
+        if len(bits) == counts[key]:
+            local = bits[seen[key]] == '1'
+        else:
+            local = key not in accounts if key.startswith('1/') else key in accounts
+        flags.append(local)
+        seen[key] += 1
+    return flags
+
+
+def stored_order(db, key):
+    rows = previous(db, key, 'note-link-order')
+    return json.loads(next(iter(rows))) if rows else {}
+
+
+def note_flags(db, key, note):
+    return ownership_flags(note, stored_order(db, key), previous(db, key, 'note-accounts'))
+
+
+def save_note_flags(db, key, note, flags):
+    # Store occurrence order for account-sensitive notes, including after keys converge.
+    groups = defaultdict(list)
+    for match, local in zip(qualified_links(note), flags, strict=True):
+        groups[link_id(match)].append('1' if local else '0')
+    order = {k: ''.join(bits) for k, bits in groups.items()}
+    if not any(bits != ('1' if k.startswith('1/') else '0') * len(bits) for k,bits in order.items()) and not previous(db, key, 'note-accounts'):
+        order = {}
+    old = stored_order(db, key)
+    if old != order:
+        if old:
+            db.execute("DELETE FROM zotero_import_values WHERE source=? AND field='note-link-order'", (key,))
+        if order:
+            remember(db, key, 'note-link-order', [json.dumps(order, sort_keys=True)])
+
+
 def note_account_receipts(note, owners):
     for match in _NOTE_ITEM.finditer(note or ''):
         owner = link_owner(match)
@@ -437,20 +487,28 @@ def note_account_receipts(note, owners):
             yield owner + '/' + match['key']
 
 
-def remember_note_accounts(db, key, note, owners):
+def remember_note_accounts(db, key, note, owners, stored=None):
     if owners != {'1'} and note:
         remember(db, key, 'note-accounts', set(note_account_receipts(note, owners)))
+        save_note_flags(db, key, note if stored is None else stored, [link_owner(m) in owners for m in qualified_links(note)])
 
 
 def stored_note_targets(src, dst, library, owners, key, note, targets):
     """Resolve qualified links using their source note; NAS-authored notes use account 1."""
     links = {}
     original = None
+    flags = iter(note_flags(dst, key, note)) if stored_order(dst, key) else None
     for match in _NOTE_ITEM.finditer(note or ''):
         item = match['key']
+        owner = link_owner(match)
+        local = next(flags) if flags is not None and owner is not None else None
         if item not in targets:
             continue
-        owner = link_owner(match)
+        if local is not None:
+            if local:
+                links[item] = targets[item]
+                links[owner, item] = targets[item]
+            continue
         if owner is None:
             links[item] = targets[item]
             continue
@@ -468,14 +526,18 @@ def stored_note_targets(src, dst, library, owners, key, note, targets):
     return links
 
 
-def rewrite_note(data, redirects):
+def rewrite_note(data, redirects, flags=None):
     original = data.get('note')
     if not isinstance(original, str) or not redirects:
         return False
+    ownership = iter(flags) if flags is not None else None
     def replace(match):
         owner = link_owner(match)
         key = match['key']
-        target = redirects.get(key if owner is None else (owner, key))
+        if owner is not None and ownership is not None:
+            target = redirects.get(key) if next(ownership) else None
+        else:
+            target = redirects.get(key if owner is None else (owner, key))
         if not target:
             return match[0]
         prefix = match[1]
@@ -492,8 +554,12 @@ def rewrite_note(data, redirects):
 
 def rewrite_stored_note(db, data, redirects, owner, *, embedded=False):
     original = data.get('note')
-    if not rewrite_note(data, redirects):
+    key = data.get('key', owner) if embedded else owner
+    flags = note_flags(db, key, original) if original and stored_order(db, key) else None
+    if not rewrite_note(data, redirects, flags):
         return False
+    if flags is not None:
+        save_note_flags(db, key, data['note'], flags)
     if (embedded or data.get('itemType') == 'note') and has_table(db, 'connector_items'):
         if has_table(db, 'connector_promoted_notes'):
             binding = 'c.item_id=? AND n.session_id IS NULL' if embedded else 'n.note_key=?'
@@ -570,7 +636,7 @@ class FileCopies:
         return None
 
 
-def add_file_metadata(db, key, data, incoming, redirects):
+def add_file_metadata(db, key, data, incoming, redirects, flags=None):
     received = previous(db, key, 'scalars')
     for field in ('url', 'accessDate', 'rights'):
         value = incoming.get(field)
@@ -586,7 +652,7 @@ def add_file_metadata(db, key, data, incoming, redirects):
         fingerprints = {scalar_receipt('note', note)}
         if redirects:
             linked = {'note': note}
-            rewrite_note(linked, redirects)
+            rewrite_note(linked, redirects, flags)
             note = linked['note']
             fingerprints.add(scalar_receipt('note', note))
         # Older manual merges joined whole notes with a newline before receipts existed.
@@ -653,13 +719,22 @@ def remember_file(db, key, target, *contributions, redirects=None, initial_copy=
                 relations[name] = values[0] if len(values) == 1 else values
     if relations:
         data['relations'] = relations
-    for incoming in contributions:
+    flags = note_flags(db, target, data.get('note'))
+    for index, incoming in enumerate(contributions):
         if incoming:
-            add_file_metadata(db, key, data, incoming, redirects)
+            prior = data.get('note')
+            raw = incoming.get('note')
+            from_source = index == len(contributions) - 1
+            addition = ([link_owner(m) in owners for m in qualified_links(raw)] if from_source else note_flags(db, key, raw))
+            add_file_metadata(db, key, data, incoming, redirects, None if from_source else addition)
+            if data.get('note') != prior:
+                flags.extend(addition)
+                if from_source:
+                    remember(db, target, 'note-accounts', set(note_account_receipts(raw, owners)))
     if key != target:
         remember(db, target, 'note-accounts', previous(db, key, 'note-accounts'))
-    if contributions and contributions[-1] and data.get('note') != original.get('note'):
-        remember_note_accounts(db, target, contributions[-1].get('note'), owners)
+    if data.get('note') != original.get('note'):
+        save_note_flags(db, target, data['note'], flags)
     if initial_copy:
         source = contributions[-1]
         data.update(dateAdded=source['dateAdded'], dateModified=source['dateModified'])
@@ -729,10 +804,7 @@ def route_stored_file_links(db, redirects, note_scope=None):
                         child['parentItem'] = redirects[parent]
                         changed = True
                     scoped = note_scope(child.get('key', key) if embedded else key, child.get('note'), redirects) if note_scope else links
-                    if table == 'items':
-                        changed |= rewrite_stored_note(db, child, scoped, key, embedded=embedded)
-                    else:
-                        changed |= rewrite_note(child, scoped)
+                    changed |= rewrite_stored_note(db, child, scoped, key, embedded=embedded)
                     changed |= redirect_related(child, child.get('key', key), redirects, survivors)
             if changed:
                 version = ',version=version+1' if table == 'items' else ''

@@ -133,6 +133,19 @@ test('manual merge respects the account of imported citation links', async t => 
   assert.equal(item('NOTE').note, foreign + ' ' + encodeURIComponent('http://zotero.org/users/1/items/KEEP'));
 });
 
+test('successive merges update only the local occurrence of an identical citation URI', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const key of ['FIRST','SECOND','THIRD']) add(key, { itemType: 'book' });
+  const link = (key: string) => 'http://zotero.org/users/1/items/' + key;
+  add('NOTE', { itemType: 'note', note: [link('FIRST'),link('FIRST')].join(' ') });
+  db.exec("CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))");
+  db.prepare("INSERT INTO zotero_import_values VALUES('NOTE','note-link-order',?)").run(JSON.stringify({ '1/FIRST': '10' }));
+  for (const [keep, old] of [['SECOND','FIRST'],['THIRD','SECOND']]) {
+    await mergeItems(db, { items: selection(keep, old) }, dir);
+    assert.equal(item('NOTE').note, link(keep) + ' ' + link('FIRST'));
+  }
+});
+
 test('merge deduplicates managed bytes, transfers attachment metadata and renames surviving documents', async (t) => {
   const { db, dir, add, item, selection } = fixture(t);
   const naming = await createPdfNaming(db, dir);

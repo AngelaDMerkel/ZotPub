@@ -665,6 +665,13 @@ class DirectoryImport(unittest.TestCase):
             raw, = self.dst.execute('SELECT data FROM items WHERE id=?', (keeper,)).fetchone()
             actual = json.loads(raw)['notes'][0]['note']
         self.assertEqual(actual, f'zotero://select/library/items/{keeper} http%3A%2F%2Fzotero.org%2Fusers%2F1%2Fitems%2F{keeper} https://zotero.org/users/1/items/PAPER001 https://zotero.org/users/99/items/PAPER001')
+        if keeper == 'PAPER001':
+            self.assertEqual(engine.duplicates.stored_order(self.dst, 'CHILD001')['1/PAPER001'], '10')
+            with self.dst:
+                engine.duplicates.route_stored_file_links(self.dst, {keeper:'FINALKEY'})
+            repaired, = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='CHILD001'").fetchone()
+            self.assertIn('%2Fitems%2FFINALKEY', repaired)
+            self.assertIn('https://zotero.org/users/1/items/PAPER001', repaired)
 
     def test_first_folder_import_repairs_desktop_note_links(self):
         self.check_first_desktop_note_links(False)

@@ -608,7 +608,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         shared.remember_source_dates(dst, key, original)
         if key not in embedded and key not in known_files:
             inserted.add(key)
-            duplicates.remember_note_accounts(dst, key, source_note, owners)
+            duplicates.remember_note_accounts(dst, key, source_note, owners, value.get('note'))
             if original['itemType'] == 'attachment':
                 duplicates.baseline_file(dst, key, data_by_key[key], redirects)
 

@@ -35,8 +35,12 @@ def pin_files(data, work):
                         if has_table(src, 'zotero_source_dates') else {})
         note_accounts = {}
         if has_table(src, 'zotero_import_values'):
-            for key, account in src.execute("SELECT source,value FROM zotero_import_values WHERE field='note-accounts'"):
-                note_accounts.setdefault(key, set()).add(account)
+            for key, field, value in src.execute("SELECT source,field,value FROM zotero_import_values WHERE field IN ('note-accounts','note-link-order')"):
+                order, accounts = note_accounts.setdefault(key, ({}, set()))
+                if field == 'note-link-order':
+                    order.update(json.loads(value))
+                else:
+                    accounts.add(value)
         imported_files = set()
         if has_table(src, 'zotero_imported'):
             imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}

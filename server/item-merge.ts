@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
+import { NoteLinks } from './note-links.ts';
 import { compareMergeFiles } from './merge-files.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
@@ -144,30 +145,7 @@ function redirectRelated(data: Data, owner: string, replacements: Map<string, st
   return true;
 }
 
-// Notes can contain both plain Zotero links and percent-encoded annotation provenance.
-const noteItemURI = /(https?:\/\/zotero\.org\/users\/(local\/[a-z0-9]+|\d+)\/items\/|zotero:\/\/(?:open-pdf|select)\/library\/items\/|https?%3a%2f%2fzotero\.org%2fusers%2f(local%2f[a-z0-9]+|\d+)%2fitems%2f|zotero%3a%2f%2f(?:open-pdf|select)%2flibrary%2fitems%2f)([a-z0-9_-]+)/gi;
-function redirectNote(data: Data, redirects: Map<string, string>, source: string,
-  recordedAccount: (source: string, accountKey: string) => boolean) {
-  if (typeof data.note !== 'string') return false;
-  const original = data.note;
-  data.note = original.replace(noteItemURI, (uri, prefix, user, encodedUser, key) => {
-    const target = redirects.get(key);
-    if (!target) return uri;
-    if (user || encodedUser) {
-      const account = user || encodedUser.replace(/%2f/gi, '/');
-      const recorded = recordedAccount(source, account + '/' + key);
-      if (account === '1' ? recorded : !recorded) return uri;
-      prefix = prefix.replace(/(\/users\/|%2fusers%2f).+(\/items\/|%2fitems%2f)$/i, (_match: string, users: string, items: string) => users + '1' + items);
-    }
-    return prefix + target;
-  });
-  return data.note !== original;
-}
-
-function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: string) {
-  const account = db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_import_values'").get()
-    ? db.prepare("SELECT 1 FROM zotero_import_values WHERE source=? AND field='note-accounts' AND value=?") : null;
-  const recordedAccount = (source: string, accountKey: string) => !!account?.get(source, accountKey);
+function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: string, links: NoteLinks) {
   const replacements = new Map<string, string>();
   const survivors = new Set(redirects.values());
   for (const [from, to] of redirects) {
@@ -184,7 +162,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
       const data = JSON.parse(String(row.data));
       let changed = redirectRelated(data, String(row.key), replacements, survivors);
       const originalNote = data.note;
-      if (redirectNote(data, redirects, String(row.key), recordedAccount)) {
+      if (links.redirect(data, redirects, String(row.key))) {
         if (table === 'items' && data.itemType === 'note') rewriteConnectorNote(db, String(row.key), originalNote, data.note);
         changed = true;
       }
@@ -192,7 +170,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
         if (!Array.isArray(children)) continue;
         for (const child of children) {
           const previous = child?.note;
-          if (child && redirectNote(child, redirects, child.key || String(row.key), recordedAccount)) {
+          if (child && links.redirect(child, redirects, child.key || String(row.key))) {
             if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, true);
             changed = true;
           }
@@ -260,7 +238,7 @@ function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, n
   return [encodeMergedItem(data, previousBytes), updated];
 }
 
-function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string) {
+function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string, links: NoteLinks) {
   const lookup = db.prepare(`SELECT a.name,a.mime,a.item_id,i.data AS base,i.updated,f.data AS overlay FROM attachments a
     LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
   const copies = files.map(file => {
@@ -275,7 +253,18 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   const [keep, ...others] = copies;
   for (const copy of copies) promoteChildren(db, copy, keep.key);
   Object.assign(keep.data, combineTagsAndRelations(copies));
-  const notes = [...new Set(copies.map(c => c.data.note).filter(Boolean))];
+  const notes: string[] = [], flags: boolean[] = [];
+  const seen = new Set<string>();
+  for (const copy of copies) {
+    const note = copy.data.note;
+    if (!note) continue;
+    const scope = links.flags(copy.key, note);
+    const identity = JSON.stringify([note, scope]);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    notes.push(note);
+    for (const local of scope) flags.push(local);
+  }
   if (notes.length) keep.data.note = notes.join('\n');
   for (const field of ['url', 'accessDate', 'rights']) {
     const value = copies.find(copy => copy.data[field])?.data[field];
@@ -285,6 +274,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   keep.data.dateModified = now;
   const encoded = encodeMergedItem(keep.data);
   rememberAttachmentContributions(db, others, keep.data, keep.key);
+  if (notes.length) links.save(keep.key, keep.data.note, flags);
   if (keep.hasItem) {
     db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(encoded, now, keep.key);
     db.prepare('DELETE FROM web_file_data WHERE key=?').run(keep.key);
@@ -339,12 +329,13 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)
       .run(keep.key, ids);
     reparentChildren(db, ids, keep.key, now);
+    const links = new NoteLinks(db);
     const redirects = new Map(retired.map(key => [key, keep.key]));
     for (const copies of files.duplicates) {
-      mergeAttachmentCopies(db, dataDir, copies, now);
+      mergeAttachmentCopies(db, dataDir, copies, now, links);
       for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
     }
-    redirectLinks(db, redirects, now);
+    redirectLinks(db, redirects, now, links);
     queueMergedFiles(db, keep.key);
     db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
     return { key: keep.key, version: webVersion(db) };

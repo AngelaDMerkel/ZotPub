@@ -528,13 +528,11 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                 redirected_annotations.add(annotation['key'])
         if key in plan.history:
             duplicates.include_history(fields, plan.history[key] - plan.keys)
-        if key not in matches:
-            duplicates.remember_note_accounts(dst, key, fields.get('note'), plan.owners)
-        duplicates.rewrite_note(fields, redirects)
-        for child in fields.get('notes', []):
+        for entry in [fields, *fields.get('notes', [])]:
+            original = entry.get('note')
+            duplicates.rewrite_note(entry, redirects)
             if key not in matches:
-                duplicates.remember_note_accounts(dst, child['key'], child.get('note'), plan.owners)
-            duplicates.rewrite_note(child, redirects)
+                duplicates.remember_note_accounts(dst, entry['key'], original, plan.owners, entry.get('note'))
         match = matches.get(key)
         if match:
             targets[key] = match['target']
@@ -571,7 +569,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                         if child_key not in redirected_annotations or child_key in tombstones or dst.execute('SELECT 1 FROM items WHERE id=?',(child_key,)).fetchone():
                             continue
                     data = child_metadata(src, library, child_key, kind)
-                    duplicates.remember_note_accounts(dst, child_key, data.get('note'), plan.owners)
+                    duplicates.remember_note_accounts(dst, child_key, data.get('note'), plan.owners, child.get('note'))
                     data.update(child, parentItem=child.get('parentItem') or match['target'])
                     dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)',
                                 (child_key, json.dumps(data, ensure_ascii=False), data['dateModified']))

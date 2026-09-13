@@ -160,6 +160,22 @@ class DesktopExportTest(unittest.TestCase):
             citation = json.loads(unquote(re.search('data-citation="([^"]+)"', note)[1]))
             self.assertEqual(citation['citationItems'][0]['uris'], [foreign, f'http://zotero.org/users/local/{local}/items/PAPERABC'])
 
+    def test_export_distinguishes_identical_uri_occurrences(self):
+        uri = 'http://zotero.org/users/1/items/PAPERABC'
+        payload = quote(json.dumps({'citationItems': [{'uris':[uri,uri]}]}), safe='')
+        note = uri + f'<span data-citation="{payload}">cite</span>'
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='NTEABCDE'", (note,))
+            db.execute('CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))')
+            db.execute("INSERT INTO zotero_import_values VALUES('NTEABCDE','note-link-order',?)", (json.dumps({'1/PAPERABC':'010'}),))
+        out = self.root/'ordered'
+        export_library(self.nas, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            stored, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
+            local, = db.execute("SELECT value FROM settings WHERE key='localUserKey'").fetchone()
+            citation = json.loads(unquote(re.search('data-citation="([^"]+)"', stored)[1]))
+            self.assertEqual(citation['citationItems'][0]['uris'], [f'http://zotero.org/users/local/{local}/items/PAPERABC', uri])
+
     def test_standalone_connector_pdf_and_note_links(self):
         citation = {'citationItems': [{'uris': ['http://zotero.org/users/1/items/BOOKABCD']}]}
         annotation = {'attachmentURI': 'http://zotero.org/users/1/items/PDFWRAPX', 'annotationKey': 'bad-key'}

@@ -1,6 +1,7 @@
 """Translate the NAS personal library into Zotero Desktop's native tables."""
 import hashlib
 import html
+from collections import defaultdict, deque
 from html.parser import HTMLParser
 import json
 import re
@@ -10,6 +11,7 @@ from datetime import date, datetime, timezone
 from urllib.parse import quote, unquote
 
 from directory_import import ANNOTATION_TYPES
+from import_duplicates import qualified_links, link_id, ownership_flags
 from pdf_naming import clean_component
 
 ALPHABET = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ'
@@ -211,7 +213,7 @@ class NoteAttributes(HTMLParser):
             if group == 1 or name not in self.targets:
                 continue
             value = html.unescape(token[group])
-            new = self.transform(name, value)
+            new = self.transform(name, value, offset + token.start(group), offset + token.end(group))
             if new != value:
                 self.parts.extend((self.source[self.cursor:offset + token.start(group)], html.escape(new, quote=True)))
                 self.cursor = offset + token.end(group)
@@ -252,15 +254,12 @@ class DesktopLibrary:
             UNION SELECT b.fieldID FROM baseFieldMappingsCombined b JOIN fieldsCombined f ON b.baseFieldID=f.fieldID
             WHERE f.fieldName='date'""")}
 
-    def uri(self, uri, accounts=None, *, replaced=False):
+    def uri(self, uri, local=None, *, replaced=False):
         match = re.fullmatch(r'https?://zotero\.org/users/(\d+|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
         if match:
             owner, kind, key = match.groups()
-            if accounts is None:
+            if local is None:
                 local = owner == '1' or owner.startswith('local/')
-            else:
-                recorded = owner + '/' + key in accounts
-                local = not recorded if owner == '1' else recorded
             if not local:
                 return uri
             keys = self.item_keys if kind == 'items' else self.collection_keys
@@ -272,20 +271,34 @@ class DesktopLibrary:
         return uri
 
     def note_links(self, note, key):
-        accounts = self.note_accounts.get(key)
-        def remap(value, field=''):
+        # Align parsed attributes with the original note's link occurrences, including
+        # citations repeated in visible text or in unrelated markup.
+        scope = self.note_accounts.get(key)
+        spans = deque(zip(qualified_links(note), ownership_flags(note, *scope))) if scope else deque()
+
+        def remap(value, occurrence_flags, field=''):
             if isinstance(value, list):
-                return [remap(v, field) for v in value]
+                return [remap(v, occurrence_flags, field) for v in value]
             if isinstance(value, dict):
-                return {k: remap(v, k) for k, v in value.items()}
+                return {k: remap(v, occurrence_flags, k) for k, v in value.items()}
             if isinstance(value, str):
+                local = None
+                for m in qualified_links(value):
+                    queue = occurrence_flags.get(link_id(m))
+                    if queue:
+                        local = queue.popleft()
                 if field in ('uris', 'uri', 'attachmentURI', 'id'):
-                    return self.uri(value, accounts)
+                    return self.uri(value, local)
                 if field in ('annotationKey', 'attachmentKey'):
                     return self.item_keys.get(value, value)
             return value
 
-        def attribute(name, raw):
+        def attribute(name, raw, start, end):
+            occurrence_flags = defaultdict(deque)
+            while spans and spans[0][0].start() < end:
+                m, flag = spans.popleft()
+                if m.start() >= start:
+                    occurrence_flags[link_id(m)].append(flag)
             if name == 'href':
                 link = re.fullmatch(r'(zotero://(?:select|open-pdf)/library/items/)([\w.-]+)([?#].*)?', raw)
                 if not link:
@@ -300,7 +313,7 @@ class DesktopLibrary:
                     original = json.loads(unquote(raw))
                 except ValueError:
                     return raw
-                updated = remap(original)
+                updated = remap(original, occurrence_flags)
                 if original == updated:
                     return raw
                 new = quote(json.dumps(updated, ensure_ascii=False, separators=(',', ':')), safe='')
