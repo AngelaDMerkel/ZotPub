@@ -493,6 +493,20 @@ def remember_note_accounts(db, key, note, owners, stored=None):
         save_note_flags(db, key, note if stored is None else stored, [link_owner(m) in owners for m in qualified_links(note)])
 
 
+def recover_note_accounts(db, key, source, stored, owners, redirects):
+    """An older import can recover occurrence ownership only when its note still agrees with the source."""
+    if not source or not stored or owners == {'1'} or not any(note_account_receipts(source, owners)):
+        return
+    if stored_order(db, key):
+        return
+    if stored != source:
+        normalized = {'note': source}
+        rewrite_note(normalized, redirects)
+        if stored != normalized['note']:
+            return
+    remember_note_accounts(db, key, source, owners, stored)
+
+
 def stored_note_targets(src, dst, library, owners, key, note, targets):
     """Resolve qualified links using their source note; NAS-authored notes use account 1."""
     links = {}

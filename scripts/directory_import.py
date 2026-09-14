@@ -548,6 +548,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             existing = json.loads(row[0])
             if original['itemType'] == 'attachment' and existing.get('itemType') != 'attachment':
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
+            duplicates.recover_note_accounts(dst, key, source_note, existing.get('note'), owners, redirects)
             if duplicates.rewrite_stored_note(dst, existing, redirects, key):
                 dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
             if redirected_annotation and existing.get('itemType') == 'annotation' and existing.get('parentItem') == records[key]['parent']:
@@ -589,7 +590,11 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         value = embedded.get(key, original)
         if redirected_annotation:
             value['parentItem'] = parent
-        duplicates.rewrite_note(value, redirects)
+        if key in embedded:
+            duplicates.recover_note_accounts(dst, key, source_note, value.get('note'), owners, redirects)
+            duplicates.rewrite_stored_note(dst, value, redirects, key)
+        else:
+            duplicates.rewrite_note(value, redirects)
         if key in known_files:
             # A partial replay can encounter the old CLI's repackaged snapshot before it receives a source ZIP.
             name, mime = dst.execute('SELECT name,mime FROM attachments WHERE id=?', (key,)).fetchone()
@@ -599,6 +604,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             if overlay:
                 value = {**value, **json.loads(overlay[0])}
                 dst.execute('DELETE FROM web_file_data WHERE key=?', (key,))
+            duplicates.recover_note_accounts(dst, key, source_note, value.get('note'), owners, redirects)
         dst.execute(
             'INSERT INTO items(id,data,updated) VALUES(?,?,?)',
             (key, json.dumps(value, ensure_ascii=False), value['dateModified']),

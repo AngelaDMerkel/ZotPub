@@ -685,6 +685,28 @@ class DirectoryImport(unittest.TestCase):
     def test_unsynced_mounted_import_preserves_external_account_one(self):
         self.check_first_desktop_note_links(True, unsynced=True)
 
+    def check_legacy_note_replay(self, mounted):
+        self.manifest['allowMissing'] = True
+        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            src.execute("INSERT INTO settings VALUES('account','userID','42')")
+            src.execute("UPDATE itemNotes SET note='http://zotero.org/users/42/items/PAPER001 http://zotero.org/users/1/items/PAPER001' WHERE itemID=5")
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("DELETE FROM zotero_import_values WHERE field IN ('note-accounts','note-link-order')")
+        if mounted:
+            self.fixture.run_import()
+        else:
+            self.run_job('import')
+        self.assertEqual(engine.duplicates.stored_order(self.dst, 'CHILD001'), {'42/PAPER001':'1', '1/PAPER001':'0'})
+
+    def test_folder_replay_backfills_legacy_note_ownership(self):
+        self.check_legacy_note_replay(False)
+
+    def test_mounted_replay_backfills_legacy_note_ownership(self):
+        self.check_legacy_note_replay(True)
+
     def test_folder_import_translates_account_when_retaining_predecessor_key(self):
         self.check_first_desktop_note_links(False, 'PAPER001')
 

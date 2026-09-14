@@ -498,6 +498,19 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             continue
         incoming = child_metadata(src, library, key)
         duplicates.remember_file(dst, key, target, incoming, redirects=redirects, owners=plan.owners)
+    if plan.owners != {'1'}:
+        # A verified no-op file needs no remote bytes to recover a matching legacy note.
+        for key, _, _, target, owner in existing_source_files(src, library, duplicates.attachment_redirects(dst), paths, excluded):
+            if key not in checked and verified.get(key) is not False:
+                continue
+            if not imported(dst, 'attachment', key) or duplicates.stored_order(dst, target):
+                continue
+            raw = src.execute('SELECT note FROM itemNotes JOIN items USING(itemID) WHERE libraryID=? AND key=?', (library, key)).fetchone()
+            if raw and raw[0]:
+                row = dst.execute("""SELECT coalesce(f.data->>'$.note',i.data->>'$.note') FROM attachments a
+                    LEFT JOIN web_file_data f ON f.key=a.id LEFT JOIN items i ON i.id=a.id WHERE a.id=?""", (target,)).fetchone()
+                if row:
+                    duplicates.recover_note_accounts(dst, target, raw[0], row[0], plan.owners, redirects)
     duplicates.route_stored_file_links(dst, {key: file_aliases[key] for key in checked.keys() & file_aliases.keys()}, plan.note_scope)
     targets = {}
     tombstones = ({r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'")}
@@ -509,6 +522,11 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
     for item in src.execute(SOURCE_ITEMS, (library,)):
         key = item['key']
         if key not in matches and (key in index.reserved or key in index.aliases):
+            if key in index.tracked and item['itemType'] == 'note' and plan.owners != {'1'}:
+                stored = dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id=?", (key,)).fetchone()
+                raw = src.execute('SELECT note FROM itemNotes WHERE itemID=?', (item['itemID'],)).fetchone()
+                if stored and raw:
+                    duplicates.recover_note_accounts(dst, key, raw[0], stored[0], plan.owners, redirects)
             continue
         fields = metadata(src, item, 'itemAnnotations' in table_names)
         if fields.get('annotations'):
@@ -528,6 +546,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                 redirected_annotations.add(annotation['key'])
         if key in plan.history:
             duplicates.include_history(fields, plan.history[key] - plan.keys)
+        original_notes = {n['key']: n.get('note') for n in fields.get('notes', [])} if plan.owners != {'1'} else {}
         for entry in [fields, *fields.get('notes', [])]:
             original = entry.get('note')
             duplicates.rewrite_note(entry, redirects)
@@ -555,6 +574,7 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             # Older CLI imports store child notes and annotations in the parent JSON.
             # Import only previously unseen child keys into the matched reference.
             local = json.loads(dst.execute('SELECT data FROM items WHERE id=?', (match['target'],)).fetchone()[0])
+            embedded_notes = {n.get('key'): n.get('note') for n in local.get('notes', []) if isinstance(n, dict)} if original_notes else {}
             for group, kind in [('notes', 'note'), ('annotations', 'annotation')]:
                 known = {c.get('key') for c in local.get(group, []) if isinstance(c, dict)}
                 known.update(duplicates.previous(dst, key, group + '-keys'))
@@ -563,6 +583,10 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
                     known.update(child['key'] for child in fields.get(group, []))
                 for child in fields.get(group, []):
                     child_key = key_of(child['key'])
+                    if kind == 'note' and child_key in original_notes and (child_key in known or child_key in index.reserved):
+                        row = dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id=?", (child_key,)).fetchone()
+                        stored = row[0] if row else embedded_notes.get(child_key)
+                        duplicates.recover_note_accounts(dst, child_key, original_notes[child_key], stored, plan.owners, redirects)
                     if child_key in known:
                         continue
                     if child_key in index.reserved:
