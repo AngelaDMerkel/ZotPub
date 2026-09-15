@@ -339,6 +339,11 @@ def encode_merged(data, kind):
     return encoded
 
 
+def ensure_source_dates(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_source_dates(
+        id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)""")
+
+
 def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     key, target = match['key'], match['target']
     retired = []
@@ -362,13 +367,24 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     remember(db, key, 'baseline', ['1'])
     if mode == 'skip':
         return []
-    raw, updated = db.execute('SELECT data,updated FROM items WHERE id=?', (target,)).fetchone()
+    raw, updated, version = db.execute('SELECT data,updated,version FROM items WHERE id=?', (target,)).fetchone()
     data = json.loads(raw)
     fields = metadata_delta(db, incoming, data, key, target, enrich)
     if allowed_fields is not None:
         fields = {k: v for k, v in fields.items() if k in allowed_fields}
     if fields:
         now = modification_time()
+        native = SCHEMA.get(data['itemType'], {}).get('nativeDates', ())
+        accepted_dates = {f: fields[f] for f in native if f in fields}
+        if key != target and native and version == 1 and data.get('key') == target and db.execute(
+                "SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (target,)).fetchone():
+            ensure_source_dates(db)
+            db.execute('INSERT OR IGNORE INTO zotero_source_dates VALUES(?,?)',
+                       (target, json.dumps({f:data[f] for f in native if f in data})))
+        if accepted_dates:
+            ensure_source_dates(db)
+            db.execute("""INSERT INTO zotero_source_dates VALUES(?,?) ON CONFLICT(id) DO UPDATE
+                SET fields=json_patch(fields,excluded.fields)""", (target, json.dumps(accepted_dates)))
         data.update(fields, dateModified=now)
         data['dateAdded'] = data.get('dateAdded') or updated
         title = SCHEMA.get(data['itemType'], {}).get('titleField')

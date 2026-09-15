@@ -55,6 +55,7 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
   }
   const fields = new Set([titleField, 'creators', ...schema.itemTypes[type].fields]);
   const data = { ...keep.data };
+  const dates = new Map<string, Source>();
   for (const field of Object.keys(choices)) {
     if (!fields.has(field)) throw new RequestError(400, 'Unknown merge field.');
   }
@@ -68,14 +69,35 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
     const chosen = Object.hasOwn(choices, field)
       ? available.find(source => source.key === choices[field])
       : available[0];
-    if (chosen) data[field] = chosen.data[field];
-    else if (Object.hasOwn(choices, field)) throw new RequestError(400, 'Invalid source for ' + field + '.');
+    if (chosen) {
+      data[field] = chosen.data[field];
+      if (schema.itemTypes[type].nativeDates?.includes(field)) dates.set(field, chosen);
+    } else if (Object.hasOwn(choices, field)) throw new RequestError(400, 'Invalid source for ' + field + '.');
   }
 
   if (titleField !== 'title') data.title = data[titleField];
   Object.assign(data, combineTagsAndRelations(sources));
   if (sources.some(source => source.data.inPublications)) data.inPublications = true;
-  return data;
+  return { data, dates };
+}
+
+// Desktop preserves the native sort prefix only when the selected value still matches its source.
+function saveMergedDates(db: DatabaseSync, keep: Source, dates: Map<string, Source>) {
+  if (!dates.size) return;
+  const exists = (table: string) => db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(table);
+  const stored = exists('zotero_source_dates') ? db.prepare('SELECT fields FROM zotero_source_dates WHERE id=?') : null;
+  const pristine = exists('zotero_imported') ? db.prepare(`SELECT 1 FROM items i JOIN zotero_imported z ON z.id=i.id
+    WHERE z.kind='item' AND i.id=? AND i.version=1 AND i.data->>'$.key'=i.id`) : null;
+  const baseline: Data = {};
+  for (const [field, source] of dates) {
+    const row = stored?.get(source.key);
+    const value = source.data[field];
+    if (row ? JSON.parse(String(row.fields))[field] === value : pristine?.get(source.key)) baseline[field] = value;
+  }
+  if (!Object.keys(baseline).length && !stored?.get(keep.key)) return;
+  db.exec('CREATE TABLE IF NOT EXISTS zotero_source_dates(id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,fields TEXT NOT NULL)');
+  db.prepare('INSERT INTO zotero_source_dates VALUES(?,?) ON CONFLICT(id) DO UPDATE SET fields=excluded.fields')
+    .run(keep.key, JSON.stringify(baseline));
 }
 
 function combineTagsAndRelations(sources: Source[]) {
@@ -299,7 +321,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
   const sources = readSources(db, input.items);
   // The first source is the record the user chose to keep.
   const [keep, ...others] = sources;
-  const data = combineMetadata(sources, object(input.fields ?? {}));
+  const { data, dates } = combineMetadata(sources, object(input.fields ?? {}));
   const files = await compareMergeFiles(db, dataDir, sources.map(source => source.key));
   return transaction(db, () => {
     readSources(db, input.items);
@@ -309,6 +331,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     const ids = JSON.stringify(retired);
     db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
     const write = db.prepare('UPDATE items SET data=?,version=version+1,updated=? WHERE id=?');
+    saveMergedDates(db, keep, dates);
     keep.data = data;
     for (const source of sources) promoteChildren(db, source, keep.key);
     mergeConnectorItems(db, sources.map(source => source.key), keep.key);

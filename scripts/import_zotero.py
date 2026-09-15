@@ -272,7 +272,7 @@ def mark(dst, kind, key):
 
 
 # Unlike the base date, these Desktop fields retain their native sort prefix on NAS import.
-TYPE_DATES = {'patent': ('filingDate', 'issueDate'), 'case': ('dateDecided',), 'statute': ('dateEnacted',)}
+TYPE_DATES = {kind: spec['nativeDates'] for kind, spec in duplicates.SCHEMA.items() if 'nativeDates' in spec}
 
 
 def source_date_values(data):
@@ -289,8 +289,7 @@ def remember_source_dates(db, key, data, *, replay=False):
                 current = json.loads(row[0])
                 if current.get('key') == key:
                     data = current  # An untouched legacy row may predate the supplied Desktop copy.
-        db.execute("""CREATE TABLE IF NOT EXISTS zotero_source_dates(
-            id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)""")
+        duplicates.ensure_source_dates(db)
         db.execute('INSERT OR IGNORE INTO zotero_source_dates VALUES(?,?)', (key, json.dumps(source_date_values(data))))
 
 

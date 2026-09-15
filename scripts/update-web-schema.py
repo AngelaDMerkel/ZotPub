@@ -14,6 +14,8 @@ subset = {
         item['itemType']: {
             'fields': [f['field'] for f in item['fields']],
             **{'titleField': f['field'] for f in item['fields'] if f.get('baseField') == 'title'},
+            **({'nativeDates': dates} if (dates := [f['field'] for f in item['fields']
+                if f.get('baseField') == 'date' or f['field'] == 'filingDate']) else {}),
             'creators': [c['creatorType'] for c in item['creatorTypes']],
         } for item in schema['itemTypes']
     },

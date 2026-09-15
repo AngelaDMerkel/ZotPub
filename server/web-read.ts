@@ -7,7 +7,7 @@ type Fields = Record<string, any>;
 type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string };
 type Entity = { key: string; version: number; data: Fields; updated: string };
 type Schema = {
-  itemTypes: Record<string, { fields: string[]; titleField?: string; creators: string[] }>;
+  itemTypes: Record<string, { fields: string[]; titleField?: string; nativeDates?: string[]; creators: string[] }>;
   labels: {
     itemTypes: Record<string, string>;
     fields: Record<string, string>;

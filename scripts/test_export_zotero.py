@@ -8,6 +8,7 @@ import re
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -284,6 +285,26 @@ class DesktopExportTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
             self.assertEqual(db.execute("""SELECT value FROM itemDataValues JOIN itemData USING(valueID)
                 JOIN fieldsCombined USING(fieldID) WHERE fieldName='filingDate'""").fetchone()[0], stored)
+
+    def test_selected_donor_date_exports_with_a_single_native_prefix(self):
+        dates = [('CASEKEEP', '2024-01-00 January 2024'), ('CASECOPY', '2025-02-00 February 2025')]
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute('CREATE TABLE zotero_source_dates(id TEXT PRIMARY KEY,fields TEXT NOT NULL)')
+            for key, value in dates:
+                data = {'itemType':'case', 'caseName':key, 'dateDecided':value}
+                db.execute("INSERT INTO items(id,data,updated) VALUES(?,?,'2025-01-01T12:00:00Z')", (key,json.dumps(data)))
+                db.execute('INSERT INTO zotero_source_dates VALUES(?,?)',(key,json.dumps({'dateDecided':value})))
+        js = """import {openLibrary} from './server/library.ts'; import {mergeItems} from './server/item-merge.ts';
+            import {objectVersion} from './server/web-versions.ts'; const dir=process.argv[1], db=openLibrary(dir);
+            await mergeItems(db,{items:['CASEKEEP','CASECOPY'].map(key=>({key,version:objectVersion(db,'items',key)})),
+                fields:{dateDecided:'CASECOPY'}},dir); db.close();"""
+        subprocess.run(['node','--input-type=module','-e',js,str(self.nas)], cwd=Path(__file__).resolve().parents[1], check=True)
+        out = self.root/'merged-date'
+        export_library(self.nas, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            chosen, = db.execute("""SELECT value FROM items JOIN itemData USING(itemID) JOIN itemDataValues USING(valueID)
+                JOIN fieldsCombined USING(fieldID) WHERE key='CASEKEEP' AND fieldName='dateDecided'""").fetchone()
+            self.assertEqual(chosen, dates[1][1])
 
     def test_both_importers_preserve_edits_to_individual_native_date_fields(self):
         source = self.root / 'source'

@@ -230,6 +230,9 @@
         "extra"
       ],
       "titleField": "caseName",
+      "nativeDates": [
+        "dateDecided"
+      ],
       "creators": [
         "author",
         "counsel",
@@ -812,6 +815,10 @@
         "rights",
         "extra"
       ],
+      "nativeDates": [
+        "filingDate",
+        "issueDate"
+      ],
       "creators": [
         "inventor",
         "attorneyAgent",
@@ -1042,6 +1049,9 @@
         "extra"
       ],
       "titleField": "nameOfAct",
+      "nativeDates": [
+        "dateEnacted"
+      ],
       "creators": [
         "author",
         "contributor"
