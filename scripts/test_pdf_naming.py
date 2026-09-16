@@ -122,6 +122,12 @@ class PDFNaming(unittest.TestCase):
             naming.queue_owner_files(self.db, 'PARENT01')
         self.drain()
         self.assertTrue(self.path('BIB00001').endswith('.bib'))
+        digest = hashlib.sha256(b'Bytes BIB00002').hexdigest()
+        self.add('BIB00002', name='references.bib', mime='text/plain', path='files/import-BIB00002-' + digest, item=False)
+        with self.db:
+            naming.queue_owner_files(self.db, 'PARENT01')
+        self.drain()
+        self.assertTrue(self.path('BIB00002').endswith('.bib'))
 
     def test_pending_import_keeps_its_override_when_library_setting_changes(self):
         naming.initialize(self.db)
