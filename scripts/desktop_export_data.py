@@ -287,6 +287,8 @@ class DesktopLibrary:
                     queue = occurrence_flags.get(link_id(m))
                     if queue:
                         local = queue.popleft()
+                        if local is None and field in ('uris', 'uri', 'attachmentURI', 'id'):
+                            raise ValueError(f'{key}: cannot identify edited citation to {m["key"]}.')
                 if field in ('uris', 'uri', 'attachmentURI', 'id'):
                     return self.uri(value, local)
                 if field in ('annotationKey', 'attachmentKey'):

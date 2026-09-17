@@ -275,7 +275,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   const [keep, ...others] = copies;
   for (const copy of copies) promoteChildren(db, copy, keep.key);
   Object.assign(keep.data, combineTagsAndRelations(copies));
-  const notes: string[] = [], flags: boolean[] = [];
+  const notes: string[] = [], flags: (boolean | null)[] = [];
   const seen = new Set<string>();
   for (const copy of copies) {
     const note = copy.data.note;

@@ -146,6 +146,21 @@ test('successive merges update only the local occurrence of an identical citatio
   }
 });
 
+test('edited paragraphs retain citation ownership across a merge', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const key of ['COPY','KEEP']) add(key, { itemType: 'book' });
+  const paragraph = (key: string, label: string) => '<p><a href="http://zotero.org/users/1/items/' + key + '">' + label + '</a></p>';
+  const local = paragraph('COPY','Local'), foreign = paragraph('COPY','Foreign');
+  add('NOTE', { itemType: 'note', note: local + foreign });
+  db.exec("CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))");
+  db.prepare("INSERT INTO zotero_import_values VALUES('NOTE','note-link-order',?)").run(JSON.stringify({ '1/COPY':'10' }));
+  const edit = await webWrite(new Request('http://test/users/1/items/NOTE', { method:'PATCH',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:item('NOTE').version, note:foreign + local}) }),db,dir);
+  assert.equal(edit?.status,204);
+  await mergeItems(db,{items:selection('KEEP','COPY')},dir);
+  assert.equal(item('NOTE').note,foreign + paragraph('KEEP','Local'));
+});
+
 test('merge deduplicates managed bytes, transfers attachment metadata and renames surviving documents', async (t) => {
   const { db, dir, add, item, selection } = fixture(t);
   const naming = await createPdfNaming(db, dir);

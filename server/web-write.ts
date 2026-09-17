@@ -1,4 +1,5 @@
 import { ensureAttachmentOwner } from './library.ts';
+import { NoteLinks } from './note-links.ts';
 import { randomBytes } from 'node:crypto';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
@@ -169,6 +170,7 @@ function itemWrite(
   data.dateAdded = original.dateAdded || data.dateAdded || now;
   data.dateModified = change.dateModified || now;
   if (Buffer.byteLength(JSON.stringify(data)) > 1048576) reject(413, 'Item metadata is too large');
+  new NoteLinks(db).prepareEdit(key, original.note, data.note);
   if (fileOnly) {
     db.prepare('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data').run(
       key,

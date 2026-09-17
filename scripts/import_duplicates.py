@@ -454,16 +454,50 @@ def link_id(match):
     return link_owner(match) + '/' + match['key']
 
 
+def link_blocks(note):
+    """Identify URI occurrences by the paragraph that moves with them, in Python and Node."""
+    starts = [0, *(m.start() for m in re.finditer(r'</?(?:p|div|li|h[1-6]|blockquote|pre|tr)\b|[\r\n]', note, re.I)), len(note)]
+    blocks = defaultdict(list)
+    for start, end in zip(starts, starts[1:]):
+        block = note[start:end]
+        digest = None
+        for i, match in enumerate(qualified_links(block)):
+            if digest is None:
+                digest = hashlib.sha256(block.encode()).hexdigest()
+            blocks[link_id(match)].append(f'{digest}:{i}')
+    return blocks
+
+
+def align_bits(record, blocks):
+    bits, saved = record['bits'], record['blocks']
+    if blocks == saved:
+        return bits
+    evidence = defaultdict(set)
+    for block, bit in zip(saved, bits):
+        evidence[block].add(bit)
+    aligned = [next(iter(evidence[b])) if len(evidence[b]) == 1 else '?' for b in blocks]
+    if len(blocks) == len(saved):
+        remaining = Counter(bits) - Counter(aligned)
+        if len(remaining) == 1:
+            bit, = remaining
+            aligned = [bit if x == '?' else x for x in aligned]
+    return ''.join(aligned)
+
+
 def ownership_flags(note, order, accounts=()):
     """Classify each qualified URI. Older catalogs have only per-key account receipts."""
     ids = [link_id(m) for m in qualified_links(note)]
     counts = Counter(ids)
+    if any(isinstance(order.get(k), dict) for k in counts):
+        blocks = link_blocks(note)
+        order = {k: align_bits(v, blocks[k]) if isinstance(v, dict) else v for k,v in order.items()}
     seen = Counter()
     flags = []
     for key in ids:
         bits = order.get(key, '')
         if len(bits) == counts[key]:
-            local = bits[seen[key]] == '1'
+            bit = bits[seen[key]]
+            local = None if bit == '?' else bit == '1'
         else:
             local = key not in accounts if key.startswith('1/') else key in accounts
         flags.append(local)
@@ -484,10 +518,15 @@ def save_note_flags(db, key, note, flags):
     # Store occurrence order for account-sensitive notes, including after keys converge.
     groups = defaultdict(list)
     for match, local in zip(qualified_links(note), flags, strict=True):
-        groups[link_id(match)].append('1' if local else '0')
+        groups[link_id(match)].append('?' if local is None else '1' if local else '0')
     order = {k: ''.join(bits) for k, bits in groups.items()}
     if not any(bits != ('1' if k.startswith('1/') else '0') * len(bits) for k,bits in order.items()) and not previous(db, key, 'note-accounts'):
         order = {}
+    mixed = [k for k, bits in order.items() if len(set(bits)) > 1 or '?' in bits]
+    if mixed:
+        blocks = link_blocks(note)
+        for k in mixed:
+            order[k] = {'bits': order[k], 'blocks': blocks[k]}
     old = stored_order(db, key)
     if old != order:
         if old:
@@ -534,7 +573,9 @@ def stored_note_targets(src, dst, library, owners, key, note, targets):
         local = next(flags) if flags is not None and owner is not None else None
         if item not in targets:
             continue
-        if local is not None:
+        if flags is not None and owner is not None:
+            if local is None:
+                raise ValueError('Cannot identify the edited citation to ' + item + '.')
             if local:
                 links[item] = targets[item]
                 links[owner, item] = targets[item]
@@ -565,7 +606,10 @@ def rewrite_note(data, redirects, flags=None):
         owner = link_owner(match)
         key = match['key']
         if owner is not None and ownership is not None:
-            target = redirects.get(key) if next(ownership) else None
+            local = next(ownership)
+            if local is None and key in redirects:
+                raise ValueError('Cannot identify the edited citation to ' + key + '.')
+            target = redirects.get(key) if local else None
         else:
             target = redirects.get(key if owner is None else (owner, key))
         if not target:
