@@ -347,7 +347,7 @@ def pending_file_dependencies(src, dst, library, aliases):
                 LEFT JOIN itemAttachments a USING(itemID) WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
             links = aliases.keys() & set(duplicates.note_keys(note, owners))
             if links and (key not in known or attachment is not None) and (
-                    not attachment or duplicates.scalar_receipt('note', note) not in duplicates.previous(dst, key, 'attachment-note')):
+                    not attachment or not duplicates.source_note_seen(dst, key, note, owners)):
                 needed.update(links)
         # A note from an earlier partial import may still need its first successful redirect.
         for table, column in [('items', 'id'), ('web_file_data', 'key')]:
@@ -371,7 +371,7 @@ def file_work(src, dst, library, aliases, paths, plan):
     needed = pending_file_dependencies(src, dst, library, aliases)
     for key, _, _, target, _ in existing_source_files(src, library, aliases, paths, plan.excluded):
         if key not in needed and (plan.index.enabled is True or key in aliases):
-            if duplicates.pending_file_metadata(dst, key, target, child_metadata(src, library, key)):
+            if duplicates.pending_file_metadata(dst, key, target, child_metadata(src, library, key), plan.owners):
                 needed.add(key)
     return needed
 

@@ -616,7 +616,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             inserted.add(key)
             duplicates.remember_note_accounts(dst, key, source_note, owners, value.get('note'))
             if original['itemType'] == 'attachment':
-                duplicates.baseline_file(dst, key, data_by_key[key], redirects)
+                duplicates.baseline_file(dst, key, data_by_key[key], redirects, owners)
 
     for key in records:
         save(key)

@@ -346,6 +346,17 @@ class DirectoryImport(unittest.TestCase):
         for key in ['CHILD001', 'IMG00001', 'ATTACH01', 'ANNOT001']:
             self.assertTrue(self.dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone())
 
+    def test_identical_pdf_note_text_can_contribute_distinct_citations(self):
+        self.consolidate_imported_file()
+        uri = 'http://zotero.org/users/1/items/PAPER001'
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='KEEPFILE'", (uri,))
+            for _ in range(2):
+                engine.duplicates.remember_file(self.dst, 'ATTACH01', 'KEEPFILE', {'note':uri}, owners={'42'})
+            engine.duplicates.route_stored_file_links(self.dst, {'PAPER001':'NEWPAPER'})
+        note, = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='KEEPFILE'").fetchone()
+        self.assertEqual(note, uri.replace('PAPER001','NEWPAPER') + '\n' + uri)
+
     def test_consolidated_attachment_contributions_respect_subsequent_edits(self):
         self.consolidate_imported_file()
         incoming = {'note': 'Copy note', 'tags': [{'tag': 'Source'}], 'rights': 'License'}

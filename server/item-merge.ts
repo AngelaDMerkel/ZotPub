@@ -236,7 +236,7 @@ function encodeMergedItem(data: Data, previousBytes = 0) {
 }
 
 // Share the importers' per-source value receipts so replay respects later library edits.
-function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], merged: Data, keeper: string) {
+function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], merged: Data, keeper: string, links: NoteLinks) {
   db.exec('CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))');
   const insert = db.prepare('INSERT OR IGNORE INTO zotero_import_values VALUES(?,?,?)');
   const transfer = db.prepare("INSERT OR IGNORE INTO zotero_import_values SELECT ?,field,value FROM zotero_import_values WHERE source=? AND field='note-accounts'");
@@ -246,7 +246,9 @@ function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], mer
     for (const field of ['note', 'url', 'accessDate', 'rights']) {
       const value = data[field];
       if (typeof value === 'string' && value && (field === 'note' || value === merged[field])) {
-        const receipt = field + ':' + createHash('sha256').update(value).digest('hex');
+        const flags = field === 'note' ? links.flags(key, value) : [];
+        const scope = flags.map(f => f === null ? '?' : f ? '1' : '0').join('');
+        const receipt = (scope ? 'scoped-note' : field) + ':' + createHash('sha256').update(scope ? scope + '\0' + value : value).digest('hex');
         insert.run(key, field === 'note' ? 'attachment-note' : 'scalars', receipt);
       }
     }
@@ -295,7 +297,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   keep.data.dateAdded ||= keep.updated;
   keep.data.dateModified = now;
   const encoded = encodeMergedItem(keep.data);
-  rememberAttachmentContributions(db, others, keep.data, keep.key);
+  rememberAttachmentContributions(db, others, keep.data, keep.key, links);
   if (notes.length) links.save(keep.key, keep.data.note, flags);
   if (keep.hasItem) {
     db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(encoded, now, keep.key);

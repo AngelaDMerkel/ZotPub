@@ -1,5 +1,6 @@
 """Match incoming bibliographic references to the single-user NAS library."""
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
@@ -710,8 +711,32 @@ class FileCopies:
         return None
 
 
-def add_file_metadata(db, key, data, incoming, redirects, flags=None):
-    received = previous(db, key, 'scalars')
+def attachment_note_receipt(note, flags):
+    if flags:
+        scope = ''.join('?' if f is None else '1' if f else '0' for f in flags)
+        return scalar_receipt('scoped-note', scope + '\0' + note)
+    return scalar_receipt('note', note)
+
+
+def contains_contribution(stored, note, stored_flags, addition):
+    # Old merges joined complete notes with a newline. Match the ownership slice
+    # at the same boundary as the text, including when the text occurs twice.
+    joined = '\n' + stored + '\n'
+    needle = '\n' + note + '\n'
+    start = joined.find(needle)
+    if start < 0 or not addition:
+        return start >= 0
+    offsets = [m.start() for m in qualified_links(stored)]
+    while start >= 0:
+        index = bisect_left(offsets, start)
+        if stored_flags[index:index + len(addition)] == addition:
+            return True
+        start = joined.find(needle, start + len(needle) - 1)
+    return False
+
+
+def add_file_metadata(db, key, data, incoming, redirects, addition, stored_flags, *, from_source=True):
+    received = previous(db, key, 'scalars') if from_source else set()
     for field in ('url', 'accessDate', 'rights'):
         value = incoming.get(field)
         if value:
@@ -723,19 +748,23 @@ def add_file_metadata(db, key, data, incoming, redirects, flags=None):
     note = incoming.get('note')
     if note:
         # Identify the contribution by the source text, even if this library repairs its links.
-        fingerprints = {scalar_receipt('note', note)}
+        fingerprints = {attachment_note_receipt(note, addition)}
+        legacy = {scalar_receipt('note', note)}
         if redirects:
             linked = {'note': note}
-            rewrite_note(linked, redirects, flags)
+            rewrite_note(linked, redirects, addition)
             note = linked['note']
-            fingerprints.add(scalar_receipt('note', note))
+            fingerprints.add(attachment_note_receipt(note, addition))
+            legacy.add(scalar_receipt('note', note))
         # Older manual merges joined whole notes with a newline before receipts existed.
-        already_joined = '\n' + note + '\n' in '\n' + (data.get('note') or '') + '\n'
-        if not already_joined and fingerprints.isdisjoint(previous(db, key, 'attachment-note')):
+        already_joined = contains_contribution(data.get('note') or '', note, stored_flags, addition)
+        if not already_joined and (not from_source or (fingerprints | legacy).isdisjoint(previous(db, key, 'attachment-note'))):
             data['note'] = '\n'.join(filter(None, [data.get('note'), note]))
         remember(db, key, 'attachment-note', fingerprints)
     tags = list(data.get('tags') or [])
-    seen = {identity('tags', tag) for tag in tags} | {t.casefold() for t in previous(db, key, 'tags')}
+    seen = {identity('tags', tag) for tag in tags}
+    if from_source:
+        seen.update(t.casefold() for t in previous(db, key, 'tags'))
     for tag in incoming.get('tags') or []:
         value = identity('tags', tag)
         if value and value not in seen:
@@ -746,9 +775,15 @@ def add_file_metadata(db, key, data, incoming, redirects, flags=None):
         data['tags'] = tags
 
 
-def pending_file_metadata(db, key, target, incoming):
+def source_note_seen(db, key, note, owners):
+    flags = [link_owner(m) in owners for m in qualified_links(note)]
+    receipts = {scalar_receipt('note', note), attachment_note_receipt(note, flags)}
+    return not receipts.isdisjoint(previous(db, key, 'attachment-note'))
+
+
+def pending_file_metadata(db, key, target, incoming, owners):
     note = incoming.get('note')
-    if note and scalar_receipt('note', note) not in previous(db, key, 'attachment-note'):
+    if note and not source_note_seen(db, key, note, owners):
         return True
     tags = {identity('tags', tag) for tag in incoming.get('tags', [])}
     if tags - {v.casefold() for v in previous(db, key, 'tags')}:
@@ -763,8 +798,9 @@ def pending_file_metadata(db, key, target, incoming):
     return False
 
 
-def baseline_file(db, key, incoming, redirects):
-    add_file_metadata(db, key, {}, incoming, redirects)
+def baseline_file(db, key, incoming, redirects, owners):
+    flags = [link_owner(m) in owners for m in qualified_links(incoming.get('note'))]
+    add_file_metadata(db, key, {}, incoming, redirects, flags, [])
     remember(db, key, 'attachment-baseline', ['1'])
 
 
@@ -775,7 +811,7 @@ def remember_file(db, key, target, *contributions, redirects=None, initial_copy=
         receipts = has_table(db, 'zotero_import_values') and db.execute("""SELECT 1 FROM zotero_import_values
             WHERE source=? AND field IN ('attachment-baseline','attachment-note','tags','scalars') LIMIT 1""", (key,)).fetchone()
         if tracked and not receipts:
-            baseline_file(db, key, contributions[-1], redirects)
+            baseline_file(db, key, contributions[-1], redirects, owners)
             return
         remember(db, key, 'attachment-baseline', ['1'])
     row = db.execute('SELECT data,updated FROM items WHERE id=?', (target,)).fetchone()
@@ -800,7 +836,7 @@ def remember_file(db, key, target, *contributions, redirects=None, initial_copy=
             raw = incoming.get('note')
             from_source = index == len(contributions) - 1
             addition = ([link_owner(m) in owners for m in qualified_links(raw)] if from_source else note_flags(db, key, raw))
-            add_file_metadata(db, key, data, incoming, redirects, None if from_source else addition)
+            add_file_metadata(db, key, data, incoming, redirects, addition, flags, from_source=from_source)
             if data.get('note') != prior:
                 flags.extend(addition)
                 if from_source:
