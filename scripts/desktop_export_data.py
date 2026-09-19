@@ -231,7 +231,16 @@ class DesktopLibrary:
         self.db = db
         self.items = items
         self.collections = collections
-        self.item_keys = desktop_keys(items)
+        retired = set()
+        for item in items.values():
+            urls = (item.get('relations') or {}).get('dc:replaces', [])
+            for uri in [urls] if isinstance(urls, str) else urls:
+                match = re.fullmatch(r'https?://zotero\.org/users/(?:1|local/[A-Za-z0-9]+?)/items/([A-Za-z0-9_-]+)', uri)
+                if match:
+                    retired.add(match[1])
+        allocated = desktop_keys(items.keys() | retired)
+        self.item_keys = {key: allocated[key] for key in items}
+        self.replaced_keys = {key: allocated[key] for key in retired}
         self.source_dates = source_dates or {}
         self.note_accounts = note_accounts or {}
         self.aliases_to_payload = aliases
@@ -264,8 +273,8 @@ class DesktopLibrary:
                 return uri
             keys = self.item_keys if kind == 'items' else self.collection_keys
             mapped = keys.get(key)
-            if mapped is None and replaced and kind == 'items' and re.fullmatch(r'[A-Z0-9]{8}', key):
-                mapped = key
+            if mapped is None and replaced and kind == 'items':
+                mapped = self.replaced_keys.get(key)
             if mapped:
                 return f'http://zotero.org/users/local/{self.local}/{kind}/{mapped}'
         return uri

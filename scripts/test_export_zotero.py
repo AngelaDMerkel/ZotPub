@@ -117,6 +117,24 @@ class DesktopExportTest(unittest.TestCase):
                 'Zotero/storage/ARCHABCD/index.html','Zotero/storage/ARCHABCD/assets/fig.png','Zotero/storage/IMAGEABC/leaf.png'})
             self.assertIn('FILEABCD: file unavailable on the NAS, forest.pdf', z.read('Zotero/export-report.txt').decode())
 
+    def test_replacement_history_retains_the_previous_exported_key(self):
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("INSERT INTO items(id,data,updated) VALUES('CUSTOM01',?,'2025-01-01T00:00:00Z')", (json.dumps({'itemType':'book','title':'Earlier source'}),))
+        first = self.root/'first'
+        export_library(self.nas, first)
+        with contextlib.closing(sqlite3.connect(first/'zotero.sqlite')) as db:
+            previous, = db.execute("SELECT key FROM items JOIN itemData USING(itemID) JOIN itemDataValues USING(valueID) WHERE value='Earlier source'").fetchone()
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("DELETE FROM items WHERE id='CUSTOM01'")
+            db.execute("UPDATE items SET data=json_set(data,'$.relations',json(?)) WHERE id='BKABCD89'",
+                       (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/CUSTOM01'}),))
+        later = self.root/'later'
+        export_library(self.nas, later)
+        with contextlib.closing(sqlite3.connect(later/'zotero.sqlite')) as db:
+            local, = db.execute("SELECT value FROM settings WHERE key='localUserKey'").fetchone()
+            uri, = db.execute("SELECT object FROM itemRelations JOIN items USING(itemID) JOIN relationPredicates USING(predicateID) WHERE key='BKABCD89' AND predicate='dc:replaces'").fetchone()
+            self.assertEqual(uri, f'http://zotero.org/users/local/{local}/items/{previous}')
+
     def test_marked_zip_and_legacy_annotation(self):
         with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
             # A user's ZIP may have exactly the name and members of a packed HTML snapshot.
