@@ -722,10 +722,6 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     )
     if spec['mime'].lower() == 'application/pdf':
         pdf_naming.queue_import(dst, key, rename_pdfs)
-    if spec['mime'] == 'application/zip':
-        original = spec.get('sourceFormat', {})
-        shared.record_zip_format(dst, key, spec['relative'] if 'snapshotMembers' in spec else None,
-                                 original.get('contentType', spec['mime']))
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')
@@ -779,6 +775,13 @@ def match_import_files(dst, root, available, records, matches, aliases):
             staged[identity] = key
 
 
+def remember_verified_format(dst, key, spec):
+    if spec['mime'] == 'application/zip':
+        primary = spec['relative'] if 'snapshotMembers' in spec else None
+        mime = spec.get('sourceFormat', {}).get('contentType', spec['mime'])
+        shared.record_zip_format(dst, key, primary, mime, preserve=True)
+
+
 def assemble_files(dst, root, files, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners, note_scope):
     missing = {entry['key'] for entry in report['missing']}
     retired = {}
@@ -827,6 +830,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects, owners=owners)
+            remember_verified_format(dst, target, spec)
             retired[key] = target
             if row:
                 dst.execute('DELETE FROM items WHERE id=?', (key,))
@@ -870,6 +874,8 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             and not data.get('deleted')
             and data.get('parentItem') == source_parent
         )
+        if same:
+            remember_verified_format(dst, key, spec)
         if same and enrich:
             duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects, owners=owners)
         audit(

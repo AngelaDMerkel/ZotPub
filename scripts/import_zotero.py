@@ -406,7 +406,8 @@ def verify_source_files(options, src, dst, library, plan):
                     with zipfile.ZipFile(staged) as archive:
                         spec['snapshotMembers'] = member_digests(zip_members(archive), archive.open)
                 if file_matches(dest, hashes[stamp], spec, options.limit):
-                    verified[key] = (target, stored, stamp)
+                    zip_format = ((relative if 'snapshotMembers' in spec else None, mime) if saved_mime == 'application/zip' else None)
+                    verified[key] = (target, stored, stamp, zip_format)
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as exc:
             print(f'{key}: {exc}', file=sys.stderr)
     return verified
@@ -479,7 +480,10 @@ def copy_metadata(src, dst, library, counts, duplicate_mode, enabled, options, v
             file_aliases.pop(key, None)
             continue
         stored = paths.get(target)
-        if stored and verified.get(key) == (target, stored, managed_stamp(options.data, stored)):
+        evidence = verified.get(key)
+        if stored and evidence and evidence[:3] == (target, stored, managed_stamp(options.data, stored)):
+            if evidence[3]:
+                record_zip_format(dst, target, *evidence[3], preserve=True)
             checked[key] = target
             continue
         held.add(key)
@@ -634,11 +638,12 @@ def finish_pdf_naming(dst, root, keys, owners):
             raise ImportProblem(f"Import saved. File placement failed for {key}: {entry['error']}")
 
 
-def record_zip_format(dst, key, primary, content_type):
+def record_zip_format(dst, key, primary, content_type, *, preserve=False):
     """Distinguish a packaged website from an ordinary ZIP when exporting back to Desktop."""
     dst.execute("""CREATE TABLE IF NOT EXISTS zotero_zip_formats(
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primaryPath TEXT, contentType TEXT)""")
-    dst.execute('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)', (key, primary, content_type))
+    action = 'IGNORE' if preserve else 'REPLACE'
+    dst.execute(f'INSERT OR {action} INTO zotero_zip_formats VALUES(?,?,?)', (key, primary, content_type))
 
 
 def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled, plan, redirects):
@@ -696,6 +701,9 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
                         target, stored, stamp = candidate
                         if managed_stamp(options.data, stored) != stamp:
                             raise ImportProblem('Attachment changed during file comparison. Retry the import.')
+                        if mime == 'application/zip':
+                            packed = name == PurePosixPath(relative).name + '.zip'
+                            record_zip_format(dst, target, relative if packed else None, source_mime, preserve=True)
                         incoming = child_metadata(src, library, key)
                         aliases = duplicates.note_redirects({key: target}, plan.owners)
                         duplicates.remember_file(dst, key, target, placeholder, incoming, redirects={**redirects, **aliases}, owners=plan.owners)

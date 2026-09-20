@@ -308,6 +308,12 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   }
   const ids = JSON.stringify(others.map(copy => copy.key));
   reparentChildren(db, ids, keep.key, now);
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_zip_formats'").get()) {
+    // Preserve a known entry page before deleting the donor's format row.
+    db.prepare(`INSERT OR IGNORE INTO zotero_zip_formats(id,primaryPath,contentType)
+      SELECT ?,f.primaryPath,f.contentType FROM json_each(?) d JOIN zotero_zip_formats f ON f.id=d.value
+      ORDER BY f.primaryPath IS NULL,d.key LIMIT 1`).run(keep.key, ids);
+  }
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_uploads'").get()) {
     db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
   }

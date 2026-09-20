@@ -135,6 +135,21 @@ class DesktopExportTest(unittest.TestCase):
             uri, = db.execute("SELECT object FROM itemRelations JOIN items USING(itemID) JOIN relationPredicates USING(predicateID) WHERE key='BKABCD89' AND predicate='dc:replaces'").fetchone()
             self.assertEqual(uri, f'http://zotero.org/users/local/{local}/items/{previous}')
 
+    def test_snapshot_entry_point_survives_a_merge_into_an_unmarked_copy(self):
+        (self.nas/'files/legacy').write_bytes((self.nas/'files/snapshot').read_bytes())
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("INSERT INTO items(id,data,updated) VALUES('NEWPAPER',?,'2025-01-01T00:00:00Z')",
+                       (json.dumps({'itemType':'journalArticle','title':'Other edition'}),))
+            db.execute("INSERT INTO attachments VALUES('LEGACYZZ','NEWPAPER','index.html.zip','application/zip','files/legacy')")
+        js = """import {openLibrary} from './server/library.ts'; import {mergeItems} from './server/item-merge.ts';
+            import {objectVersion} from './server/web-versions.ts'; const dir=process.argv[1], db=openLibrary(dir);
+            await mergeItems(db,{items:['NEWPAPER','PAPERABC'].map(key=>({key,version:objectVersion(db,'items',key)}))},dir); db.close();"""
+        subprocess.run(['node','--input-type=module','-e',js,str(self.nas)], cwd=Path(__file__).resolve().parents[1], check=True)
+        out = self.root/'merged-snapshot'
+        self.assertFalse(export_library(self.nas,out)[3])
+        self.assertTrue((out/'storage/LEGACYZZ/index.html').is_file())
+        self.assertEqual((out/'storage/LEGACYZZ/assets/fig.png').read_bytes(), b'figure fixture')
+
     def test_marked_zip_and_legacy_annotation(self):
         with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
             # A user's ZIP may have exactly the name and members of a packed HTML snapshot.

@@ -246,7 +246,7 @@ class DirectoryImport(unittest.TestCase):
         def replace_after_check(options, src, dst, library, plan):
             self.assertFalse(dst.in_transaction)
             checked = original(options, src, dst, library, plan)
-            _, path, _ = checked['ATTACH01']
+            path = checked['ATTACH01'][1]
             (self.data / path).write_bytes(b'changed after comparison')
             return checked
         with patch.object(engine.shared, 'verify_source_files', replace_after_check):
