@@ -313,7 +313,11 @@ class DesktopLibrary:
             if name == 'href':
                 link = re.fullmatch(r'(zotero://(?:select|open-pdf)/library/items/)([\w.-]+)([?#].*)?', raw)
                 if not link:
-                    return raw
+                    item = next(qualified_links(raw), None)
+                    if not item or item.start() or (raw[item.end():] and raw[item.end()] not in '?#'):
+                        return raw
+                    mapped = remap(item[0], occurrence_flags, 'uri')
+                    return mapped + raw[item.end():]
                 suffix = re.sub(r'([?&]annotation=)([\w.-]+)',
                                 lambda m: m[1] + self.item_keys.get(m[2], m[2]), link[3] or '')
                 new = link[1] + self.item_keys.get(link[2], link[2]) + suffix

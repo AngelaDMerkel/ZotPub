@@ -194,6 +194,22 @@ class DesktopExportTest(unittest.TestCase):
             citation = json.loads(unquote(re.search('data-citation="([^"]+)"', note)[1]))
             self.assertEqual(citation['citationItems'][0]['uris'], [foreign, f'http://zotero.org/users/local/{local}/items/PAPERABC'])
 
+    def test_export_translates_only_local_http_item_anchors(self):
+        own = 'https://zotero.org/users/42/items/PAPERABC'
+        foreign = 'https://zotero.org/users/1/items/PAPERABC'
+        note = f'<a href="{own}?page=2#section">Own</a> <a href="{foreign}">External</a>'
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='NTEABCDE'", (note,))
+            db.execute('CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))')
+            db.executemany("INSERT INTO zotero_import_values VALUES('NTEABCDE','note-accounts',?)", [('1/PAPERABC',),('42/PAPERABC',)])
+        out = self.root/'anchors'
+        export_library(self.nas, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            stored, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
+            local, = db.execute("SELECT value FROM settings WHERE key='localUserKey'").fetchone()
+            self.assertIn(f'href="http://zotero.org/users/local/{local}/items/PAPERABC?page=2#section"', stored)
+            self.assertIn(f'href="{foreign}">External', stored)
+
     def test_export_distinguishes_identical_uri_occurrences(self):
         uri = 'http://zotero.org/users/1/items/PAPERABC'
         payload = quote(json.dumps({'citationItems': [{'uris':[uri,uri]}]}), safe='')
