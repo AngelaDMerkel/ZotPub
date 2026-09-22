@@ -14,12 +14,15 @@ function accounts(note: string) {
 }
 
 type Flag = boolean | null;
-type Anchored = { bits: string; blocks: string[] };
+type Anchored = { bits: string; blocks: string[]; version?: number };
 type Order = Record<string, string | Anchored>;
 
-function linkBlocks(note: string) {
+function linkBlocks(note: string, legacy = false) {
   const result = new Map<string, string[]>();
-  for (const block of note.split(/(?=<\/?(?:p|div|li|h[1-6]|blockquote|pre|tr)\b|[\r\n])/i)) {
+  const boundary = legacy || !/<[a-z][\w:-]*(?=[\s/>])/i.test(note)
+    ? /(?=<\/?(?:p|div|li|h[1-6]|blockquote|pre|tr)\b|[\r\n])/i
+    : /(?=<\/?(?:p|div|li|h[1-6]|blockquote|pre|tr)\b)/i;
+  for (const block of note.split(boundary)) {
     const keys = accounts(block);
     if (!keys.length) continue;
     const digest = createHash('sha256').update(block).digest('hex');
@@ -64,14 +67,18 @@ export class NoteLinks {
     const legacy = new Set(receipts.filter(r => r.field === 'note-accounts').map(r => r.value));
     const counts = new Map<string, number>(), seen = new Map<string, number>();
     for (const key of keys) counts.set(key, (counts.get(key) || 0) + 1);
-    const blocks = keys.some(key => typeof order[key] === 'object') ? linkBlocks(note) : null;
+    const blocks = new Map<boolean, ReturnType<typeof linkBlocks>>();
     const aligned = new Map<string, string>();
     return keys.map(key => {
       const index = seen.get(key) || 0;
       seen.set(key, index + 1);
       if (!aligned.has(key)) {
         const entry = order[key];
-        aligned.set(key, typeof entry === 'object' ? alignBits(entry, blocks!.get(key)!) : entry || '');
+        if (typeof entry === 'object') {
+          const legacyBlocks = entry.version !== 2;
+          if (!blocks.has(legacyBlocks)) blocks.set(legacyBlocks, linkBlocks(note, legacyBlocks));
+          aligned.set(key, alignBits(entry, blocks.get(legacyBlocks)!.get(key)!));
+        } else aligned.set(key, entry || '');
       }
       const bits = aligned.get(key)!;
       if (bits.length !== counts.get(key)) return key.startsWith('1/') !== legacy.has(key);
@@ -92,7 +99,7 @@ export class NoteLinks {
       const bits = groups[key];
       if (new Set(bits).size > 1 || bits.includes('?')) {
         blocks ??= linkBlocks(note);
-        order[key] = { bits, blocks: blocks.get(key)! };
+        order[key] = { bits, blocks: blocks.get(key)!, version: 2 };
       } else order[key] = bits;
     }
     const value = JSON.stringify(order);
@@ -105,7 +112,8 @@ export class NoteLinks {
     if (typeof before !== 'string' || before === after || typeof after !== 'string') return;
     // Upgrade older positional receipts while the pre-edit order is still known.
     const receipt = this.receipts(source).find(r => r.field === 'note-link-order');
-    if (receipt && Object.values(JSON.parse(String(receipt.value))).some(v => typeof v === 'string' && v.includes('0') && v.includes('1'))) {
+    if (receipt && Object.values(JSON.parse(String(receipt.value)) as Order).some(v =>
+      typeof v === 'string' ? v.includes('0') && v.includes('1') : v.version !== 2)) {
       this.save(source, before, this.flags(source, before));
     }
   }

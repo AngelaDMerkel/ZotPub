@@ -455,9 +455,12 @@ def link_id(match):
     return link_owner(match) + '/' + match['key']
 
 
-def link_blocks(note):
+def link_blocks(note, legacy=False):
     """Identify URI occurrences by the paragraph that moves with them, in Python and Node."""
-    starts = [0, *(m.start() for m in re.finditer(r'</?(?:p|div|li|h[1-6]|blockquote|pre|tr)\b|[\r\n]', note, re.I)), len(note)]
+    boundary = r'</?(?:p|div|li|h[1-6]|blockquote|pre|tr)\b'
+    if legacy or not re.search(r'<[a-z][\w:-]*(?=[\s/>])', note, re.I):
+        boundary += r'|[\r\n]'
+    starts = [0, *(m.start() for m in re.finditer(boundary, note, re.I)), len(note)]
     blocks = defaultdict(list)
     for start, end in zip(starts, starts[1:]):
         block = note[start:end]
@@ -489,9 +492,15 @@ def ownership_flags(note, order, accounts=()):
     """Classify each qualified URI. Older catalogs have only per-key account receipts."""
     ids = [link_id(m) for m in qualified_links(note)]
     counts = Counter(ids)
-    if any(isinstance(order.get(k), dict) for k in counts):
-        blocks = link_blocks(note)
-        order = {k: align_bits(v, blocks[k]) if isinstance(v, dict) else v for k,v in order.items()}
+    order = dict(order)
+    blocks = {}
+    for key in counts:
+        entry = order.get(key)
+        if isinstance(entry, dict):
+            legacy = entry.get('version') != 2
+            if legacy not in blocks:
+                blocks[legacy] = link_blocks(note, legacy)
+            order[key] = align_bits(entry, blocks[legacy][key])
     seen = Counter()
     flags = []
     for key in ids:
@@ -527,7 +536,7 @@ def save_note_flags(db, key, note, flags):
     if mixed:
         blocks = link_blocks(note)
         for k in mixed:
-            order[k] = {'bits': order[k], 'blocks': blocks[k]}
+            order[k] = {'bits': order[k], 'blocks': blocks[k], 'version': 2}
     old = stored_order(db, key)
     if old != order:
         if old:
