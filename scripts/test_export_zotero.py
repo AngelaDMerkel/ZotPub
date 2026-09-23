@@ -210,6 +210,17 @@ class DesktopExportTest(unittest.TestCase):
             self.assertIn(f'href="http://zotero.org/users/local/{local}/items/PAPERABC?page=2#section"', stored)
             self.assertIn(f'href="{foreign}">External', stored)
 
+    def test_unsynced_foreign_anchor_without_receipts_remains_external(self):
+        foreign = 'http://zotero.org/users/local/OTHERLIB/items/PAPERABC'
+        note = f'<a href="{foreign}">Other library</a>'
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='NTEABCDE'", (note,))
+        out = self.root/'foreign-local'
+        export_library(self.nas, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            stored, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
+            self.assertIn(note, stored)
+
     def test_export_distinguishes_identical_uri_occurrences(self):
         uri = 'http://zotero.org/users/1/items/PAPERABC'
         payload = quote(json.dumps({'citationItems': [{'uris':[uri,uri]}]}), safe='')

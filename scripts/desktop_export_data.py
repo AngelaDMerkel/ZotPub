@@ -235,7 +235,7 @@ class DesktopLibrary:
         for item in items.values():
             urls = (item.get('relations') or {}).get('dc:replaces', [])
             for uri in [urls] if isinstance(urls, str) else urls:
-                match = re.fullmatch(r'https?://zotero\.org/users/(?:1|local/[A-Za-z0-9]+?)/items/([A-Za-z0-9_-]+)', uri)
+                match = re.fullmatch(r'https?://zotero\.org/users/1/items/([A-Za-z0-9_-]+)', uri)
                 if match:
                     retired.add(match[1])
         allocated = desktop_keys(items.keys() | retired)
@@ -268,7 +268,7 @@ class DesktopLibrary:
         if match:
             owner, kind, key = match.groups()
             if local is None:
-                local = owner == '1' or owner.startswith('local/')
+                local = owner == '1'
             if not local:
                 return uri
             keys = self.item_keys if kind == 'items' else self.collection_keys
