@@ -111,11 +111,16 @@ export class NoteLinks {
   prepareEdit(source: string, before: unknown, after: unknown) {
     if (typeof before !== 'string' || before === after || typeof after !== 'string') return;
     // Upgrade older positional receipts while the pre-edit order is still known.
-    const receipt = this.receipts(source).find(r => r.field === 'note-link-order');
-    if (receipt && Object.values(JSON.parse(String(receipt.value)) as Order).some(v =>
+    const receipts = this.receipts(source);
+    if (!receipts.length) return;
+    const receipt = receipts.find(r => r.field === 'note-link-order');
+    if (!receipt || Object.values(JSON.parse(String(receipt.value)) as Order).some(v =>
       typeof v === 'string' ? v.includes('0') && v.includes('1') : v.version !== 2)) {
       this.save(source, before, this.flags(source, before));
     }
+    const flags = this.flags(source, after);
+    // Carry forward each determinate edit. An ambiguous edit keeps the last known evidence.
+    if (!flags.includes(null)) this.save(source, after, flags);
   }
 
   redirect(data: Record<string, any>, redirects: Map<string, string>, source: string) {

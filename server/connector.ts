@@ -1,3 +1,4 @@
+import { NoteLinks } from './note-links.ts';
 import { ensureWebVersions } from './web-versions.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -122,8 +123,10 @@ function updatePromotedNote(db: DatabaseSync, session: string, row: SavedItem, n
   const data = old && JSON.parse(String(old.data));
   let key = null;
   if (data && !data.deleted && data.parentItem === row.item_id && data.note === row.added_note) {
-    if (note) data.note = note;
-    else data.deleted = 1;
+    if (note) {
+      new NoteLinks(db).prepareEdit(String(link.note_key), data.note, note);
+      data.note = note;
+    } else data.deleted = 1;
     data.dateModified = now;
     db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(
       JSON.stringify(data),
@@ -437,7 +440,11 @@ function updateSession(db: DatabaseSync, data: Fields) {
           )
           : -1;
         const priorNote = index < 0 ? undefined : notes.splice(index, 1)[0] as Fields;
-        if (note) notes.push({ ...priorNote, key: priorNote?.key || newKey(db), note });
+        if (note) {
+          const key = String(priorNote?.key || newKey(db));
+          new NoteLinks(db).prepareEdit(key, priorNote?.note, note);
+          notes.push({ ...priorNote, key, note });
+        }
         item.notes = notes;
       }
       const updated = JSON.stringify(item);

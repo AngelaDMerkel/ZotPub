@@ -154,11 +154,14 @@ test('edited paragraphs retain citation ownership across a merge', async t => {
   add('NOTE', { itemType: 'note', note: local + foreign });
   db.exec("CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))");
   db.prepare("INSERT INTO zotero_import_values VALUES('NOTE','note-link-order',?)").run(JSON.stringify({ '1/COPY':'10' }));
-  const edit = await webWrite(new Request('http://test/users/1/items/NOTE', { method:'PATCH',
-    headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:item('NOTE').version, note:foreign + local}) }),db,dir);
-  assert.equal(edit?.status,204);
+  const updatedLocal = paragraph('COPY','Edited local'), updatedForeign = paragraph('COPY','Edited foreign');
+  for (const note of [foreign + local, foreign + updatedLocal, updatedForeign + updatedLocal]) {
+    const edit = await webWrite(new Request('http://test/users/1/items/NOTE', { method:'PATCH',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:item('NOTE').version, note}) }),db,dir);
+    assert.equal(edit?.status,204);
+  }
   await mergeItems(db,{items:selection('KEEP','COPY')},dir);
-  assert.equal(item('NOTE').note,foreign + paragraph('KEEP','Local'));
+  assert.equal(item('NOTE').note,updatedForeign + paragraph('KEEP','Edited local'));
 });
 
 test('merge deduplicates managed bytes, transfers attachment metadata and renames surviving documents', async (t) => {
