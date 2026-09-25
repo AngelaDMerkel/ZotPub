@@ -19,10 +19,15 @@ ANNOTATIONS = {value: key for key, value in ANNOTATION_TYPES.items()}
 LINK_MODES = {'imported_file': 0, 'imported_url': 1, 'linked_file': 2, 'linked_url': 3, 'embedded_image': 4}
 
 
-def desktop_keys(keys):
-    """Keep native keys. Deterministically map custom Web API keys into Zotero's alphabet."""
-    result = {k: k for k in keys if re.fullmatch(f'[{ALPHABET}]{{8}}', k)}
-    used = set(result.values())
+def desktop_keys(keys, prior=None):
+    """Honor earlier allocations, then reserve available native keys before mapping custom keys."""
+    prior = prior or {}
+    result = {k: prior[k] for k in keys if k in prior}
+    used = set(prior.values())
+    for key in set(keys) - result.keys():
+        if key not in used and re.fullmatch(f'[{ALPHABET}]{{8}}', key):
+            result[key] = key
+            used.add(key)
     for key in sorted(set(keys) - set(result)):
         salt = 0
         while True:
@@ -34,6 +39,26 @@ def desktop_keys(keys):
         result[key] = candidate
         used.add(candidate)
     return result
+
+
+def reserve_desktop_keys(db, items, collections):
+    retired = set()
+    for item in items.values():
+        urls = (item.get('relations') or {}).get('dc:replaces', [])
+        for uri in [urls] if isinstance(urls, str) else urls:
+            match = re.fullmatch(r'https?://zotero\.org/users/1/items/([A-Za-z0-9_-]+)', uri)
+            if match:
+                retired.add(match[1])
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_desktop_keys(
+        kind TEXT, source TEXT, desktop TEXT NOT NULL, PRIMARY KEY(kind,source), UNIQUE(kind,desktop))""")
+    maps = {}
+    for kind, keys in [('items', items.keys() | retired), ('collections', collections.keys())]:
+        prior = dict(db.execute('SELECT source,desktop FROM zotero_desktop_keys WHERE kind=?', (kind,)))
+        allocated = desktop_keys(keys, prior)
+        db.executemany('INSERT INTO zotero_desktop_keys VALUES(?,?,?)',
+                       ((kind,k,v) for k,v in allocated.items() if k not in prior))
+        maps[kind] = allocated
+    return maps
 
 
 def add_related_item(data, key):
@@ -227,25 +252,17 @@ class NoteAttributes(HTMLParser):
 
 
 class DesktopLibrary:
-    def __init__(self, db, items, collections, warnings, aliases, source_dates=None, note_accounts=None):
+    def __init__(self, db, items, collections, warnings, aliases, key_maps, source_dates=None, note_accounts=None):
         self.db = db
         self.items = items
         self.collections = collections
-        retired = set()
-        for item in items.values():
-            urls = (item.get('relations') or {}).get('dc:replaces', [])
-            for uri in [urls] if isinstance(urls, str) else urls:
-                match = re.fullmatch(r'https?://zotero\.org/users/1/items/([A-Za-z0-9_-]+)', uri)
-                if match:
-                    retired.add(match[1])
-        allocated = desktop_keys(items.keys() | retired)
-        self.item_keys = {key: allocated[key] for key in items}
-        self.replaced_keys = {key: allocated[key] for key in retired}
+        self.replaced_keys = key_maps['items']
+        self.item_keys = {key: self.replaced_keys[key] for key in items}
         self.source_dates = source_dates or {}
         self.note_accounts = note_accounts or {}
         self.aliases_to_payload = aliases
         self.item_keys.update({alias: self.item_keys[key] for alias, key in aliases.items()})
-        self.collection_keys = desktop_keys(collections)
+        self.collection_keys = key_maps['collections']
         self.ids = {}
         self.cids = {}
         self.warnings = warnings

@@ -16,7 +16,7 @@ import tempfile
 import unicodedata
 import zipfile
 
-from desktop_export_data import DesktopLibrary, read_records
+from desktop_export_data import DesktopLibrary, read_records, reserve_desktop_keys
 from directory_import import MAX_BYTES
 from import_zotero import TYPE_DATES, bounded_copy, safe_name, source_date_values
 from pdf_naming import clean_component, has_table, parent_fd
@@ -25,7 +25,7 @@ TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
 
 
 def pin_files(data, work):
-    """Hold the SQLite writer lock only while reading records and pinning immutable managed files."""
+    """Capture records, reserve stable export keys, and pin files in one short transaction."""
     with contextlib.closing(sqlite3.connect((data / 'library.sqlite').as_uri() + '?mode=rw', uri=True, timeout=30)) as src:
         src.row_factory = sqlite3.Row
         src.execute('BEGIN IMMEDIATE')
@@ -67,8 +67,9 @@ def pin_files(data, work):
             except FileNotFoundError:
                 target = None
             file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
-        src.rollback()
-        return (*records, source_dates, note_accounts)
+        key_maps = reserve_desktop_keys(src, records[0], records[2])
+        src.commit()
+        return (*records, key_maps, source_dates, note_accounts)
 
 
 def portable_name(name, fallback):
@@ -221,7 +222,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
     with tempfile.TemporaryDirectory(prefix='.desktop-pins-', dir=work_dir or data) as pins, \
             tempfile.TemporaryDirectory(prefix='.zotero-output-', dir=output_path.parent) as partial:
         work, staging = Path(pins), Path(partial)
-        items, files, collections, memberships, settings, aliases, source_dates, note_accounts = pin_files(data, work)
+        items, files, collections, memberships, settings, aliases, key_maps, source_dates, note_accounts = pin_files(data, work)
         root = staging / 'Zotero'
         root.mkdir(mode=0o700)
         (root / 'storage').mkdir(mode=0o700)
@@ -239,7 +240,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
             output = Output(root, archive)
             with contextlib.closing(sqlite3.connect(db_path)) as db, db:
                 db.execute('PRAGMA foreign_keys=ON')
-                native = DesktopLibrary(db, items, collections, warnings, aliases, source_dates, note_accounts)
+                native = DesktopLibrary(db, items, collections, warnings, aliases, key_maps, source_dates, note_accounts)
                 stored = {}
                 for key, file in files.items():
                     if not file['pinned']:
