@@ -224,6 +224,21 @@ class DesktopExportTest(unittest.TestCase):
             stored, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
             self.assertIn(note, stored)
 
+    def test_unresolved_citations_to_an_absent_item_do_not_block_export(self):
+        from import_duplicates import save_note_flags
+        uri = 'http://zotero.org/users/1/items/GONEAAAA'
+        value = quote(json.dumps({'citationItems':[{'uris':[uri]}]}), safe='')
+        before = ''.join(f'<p><span data-citation="{value}">{label}</span></p>' for label in ['Local','Foreign'])
+        after = before.replace('>Local<','>Changed local<').replace('>Foreign<','>Changed foreign<')
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            save_note_flags(db, 'NTEABCDE', before, [True, False])
+            db.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='NTEABCDE'", (after,))
+        out = self.root/'dangling'
+        export_library(self.nas, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            note, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
+            self.assertIn(after, note)
+
     def test_export_distinguishes_identical_uri_occurrences(self):
         uri = 'http://zotero.org/users/1/items/PAPERABC'
         payload = quote(json.dumps({'citationItems': [{'uris':[uri,uri]}]}), safe='')

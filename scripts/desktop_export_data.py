@@ -314,7 +314,9 @@ class DesktopLibrary:
                     if queue:
                         local = queue.popleft()
                         if local is None and field in ('uris', 'uri', 'attachmentURI', 'id'):
-                            raise ValueError(f'{key}: cannot identify edited citation to {m["key"]}.')
+                            if self.uri(value, local=True) != value:
+                                raise ValueError(f'{key}: cannot identify edited citation to {m["key"]}.')
+                            return value
                 if field in ('uris', 'uri', 'attachmentURI', 'id'):
                     return self.uri(value, local)
                 if field in ('annotationKey', 'attachmentKey'):
