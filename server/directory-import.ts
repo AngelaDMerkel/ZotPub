@@ -257,7 +257,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean } = {},
+  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -697,10 +697,14 @@ export function createDirectoryImports(
   function start(id: string, action: 'scan' | 'import', requested: StartOptions = {}) {
     const j = job(id), p = paths(id);
     const phase = action === 'scan' ? 'scanning' : 'importing';
-    if (
-      action === 'import' && j.rename_source_files !== null && requested.renameSourceFiles !== undefined &&
-      requested.renameSourceFiles !== !!j.rename_source_files
-    ) conflict('This import already started with a different PDF naming setting.');
+    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
+    const renameSourceFiles = action === 'import'
+      ? pinnedPolicy ?? options.getRenameSourceFiles?.() ?? true
+      : undefined;
+    // Older clients send the naming choice shown in their review dialog.
+    if (requested.renameSourceFiles !== undefined && requested.renameSourceFiles !== renameSourceFiles) {
+      conflict('The filename setting differs from the one shown. Reload the Web Library and review the import again.');
+    }
     if (action === 'import' && j.duplicate_mode && requested.duplicateMode && j.duplicate_mode !== requested.duplicateMode) {
       conflict('This import already started with a different duplicate policy.');
     }
@@ -767,10 +771,6 @@ export function createDirectoryImports(
         }],
       ),
     );
-    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
-    const renameSourceFiles = action === 'import'
-      ? pinnedPolicy ?? requested.renameSourceFiles
-      : undefined;
     // Freeze the setting at scan time, so imports and retries use the policy that produced the review.
     // A job reviewed by an older service retains the original skip-unless-requested behavior.
     const deduplicate = action === 'scan' ? Number(options.getDeduplicateImports?.() ?? true) : j.deduplicate_imports;

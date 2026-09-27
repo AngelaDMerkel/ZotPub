@@ -10,8 +10,13 @@ async function policyRequest(method, enabled, signal) {
   return data.enabled;
 }
 
+// A reopened Settings dialog and an import started in this tab both wait for any save already sent.
+export function waitForRenameSettingSave() {
+  return pendingWrite;
+}
+
 export async function readRenameSetting(signal) {
-  await pendingWrite;
+  await waitForRenameSettingSave();
   signal?.throwIfAborted();
   return policyRequest('GET', undefined, signal);
 }

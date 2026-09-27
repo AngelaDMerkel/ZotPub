@@ -2,24 +2,8 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Button, Spinner, Switcher } from 'web-common/components';
 import { readRenameSetting, writeRenameSetting } from './policy';
 
-function RenameSwitch({ value, busy, error, onToggle, retry }) {
-  const id = useId();
-  return (
-    <>
-      <div className='form-group'>
-        <label className='col-form-label' htmlFor={value === null ? undefined : id}>Rename Source Files</label>
-        <div className='switcher-container'>
-          {value === null
-            ? error ? <Button id={id} className='btn-link' onClick={retry}>Retry</Button> : <Spinner small />
-            : <Switcher id={id} checked={value} disabled={busy} onToggle={onToggle} />}
-        </div>
-      </div>
-      {error && <p role='status'>{error}</p>}
-    </>
-  );
-}
-
 export function NamingSettings() {
+  const id = useId();
   const [value, setValue] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -67,12 +51,16 @@ export function NamingSettings() {
   }
 
   return (
-    <RenameSwitch
-      value={value}
-      busy={busy}
-      error={error}
-      retry={() => load()}
-      onToggle={save}
-    />
+    <>
+      <div className='form-group'>
+        <label className='col-form-label' htmlFor={value === null ? undefined : id}>Rename Source Files</label>
+        <div className='switcher-container'>
+          {value === null
+            ? error ? <Button id={id} className='btn-link' onClick={() => load()}>Retry</Button> : <Spinner small />
+            : <Switcher id={id} checked={value} disabled={busy} onToggle={save} />}
+        </div>
+      </div>
+      {error && <p role='status'>{error}</p>}
+    </>
   );
 }

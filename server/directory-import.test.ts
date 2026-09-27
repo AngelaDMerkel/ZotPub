@@ -41,7 +41,7 @@ if a.mode=="import":
     if (a.data/"bad-key").exists():base["missing"][0]["key"]="NEW00001"
 a.report.write_text(json.dumps(base))
 `;
-async function fixture(getDeduplicateImports = () => true) {
+async function fixture(getDeduplicateImports = () => true, getRenameSourceFiles = () => true) {
   const root = mkdtempSync(join(tmpdir(), 'directory-service-'));
   const script = join(root, 'worker.py');
   writeFileSync(script, worker);
@@ -49,7 +49,7 @@ async function fixture(getDeduplicateImports = () => true) {
   sqlite.exec('create table records(id integer)');
   sqlite.close();
   const dbBytes = readFileSync(join(root, 'input.sqlite'));
-  let service = createDirectoryImports(root, { script, getDeduplicateImports });
+  let service = createDirectoryImports(root, { script, getDeduplicateImports, getRenameSourceFiles });
   const http = createServer(async (req, res) => {
     if (
       !await service.handle(
@@ -118,7 +118,7 @@ async function fixture(getDeduplicateImports = () => true) {
         old.exec('ALTER TABLE jobs DROP COLUMN rename_source_files');
         old.close();
       }
-      service = createDirectoryImports(root, { script, getDeduplicateImports });
+      service = createDirectoryImports(root, { script, getDeduplicateImports, getRenameSourceFiles });
     },
     async finish() {
       service.close();
@@ -338,7 +338,11 @@ test('partial imports require an explicit boolean and only skip files absent fro
       ]
     ) assert.equal((await start(invalid)).status, 400);
     assert.equal((await f.req('POST', path + '/start', '{"allowMissing":true}')).status, 415);
-    const optIn = await start({ allowMissing: true, renameSourceFiles: false });
+    const stale = await start({ allowMissing: true, renameSourceFiles: false });
+    assert.equal(stale.status, 409);
+    assert.match((await stale.json()).error, /Reload the Web Library/);
+    assert.equal((await (await f.req('GET', path)).json()).phase, 'review');
+    const optIn = await start({ allowMissing: true, renameSourceFiles: true });
     assert.equal(optIn.status, 202);
     const done = await f.wait(id, 'done');
     const missing = [{
@@ -364,7 +368,7 @@ test('partial imports require an explicit boolean and only skip files absent fro
       status: 'missing',
     }]);
     assert.equal(full.verified.files, 2);
-    assert.equal(full.namingMode, false);
+    assert.equal(full.namingMode, true);
     assert.equal((await start()).status, 202); // Idempotent result; a retry never writes again.
   } finally {
     await f.finish();
@@ -395,7 +399,8 @@ test('the completion summary rejects unaccounted or unreviewed missing records',
 });
 
 test('retrying an interrupted partial job requires explicit consent again', async () => {
-  const f = await fixture();
+  let setting = false;
+  const f = await fixture(undefined, () => setting);
   try {
     const { id } = await (await f.create()).json(), p = '/' + id;
     await f.put(id, 'zotero.sqlite', f.dbBytes);
@@ -403,15 +408,16 @@ test('retrying an interrupted partial job requires explicit consent again', asyn
     assert.equal((await f.wait(id, 'review')).renameSourceFiles, undefined);
     await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
     writeFileSync(join(f.root, 'block-worker'), '');
-    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: false })).status, 202);
+    assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
     assert.equal((await f.req('DELETE', p)).status, 409);
     f.restart();
     rmSync(join(f.root, 'block-worker'));
     const interrupted = await (await f.req('GET', p)).json();
     assert.equal(interrupted.error.code, 'interrupted');
     assert.equal(interrupted.renameSourceFiles, false);
-    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 409);
+    setting = true;
     assert.equal((await f.post(p + '/start')).status, 409);
+    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 409);
     assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
     assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
     assert.equal((await (await f.req('GET', p + '/report')).json()).namingMode, false);
@@ -420,8 +426,8 @@ test('retrying an interrupted partial job requires explicit consent again', asyn
   }
 });
 
-test('a reviewed job without an explicit naming override defers to library file placement', async () => {
-  const f = await fixture();
+test('a reviewed job from a pre-naming catalog can inherit the updated library setting', async () => {
+  const f = await fixture(undefined, () => false);
   try {
     const { id } = await (await f.create()).json(), p = '/' + id;
     await f.put(id, 'zotero.sqlite', f.dbBytes);
@@ -433,13 +439,12 @@ test('a reviewed job without an explicit naming override defers to library file 
     assert.equal(reviewed.renameSourceFiles, undefined);
     await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
     await f.post(p + '/start', { allowMissing: true });
-    assert.equal((await f.wait(id, 'done')).renameSourceFiles, undefined);
-    assert.equal((await (await f.req('GET', p + '/report')).json()).namingMode, null);
+    assert.equal((await f.wait(id, 'done')).renameSourceFiles, false);
+    assert.equal((await (await f.req('GET', p + '/report')).json()).namingMode, false);
   } finally {
     await f.finish();
   }
 });
-
 
 test('duplicate details are paged and a reviewed import pins its metadata policy', async () => {
   const f = await fixture();

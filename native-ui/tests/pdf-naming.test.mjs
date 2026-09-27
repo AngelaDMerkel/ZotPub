@@ -2,26 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   readRenameSetting,
+  waitForRenameSettingSave,
   writeRenameSetting,
 } from '../features/pdf-naming/policy.js';
 
-test('Settings reads the saved library preference', async (t) => {
-  t.mock.method(globalThis, 'fetch', async (url, req) => {
-    assert.equal(url, '/api/settings/rename-source-files');
-    assert.equal(req.method, 'GET');
-    assert.equal(req.credentials, 'same-origin');
-    return Response.json({ enabled: false });
-  });
-  assert.equal(await readRenameSetting(), false);
-});
-
-test('reads made after a settings click wait for the acknowledged NAS write', async (t) => {
+test('reads and imports after a settings click wait for the acknowledged NAS write', async (t) => {
   let done;
   const held = new Promise((resolve) => {
     done = resolve;
   });
   const trace = [];
   t.mock.method(globalThis, 'fetch', async (url, req) => {
+    assert.equal(url, '/api/settings/rename-source-files');
     trace.push(req.method);
     if (req.method === 'PUT') {
       assert.deepEqual(JSON.parse(req.body), { enabled: false });
@@ -31,12 +23,14 @@ test('reads made after a settings click wait for the acknowledged NAS write', as
     return Response.json({ enabled: false });
   });
   const write = writeRenameSetting(false), read = readRenameSetting();
+  const readyToImport = waitForRenameSettingSave().then(() => trace.push('import'));
   await Promise.resolve();
   assert.deepEqual(trace, ['PUT']);
   done();
   assert.equal(await write, false);
   assert.equal(await read, false);
-  assert.deepEqual(trace, ['PUT', 'GET']);
+  await readyToImport;
+  assert.deepEqual(trace, ['PUT', 'GET', 'import']);
 });
 
 test('failed writes preserve actionable NAS errors and allow fresh reads', async (t) => {

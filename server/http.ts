@@ -45,6 +45,7 @@ retryFileCleanup(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
 const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(dataDir, {
+  getRenameSourceFiles: naming.enabled,
   getDeduplicateImports: () => dedupSetting.get()?.data !== 'false',
 });
 const desktopExports = await createDesktopExports(dataDir);
