@@ -479,7 +479,8 @@ def align_bits(record, blocks):
     evidence = defaultdict(set)
     for block, bit in zip(saved, bits):
         evidence[block].add(bit)
-    aligned = [next(iter(evidence[b])) if len(evidence[b]) == 1 else '?' for b in blocks]
+    extra = Counter(blocks) - Counter(saved)
+    aligned = [next(iter(evidence[b])) if b not in extra and len(evidence[b]) == 1 else '?' for b in blocks]
     if len(blocks) == len(saved):
         remaining = Counter(bits) - Counter(aligned)
         if len(remaining) == 1:

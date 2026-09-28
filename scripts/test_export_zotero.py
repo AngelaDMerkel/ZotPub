@@ -239,6 +239,16 @@ class DesktopExportTest(unittest.TestCase):
             note, = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='NTEABCDE'").fetchone()
             self.assertIn(after, note)
 
+    def test_duplicated_paragraph_cannot_claim_both_citations_on_export(self):
+        from import_duplicates import save_note_flags
+        local = '<p><a href="http://zotero.org/users/1/items/PAPERABC">Local</a></p>'
+        foreign = local.replace('>Local<', '>Foreign<')
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            save_note_flags(db, 'NTEABCDE', local + foreign, [True, False])
+            db.execute("UPDATE items SET data=json_set(data,'$.note',?) WHERE id='NTEABCDE'", (local + local,))
+        with self.assertRaisesRegex(ValueError, 'cannot identify edited citation to PAPERABC'):
+            export_library(self.nas, self.root/'ambiguous')
+
     def test_export_distinguishes_identical_uri_occurrences(self):
         uri = 'http://zotero.org/users/1/items/PAPERABC'
         payload = quote(json.dumps({'citationItems': [{'uris':[uri,uri]}]}), safe='')

@@ -36,12 +36,22 @@ function linkBlocks(note: string, legacy = false) {
 
 function alignBits(saved: Anchored, blocks: string[]) {
   if (blocks.length === saved.blocks.length && blocks.every((b,i) => b === saved.blocks[i])) return saved.bits;
-  const evidence = new Map<string, Set<string>>();
-  saved.blocks.forEach((b, i) => {
-    if (!evidence.has(b)) evidence.set(b, new Set());
-    evidence.get(b)!.add(saved.bits[i]);
+  const evidence = new Map<string, { bit: string; count: number }>();
+  saved.blocks.forEach((block, i) => {
+    const entry = evidence.get(block) ?? { bit: saved.bits[i], count: 0 };
+    if (entry.bit !== saved.bits[i]) entry.bit = '?';
+    entry.count++;
+    evidence.set(block, entry);
   });
-  const bits = blocks.map(b => evidence.get(b)?.size === 1 ? [...evidence.get(b)!][0] : '?');
+  for (const block of blocks) {
+    const entry = evidence.get(block);
+    if (entry) entry.count--;
+  }
+  // Extra identical paragraphs cannot all claim the same original occurrence.
+  const bits = blocks.map(block => {
+    const entry = evidence.get(block);
+    return entry && entry.count >= 0 ? entry.bit : '?';
+  });
   if (blocks.length === saved.blocks.length) {
     const remaining = new Set([...new Set(saved.bits)].filter(bit =>
       saved.bits.split(bit).length - 1 > bits.filter(x => x === bit).length));

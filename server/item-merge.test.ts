@@ -155,10 +155,14 @@ test('edited paragraphs retain citation ownership across a merge', async t => {
   db.exec("CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))");
   db.prepare("INSERT INTO zotero_import_values VALUES('NOTE','note-link-order',?)").run(JSON.stringify({ '1/COPY':'10' }));
   const updatedLocal = paragraph('COPY','Edited local'), updatedForeign = paragraph('COPY','Edited foreign');
-  for (const note of [foreign + local, foreign + updatedLocal, updatedForeign + updatedLocal]) {
+  for (const note of [local + local, foreign + local, foreign + updatedLocal, updatedForeign + updatedLocal]) {
     const edit = await webWrite(new Request('http://test/users/1/items/NOTE', { method:'PATCH',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:item('NOTE').version, note}) }),db,dir);
     assert.equal(edit?.status,204);
+    if (note === local + local) {
+      await assert.rejects(mergeItems(db, { items: selection('KEEP','COPY') }, dir), { status: 409 });
+      assert.equal(item('NOTE').note, note);
+    }
   }
   await mergeItems(db,{items:selection('KEEP','COPY')},dir);
   assert.equal(item('NOTE').note,updatedForeign + paragraph('KEEP','Edited local'));
