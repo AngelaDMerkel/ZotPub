@@ -175,7 +175,7 @@ class LibraryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(), [])
 
     def test_duplicate_cli_fills_missing_fields_and_reparents_new_files(self):
-        with sqlite3.connect(self.input) as db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.executescript("""
                 INSERT INTO fields(fieldID,fieldName) VALUES(8,'DOI');
                 INSERT INTO itemDataValues(valueID,value) VALUES(20,'https://doi.org/10.1234/CANOPY');
