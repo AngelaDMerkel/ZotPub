@@ -1,0 +1,138 @@
+diff --git a/src/browserExt/background-worker.js b/src/browserExt/background-worker.js
+index 8af4320..3b63d07 100644
+--- a/src/browserExt/background-worker.js
++++ b/src/browserExt/background-worker.js
+@@ -29,6 +29,7 @@
+ // See https://groups.google.com/a/chromium.org/g/chromium-extensions/c/lLb3EJzjw0o
+ try {
+ 	var scriptsToImport = [
++		"nas-settings/connection.js",
+ 		/*BACKGROUND SCRIPTS*/,
+ 		"keep-mv3-alive.js",
+ 		"background.js"
+diff --git a/src/browserExt/background.js b/src/browserExt/background.js
+index d07afb6..a9b3896 100644
+--- a/src/browserExt/background.js
++++ b/src/browserExt/background.js
+@@ -308,7 +308,7 @@ Zotero.Connector_Browser = new function() {
+ 		if (version) {
+ 			Zotero.Prefs.set('firstSaveToServer', true);
+ 			// TODO: Enable once 5.0 is out, so that ContentTypeHandlers show an upgradeClient message instead
+-			parseInt(version) >= 5 && Zotero.ContentTypeHandler.enable();
++			if (version.startsWith("NAS-") || parseInt(version) >= 5) Zotero.ContentTypeHandler.enable();
+ 		} else {
+ 			Zotero.ContentTypeHandler.disable();
+ 		}
+diff --git a/src/browserExt/contentTypeHandler.js b/src/browserExt/contentTypeHandler.js
+index ccb7710..17ff984 100644
+--- a/src/browserExt/contentTypeHandler.js
++++ b/src/browserExt/contentTypeHandler.js
+@@ -428,7 +428,8 @@ Zotero.ContentTypeHandler = {
+ 
+ 		// Static ruleset for github/gitee installation handling
+ 		await chrome.declarativeNetRequest.updateEnabledRulesets({
+-			enableRulesetIds: ['styleIntercept']
++			...(Zotero.Connector.clientVersion?.startsWith('NAS-')
++				? { disableRulesetIds: ['styleIntercept'] } : { enableRulesetIds: ['styleIntercept'] })
+ 		});
+ 		
+ 		// responseHeaders are available on Chromium 128+, but there's no way to feature-guard
+@@ -495,9 +496,9 @@ Zotero.ContentTypeHandler = {
+ 		};
+ 		
+ 		// Dynamic rules for content type handling
+-		const rules = [cslRule, importRule];
++		const rules = Zotero.Connector.clientVersion?.startsWith('NAS-') ? [importRule] : [cslRule, importRule];
+ 		await chrome.declarativeNetRequest.updateDynamicRules({
+-			removeRuleIds: rules.map(r => r.id),
++			removeRuleIds: [cslRule.id, importRule.id],
+ 			addRules: rules
+ 		});
+ 	},
+diff --git a/src/common/preferences/preferences.html b/src/common/preferences/preferences.html
+index 1bbdb9d..93fe6e8 100644
+--- a/src/common/preferences/preferences.html
++++ b/src/common/preferences/preferences.html
+@@ -20,6 +20,7 @@
+ 	<head>
+ 		<meta charset="UTF-8">
+ 		<link rel="stylesheet" type="text/css" media="screen" href="preferences.css" />
++		<link rel="stylesheet" href="../nas-settings/preferences.css" />
+ 		<title data-l10n-id="preferences_title" data-l10n-client-name>Zotero Connector Preferences</title>
+ 	</head>
+ 	<body>
+@@ -38,29 +39,26 @@
+ 			</div>
+ 		</div>
+ 		<div id="content-general" class="content">
+-			<div class="group">
+-				<div class="group-title" data-l10n-id="preferences_zoteroStatus" data-l10n-client-name>Zotero Status</div>
+-				<div class="group-content" id="client-status"></div>
+-			</div>
+-			<div class="group">
+-				<div class="group-title" data-l10n-id="preferences_saveToOnlineLibrary">Save to Zotero.org</div>
+-				<div class="group-content">
+-					<div id="general-authorization-not-authorized">
+-						<p data-l10n-id="preferences_onlineLibrary_notAuthorized" data-l10n-client-name>Zotero Connector is not currently authorized to save items to zotero.org. You will be prompted for authorization if you try to save items while Zotero is not open.</p>
+-					</div>
+-					<div id="general-authorization-authorized" style="display:none">
+-						<p id="general-authorization-authorized-message"></p>
+-						<p>
+-							<input type="button" value="Clear Credentials" id="general-button-clear-credentials" data-l10n-id="preferences_onlineLibrary_clearCredentials"/>
+-						</p>
+-						<p>
+-							<label><input type="checkbox" data-pref="automaticSnapshots"/>&nbsp;<span data-l10n-id="preferences_onlineLibrary_automaticSnapshots">Automatically take snapshots when saving items</span></label>
+-							<label><input type="checkbox" data-pref="downloadAssociatedFiles"/>&nbsp;<span data-l10n-id="preferences_onlineLibrary_downloadAssociatedFiles">Automatically download associated PDFs and other files when saving items</span></label>
+-							<label><input type="checkbox" data-pref="automaticTags"/>&nbsp;<span data-l10n-id="preferences_onlineLibrary_automaticTags">Automatically tag items with keywords and subject headings</span></label>
+-						</p>
+-					</div>
++			<section class="group" id="nas-server-connection">
++				<div class="group-title">Server connection</div>
++				<strong role="status">Checking connection…</strong><output></output>
++				<div class="nas-actions" hidden>
++					<input type="button" value="Edit connection…" data-edit />
++					<input type="button" value="Check connection" data-check />
+ 				</div>
+-			</div>
++				<form hidden>
++					<fieldset>
++						<div class="nas-fields">
++							<label for="nas-address">Server address</label>
++							<input id="nas-address" name="address" type="url" required placeholder="https://library.example.net" />
++							<label for="nas-token">Library token</label>
++							<input id="nas-token" name="token" type="password" required autocomplete="off" placeholder="Enter the server’s library token" />
++						</div>
++						<input type="submit" value="Connect" disabled />
++						<input type="button" value="Cancel" data-cancel />
++					</fieldset>
++				</form>
++			</section>
+ 			<div class="group" style="display: none" id="intercept-and-import">
+ 				<div class="group-title" data-l10n-id="preferences_fileImporting">Automatic File Importing</div>
+ 				<!-- React Component -->
+@@ -162,6 +160,8 @@
+ 		<script type="text/javascript" src="../i18n.js"></script>
+ 		<script type="text/javascript" src="../i18n_common.js"></script>
+ 		<script type="text/javascript" src="preferences.js"></script>
++		<script src="../nas-settings/connection.js"></script>
++		<script src="../nas-settings/preferences.js"></script>
+ 		<!--BEGIN DEBUG-->
+ 		<script type="text/javascript" src="../lib/sinon.js"></script>
+ 		<!--END DEBUG-->
+diff --git a/src/common/preferences/preferences.jsx b/src/common/preferences/preferences.jsx
+index 34f949b..51039c8 100644
+--- a/src/common/preferences/preferences.jsx
++++ b/src/common/preferences/preferences.jsx
+@@ -169,12 +169,6 @@ Zotero_Preferences.General = {
+ 		this.mimeTypeHandlingComponent = React.createElement(Zotero_Preferences.Components.MIMETypeHandling, null);
+ 		ReactDOM.render(this.mimeTypeHandlingComponent, elem.querySelectorAll('.group-content')[0]);
+ 
+-		ReactDOM.render(React.createElement(Zotero_Preferences.Components.ClientStatus, null),
+-			document.getElementById("client-status"));
+-		document.getElementById("general-button-clear-credentials").onclick = Zotero_Preferences.General.clearCredentials;
+-
+-		Zotero.API.getUserInfo().then(Zotero_Preferences.General.updateAuthorization);
+-
+ 	},
+ 
+ 	/**

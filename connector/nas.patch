@@ -202,7 +202,7 @@ index a2deb7e..71330f1 100644
  }
 \ No newline at end of file
 diff --git a/src/common/connector.js b/src/common/connector.js
-index 84f1ddb..2afcae5 100644
+index 84f1ddb..0f0239f 100644
 --- a/src/common/connector.js
 +++ b/src/common/connector.js
 @@ -31,7 +31,7 @@ Zotero.Connector = new function() {
@@ -214,27 +214,32 @@ index 84f1ddb..2afcae5 100644
  	};
  	
  	/**
-@@ -196,7 +196,18 @@ Zotero.Connector = new function() {
+@@ -50,6 +50,7 @@ Zotero.Connector = new function() {
+ 			await this.ping({}, {active, permissionPromptShown}, tab);
+ 			return true;
+ 		} catch (e) {
++			if (e.status === undefined || e.status === 401 || e.status === 403) return false;
+ 			if (e.status != 0) {
+ 				Zotero.debug("Checking if Zotero is online returned a non-zero HTTP status.");
+ 				Zotero.logError(e);
+@@ -196,8 +197,14 @@ Zotero.Connector = new function() {
  		var timeout = "timeout" in options ? options.timeout : 15000;
  		var queryString = options.queryString ? ("?" + options.queryString) : "";
  		
 -		var uri = Zotero.Prefs.get('connector.url') + "connector/" + method + queryString;
-+		// The package file is private to the extension and is read by the worker.
-+		const configResponse = await fetch(chrome.runtime.getURL("nas-endpoint.json"));
-+		if (!configResponse.ok) throw new Error("Configure the NAS Connector before saving.");
-+		const { origin, token } = await configResponse.json();
-+		const base = new URL(origin);
-+		const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
-+		if (origin !== base.origin || !(base.protocol === "https:" || (loopback && base.protocol === "http:"))
-+				|| !token || !/^[a-z][a-z0-9]*(?:\/[a-z][a-z0-9]*)*$/i.test(method)) {
-+			throw new Error("Invalid NAS Connector configuration or method.");
+-		if (headers["Content-Type"] == 'application/json') {
++		if (!/^[a-z][a-z0-9]*(?:\/[a-z][a-z0-9]*)*$/i.test(method)) {
++			throw new Error("Invalid NAS Connector method.");
 +		}
-+		const uri = base.origin + "/connector/" + method + queryString;
-+		headers.Authorization = "Bearer " + token;
- 		if (headers["Content-Type"] == 'application/json') {
++		const config = await NasConnection.read();
++		if (!config) throw new Zotero.Connector.CommunicationError("Open Connector Options to connect to the server.", 0);
++		const uri = config.origin + "/connector/" + method + queryString;
++		headers.Authorization = "Bearer " + config.token;
++		if (headers["Content-Type"] == 'application/json' && method !== 'import') {
  			data = JSON.stringify(data);
  		}
-@@ -214,10 +225,19 @@ Zotero.Connector = new function() {
+ 		else if (headers["Content-Type"] == 'multipart/form-data') {
+@@ -214,12 +221,21 @@ Zotero.Connector = new function() {
  			}
  			data = formData;
  		}
@@ -254,8 +259,11 @@ index 84f1ddb..2afcae5 100644
 +				getResponseHeader: name => response.headers.get(name)
 +			};
  			Zotero.Connector.clientVersion = xhr.getResponseHeader('X-Zotero-Version');
- 			if (Zotero.Connector.isOnline !== true) {
+-			if (Zotero.Connector.isOnline !== true) {
++			if (response.ok && Zotero.Connector.isOnline !== true) {
  				Zotero.Connector.isOnline = true;
+ 				Zotero.Connector.onStateChange(Zotero.Connector.clientVersion)
+ 			}
 diff --git a/src/common/inject/inject.jsx b/src/common/inject/inject.jsx
 index 31f96bc..c58a9d9 100644
 --- a/src/common/inject/inject.jsx

@@ -70,7 +70,7 @@ Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage
 | Zotero Desktop compatibility | `scripts/test-desktop-compat.py` pins the release schema and its checksum. | Run that script and the importer tests on a closed copy before migrating an existing library. |
 
 ```sh
-node --test server/*.test.ts native-ui/tests/*.test.mjs
+node --test server/*.test.ts native-ui/tests/*.test.mjs connector/tests/*.test.mjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/test-desktop-compat.py
 ```
