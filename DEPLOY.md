@@ -26,7 +26,7 @@ Set `APP_ORIGIN` in `.env` to the complete HTTPS origin printed by Tailscale, e.
 
 Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the separate library credential file when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
-Compose starts a private translation service for citation-file imports. If running the library directly, set `TRANSLATION_SERVER_URL` to your Zotero translation server. The default is `http://127.0.0.1:1969`. The library sends the citation text to its `/import` endpoint and stores the translated records in the selected collection.
+Compose starts a private translation service for citation-file imports. If running the library directly, set `TRANSLATION_SERVER_URL` to your Zotero translation server. The default is `http://127.0.0.1:1969`. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
 ## PDF filenames on the bind mount
 

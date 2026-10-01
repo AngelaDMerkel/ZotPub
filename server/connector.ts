@@ -123,7 +123,7 @@ function readSession(db: DatabaseSync, id: string): Session {
 }
 
 // Only session metadata is expirable. Items and attachment files belong to the library.
-function beginSession(db: DatabaseSync, id: string, fingerprint: string) {
+function beginSession(db: DatabaseSync, id: string, fingerprint: string, destination?: string) {
   db.prepare('DELETE FROM connector_sessions WHERE created < unixepoch() - 30*86400').run();
   const existing = db.prepare('SELECT fingerprint FROM connector_sessions WHERE id=?').get(id);
   if (existing && existing.fingerprint !== fingerprint) throw new BadRequest('SESSION_EXISTS', 409);
@@ -131,7 +131,7 @@ function beginSession(db: DatabaseSync, id: string, fingerprint: string) {
   db.prepare('INSERT INTO connector_sessions(id,fingerprint,target) VALUES(?,?,?)').run(
     id,
     fingerprint,
-    target(db),
+    destination ?? target(db),
   );
   return true;
 }
@@ -216,12 +216,14 @@ async function importCitations(req: Request, db: DatabaseSync) {
     return receipt();
   }
 
+  const destination = target(db);
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30000)]);
   const endpoint = new URL('/import', process.env.TRANSLATION_SERVER_URL || 'http://127.0.0.1:1969');
   let records: unknown;
   try {
     const response = await fetch(endpoint, {
       method: 'POST', headers: { 'Content-Type': 'text/plain' }, body,
-      redirect: 'error', signal: AbortSignal.timeout(30000),
+      redirect: 'error', signal,
     });
     if (!response.ok) {
       if (response.status === 413) throw new BadRequest('CITATION_FILE_TOO_LARGE', 413);
@@ -231,6 +233,7 @@ async function importCitations(req: Request, db: DatabaseSync) {
       throw new BadRequest('CITATION_TRANSLATION_FAILED', 502);
     }
     records = await response.json();
+    signal.throwIfAborted();
   } catch (error) {
     if (error instanceof BadRequest) throw error;
     throw new BadRequest('CITATION_TRANSLATOR_UNAVAILABLE', 503);
@@ -239,7 +242,10 @@ async function importCitations(req: Request, db: DatabaseSync) {
   if (!records.length) throw new BadRequest('NO_CITATIONS_FOUND', 422);
   const items = records;
   return transaction(db, () => {
-    if (beginSession(db, sessionID, fingerprint)) {
+    if (beginSession(db, sessionID, fingerprint, destination)) {
+      if (destination !== rootTarget && !db.prepare('SELECT 1 FROM collections WHERE id=?').get(destination.slice(1))) {
+        throw new BadRequest('COLLECTION_NOT_FOUND', 409);
+      }
       const session = readSession(db, sessionID);
       const keys = new Map<string, string>();
       // Zotero API JSON emits each parent before its child notes and attachments.
@@ -323,8 +329,8 @@ function updateSession(db: DatabaseSync, data: Fields) {
             entry && typeof entry === 'object' && (entry as Fields).note === row.added_note
           )
           : -1;
-        if (index !== -1) notes.splice(index, 1);
-        if (note) notes.push({ note });
+        const priorNote = index < 0 ? undefined : notes.splice(index, 1)[0] as Fields;
+        if (note) notes.push({ ...priorNote, key: priorNote?.key || newKey(db), note });
         item.notes = notes;
       }
       const updated = JSON.stringify(item);

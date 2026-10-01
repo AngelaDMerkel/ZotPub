@@ -53,14 +53,14 @@ function isAuthorized(value: string | undefined, connectorOnly: boolean) {
   } else return false;
   return timingSafeEqual(digest(candidate), keyDigest);
 }
-async function toWebRequest(req: IncomingMessage, url: URL, limit: number) {
+async function toWebRequest(req: IncomingMessage, url: URL, limit: number, signal?: AbortSignal) {
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (typeof value === 'string') headers.set(key, value);
   }
   const method = req.method || 'GET';
   const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await readBody(req, limit));
-  return new Request(url, { method, headers, body });
+  return new Request(url, { method, headers, body, signal });
 }
 async function sendWebResponse(res: ServerResponse, response: Response, method: string) {
   for (const [key, value] of response.headers) res.setHeader(key, value);
@@ -184,7 +184,9 @@ const server = createServer(async (req, res) => {
     if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
       const limit = path === '/connector/import' ? 5 * 1024 * 1024 : maxSize;
-      const result = await connector(await toWebRequest(req, url, limit), db, dataDir);
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      const result = await connector(await toWebRequest(req, url, limit, client.signal), db, dataDir);
       if (
         result.ok && method === 'POST' &&
         (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')

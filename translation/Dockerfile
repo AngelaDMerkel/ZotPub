@@ -7,6 +7,9 @@ RUN git init -q . && git fetch --depth=1 https://github.com/zotero/translation-s
     && npm ci --omit=dev --no-audit --no-fund \
     && find . -name .git -prune -exec rm -rf '{}' +
 
+COPY attachment-links.patch /tmp/attachment-links.patch
+RUN git apply /tmp/attachment-links.patch
+
 FROM node:24-bookworm-slim
 WORKDIR /opt/translation-server
 COPY --from=source /opt/translation-server/ ./
