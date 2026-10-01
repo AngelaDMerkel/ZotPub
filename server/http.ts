@@ -183,7 +183,8 @@ const server = createServer(async (req, res) => {
     }
     if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
-      const result = await connector(await toWebRequest(req, url, maxSize), db, dataDir);
+      const limit = path === '/connector/import' ? 5 * 1024 * 1024 : maxSize;
+      const result = await connector(await toWebRequest(req, url, limit), db, dataDir);
       if (
         result.ok && method === 'POST' &&
         (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')

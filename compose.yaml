@@ -3,6 +3,11 @@ services:
   library:
     image: "${LIBRARY_IMAGE:-nas-zotero-library:local}"
     build: .
+    depends_on:
+      - translation
+    networks:
+      - default
+      - import-service
     init: true
     restart: unless-stopped
     user: "${LIBRARY_UID:-1000}:${LIBRARY_GID:-1000}"
@@ -11,6 +16,7 @@ services:
     environment:
       DIRECTORY_IMPORT_MAX_GIB: "${DIRECTORY_IMPORT_MAX_GIB:-32}"
       DIRECTORY_IMPORT_MAX_ENTRIES: "${DIRECTORY_IMPORT_MAX_ENTRIES:-100000}"
+      TRANSLATION_SERVER_URL: http://translation:1969
       APP_ORIGIN: "${APP_ORIGIN:-}"
     volumes:
       - type: bind
@@ -25,3 +31,15 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  translation:
+    image: "${TRANSLATION_IMAGE:-nas-zotero-translation:local}"
+    build: ./translation
+    init: true
+    restart: unless-stopped
+    networks:
+      - import-service
+
+networks:
+  import-service:
+    internal: true
