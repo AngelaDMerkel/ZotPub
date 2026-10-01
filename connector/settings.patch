@@ -1,0 +1,375 @@
+diff --git a/src/browserExt/background-worker.js b/src/browserExt/background-worker.js
+index 8af4320..3b63d07 100644
+--- a/src/browserExt/background-worker.js
++++ b/src/browserExt/background-worker.js
+@@ -29,6 +29,7 @@
+ // See https://groups.google.com/a/chromium.org/g/chromium-extensions/c/lLb3EJzjw0o
+ try {
+ 	var scriptsToImport = [
++		"nas-settings/connection.js",
+ 		/*BACKGROUND SCRIPTS*/,
+ 		"keep-mv3-alive.js",
+ 		"background.js"
+diff --git a/src/browserExt/background.js b/src/browserExt/background.js
+index d07afb6..a1e4a6c 100644
+--- a/src/browserExt/background.js
++++ b/src/browserExt/background.js
+@@ -305,10 +305,10 @@ Zotero.Connector_Browser = new function() {
+ 	 * @param [String|Boolean] version - either `false` or version string from X-Zotero-Version header
+ 	 */
+ 	this.onStateChange = function(version) {
+-		if (version) {
++		if (NasConnection.isZotPub(version) || parseInt(version) >= 5) {
+ 			Zotero.Prefs.set('firstSaveToServer', true);
+ 			// TODO: Enable once 5.0 is out, so that ContentTypeHandlers show an upgradeClient message instead
+-			parseInt(version) >= 5 && Zotero.ContentTypeHandler.enable();
++			Zotero.ContentTypeHandler.enable();
+ 		} else {
+ 			Zotero.ContentTypeHandler.disable();
+ 		}
+diff --git a/src/browserExt/contentTypeHandler.js b/src/browserExt/contentTypeHandler.js
+index ccb7710..552f4df 100644
+--- a/src/browserExt/contentTypeHandler.js
++++ b/src/browserExt/contentTypeHandler.js
+@@ -62,11 +62,11 @@ Zotero.ContentTypeHandler = {
+ 
+ 	enable: function() {
+ 		if (!Zotero.Prefs.get('interceptKnownFileTypes')) return;
+-		Zotero.WebRequestIntercept.addListener('headersReceived', Zotero.ContentTypeHandler.onHeadersReceived);
+-		if (!this._enabled && !Zotero.isFirefox) {
+-			this._addDNRInterceptRules();
+-			this._enabled = true;
++		if (!this._enabled) {
++			Zotero.WebRequestIntercept.addListener('headersReceived', Zotero.ContentTypeHandler.onHeadersReceived);
+ 		}
++		this._enabled = true;
++		if (!Zotero.isFirefox) this._addDNRInterceptRules();
+ 	},
+ 	
+ 	disable: function() {
+@@ -145,11 +145,6 @@ Zotero.ContentTypeHandler = {
+ 	async handleImportableContent(url, tabId) {
+ 		if (await Zotero.ContentTypeHandler._shouldImportContent(url, tabId)) {
+ 			await Zotero.ContentTypeHandler.importFile(url, tabId, 'import');
+-			if (Zotero.isManifestV3) {
+-				setTimeout(() => {
+-					browser.tabs.goBack(tabId);
+-				}, 2000);
+-			}
+ 		}
+ 		else {
+ 			await Zotero.ContentTypeHandler._redirectToOriginal(tabId, url);
+@@ -342,11 +337,11 @@ Zotero.ContentTypeHandler = {
+ 	 * Send an XHR request to retrieve and import the file into Standalone
+ 	 */
+ 	importFile: async function(url, tabId, type) {
+-		var sessionID = Zotero.Utilities.randomString();
++		var sessionID = await Zotero.Connector.newSession();
+ 		var headline = type == 'csl' ? Zotero.getString('contentTypeHandler_installingStyle') : null;
+ 		var readOnly = type == 'csl';
+ 		var tab = await browser.tabs.get(tabId);
+-		this._sendMessageAndHandleBlankPage('progressWindow.show', [sessionID, headline, readOnly], tab);
++		await this._sendMessageAndHandleBlankPage('progressWindow.show', [sessionID, headline, readOnly, null, type], tab);
+ 	
+ 		let cookies = [];
+ 		try {
+@@ -394,6 +389,7 @@ Zotero.ContentTypeHandler = {
+ 		// RIS/BibTeX import
+ 		else {
+ 			options.method = 'import';
++			options.timeout = 60000; // The server enforces a 30-second translation deadline.
+ 			options.queryString = `session=${sessionID}`;
+ 			try {
+ 				let result = await Zotero.Connector.callMethod(options, responseText);
+@@ -426,9 +422,11 @@ Zotero.ContentTypeHandler = {
+ 	async _addDNRInterceptRules() {
+ 		if (Zotero.isFirefox) return;
+ 
++		const zotPub = NasConnection.isZotPub(Zotero.Connector.clientVersion);
+ 		// Static ruleset for github/gitee installation handling
+ 		await chrome.declarativeNetRequest.updateEnabledRulesets({
+-			enableRulesetIds: ['styleIntercept']
++			...(zotPub
++				? { disableRulesetIds: ['styleIntercept'] } : { enableRulesetIds: ['styleIntercept'] })
+ 		});
+ 		
+ 		// responseHeaders are available on Chromium 128+, but there's no way to feature-guard
+@@ -495,9 +493,9 @@ Zotero.ContentTypeHandler = {
+ 		};
+ 		
+ 		// Dynamic rules for content type handling
+-		const rules = [cslRule, importRule];
++		const rules = zotPub ? [importRule] : [cslRule, importRule];
+ 		await chrome.declarativeNetRequest.updateDynamicRules({
+-			removeRuleIds: rules.map(r => r.id),
++			removeRuleIds: [cslRule.id, importRule.id],
+ 			addRules: rules
+ 		});
+ 	},
+diff --git a/src/browserExt/saveWithoutProgressWindow.js b/src/browserExt/saveWithoutProgressWindow.js
+index 33945a6..563e8a2 100644
+--- a/src/browserExt/saveWithoutProgressWindow.js
++++ b/src/browserExt/saveWithoutProgressWindow.js
+@@ -105,7 +105,7 @@ Zotero.Utilities.saveWithoutProgressWindow = async function (tab, frameId) {
+ 		url,
+ 		pdf,
+ 		mimeType: tabInfo.contentType,
+-		sessionID: Zotero.Utilities.randomString()
++		sessionID: await Zotero.Connector.newSession()
+ 	};
+ 	if (pdf) {
+ 		data.title = tab.title || new URL(url).pathname.split('/').pop();
+diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
+index 5264d7a..3b9e2e9 100644
+--- a/src/common/inject/pageSaving.js
++++ b/src/common/inject/pageSaving.js
+@@ -119,11 +119,11 @@ let PageSaving = {
+ 		}
+ 	},
+ 
+-	_initSession(translatorID, saveOptions) {
++	async _initSession(translatorID, saveOptions) {
++		const sessionID = await Zotero.Connector.newSession();
+ 		if (!saveOptions.resave && this.sessionDetails.id) {
+ 			return this.sessionDetails.id;
+ 		}
+-		const sessionID = Zotero.Utilities.randomString();
+ 		this.sessionDetails = {
+ 			id: sessionID,
+ 			url: document.location.href,
+@@ -557,7 +557,7 @@ let PageSaving = {
+ 			options.resave = true;
+ 		}
+ 
+-		const sessionID = this._initSession(translatorID, options);
++		const sessionID = await this._initSession(translatorID, options);
+ 
+ 		// If we're likely to show the Select Items window, delay the opening of the
+ 		// popup until we've had a chance to hide it (which happens in the 'select'
+@@ -641,7 +641,7 @@ let PageSaving = {
+ 			return Zotero.Messaging.sendMessage("progressWindow.show", [this.sessionDetails.id]);
+ 		}
+ 		
+-		var sessionID = this._initSession(translatorID, options);
++		var sessionID = await this._initSession(translatorID, options);
+ 		return await this.saveAsWebpage({sessionID, title, snapshot: options.snapshot, resave: options.resave});
+ 	},
+ 
+diff --git a/src/common/inject/progressWindow_inject.js b/src/common/inject/progressWindow_inject.js
+index 6f35fe1..b3fd4c4 100644
+--- a/src/common/inject/progressWindow_inject.js
++++ b/src/common/inject/progressWindow_inject.js
+@@ -50,6 +50,8 @@ if (isTopWindow) {
+ 	var closeTimeoutID;
+ 	window.Zotero.progressWindowReady = frameReadyDeferred.promise;
+ 	
++	let fileImport = false;
++	let fileImportFinished = false;
+ 	var currentSessionID;
+ 	var createdSessions = new Set();
+ 	var updatingSession;
+@@ -99,7 +101,7 @@ if (isTopWindow) {
+ 	 */
+ 	async function updateFromClient(prefix, retryOnReadOnly = true) {
+ 		try {
+-			var response = await Zotero.Connector.callMethod("getSelectedCollection", { switchToReadableLibrary: true })
++			var response = await Zotero.Connector.callMethod("getSelectedCollection", { switchToReadableLibrary: true, sessionID: currentSessionID })
+ 		}
+ 		catch (e) {
+ 			// TODO: Shouldn't this be coupled to the actual save process?
+@@ -177,7 +179,15 @@ if (isTopWindow) {
+ 		addEvent("addError", Array.from(arguments));
+ 	}
+ 	
++	function leaveImportIfClosed() {
++		if (fileImport && fileImportFinished && frameIsHidden && !updatingSession && !nextSessionUpdateData) {
++			fileImportFinished = false;
++			if (location.href.startsWith(Zotero.getExtensionURL('confirm/confirm.html'))) history.back();
++		}
++	}
++
+ 	function hideFrame() {
++		if (fileImport) frameIsHidden = true;
+ 		insideIframe = false;
+ 		
+ 		var frame = zoteroFrame?.frame;
+@@ -190,6 +200,7 @@ if (isTopWindow) {
+ 		if (syncDelayIntervalID) {
+ 			clearInterval(syncDelayIntervalID);
+ 		}
++		leaveImportIfClosed();
+ 	}
+ 	
+ 	function resetFrame() {
+@@ -310,20 +321,19 @@ if (isTopWindow) {
+ 			updatingSession = true;
+ 			
+ 			try {
+-				// Handled by the injected script in the frame that's saving, which may be a
+-				// child frame, so broadcast to every frame
+-				await Zotero.Messaging.sendMessage(
+-					"updateSession",
+-					{
+-						target: data.target.id,
+-						tags: data.tags,
+-						note: data.note.replace(/\n/g, "<br>"), // replace newlines with <br> for note-editor
++				const update = {
++					target: data.target.id, tags: data.tags, note: data.note.replace(/\n/g, "<br>")
++				};
++				if (fileImport) {
++					await Zotero.Connector.callMethod("updateSession", { sessionID: currentSessionID, ...update });
++				} else {
++					// Broadcast to the translating frame for page captures and attachment resaves.
++					await Zotero.Messaging.sendMessage("updateSession", {
++						...update,
+ 						resaveAttachments: !lastSuccessfulTarget.filesEditable && data.target.filesEditable,
+ 						removeAttachments: lastSuccessfulTarget.filesEditable && !data.target.filesEditable
+-					},
+-					null,
+-					null // Null frameId - broadcast
+-				);
++					}, null, null);
++				}
+ 			}
+ 			// Collapse popup on error
+ 			catch (e) {
+@@ -342,6 +352,7 @@ if (isTopWindow) {
+ 			
+ 			// Keep track of last successful target to show on reopen and failure
+ 			lastSuccessfulTarget = data.target;
++			leaveImportIfClosed();
+ 		};
+ 		
+ 		// Once a session is created in the client, send any queued session data
+@@ -428,8 +439,9 @@ if (isTopWindow) {
+ 		// (e.g., when displaying the Select Items window) we can skip displaying it
+ 		frameIsHidden = false;
+ 		
+-		var [sessionID, headline, readOnly, filesEditable] = args;
+-		if (typeof filesEditable != "undefined") {
++		var [sessionID, headline, readOnly, filesEditable, mode] = args;
++		fileImport = mode === "import";
++		if (typeof filesEditable === "boolean") {
+ 			isFilesEditable = filesEditable;
+ 		}
+ 		
+@@ -491,6 +503,11 @@ if (isTopWindow) {
+ 	});
+ 	
+ 	Zotero.Messaging.addMessageListener("progressWindow.done", async (returnValue) => {
++		if (fileImport) {
++			fileImportFinished = true;
++			if (!returnValue[0]) nextSessionUpdateData = null;
++			leaveImportIfClosed();
++		}
+ 		const isTabFocused = await Zotero.Connector_Browser.isTabFocused();
+ 		if (!isTabFocused) {
+ 			// Don't queue hiding the progress bar if the save finished when the tab was not focused,
+@@ -502,7 +519,7 @@ if (isTopWindow) {
+ 			return;
+ 		}
+ 		closeOnLeave = 2500;
+-		if (document.location.href.startsWith(Zotero.getExtensionURL('confirm/confirm.html'))) {
++		if (!fileImport && document.location.href.startsWith(Zotero.getExtensionURL('confirm/confirm.html'))) {
+ 			// Handled in contentTypeHandler
+ 			return;
+ 		}
+diff --git a/src/common/messages.js b/src/common/messages.js
+index 85c0a6e..cbb2553 100644
+--- a/src/common/messages.js
++++ b/src/common/messages.js
+@@ -138,6 +138,7 @@ var MESSAGES = {
+ 		setStore: false
+ 	},
+ 	Connector: {
++		newSession: true,
+ 		checkIsOnline: {
+ 			background: {minArgs: 1}
+ 		},
+diff --git a/src/common/preferences/preferences.html b/src/common/preferences/preferences.html
+index 1bbdb9d..93fe6e8 100644
+--- a/src/common/preferences/preferences.html
++++ b/src/common/preferences/preferences.html
+@@ -20,6 +20,7 @@
+ 	<head>
+ 		<meta charset="UTF-8">
+ 		<link rel="stylesheet" type="text/css" media="screen" href="preferences.css" />
++		<link rel="stylesheet" href="../nas-settings/preferences.css" />
+ 		<title data-l10n-id="preferences_title" data-l10n-client-name>Zotero Connector Preferences</title>
+ 	</head>
+ 	<body>
+@@ -38,29 +39,26 @@
+ 			</div>
+ 		</div>
+ 		<div id="content-general" class="content">
+-			<div class="group">
+-				<div class="group-title" data-l10n-id="preferences_zoteroStatus" data-l10n-client-name>Zotero Status</div>
+-				<div class="group-content" id="client-status"></div>
+-			</div>
+-			<div class="group">
+-				<div class="group-title" data-l10n-id="preferences_saveToOnlineLibrary">Save to Zotero.org</div>
+-				<div class="group-content">
+-					<div id="general-authorization-not-authorized">
+-						<p data-l10n-id="preferences_onlineLibrary_notAuthorized" data-l10n-client-name>Zotero Connector is not currently authorized to save items to zotero.org. You will be prompted for authorization if you try to save items while Zotero is not open.</p>
+-					</div>
+-					<div id="general-authorization-authorized" style="display:none">
+-						<p id="general-authorization-authorized-message"></p>
+-						<p>
+-							<input type="button" value="Clear Credentials" id="general-button-clear-credentials" data-l10n-id="preferences_onlineLibrary_clearCredentials"/>
+-						</p>
+-						<p>
+-							<label><input type="checkbox" data-pref="automaticSnapshots"/>&nbsp;<span data-l10n-id="preferences_onlineLibrary_automaticSnapshots">Automatically take snapshots when saving items</span></label>
+-							<label><input type="checkbox" data-pref="downloadAssociatedFiles"/>&nbsp;<span data-l10n-id="preferences_onlineLibrary_downloadAssociatedFiles">Automatically download associated PDFs and other files when saving items</span></label>
+-							<label><input type="checkbox" data-pref="automaticTags"/>&nbsp;<span data-l10n-id="preferences_onlineLibrary_automaticTags">Automatically tag items with keywords and subject headings</span></label>
+-						</p>
+-					</div>
++			<section class="group" id="nas-server-connection">
++				<div class="group-title">Server connection</div>
++				<strong role="status">Checking connection…</strong><output></output>
++				<div class="nas-actions" hidden>
++					<input type="button" value="Edit connection…" data-edit />
++					<input type="button" value="Check connection" data-check />
+ 				</div>
+-			</div>
++				<form hidden>
++					<fieldset>
++						<div class="nas-fields">
++							<label for="nas-address">Server address</label>
++							<input id="nas-address" name="address" type="url" required placeholder="https://library.example.net" />
++							<label for="nas-token">Library token</label>
++							<input id="nas-token" name="token" type="password" required autocomplete="off" placeholder="Enter the server’s library token" />
++						</div>
++						<input type="submit" value="Connect" disabled />
++						<input type="button" value="Cancel" data-cancel />
++					</fieldset>
++				</form>
++			</section>
+ 			<div class="group" style="display: none" id="intercept-and-import">
+ 				<div class="group-title" data-l10n-id="preferences_fileImporting">Automatic File Importing</div>
+ 				<!-- React Component -->
+@@ -162,6 +160,8 @@
+ 		<script type="text/javascript" src="../i18n.js"></script>
+ 		<script type="text/javascript" src="../i18n_common.js"></script>
+ 		<script type="text/javascript" src="preferences.js"></script>
++		<script src="../nas-settings/connection.js"></script>
++		<script src="../nas-settings/preferences.js"></script>
+ 		<!--BEGIN DEBUG-->
+ 		<script type="text/javascript" src="../lib/sinon.js"></script>
+ 		<!--END DEBUG-->
+diff --git a/src/common/preferences/preferences.jsx b/src/common/preferences/preferences.jsx
+index 34f949b..51039c8 100644
+--- a/src/common/preferences/preferences.jsx
++++ b/src/common/preferences/preferences.jsx
+@@ -169,12 +169,6 @@ Zotero_Preferences.General = {
+ 		this.mimeTypeHandlingComponent = React.createElement(Zotero_Preferences.Components.MIMETypeHandling, null);
+ 		ReactDOM.render(this.mimeTypeHandlingComponent, elem.querySelectorAll('.group-content')[0]);
+ 
+-		ReactDOM.render(React.createElement(Zotero_Preferences.Components.ClientStatus, null),
+-			document.getElementById("client-status"));
+-		document.getElementById("general-button-clear-credentials").onclick = Zotero_Preferences.General.clearCredentials;
+-
+-		Zotero.API.getUserInfo().then(Zotero_Preferences.General.updateAuthorization);
+-
+ 	},
+ 
+ 	/**

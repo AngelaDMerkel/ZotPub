@@ -13,7 +13,7 @@ import {
   RequestError,
   saveItem,
 } from './library.ts';
-import { connector } from './connector.ts';
+import { connector, connectorHeaders, serverName } from './connector.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
@@ -53,14 +53,14 @@ function isAuthorized(value: string | undefined, connectorOnly: boolean) {
   } else return false;
   return timingSafeEqual(digest(candidate), keyDigest);
 }
-async function toWebRequest(req: IncomingMessage, url: URL, limit: number) {
+async function toWebRequest(req: IncomingMessage, url: URL, limit: number, signal?: AbortSignal) {
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (typeof value === 'string') headers.set(key, value);
   }
   const method = req.method || 'GET';
   const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await readBody(req, limit));
-  return new Request(url, { method, headers, body });
+  return new Request(url, { method, headers, body, signal });
 }
 async function sendWebResponse(res: ServerResponse, response: Response, method: string) {
   for (const [key, value] of response.headers) res.setHeader(key, value);
@@ -132,6 +132,7 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
   return pipeline(createReadStream(path, { fd, start, end, autoClose: true }), res);
 }
 const server = createServer(async (req, res) => {
+  res.setHeader('Server', serverName);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -144,8 +145,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { status: 'ok' });
     }
     if (isConnector) {
-      res.setHeader('X-Zotero-Version', 'NAS-1');
-      res.setHeader('X-Zotero-Connector-API-Version', '3');
+      for (const [name, value] of Object.entries(connectorHeaders)) res.setHeader(name, value);
     }
     // A stock Zotero client sends only the item-scoped upload capability with its file bytes.
     const contentMatch = method === 'POST' && uploadContentPath.exec(path);
@@ -183,7 +183,10 @@ const server = createServer(async (req, res) => {
     }
     if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
-      const result = await connector(await toWebRequest(req, url, maxSize), db, dataDir);
+      const limit = path === '/connector/import' ? 5 * 1024 * 1024 : maxSize;
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      const result = await connector(await toWebRequest(req, url, limit, client.signal), db, dataDir);
       if (
         result.ok && method === 'POST' &&
         (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')
@@ -254,7 +257,7 @@ const port = Number(process.env.PORT || 8080);
 server.listen(
   port,
   process.env.BIND_HOST || '127.0.0.1',
-  () => console.log('Library ready on port ' + (server.address() as { port: number }).port),
+  () => console.log(serverName + ' ready on port ' + (server.address() as { port: number }).port),
 );
 function stop() {
   directoryImports.close();

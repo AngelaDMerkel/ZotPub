@@ -28,17 +28,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/check-weekly-release.sh
 
-      - name: Build both images and package the connector
+      - name: Build the images and package the connector
         if: steps.check.outputs.publish == 'true'
         shell: bash
         run: |
           prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
           library="$prefix-library:latest"
           connector="$prefix-connector:latest"
+          translation="$prefix-translation:latest"
           labels=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
                   --label "org.opencontainers.image.revision=$REVISION")
           docker buildx create --driver docker-container --use
           docker buildx build "${labels[@]}" --load --tag "$library" .
+          docker buildx build "${labels[@]}" --load --tag "$translation" ./translation
           docker buildx build "${labels[@]}" --tag "$connector" --output type=docker \
             --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
 
@@ -49,6 +51,7 @@ jobs:
           test ! -e nas-endpoint.json
           zip -qr "$RUNNER_TEMP/zotero-connector.zip" .
           echo "LIBRARY_IMAGE=$library" >> "$GITHUB_ENV"
+          echo "TRANSLATION_IMAGE=$translation" >> "$GITHUB_ENV"
           echo "CONNECTOR_IMAGE=$connector" >> "$GITHUB_ENV"
 
       - name: Publish images and attach the connector to the latest release
@@ -57,8 +60,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$TRANSLATION_IMAGE"
           docker push "$LIBRARY_IMAGE"
           docker push "$CONNECTOR_IMAGE"
           gh release create "weekly-$REVISION" "$RUNNER_TEMP/zotero-connector.zip" \
             --target "$REVISION" --title "latest" --latest \
-            --notes "Download zotero-connector.zip, extract it, and follow the pairing instructions in [the connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."
+            --notes "Download zotero-connector.zip, extract it, and follow the connection instructions in [the connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."

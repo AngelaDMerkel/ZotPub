@@ -1,6 +1,6 @@
 # Running the library
 
-The NAS runs Zotero's native Web Library and a single-user TypeScript service. The service owns a SQLite database and attachment files on a bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. The initial image and extension builds download pinned upstream sources. Library operations use the NAS and the sites you choose to capture.
+The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the connector. The library service owns a SQLite database and attachment files on a bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. The initial image and extension builds download pinned upstream sources. Library operations use the NAS and the sites you choose to capture.
 
 ## Start on the NAS
 
@@ -25,6 +25,8 @@ Set `APP_ORIGIN` in `.env` to the complete HTTPS origin printed by Tailscale, e.
 ## Pair Chrome
 
 Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the separate library credential file when moving the installation or pairing another device. The unpaired extension build contains no credential.
+
+Compose starts a private translation service for citation-file imports. If running the library directly, set `TRANSLATION_SERVER_URL` to your Zotero translation server. The default is `http://127.0.0.1:1969`. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
 ## PDF filenames on the bind mount
 
@@ -63,14 +65,17 @@ Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage
 | Component | Where the pin lives | How to verify an update |
 |---|---|---|
 | Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the two UI mount patches. Import and filename components live in `native-ui/features/`. |
+| Citation-file import | `translation/Dockerfile` pins the upstream Zotero translation server, including its translator and schema submodules. | Build the service, import a citation file in Chrome, and verify the resulting items and collection. |
 | Chrome Connector and translators | `connector/Dockerfile` pins each repository. | Build and pair an unpacked extension, capture a citation and PDF, then verify collection assignment. |
 | Zotero Desktop compatibility | `scripts/test-desktop-compat.py` pins the release schema and its checksum. | Run that script and the importer tests on a closed copy before migrating an existing library. |
 
 ```sh
-node --test server/*.test.ts native-ui/tests/*.test.mjs
+node --test server/*.test.ts native-ui/tests/*.test.mjs connector/tests/*.test.mjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/test-desktop-compat.py
 ```
+
+Set `TRANSLATION_SERVER_URL` when running the Node tests to include RIS, BibTeX, and Refer imports against a running translation server.
 
 For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
 
