@@ -8,10 +8,11 @@ function connection(fetch) {
   return runInNewContext(source + '\nNasConnection', { URL, AbortSignal, fetch });
 }
 
-test('recognizes ZotPub and legacy NAS servers when choosing import rules', () => {
+test('matches the exact zotpub server identifier when choosing import rules', () => {
   const { isZotPub } = connection();
   assert.equal(isZotPub('zotpub'), true);
-  assert.equal(isZotPub('NAS-1'), true);
+  assert.equal(isZotPub('NAS-legacy'), false);
+  assert.equal(isZotPub('ZotPub'), false);
   assert.equal(isZotPub('7.0.0'), false);
   assert.equal(isZotPub(null), false);
 });

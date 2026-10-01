@@ -8,8 +8,6 @@ Right-click the connector toolbar icon, choose **Options**, and open **General â
 
 **Automatic File Importing** lets you import citation files from websites into the connected library. Use its hostname list to manage sites you have authorized for automatic import. For updates, extract the new ZIP over the same directory and click **Reload** in Chrome.
 
-When upgrading a server that identifies itself as `NAS-1`, reload the updated connector first. It recognizes both `NAS-1` and `zotpub` for automatic file importing.
-
 ## Build from source
 
 To build the unpacked Manifest V3 extension yourself, run these commands from the project root. The destination should be a private directory outside the checkout.
