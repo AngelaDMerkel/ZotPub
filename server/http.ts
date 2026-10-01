@@ -13,7 +13,7 @@ import {
   RequestError,
   saveItem,
 } from './library.ts';
-import { connector } from './connector.ts';
+import { connector, connectorHeaders, serverName } from './connector.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
@@ -132,6 +132,7 @@ function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
   return pipeline(createReadStream(path, { fd, start, end, autoClose: true }), res);
 }
 const server = createServer(async (req, res) => {
+  res.setHeader('Server', serverName);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -144,8 +145,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { status: 'ok' });
     }
     if (isConnector) {
-      res.setHeader('X-Zotero-Version', 'NAS-1');
-      res.setHeader('X-Zotero-Connector-API-Version', '3');
+      for (const [name, value] of Object.entries(connectorHeaders)) res.setHeader(name, value);
     }
     // A stock Zotero client sends only the item-scoped upload capability with its file bytes.
     const contentMatch = method === 'POST' && uploadContentPath.exec(path);
@@ -255,7 +255,7 @@ const port = Number(process.env.PORT || 8080);
 server.listen(
   port,
   process.env.BIND_HOST || '127.0.0.1',
-  () => console.log('Library ready on port ' + (server.address() as { port: number }).port),
+  () => console.log(serverName + ' ready on port ' + (server.address() as { port: number }).port),
 );
 function stop() {
   directoryImports.close();

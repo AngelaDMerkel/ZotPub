@@ -1,6 +1,11 @@
 // Loaded only in the connector worker and its preferences page. Keep credentials
 // out of upstream's synced preference map, config editor, and debug logging.
 const NasConnection = (() => {
+  // Older deployments advertised NAS-1 and used the same citation-import rules.
+  function isZotPub(version) {
+    return version === 'zotpub' || (typeof version === 'string' && version.startsWith('NAS-'));
+  }
+
   function validate(address, token) {
     let url;
     try { url = new URL(address); } catch { /* Report an actionable message below. */ }
@@ -63,5 +68,5 @@ const NasConnection = (() => {
     }
   }
 
-  return { validate, read, check, save: config => access('readwrite', store => store.put(config, 'server')) };
+  return { isZotPub, validate, read, check, save: config => access('readwrite', store => store.put(config, 'server')) };
 })();

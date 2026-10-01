@@ -38,11 +38,19 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
   }
   let live = await start();
   try {
-    assert.equal((await fetch(live.origin + '/health')).status, 200);
+    const health = await fetch(live.origin + '/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get('Server'), 'zotpub');
     assert.equal((await fetch(live.origin + '/api/items')).status, 401);
     const denial = await fetch(live.origin + '/connector/ping', { headers: { authorization: basic } });
     assert.equal(denial.status, 401);
+    assert.equal(denial.headers.get('X-Zotero-Version'), 'zotpub');
     assert.equal(denial.headers.get('X-Zotero-Connector-API-Version'), '3');
+    const ping = await fetch(live.origin + '/connector/ping', { headers: { authorization: bearer } });
+    assert.equal(ping.status, 200);
+    assert.equal(ping.headers.get('X-Zotero-Version'), 'zotpub');
+    assert.equal(ping.headers.get('X-Zotero-Connector-API-Version'), '3');
+    assert.equal(await ping.text(), 'zotpub connector server is available');
     const httpPost = (path: string, auth: string, input: unknown, origin?: string) =>
       fetch(live.origin + path, {
         method: 'POST',

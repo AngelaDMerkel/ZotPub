@@ -11,8 +11,9 @@ type Collection = { id: string; name: string; parent_id: string | null };
 type Session = { id: string; fingerprint: string; target: string; tags: string; note: string };
 type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string };
 type Target = { id: string; name: string; level: number; filesEditable: boolean };
-const version = {
-  'X-Zotero-Version': 'NAS-1',
+export const serverName = 'zotpub';
+export const connectorHeaders = {
+  'X-Zotero-Version': serverName,
   'X-Zotero-Connector-API-Version': '3',
   'Cache-Control': 'no-store',
 };
@@ -29,7 +30,7 @@ class BadRequest extends Error {
 }
 
 function json(value: unknown, status = 200) {
-  return Response.json(value, { status, headers: version });
+  return Response.json(value, { status, headers: connectorHeaders });
 }
 
 function object(value: unknown): Fields {
@@ -515,7 +516,7 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
   try {
     init(db);
     if (request.method === 'GET' && action === 'ping') {
-      return new Response('Zotero Connector Server is Available', { headers: version });
+      return new Response(serverName + ' connector server is available', { headers: connectorHeaders });
     }
     if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
     if (action === 'saveAttachment' || action === 'saveStandaloneAttachment') {
@@ -540,7 +541,7 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
         return json([]);
       case 'delaySync':
       case 'getRecognizedItem':
-        return new Response(null, { status: 204, headers: version });
+        return new Response(null, { status: 204, headers: connectorHeaders });
       case 'hasAttachmentResolvers':
         return json(false);
       case 'import':

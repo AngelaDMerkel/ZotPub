@@ -11,7 +11,7 @@ index 8af4320..3b63d07 100644
  		"keep-mv3-alive.js",
  		"background.js"
 diff --git a/src/browserExt/background.js b/src/browserExt/background.js
-index d07afb6..a9b3896 100644
+index d07afb6..90232f3 100644
 --- a/src/browserExt/background.js
 +++ b/src/browserExt/background.js
 @@ -308,7 +308,7 @@ Zotero.Connector_Browser = new function() {
@@ -19,30 +19,33 @@ index d07afb6..a9b3896 100644
  			Zotero.Prefs.set('firstSaveToServer', true);
  			// TODO: Enable once 5.0 is out, so that ContentTypeHandlers show an upgradeClient message instead
 -			parseInt(version) >= 5 && Zotero.ContentTypeHandler.enable();
-+			if (version.startsWith("NAS-") || parseInt(version) >= 5) Zotero.ContentTypeHandler.enable();
++			if (NasConnection.isZotPub(version) || parseInt(version) >= 5) Zotero.ContentTypeHandler.enable();
  		} else {
  			Zotero.ContentTypeHandler.disable();
  		}
 diff --git a/src/browserExt/contentTypeHandler.js b/src/browserExt/contentTypeHandler.js
-index ccb7710..17ff984 100644
+index ccb7710..280c332 100644
 --- a/src/browserExt/contentTypeHandler.js
 +++ b/src/browserExt/contentTypeHandler.js
-@@ -428,7 +428,8 @@ Zotero.ContentTypeHandler = {
+@@ -426,9 +426,11 @@ Zotero.ContentTypeHandler = {
+ 	async _addDNRInterceptRules() {
+ 		if (Zotero.isFirefox) return;
  
++		const zotPub = NasConnection.isZotPub(Zotero.Connector.clientVersion);
  		// Static ruleset for github/gitee installation handling
  		await chrome.declarativeNetRequest.updateEnabledRulesets({
 -			enableRulesetIds: ['styleIntercept']
-+			...(Zotero.Connector.clientVersion?.startsWith('NAS-')
++			...(zotPub
 +				? { disableRulesetIds: ['styleIntercept'] } : { enableRulesetIds: ['styleIntercept'] })
  		});
  		
  		// responseHeaders are available on Chromium 128+, but there's no way to feature-guard
-@@ -495,9 +496,9 @@ Zotero.ContentTypeHandler = {
+@@ -495,9 +497,9 @@ Zotero.ContentTypeHandler = {
  		};
  		
  		// Dynamic rules for content type handling
 -		const rules = [cslRule, importRule];
-+		const rules = Zotero.Connector.clientVersion?.startsWith('NAS-') ? [importRule] : [cslRule, importRule];
++		const rules = zotPub ? [importRule] : [cslRule, importRule];
  		await chrome.declarativeNetRequest.updateDynamicRules({
 -			removeRuleIds: rules.map(r => r.id),
 +			removeRuleIds: [cslRule.id, importRule.id],
