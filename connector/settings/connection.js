@@ -51,6 +51,23 @@ const NasConnection = (() => {
     return validate(config.origin, config.token);
   }
 
+  // A capture carries its destination through worker restarts without retaining old credentials.
+  async function sessionPrefix(origin) {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(origin));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('') + '.';
+  }
+
+  async function newSession(config) {
+    if (!config) throw new Error('Open Connector Options to connect to the server.');
+    return await sessionPrefix(config.origin) + crypto.randomUUID();
+  }
+
+  async function checkSession(origin, id) {
+    if (typeof id !== 'string' || !id.startsWith(await sessionPrefix(origin))) {
+      throw new Error('The server connection changed. Reload the page and start a new capture.');
+    }
+  }
+
   async function check(config) {
     let response;
     try {
@@ -67,5 +84,5 @@ const NasConnection = (() => {
     }
   }
 
-  return { isZotPub, validate, read, check, save: config => access('readwrite', store => store.put(config, 'server')) };
+  return { isZotPub, validate, read, newSession, checkSession, check, save: config => access('readwrite', store => store.put(config, 'server')) };
 })();

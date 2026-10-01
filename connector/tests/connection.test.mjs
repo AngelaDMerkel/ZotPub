@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../settings/connection.js', import.meta.url), 'utf8');
 function connection(fetch) {
-  return runInNewContext(source + '\nNasConnection', { URL, AbortSignal, fetch });
+  return runInNewContext(source + '\nNasConnection', { URL, AbortSignal, fetch, crypto, TextEncoder });
 }
 
 test('matches the exact zotpub server identifier when choosing import rules', () => {
@@ -41,4 +41,14 @@ test('checks the private ping without cookies or redirects and requires a connec
   await ok.check(config);
   await assert.rejects(connection(async () => new Response(null, { status: 401 })).check(config), /rejected/);
   await assert.rejects(connection(async () => new Response('<html>Sign in</html>')).check(config), /did not respond/);
+});
+
+test('a capture stays bound to one origin across worker restarts', async () => {
+  const config = { origin: 'https://first.example', token: 'test-token' };
+  const id = await connection().newSession(config);
+  const restarted = connection();
+  await restarted.checkSession(config.origin, id);
+  await assert.rejects(restarted.checkSession('https://second.example', id), /connection changed/);
+  await assert.rejects(restarted.checkSession(config.origin, 'unbound'), /connection changed/);
+  assert.notEqual(await restarted.newSession(config), id);
 });
