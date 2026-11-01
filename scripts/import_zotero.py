@@ -240,6 +240,29 @@ def mark(dst, kind, key):
     dst.execute('INSERT INTO zotero_imported(kind,id) VALUES(?,?)', (kind, key))
 
 
+# Unlike the base date, these Desktop fields retain their native sort prefix on NAS import.
+TYPE_DATES = {'patent': ('filingDate', 'issueDate'), 'case': ('dateDecided',), 'statute': ('dateEnacted',)}
+
+
+def source_date_values(data):
+    return {field: data[field] for field in TYPE_DATES.get(data['itemType'], ()) if field in data}
+
+
+def remember_source_dates(db, key, data, *, replay=False):
+    if data['itemType'] in TYPE_DATES:
+        if replay:
+            row = db.execute('SELECT data,version FROM items WHERE id=?', (key,)).fetchone()
+            if row is None:
+                return
+            if row[1] == 1:
+                current = json.loads(row[0])
+                if current.get('key') == key:
+                    data = current  # An untouched legacy row may predate the supplied Desktop copy.
+        db.execute("""CREATE TABLE IF NOT EXISTS zotero_source_dates(
+            id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)""")
+        db.execute('INSERT OR IGNORE INTO zotero_source_dates VALUES(?,?)', (key, json.dumps(source_date_values(data))))
+
+
 def copy_metadata(src, dst, library, counts):
     table_names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     visible = 'WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)' if 'deletedCollections' in table_names else ''
@@ -264,13 +287,20 @@ def copy_metadata(src, dst, library, counts):
         LEFT JOIN itemAttachments a USING(itemID) LEFT JOIN itemNotes n USING(itemID)
         WHERE i.libraryID=? AND i.itemID NOT IN (SELECT itemID FROM deletedItems) AND
         COALESCE(tc.typeName,t.typeName) <> 'annotation' AND a.parentItemID IS NULL AND n.parentItemID IS NULL''', (library,))
+    dated = ({r[0] for r in dst.execute('SELECT id FROM zotero_source_dates')}
+             if pdf_naming.has_table(dst, 'zotero_source_dates') else set())
     for item in records:
         key = key_of(item['key'])
-        if imported(dst, 'item', key) or dst.execute('SELECT 1 FROM items WHERE id=?', (key,)).fetchone():
+        if imported(dst, 'item', key):
+            if item['itemType'] in TYPE_DATES and key not in dated:
+                remember_source_dates(dst, key, metadata(src, item, False, include_children=False), replay=True)
+            continue
+        if dst.execute('SELECT 1 FROM items WHERE id=?', (key,)).fetchone():
             continue
         fields = metadata(src, item, 'itemAnnotations' in table_names)
         dst.execute('INSERT INTO items(id,data,updated,version) VALUES(?,?,?,1)', (key, json.dumps(fields, ensure_ascii=False), fields['dateModified']))
         mark(dst, 'item', key)
+        remember_source_dates(dst, key, fields)
         for c, in src.execute('SELECT c.key FROM collectionItems ci JOIN collections c USING(collectionID) WHERE ci.itemID=?', (item['itemID'],)):
             if imported(dst, 'collection', c):
                 dst.execute('INSERT INTO memberships(item_id,collection_id) SELECT ?,id FROM collections WHERE id=?', (key, c))
@@ -297,6 +327,13 @@ def finish_pdf_naming(dst, root, keys):
         raise ImportProblem(f"PDF placement failed for {first['key']}: {first['error']}")
 
 
+def record_zip_format(dst, key, primary, content_type):
+    """Distinguish a packaged website from an ordinary ZIP when exporting back to Desktop."""
+    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_zip_formats(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primaryPath TEXT, contentType TEXT)""")
+    dst.execute('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)', (key, primary, content_type))
+
+
 def copy_files(options, src, dst, library, counts, rename_pdfs):
     source_keys = set()
     records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
@@ -319,6 +356,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs):
                 staged = Path(tmp.name)
             try:
                 with staged.open('wb') as f:
+                    source_mime = mime
                     name, mime = file_bytes(options, key, relative, mime, f)
                 # Address by content so an interrupted import can safely reuse its file.
                 digest = hashlib.sha256()
@@ -336,6 +374,9 @@ def copy_files(options, src, dst, library, counts, rename_pdfs):
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
+                        if mime == 'application/zip':
+                            packed = name == PurePosixPath(relative).name + '.zip'
+                            record_zip_format(dst, key, relative if packed else None, source_mime)
                         mark(dst, 'attachment', key)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)

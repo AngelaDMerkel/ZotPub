@@ -32,35 +32,6 @@ function Counts({ values }) {
   );
 }
 
-// Echo the roof and plinth of Zotero's My Library icon, with an inward import arrow.
-export function ImportLauncher({ onKeyDown }) {
-  return (
-    <Button
-      icon
-      className='hidden-md-down'
-      data-nas-library-import=''
-      tabIndex={-2}
-      title='Import entire Zotero library…'
-      aria-label='Import entire Zotero library…'
-      aria-haspopup='dialog'
-      onKeyDown={onKeyDown}
-      onClick={() => {
-        location.hash = 'nas-import';
-      }}
-    >
-      <svg className='icon' width='16' height='16' viewBox='0 0 16 16' aria-hidden='true' focusable='false'>
-        <path
-          fill='currentColor'
-          fillRule='evenodd'
-          d='M8.5 0 16 3.5V5H1V3.5L8.5 0Zm0 1.3L3.1 3.9h10.8L8.5 1.3Z'
-        />
-        <path fill='currentColor' d='M3 5h1v1.25H3zm6 0h1.25v8H9zm3 0h1.25v8H12zM3 13h12v1H3zm-2 2h15v1H1z' />
-        <path fill='currentColor' d='M4.65 6.55 7.6 9.5l-2.95 2.95-.85-.85 1.5-1.5H0V8.9h5.3l-1.5-1.5z' />
-      </svg>
-    </Button>
-  );
-}
-
 export default function DirectoryImport() {
   const dispatch = useDispatch();
   const small = useSelector((s) => s.device.isTouchOrSmall);

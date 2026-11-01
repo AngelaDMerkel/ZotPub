@@ -22,6 +22,7 @@ export function shell(origin: URL) {
   const links = [
     { label: 'My Library', href: '/library', active: true },
     { label: 'Import Library…', href: '#nas-import' },
+    { label: 'Export for Zotero Desktop…', href: '#nas-export' },
   ];
   const serialize = (data: unknown) => JSON.stringify(data).replaceAll('<', '\\u003c');
   return `<!doctype html>

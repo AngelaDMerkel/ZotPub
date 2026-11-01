@@ -515,6 +515,7 @@ def materialize(src, dst, records, collections, data_by_key, report):
                 if not (legacy_child and json.loads(row[0]).get('parentItem') == parent):
                     raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
                 shared.mark(dst, 'item', key)
+            shared.remember_source_dates(dst, key, original, replay=True)
             return
         if (
             key in deleted
@@ -548,6 +549,7 @@ def materialize(src, dst, records, collections, data_by_key, report):
             (key, json.dumps(value, ensure_ascii=False), value['dateModified']),
         )
         shared.mark(dst, 'item', key)
+        shared.remember_source_dates(dst, key, original)
         if key not in embedded and key not in known_files:
             inserted.add(key)
 
@@ -633,6 +635,10 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     )
     if spec['mime'].lower() == 'application/pdf':
         pdf_naming.queue_import(dst, key, rename_pdfs)
+    if spec['mime'] == 'application/zip':
+        original = spec.get('sourceFormat', {})
+        shared.record_zip_format(dst, key, spec['relative'] if 'snapshotMembers' in spec else None,
+                                 original.get('contentType', spec['mime']))
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')

@@ -60,6 +60,26 @@ docker compose run --rm --no-deps \
 
 Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage/`. For an HTTPS WebDAV service, use `--webdav-url https://host/dav/zotero/`; this must be the directory containing Zotero's keyed ZIP files. Pass `-e WEBDAV_USERNAME -e WEBDAV_PASSWORD` to Compose if authentication is required. A rerun can fill missing attachments while preserving NAS edits. Review the import counts and any skipped keys. Group libraries and linked files outside the source directory need separate handling. The importer reads WebDAV archives. Ongoing changes live on the NAS.
 
+## Export to Zotero Desktop
+
+In the Web Library, click **Export for Zotero Desktop…** beside the import icon and Settings. On mobile, open the navigation menu. Select **Download ZIP** and extract **Zotero Desktop.zip**. The extracted `Zotero/` directory contains a native `zotero.sqlite` and stored documents under `storage/<attachment-key>/`.
+
+To open the copy, use a fresh Zotero Desktop profile or back up your current data directory first. In **Settings → Advanced → Files and Folders**, choose the extracted `Zotero/` folder as the data directory and restart Zotero. This opens a separate personal library. To add items to an existing library, open the copy separately first.
+
+The CLI writes the same library directly to a new directory. Supply the host path configured as `LIBRARY_DATA` if it differs from `./data`.
+
+```sh
+python3 scripts/export_zotero.py --data ./data --output /path/to/new/Zotero
+```
+
+Use `--zip --output /path/to/new-library.zip` for an archive. The source directory must allow SQLite locking and temporary hard links. The exporter holds the writer lock while it captures the records and pins the attachment files. Editing can resume while the archive is built. Allow enough free space at the destination for the complete export and on the NAS for a web download. The server holds up to two prepared archives. Unclaimed downloads expire after 15 minutes or are removed at shutdown. CLI ZIP publication requires hard-link support or an atomic no-replace rename on the destination.
+
+The copy includes the current records, item and collection keys, membership, notes, annotations, managed documents, embedded note images, linked URLs and trash state. The exporter assigns stable Desktop keys to custom NAS keys that Desktop cannot use. Recognized HTML snapshots are restored together with their assets. An unmarked legacy ZIP is preserved as received. Snapshots that exceed the expansion limit, contain nonportable filenames, or have nested pages whose links depend on the original layout are also kept as original ZIP attachments. When an archive is kept for one of these reasons, attachment bytes are missing, or an external file needs locating, the export includes `export-report.txt`. Each line identifies the affected attachment, reason and filename. Zotero can still open the library and its available files.
+
+For patents, cases, and statutes, the importer remembers the original type-specific dates. Editing one date on the NAS preserves the full text you enter. For older, edited records without this history, export preserves the current NAS text. Reimporting the original Desktop source supplies the missing date history while keeping NAS edits.
+
+The bundled empty database comes from a fresh Zotero Desktop 10.0.9 profile. The exporter creates a new local library identity for each copy. Desktop initializes its own search indexes. To regenerate the catalog from an empty, closed Desktop profile, run `python3 scripts/make_desktop_template.py /path/to/empty/zotero.sqlite scripts/desktop-template.sqlite.gz`. The generator copies the schema, field catalogs, and release version settings. The upstream schema license accompanies the template.
+
 ## Upstream maintenance and checks
 
 | Component | Where the pin lives | How to verify an update |
