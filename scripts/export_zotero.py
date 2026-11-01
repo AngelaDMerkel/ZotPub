@@ -30,8 +30,10 @@ def pin_files(data, work):
         src.execute('BEGIN IMMEDIATE')
         records = read_records(src)
         files = records[1]
-        imported = ({r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
-                    if has_table(src, 'zotero_imported') else set())
+        imported_items, imported_files = set(), set()
+        if has_table(src, 'zotero_imported'):
+            imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
+            imported_items = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='item'")}
         formats = ({key: (primary, mime) for key, primary, mime in src.execute('SELECT * FROM zotero_zip_formats')}
                    if has_table(src, 'zotero_zip_formats') else {})
         for i, (key, file) in enumerate(files.items()):
@@ -46,9 +48,9 @@ def pin_files(data, work):
                         raise ValueError(f'{key}: attachment changed during export')
             except FileNotFoundError:
                 target = None
-            file.update(pinned=target, imported=key in imported, zip_format=formats.get(key))
+            file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
         src.rollback()
-        return records
+        return (*records, imported_items)
 
 
 def portable_name(name, fallback):
@@ -85,6 +87,26 @@ class Output:
                 yield handle
 
 
+def needs_original_layout(archive, entries):
+    """Keep nested snapshots with parent paths, escaped URLs, or executable content intact."""
+    opaque = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.woff', '.woff2', '.ttf', '.otf'}
+    uncertain = re.compile(rb"""(?<![.\w])\.\.(?:[/\\?#\s"'()<>]|$)|%2e|&#|&period;|\\|\x00|<script|javascript:|\bon[a-z]+\s*=""", re.I)
+    for info in entries:
+        ext = PurePosixPath(info.filename).suffix.lower()
+        if ext in opaque:
+            continue
+        if ext not in {'.html', '.htm', '.xhtml', '.svg', '.css', '.txt'}:
+            return True
+        with archive.open(info) as member:
+            tail = b''
+            while chunk := member.read(65536):
+                block = tail + chunk
+                if uncertain.search(block):
+                    return True
+                tail = block[-64:]
+    return False
+
+
 def restore_snapshot(output, prefix, file, primary, mime, warnings):
     """Preflight the whole snapshot before emitting any member to a ZIP stream."""
     def keep(reason):
@@ -103,6 +125,9 @@ def restore_snapshot(output, prefix, file, primary, mime, warnings):
             raise ValueError(f'{prefix}: symbolic-link snapshot member')
         if not all(path != primary.parent and path.is_relative_to(primary.parent) for path in paths.values()):
             return keep('moving the nested entry page would break relative links')
+
+        if primary.parent != PurePosixPath('.') and needs_original_layout(archive, entries):
+            return keep('nested snapshot links may depend on the original directory')
 
         seen = {}
         for info in entries:
@@ -134,17 +159,32 @@ def private_file(path):
 def publish_zip(archive, destination):
     try:
         os.link(archive, destination)
+        return
     except OSError as exc:
         if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EOPNOTSUPP):
             raise
-        # Reserve the name without clobbering another export; replace it with the completed ZIP.
-        with private_file(destination):
-            pass
-        try:
-            os.replace(archive, destination)
-        except BaseException:
-            destination.unlink()
-            raise
+    with archive.open('r+b') as saved:
+        os.fsync(saved.fileno())
+    rename_new(archive, destination)
+
+
+def rename_new(archive, destination):
+    # Transfer drives may lack hard links. Publish in one no-replace rename, with no visible placeholder.
+    if os.name == 'nt':
+        os.rename(archive, destination)  # Windows rename refuses an existing destination.
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(archive), os.fsencode(destination)
+    if sys.platform == 'darwin' and hasattr(libc, 'renamex_np'):
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, 'Destination requires an atomic no-replace rename', destination)
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), destination)
 
 
 def export_library(data, output_path, *, zipped=False, work_dir=None):
@@ -154,7 +194,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
     with tempfile.TemporaryDirectory(prefix='.desktop-pins-', dir=work_dir or data) as pins, \
             tempfile.TemporaryDirectory(prefix='.zotero-output-', dir=output_path.parent) as partial:
         work, staging = Path(pins), Path(partial)
-        items, files, collections, memberships, settings, aliases = pin_files(data, work)
+        items, files, collections, memberships, settings, aliases, imported_items = pin_files(data, work)
         root = staging / 'Zotero'
         root.mkdir(mode=0o700)
         (root / 'storage').mkdir(mode=0o700)
@@ -172,7 +212,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
             output = Output(root, archive)
             with contextlib.closing(sqlite3.connect(db_path)) as db, db:
                 db.execute('PRAGMA foreign_keys=ON')
-                native = DesktopLibrary(db, items, collections, warnings, aliases)
+                native = DesktopLibrary(db, items, collections, warnings, aliases, imported_items)
                 stored = {}
                 for key, file in files.items():
                     if not file['pinned']:

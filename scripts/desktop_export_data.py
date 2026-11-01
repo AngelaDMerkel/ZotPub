@@ -1,6 +1,7 @@
 """Translate the NAS personal library into Zotero Desktop's native tables."""
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
 import re
 import secrets
@@ -33,13 +34,22 @@ def desktop_keys(keys):
     return result
 
 
+def add_related_item(data, key):
+    relations = dict(data.get('relations') or {})
+    data['relations'] = relations
+    related = relations.get('dc:relation') or []
+    uri = f'http://zotero.org/users/1/items/{key}'
+    relations['dc:relation'] = ([related] if isinstance(related, str) else related) + [uri]
+
+
 def read_records(src):
     tables = {r[0] for r in src.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
 
     def overlay(table):
         if table not in tables:
             return {}
-        return {key: json.loads(data) for key, data in src.execute(f'SELECT key,data FROM {table}')}
+        order = ' ORDER BY version,key' if table == 'web_settings' else ''
+        return {key: json.loads(data) for key, data in src.execute(f'SELECT key,data FROM {table}' + order)}
 
     files = {r['id']: dict(r) for r in src.execute('SELECT * FROM attachments')}
     items = {}
@@ -82,10 +92,20 @@ def read_records(src):
             defaults['contentType'] = file['mime']
         elif key != owner:
             defaults['parentItem'] = owner
-        data = {**defaults, **items.get(key, {}), **file_data.get(key, {})}
+        payload = {**items.get(key, {}), **file_data.get(key, {})}
+        data = {**defaults, **payload}
         if owner in aliases:
+            # This is the top-level item in Desktop; its displayed name belongs to the NAS item.
+            if parent.get('title'):
+                data['title'] = parent['title']
+            if parent.get('relations') and 'relations' in payload:
+                merged = {}
+                for relations in (parent['relations'], payload['relations'] or {}):
+                    for predicate, targets in relations.items():
+                        merged.setdefault(predicate, []).extend([targets] if isinstance(targets, str) else targets)
+                data['relations'] = merged
             data['parentItem'] = parent.get('parentItem')
-            if 'tags' in file_data.get(key, {}) or 'tags' in items.get(key, {}):
+            if 'tags' in payload:
                 data['tags'] = (parent.get('tags') or []) + (data.get('tags') or [])
             data['deleted'] = bool(parent.get('deleted') or data.get('deleted'))
         items[key] = data
@@ -97,15 +117,15 @@ def read_records(src):
     for owner in aliases:
         del items[owner]
     if aliases:
-        for data in items.values():
+        for note_key, data in items.items():
             owner = data.get('parentItem')
             if data['itemType'] == 'note' and owner in aliases:
-                data.pop('parentItem')
-                relations = data.setdefault('relations', {})
-                related = relations.get('dc:relation', [])
-                relations['dc:relation'] = ([related] if isinstance(related, str) else related) + [
-                    f'http://zotero.org/users/1/items/{aliases[owner]}'
-                ]
+                attachment_key = aliases[owner]
+                attachment = items[attachment_key]
+                data['parentItem'] = attachment.get('parentItem')
+                data['deleted'] = bool(data.get('deleted') or attachment.get('deleted'))
+                add_related_item(data, attachment_key)
+                add_related_item(attachment, note_key)
     extras = overlay('web_collection_data')
     collections = {key: {**extras.get(key, {}), 'name': name, 'parent': parent}
                    for key, name, parent in src.execute('SELECT id,name,parent_id FROM collections')}
@@ -116,16 +136,13 @@ def read_records(src):
 def timestamp(value):
     if not value:
         return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
-    date = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
-    if date.tzinfo:
-        date = date.astimezone(timezone.utc)
-    return date.strftime('%Y-%m-%d %H:%M:%S')
+    parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if parsed.tzinfo:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.strftime('%Y-%m-%d %H:%M:%S')
 
 
-def multipart_date(value):
-    prefixed = re.match(r'^(\d{4})-\d\d-\d\d (.+)', value)
-    if prefixed and (prefixed[1] == '0000' or prefixed[1] in prefixed[2]):
-        return value
+def date_prefix(value):
     numeric = re.search(r'(?<!\d)(\d{1,4})([-/.])(\d{1,4})(?:\2(\d{1,4}))?(?!\d)', value)
     if numeric:
         first, second, last = numeric[1], numeric[3], numeric[4]
@@ -144,7 +161,7 @@ def multipart_date(value):
             year, month, day = 0, 0, 0
         try:
             date(year, month, day or 1)
-            return f'{year:04d}-{month:02d}-{day:02d} ' + value
+            return f'{year:04d}-{month:02d}-{day:02d}'
         except ValueError:
             pass
     # The sortable prefix is separate from the user's verbatim date.
@@ -160,16 +177,67 @@ def multipart_date(value):
                 adjacent = words[max(0, i-1):i] + words[i+1:i+2]
                 day = next((v.zfill(2) for v in adjacent if v.isdigit() and 1 <= int(v) <= 31), None)
                 break
-    prefix = '-'.join((year, month or '00', day or '00'))
-    return prefix + ' ' + value
+    return '-'.join((year, month or '00', day or '00'))
+
+
+def multipart_date(value, *, native_field=False):
+    prefix, _, display = value.partition(' ')
+    if re.fullmatch(r'\d{4}-(?:0\d|1[012])-(?:[012]\d|3[01])', prefix) and display:
+        if native_field:
+            return value
+        calculated = date_prefix(display)
+        # A native prefix is authoritative, including dates imported from a day-first locale.
+        y, m, d = calculated.split('-')
+        if prefix in (calculated, f'{y}-{d}-{m}') or (prefix.startswith('0000-') and calculated.startswith('0000-')):
+            return value
+    return date_prefix(value) + ' ' + value
+
+
+class NoteAttributes(HTMLParser):
+    """Parse HTML boundaries, preserving the original markup outside changed attribute values."""
+    CDATA_CONTENT_ELEMENTS = ('script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title')
+    tokens = re.compile(r"""([^\s=/>'"<]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
+    targets = {'href', 'data-attachment-key', 'data-annotation', 'data-citation', 'data-citation-items'}
+
+    def __init__(self, source, transform):
+        super().__init__(convert_charrefs=False)
+        self.source = source
+        self.transform = transform
+        self.lines = [0] + [m.end() for m in re.finditer('\n', source)]
+        self.cursor = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if not any(name in self.targets for name, _ in attrs):
+            return
+        line, column = self.getpos()
+        offset = self.lines[line - 1] + column
+        for token in self.tokens.finditer(self.get_starttag_text()):
+            group = token.lastindex
+            name = token[1].lower()
+            if group == 1 or name not in self.targets:
+                continue
+            value = html.unescape(token[group])
+            new = self.transform(name, value)
+            if new != value:
+                self.parts.extend((self.source[self.cursor:offset + token.start(group)], html.escape(new, quote=True)))
+                self.cursor = offset + token.end(group)
+
+    @classmethod
+    def rewrite(cls, source, transform):
+        parser = cls(source, transform)
+        parser.feed(source)
+        parser.close()
+        return ''.join(parser.parts) + source[parser.cursor:]
 
 
 class DesktopLibrary:
-    def __init__(self, db, items, collections, warnings, aliases):
+    def __init__(self, db, items, collections, warnings, aliases, imported_items=()):
         self.db = db
         self.items = items
         self.collections = collections
         self.item_keys = desktop_keys(items)
+        self.imported_items = imported_items
         self.aliases_to_payload = aliases
         self.item_keys.update({alias: self.item_keys[key] for alias, key in aliases.items()})
         self.collection_keys = desktop_keys(collections)
@@ -212,30 +280,30 @@ class DesktopLibrary:
                     return self.item_keys.get(value, value)
             return value
 
-        def attribute(match):
-            name, delimiter, raw = match.groups()
+        def attribute(name, raw):
             if name == 'href':
                 link = re.fullmatch(r'(zotero://(?:select|open-pdf)/library/items/)([\w.-]+)([?#].*)?', raw)
                 if not link:
-                    return match[0]
-                suffix = re.sub(r'([?&](?:amp;)?annotation=)([\w.-]+)',
+                    return raw
+                suffix = re.sub(r'([?&]annotation=)([\w.-]+)',
                                 lambda m: m[1] + self.item_keys.get(m[2], m[2]), link[3] or '')
                 new = link[1] + self.item_keys.get(link[2], link[2]) + suffix
             elif name == 'data-attachment-key':
                 new = self.item_keys.get(raw, raw)
-            else:
+            elif name in ('data-annotation', 'data-citation', 'data-citation-items'):
                 try:
-                    original = json.loads(unquote(html.unescape(raw)))
+                    original = json.loads(unquote(raw))
                 except ValueError:
-                    return match[0]
+                    return raw
                 updated = remap(original)
                 if original == updated:
-                    return match[0]
+                    return raw
                 new = quote(json.dumps(updated, ensure_ascii=False, separators=(',', ':')), safe='')
-            return name + '=' + delimiter + new + delimiter
+            else:
+                return raw
+            return new
 
-        return re.sub(r"""\b(href|data-(?:attachment-key|annotation|citation(?:-items)?))=(["'])(.*?)\2""",
-                      attribute, note, flags=re.DOTALL)
+        return NoteAttributes.rewrite(note, attribute)
 
     def relations(self, table, id_, data):
         for predicate, objects in (data.get('relations') or {}).items():
@@ -278,7 +346,8 @@ class DesktopLibrary:
                 continue
             value = str(value)
             if fid in self.date_fields:
-                value = multipart_date(value)
+                # The Desktop importer strips the native prefix only from the base date field.
+                value = multipart_date(value, native_field=key in self.imported_items and name != 'date')
             elif name == 'accessDate':
                 if value == 'CURRENT_TIMESTAMP':
                     value = timestamp(data.get('dateAdded'))
@@ -367,5 +436,9 @@ class DesktopLibrary:
         for key, cid in memberships:
             self.db.execute('INSERT OR IGNORE INTO collectionItems(collectionID,itemID) VALUES(?,?)', (self.cids[cid], self.ids[key]))
         for name, value in settings.items():
-            self.db.execute('INSERT INTO syncedSettings(setting,libraryID,value) VALUES(?,1,?)', (name, json.dumps(value, ensure_ascii=False)))
+            prefix = 'lastPageIndex_u_'
+            if name.startswith(prefix):
+                key = name[len(prefix):]
+                name = prefix + self.item_keys.get(key, key)
+            self.db.execute('INSERT OR REPLACE INTO syncedSettings(setting,libraryID,value) VALUES(?,1,?)', (name, json.dumps(value, ensure_ascii=False)))
         self.db.execute("INSERT INTO settings VALUES('search','normalizeBackfill',1)")

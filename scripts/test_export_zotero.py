@@ -147,9 +147,13 @@ class DesktopExportTest(unittest.TestCase):
         note = (f'<div data-citation-items="{encode(citation["citationItems"])}"><span data-citation="{encode(citation)}">Cite</span>'
                 f'<span data-annotation="{encode(annotation)}">Highlight</span>'
                 '<a href="zotero://open-pdf/library/items/PDFWRAPX?page=2&amp;annotation=bad-key">Open</a></div>')
+        literal = '<pre>href="zotero://select/library/items/BOOKABCD"</pre>'
+        example = '<!-- data-attachment-key="BOOKABCD" -->'
+        untouched = '''<i title='literal href="zotero://select/library/items/BOOKABCD"'>x</i>'''
+        note += literal + example + untouched + '<a HREF = "zotero://select/library/items/BOOKABCD">Ref</a>'
         with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
             for key, data in {
-                'PDFWRAPX': {'itemType':'attachment','title':'Standalone paper','url':'https://example.org/pdf','tags':['field'],
+                'PDFWRAPX': {'itemType':'attachment','title':'Renamed paper','deleted':1,'url':'https://example.org/pdf','tags':['field'],
                              'notes':[{'key':'FLDNTABC','note':'Standalone capture note'}]},
                 'bad-key': {'itemType':'annotation','parentItem':'PDFWRAPX','annotationType':'highlight',
                             'annotationSortIndex':'00000','annotationPosition':'{"pageIndex":0}'},
@@ -160,6 +164,10 @@ class DesktopExportTest(unittest.TestCase):
             db.execute("INSERT INTO memberships VALUES('PDFWRAPX','FIELDABC')")
             (self.nas/'files/standalone').write_bytes(b'Standalone PDF')
             db.execute("INSERT INTO attachments VALUES('SAVEDPDF','PDFWRAPX','study.pdf','application/pdf','files/standalone')")
+            db.execute("INSERT INTO web_file_data VALUES('SAVEDPDF',?)", (json.dumps({'title':'Original label'}),))
+            db.executemany('INSERT INTO web_settings VALUES(?,?,?)', [
+                ('lastPageIndex_u_SAVEDPDF','8',1), ('lastPageIndex_u_PDFWRAPX','29',2),
+                ('lastPageIndex_u_bad-key','14',3)])
         out = self.root/'standalone'
         self.assertEqual(export_library(self.nas, out)[3], [])
         with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
@@ -171,16 +179,26 @@ class DesktopExportTest(unittest.TestCase):
                 JOIN collections c USING(collectionID) WHERE items.key='SAVEDPDF'""").fetchone(),('FIELDABC',))
             self.assertEqual(db.execute("SELECT parentItemID FROM itemNotes JOIN items USING(itemID) WHERE key='FLDNTABC'").fetchone(), (None,))
             self.assertTrue(db.execute("SELECT object FROM itemRelations JOIN items USING(itemID) WHERE key='FLDNTABC'").fetchone()[0].endswith('/items/SAVEDPDF'))
+            self.assertTrue(db.execute("SELECT object FROM itemRelations JOIN items USING(itemID) WHERE key='SAVEDPDF'").fetchone()[0].endswith('/items/FLDNTABC'))
+            trashed = set(r[0] for r in db.execute('SELECT key FROM items JOIN deletedItems USING(itemID)'))
+            self.assertTrue({'FLDNTABC', 'SAVEDPDF'} <= trashed)
+            self.assertEqual(db.execute("""SELECT value FROM itemData JOIN itemDataValues USING(valueID)
+                JOIN fieldsCombined USING(fieldID) JOIN items USING(itemID) WHERE key='SAVEDPDF' AND fieldName='title'""").fetchone()[0], 'Renamed paper')
             annotation_key = db.execute("""SELECT i.key FROM itemAnnotations a JOIN items i USING(itemID)
                 JOIN items p ON p.itemID=a.parentItemID WHERE p.key='SAVEDPDF'""").fetchone()[0]
+            positions = dict(db.execute("SELECT setting,value FROM syncedSettings WHERE setting LIKE 'lastPageIndex_%'"))
+            self.assertEqual(positions, {'lastPageIndex_u_SAVEDPDF':'29', 'lastPageIndex_u_'+annotation_key:'14'})
             markup = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='LINKNTE2'").fetchone()[0]
-            attrs = {key:json.loads(unquote(value)) for key,value in re.findall(r'data-([\w-]+)="([^"]+)"',markup)}
+            attrs = {key:json.loads(unquote(value)) for key,value in re.findall(r'data-(citation|citation-items|annotation)="([^"]+)"',markup)}
             uri = attrs['citation-items'][0]['uris'][0]
             self.assertEqual(attrs['citation']['citationItems'][0]['uris'],[uri])
             self.assertIsNotNone(db.execute('SELECT 1 FROM items WHERE key=?',(uri.rsplit('/',1)[1],)).fetchone())
             self.assertTrue(attrs['annotation']['attachmentURI'].endswith('/items/SAVEDPDF'))
             self.assertEqual(attrs['annotation']['annotationKey'],annotation_key)
             self.assertIn('items/SAVEDPDF?page=2&amp;annotation='+annotation_key,markup)
+            for fragment in (literal, example, untouched):
+                self.assertIn(fragment, markup)
+            self.assertIn('HREF = "zotero://select/library/items/'+uri.rsplit('/',1)[1]+'"', markup)
 
     def test_nested_snapshot_retains_relative_assets(self):
         with zipfile.ZipFile(self.nas/'files/snapshot','w') as z:
@@ -200,12 +218,12 @@ class DesktopExportTest(unittest.TestCase):
 
     def test_snapshot_fallbacks_keep_exact_zip(self):
         archive = self.nas/'files/snapshot'
-        for case in ('legacy','size','device','character','mixed'):
+        for case in ('legacy','size','device','character','mixed','reentry'):
             with self.subTest(case=case):
                 with zipfile.ZipFile(archive,'w') as z:
-                    primary = 'site/index.html' if case == 'mixed' else 'index.html'
-                    z.writestr(primary,'<p>snapshot</p>')
-                    z.writestr({'device':'AUX.png','character':'bad|name.png'}.get(case,'image.png'),b'asset')
+                    primary = 'site/index.html' if case in ('mixed','reentry') else 'index.html'
+                    z.writestr(primary,'<img src="../site/asset.png">' if case == 'reentry' else '<p>snapshot</p>')
+                    z.writestr({'device':'AUX.png','character':'bad|name.png','reentry':'site/asset.png'}.get(case,'image.png'),b'asset')
                 with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
                     record_zip_format(db,'ARCHABCD', primary,'text/html')
                     if case == 'legacy':
@@ -218,6 +236,18 @@ class DesktopExportTest(unittest.TestCase):
                     self.assertEqual(z.read('Zotero/storage/ARCHABCD/index.html.zip'),archive.read_bytes())
                     self.assertEqual(len([n for n in z.namelist() if '/ARCHABCD/' in n]),1)
                     self.assertIn(warnings[0],z.read('Zotero/export-report.txt').decode())
+
+    def test_imported_type_specific_date_keeps_native_display_and_sort(self):
+        stored = '2024-03-15 3/15/24'
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("INSERT INTO items(id,data,updated) VALUES(?,?,'2024-06-01T00:00:00Z')",
+                       ('PATENTAB',json.dumps({'itemType':'patent','title':'Patent','filingDate':stored})))
+            db.execute("INSERT INTO zotero_imported VALUES('item','PATENTAB')")
+        out = self.root/'patent'
+        export_library(self.nas,out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            self.assertEqual(db.execute("""SELECT value FROM itemDataValues JOIN itemData USING(valueID)
+                JOIN fieldsCombined USING(fieldID) WHERE fieldName='filingDate'""").fetchone()[0], stored)
 
     def test_numeric_publication_dates(self):
         for value, prefix in [('03/15/2024','2024-03-15'),('15.03.2024','2024-03-15'),
@@ -235,6 +265,16 @@ class DesktopExportTest(unittest.TestCase):
             os.umask(old)
         self.assertEqual(out.stat().st_mode & 0o777,0o600)
         other = self.root/'transfer.zip'
+        def interrupted(source, destination):
+            self.assertTrue(source.is_file())
+            self.assertFalse(destination.exists())
+            raise KeyboardInterrupt
+        with patch('export_zotero.os.link',side_effect=OSError(errno.ENOTSUP,'No hard links')), \
+                patch('export_zotero.rename_new',side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                publish_zip(out,other)
+        self.assertFalse(other.exists())
+
         with patch('export_zotero.os.link',side_effect=OSError(errno.ENOTSUP,'No hard links')):
             publish_zip(out,other)
             self.assertEqual(other.stat().st_mode & 0o777,0o600)
