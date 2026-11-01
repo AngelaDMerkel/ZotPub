@@ -5,7 +5,8 @@ import json
 import re
 import secrets
 import calendar
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from urllib.parse import quote, unquote
 
 from directory_import import ANNOTATION_TYPES
 from pdf_naming import clean_component
@@ -65,24 +66,51 @@ def read_records(src):
         items[key] = data
     items = {**children, **items}  # Explicit rows contain newer web edits.
     file_data = overlay('web_file_data')
-    for key, file in files.items():
+    # Standalone connector captures have an attachment metadata row and a distinct payload key.
+    # Keep the payload key (also used by reader annotations) and alias the metadata key to it.
+    aliases = {}
+    for key in sorted(files):
+        file = files[key]
         owner = file['item_id']
         parent = items.get(owner, {})
         defaults = dict(itemType='attachment', title=file['name'], filename=file['name'], contentType=file['mime'],
                         linkMode='imported_file', dateAdded=parent.get('dateAdded'), dateModified=parent.get('dateModified'))
-        if key != owner:
+        if key != owner and parent.get('itemType') == 'attachment' and owner not in files:
+            aliases.setdefault(owner, key)
+            defaults.update(parent)
+            defaults['filename'] = file['name']
+            defaults['contentType'] = file['mime']
+        elif key != owner:
             defaults['parentItem'] = owner
-        items[key] = {**defaults, **items.get(key, {}), **file_data.get(key, {})}
+        data = {**defaults, **items.get(key, {}), **file_data.get(key, {})}
+        if owner in aliases:
+            data['parentItem'] = parent.get('parentItem')
+            if 'tags' in file_data.get(key, {}) or 'tags' in items.get(key, {}):
+                data['tags'] = (parent.get('tags') or []) + (data.get('tags') or [])
+            data['deleted'] = bool(parent.get('deleted') or data.get('deleted'))
+        items[key] = data
     # The older CLI retained annotations even when a linked or missing attachment had no managed bytes.
     for key, owner in legacy_parents.items():
-        if key not in items:
+        if key not in items and key not in aliases:
             items[key] = dict(itemType='attachment', parentItem=owner, linkMode='imported_file',
                               dateAdded=items[owner].get('dateAdded'), dateModified=items[owner].get('dateModified'))
+    for owner in aliases:
+        del items[owner]
+    if aliases:
+        for data in items.values():
+            owner = data.get('parentItem')
+            if data['itemType'] == 'note' and owner in aliases:
+                data.pop('parentItem')
+                relations = data.setdefault('relations', {})
+                related = relations.get('dc:relation', [])
+                relations['dc:relation'] = ([related] if isinstance(related, str) else related) + [
+                    f'http://zotero.org/users/1/items/{aliases[owner]}'
+                ]
     extras = overlay('web_collection_data')
     collections = {key: {**extras.get(key, {}), 'name': name, 'parent': parent}
                    for key, name, parent in src.execute('SELECT id,name,parent_id FROM collections')}
     memberships = list(src.execute('SELECT item_id,collection_id FROM memberships'))
-    return items, files, collections, memberships, overlay('web_settings')
+    return items, files, collections, memberships, overlay('web_settings'), aliases
 
 
 def timestamp(value):
@@ -95,8 +123,30 @@ def timestamp(value):
 
 
 def multipart_date(value):
-    if re.match(r'^\d{4}-\d\d-\d\d ', value):
+    prefixed = re.match(r'^(\d{4})-\d\d-\d\d (.+)', value)
+    if prefixed and (prefixed[1] == '0000' or prefixed[1] in prefixed[2]):
         return value
+    numeric = re.search(r'(?<!\d)(\d{1,4})([-/.])(\d{1,4})(?:\2(\d{1,4}))?(?!\d)', value)
+    if numeric:
+        first, second, last = numeric[1], numeric[3], numeric[4]
+        if len(first) == 4:
+            year, month, day = int(first), int(second), int(last or 0)
+        elif last is None and len(second) == 4:
+            year, month, day = int(second), int(first), 0
+        elif last:
+            year, month, day = int(last), int(first), int(second)
+            if month > 12:
+                month, day = day, month
+            if len(last) <= 2:
+                current = date.today().year
+                year += current - current % 100 - (100 if year > current % 100 else 0)
+        else:
+            year, month, day = 0, 0, 0
+        try:
+            date(year, month, day or 1)
+            return f'{year:04d}-{month:02d}-{day:02d} ' + value
+        except ValueError:
+            pass
     # The sortable prefix is separate from the user's verbatim date.
     m = re.search(r'\b(\d{4})(?:-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01]))?)?\b', value)
     year, month, day = m.groups() if m else ('0000', None, None)
@@ -115,11 +165,13 @@ def multipart_date(value):
 
 
 class DesktopLibrary:
-    def __init__(self, db, items, collections, warnings):
+    def __init__(self, db, items, collections, warnings, aliases):
         self.db = db
         self.items = items
         self.collections = collections
         self.item_keys = desktop_keys(items)
+        self.aliases_to_payload = aliases
+        self.item_keys.update({alias: self.item_keys[key] for alias, key in aliases.items()})
         self.collection_keys = desktop_keys(collections)
         self.ids = {}
         self.cids = {}
@@ -139,13 +191,51 @@ class DesktopLibrary:
             WHERE f.fieldName='date'""")}
 
     def uri(self, uri):
-        match = re.fullmatch(r'https?://zotero.org/users/1/(items|collections)/([^/]+)', uri)
+        match = re.fullmatch(r'https?://zotero\.org/users/(?:1|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
         if match:
             kind, key = match.groups()
             keys = self.item_keys if kind == 'items' else self.collection_keys
             if key in keys:
                 return f'http://zotero.org/users/local/{self.local}/{kind}/{keys[key]}'
         return uri
+
+    def note_links(self, note):
+        def remap(value, field=''):
+            if isinstance(value, list):
+                return [remap(v, field) for v in value]
+            if isinstance(value, dict):
+                return {k: remap(v, k) for k, v in value.items()}
+            if isinstance(value, str):
+                if field in ('uris', 'uri', 'attachmentURI', 'id'):
+                    return self.uri(value)
+                if field in ('annotationKey', 'attachmentKey'):
+                    return self.item_keys.get(value, value)
+            return value
+
+        def attribute(match):
+            name, delimiter, raw = match.groups()
+            if name == 'href':
+                link = re.fullmatch(r'(zotero://(?:select|open-pdf)/library/items/)([\w.-]+)([?#].*)?', raw)
+                if not link:
+                    return match[0]
+                suffix = re.sub(r'([?&](?:amp;)?annotation=)([\w.-]+)',
+                                lambda m: m[1] + self.item_keys.get(m[2], m[2]), link[3] or '')
+                new = link[1] + self.item_keys.get(link[2], link[2]) + suffix
+            elif name == 'data-attachment-key':
+                new = self.item_keys.get(raw, raw)
+            else:
+                try:
+                    original = json.loads(unquote(html.unescape(raw)))
+                except ValueError:
+                    return match[0]
+                updated = remap(original)
+                if original == updated:
+                    return match[0]
+                new = quote(json.dumps(updated, ensure_ascii=False, separators=(',', ':')), safe='')
+            return name + '=' + delimiter + new + delimiter
+
+        return re.sub(r"""\b(href|data-(?:attachment-key|annotation|citation(?:-items)?))=(["'])(.*?)\2""",
+                      attribute, note, flags=re.DOTALL)
 
     def relations(self, table, id_, data):
         for predicate, objects in (data.get('relations') or {}).items():
@@ -172,6 +262,8 @@ class DesktopLibrary:
             modified = timestamp(data.get('dateModified'))
             self.ids[key] = self.db.execute('''INSERT INTO items(itemTypeID,libraryID,key,dateAdded,dateModified,clientDateModified)
                 VALUES(?,1,?,?,?,?)''', (self.types[kind], self.item_keys[key], timestamp(data.get('dateAdded')), modified, modified)).lastrowid
+
+        self.ids.update({alias: self.ids[key] for alias, key in self.aliases_to_payload.items()})
 
     def metadata(self, key, data):
         id_ = self.ids[key]
@@ -247,8 +339,7 @@ class DesktopLibrary:
                 VALUES(?,?,?,?,?,?)''', (id_, pid, LINK_MODES[mode], mime, charset[0] if charset else None, path))
         if kind == 'note' or (kind == 'attachment' and data.get('note')):
             note = str(data.get('note') or '')
-            # Stored image references use the attachment key inside the note markup.
-            note = re.sub(r'(data-attachment-key=["\'])([^"\']+)', lambda m: m[1] + self.item_keys.get(m[2], m[2]), note)
+            note = self.note_links(note)
             lines = re.sub(r'<(?:br\b[^>]*|/(?:p|div|h[1-6]|li))>', '\n', note, flags=re.I)
             title = html.unescape(re.sub(r'<[^>]*>', '', lines)).strip().splitlines()
             if not re.match(r'^<div class="zotero-note znv\d+">', note):
@@ -274,7 +365,7 @@ class DesktopLibrary:
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f'Could not export item {key}: {exc}') from exc
         for key, cid in memberships:
-            self.db.execute('INSERT INTO collectionItems(collectionID,itemID) VALUES(?,?)', (self.cids[cid], self.ids[key]))
+            self.db.execute('INSERT OR IGNORE INTO collectionItems(collectionID,itemID) VALUES(?,?)', (self.cids[cid], self.ids[key]))
         for name, value in settings.items():
             self.db.execute('INSERT INTO syncedSettings(setting,libraryID,value) VALUES(?,1,?)', (name, json.dumps(value, ensure_ascii=False)))
         self.db.execute("INSERT INTO settings VALUES('search','normalizeBackfill',1)")

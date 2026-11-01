@@ -1,13 +1,20 @@
 """Exercise the native catalog, both NAS item representations, and attached file packaging."""
 import contextlib
+import errno
+import os
+import re
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.parse import quote, unquote
 import zipfile
 
-from export_zotero import export_library
+from desktop_export_data import multipart_date
+from export_zotero import export_library, publish_zip
+from import_zotero import record_zip_format
 from test_import_zotero import TARGET
 
 
@@ -55,6 +62,7 @@ def seed(root):
             ('FILEABCD','PAPERABC','forest.pdf','application/pdf','files/2024/forest.pdf'),
             ('IMAGEABC','NTEABCDE','leaf.png','image/png','files/image'),
             ('ARCHABCD','PAPERABC','index.html.zip','application/zip','files/snapshot')])
+        record_zip_format(db, 'ARCHABCD', 'index.html', 'text/html')
         db.execute("INSERT INTO web_file_data VALUES('FILEABCD',?)", (json.dumps({'title':'Accepted manuscript','tags':['PDF']}),))
         db.execute("INSERT INTO web_settings VALUES('tagColors','[]',1)")
 
@@ -105,7 +113,6 @@ class DesktopExportTest(unittest.TestCase):
             self.assertIn('FILEABCD: file unavailable on the NAS, forest.pdf', z.read('Zotero/export-report.txt').decode())
 
     def test_marked_zip_and_legacy_annotation(self):
-        from import_zotero import record_zip_format
         with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
             # A user's ZIP may have exactly the name and members of a packed HTML snapshot.
             record_zip_format(db, 'ARCHABCD', None, 'application/zip')
@@ -132,3 +139,106 @@ class DesktopExportTest(unittest.TestCase):
                 export_library(self.nas, out, zipped=zipped)
             self.assertFalse(out.exists())
         self.assertFalse(list(self.nas.glob('.desktop-pins-*')))
+
+    def test_standalone_connector_pdf_and_note_links(self):
+        citation = {'citationItems': [{'uris': ['http://zotero.org/users/1/items/BOOKABCD']}]}
+        annotation = {'attachmentURI': 'http://zotero.org/users/1/items/PDFWRAPX', 'annotationKey': 'bad-key'}
+        encode = lambda value: quote(json.dumps(value), safe='')
+        note = (f'<div data-citation-items="{encode(citation["citationItems"])}"><span data-citation="{encode(citation)}">Cite</span>'
+                f'<span data-annotation="{encode(annotation)}">Highlight</span>'
+                '<a href="zotero://open-pdf/library/items/PDFWRAPX?page=2&amp;annotation=bad-key">Open</a></div>')
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            for key, data in {
+                'PDFWRAPX': {'itemType':'attachment','title':'Standalone paper','url':'https://example.org/pdf','tags':['field'],
+                             'notes':[{'key':'FLDNTABC','note':'Standalone capture note'}]},
+                'bad-key': {'itemType':'annotation','parentItem':'PDFWRAPX','annotationType':'highlight',
+                            'annotationSortIndex':'00000','annotationPosition':'{"pageIndex":0}'},
+                'BOOKABCD': {'itemType':'book','title':'Reference'},
+                'LINKNTE2': {'itemType':'note','note':note},
+            }.items():
+                db.execute("INSERT INTO items(id,data,updated) VALUES(?,?,'2024-03-19T12:00:00Z')",(key,json.dumps(data)))
+            db.execute("INSERT INTO memberships VALUES('PDFWRAPX','FIELDABC')")
+            (self.nas/'files/standalone').write_bytes(b'Standalone PDF')
+            db.execute("INSERT INTO attachments VALUES('SAVEDPDF','PDFWRAPX','study.pdf','application/pdf','files/standalone')")
+        out = self.root/'standalone'
+        self.assertEqual(export_library(self.nas, out)[3], [])
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            self.assertIsNone(db.execute("SELECT itemID FROM items WHERE key='PDFWRAPX'").fetchone())
+            self.assertEqual(db.execute("""SELECT parentItemID,path FROM itemAttachments JOIN items USING(itemID)
+                WHERE key='SAVEDPDF'""").fetchone(), (None,'storage:study.pdf'))
+            self.assertEqual((out/'storage/SAVEDPDF/study.pdf').read_bytes(), b'Standalone PDF')
+            self.assertEqual(db.execute("""SELECT c.key FROM collectionItems JOIN items USING(itemID)
+                JOIN collections c USING(collectionID) WHERE items.key='SAVEDPDF'""").fetchone(),('FIELDABC',))
+            self.assertEqual(db.execute("SELECT parentItemID FROM itemNotes JOIN items USING(itemID) WHERE key='FLDNTABC'").fetchone(), (None,))
+            self.assertTrue(db.execute("SELECT object FROM itemRelations JOIN items USING(itemID) WHERE key='FLDNTABC'").fetchone()[0].endswith('/items/SAVEDPDF'))
+            annotation_key = db.execute("""SELECT i.key FROM itemAnnotations a JOIN items i USING(itemID)
+                JOIN items p ON p.itemID=a.parentItemID WHERE p.key='SAVEDPDF'""").fetchone()[0]
+            markup = db.execute("SELECT note FROM itemNotes JOIN items USING(itemID) WHERE key='LINKNTE2'").fetchone()[0]
+            attrs = {key:json.loads(unquote(value)) for key,value in re.findall(r'data-([\w-]+)="([^"]+)"',markup)}
+            uri = attrs['citation-items'][0]['uris'][0]
+            self.assertEqual(attrs['citation']['citationItems'][0]['uris'],[uri])
+            self.assertIsNotNone(db.execute('SELECT 1 FROM items WHERE key=?',(uri.rsplit('/',1)[1],)).fetchone())
+            self.assertTrue(attrs['annotation']['attachmentURI'].endswith('/items/SAVEDPDF'))
+            self.assertEqual(attrs['annotation']['annotationKey'],annotation_key)
+            self.assertIn('items/SAVEDPDF?page=2&amp;annotation='+annotation_key,markup)
+
+    def test_nested_snapshot_retains_relative_assets(self):
+        with zipfile.ZipFile(self.nas/'files/snapshot','w') as z:
+            z.writestr('site/index.html','<img src="assets/fig.png">')
+            z.writestr('site/assets/fig.png',b'figure')
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            record_zip_format(db,'ARCHABCD','site/index.html','text/html')
+        out = self.root/'nested.zip'
+        self.assertEqual(export_library(self.nas,out,zipped=True)[3],[])
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.read('Zotero/storage/ARCHABCD/index.html'),b'<img src="assets/fig.png">')
+            self.assertEqual(z.read('Zotero/storage/ARCHABCD/assets/fig.png'),b'figure')
+            z.extract('Zotero/zotero.sqlite',self.root)
+        with contextlib.closing(sqlite3.connect(self.root/'Zotero/zotero.sqlite')) as db:
+            self.assertEqual(db.execute("""SELECT path FROM itemAttachments JOIN items USING(itemID)
+                WHERE key='ARCHABCD'""").fetchone(),('storage:index.html',))
+
+    def test_snapshot_fallbacks_keep_exact_zip(self):
+        archive = self.nas/'files/snapshot'
+        for case in ('legacy','size','device','character','mixed'):
+            with self.subTest(case=case):
+                with zipfile.ZipFile(archive,'w') as z:
+                    primary = 'site/index.html' if case == 'mixed' else 'index.html'
+                    z.writestr(primary,'<p>snapshot</p>')
+                    z.writestr({'device':'AUX.png','character':'bad|name.png'}.get(case,'image.png'),b'asset')
+                with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+                    record_zip_format(db,'ARCHABCD', primary,'text/html')
+                    if case == 'legacy':
+                        db.execute('DROP TABLE zotero_zip_formats')
+                out = self.root/(case+'.zip')
+                with patch('export_zotero.MAX_BYTES', 3 if case == 'size' else 1024):
+                    warnings = export_library(self.nas,out,zipped=True)[3]
+                self.assertEqual(len(warnings),1)
+                with zipfile.ZipFile(out) as z:
+                    self.assertEqual(z.read('Zotero/storage/ARCHABCD/index.html.zip'),archive.read_bytes())
+                    self.assertEqual(len([n for n in z.namelist() if '/ARCHABCD/' in n]),1)
+                    self.assertIn(warnings[0],z.read('Zotero/export-report.txt').decode())
+
+    def test_numeric_publication_dates(self):
+        for value, prefix in [('03/15/2024','2024-03-15'),('15.03.2024','2024-03-15'),
+                              ('2024/3/15','2024-03-15'),('3/2024','2024-03-00'),
+                              ('2024-03-15 (online first)','2024-03-15')]:
+            self.assertEqual(multipart_date(value), prefix+' '+value)
+        self.assertEqual(multipart_date('2024-03-15 March 15, 2024'),'2024-03-15 March 15, 2024')
+
+    def test_zip_is_private_and_no_clobber_on_a_no_link_destination(self):
+        out = self.root/'complete.zip'
+        old = os.umask(0o022)
+        try:
+            export_library(self.nas,out,zipped=True)
+        finally:
+            os.umask(old)
+        self.assertEqual(out.stat().st_mode & 0o777,0o600)
+        other = self.root/'transfer.zip'
+        with patch('export_zotero.os.link',side_effect=OSError(errno.ENOTSUP,'No hard links')):
+            publish_zip(out,other)
+            self.assertEqual(other.stat().st_mode & 0o777,0o600)
+            with zipfile.ZipFile(other) as z:
+                self.assertIsNone(z.testzip())
+            with self.assertRaises(FileExistsError):
+                publish_zip(self.nas/'files/image',other)
