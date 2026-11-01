@@ -133,6 +133,25 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal(existsSync(oldPath), false);
     assert.deepEqual(await (await setNaming(false)).json(), { enabled: false });
     assert.ok(existsSync(named));
+
+    const desktop = '/api/desktop-exports';
+    assert.equal((await fetch(live.origin + desktop, { method: 'POST' })).status, 401);
+    assert.equal((await httpPost(desktop, basic, {}, 'https://other.example')).status, 403);
+    const prepared = await httpPost(desktop, basic, {}, live.origin);
+    assert.equal(prepared.status, 201);
+    const download = await prepared.json();
+    assert.equal(download.missing, 0);
+    assert.match(download.url, /^\/api\/desktop-exports\/[a-f0-9-]+$/);
+    assert.equal((await fetch(live.origin + download.url)).status, 401);
+    const headers = { authorization: basic };
+    const head = await fetch(live.origin + download.url, { method: 'HEAD', headers });
+    assert.equal(head.status, 200);
+    const zip = await fetch(live.origin + download.url, { headers });
+    assert.equal(zip.headers.get('content-type'), 'application/zip');
+    const bytes = Buffer.from(await zip.arrayBuffer());
+    assert.equal(Number(head.headers.get('content-length')), bytes.length);
+    assert.ok(bytes.includes(Buffer.from('Zotero/zotero.sqlite')));
+    assert.ok(bytes.includes(payload));
   } finally {
     await live.stop();
     rmSync(root, { recursive: true, force: true });

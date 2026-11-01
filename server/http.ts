@@ -21,6 +21,7 @@ import { shell } from './web-shell.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { cleanDeletedFiles, existingManagedFile } from './managed-files.ts';
 import { changeFeed } from './changes.ts';
+import { createDesktopExports } from './desktop-export.ts';
 import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
@@ -40,6 +41,7 @@ const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN
 const events = changeFeed(db);
 const naming = await createPdfNaming(db, dataDir);
 const directoryImports = createDirectoryImports(dataDir, { getRenameSourceFiles: naming.enabled });
+const desktopExports = await createDesktopExports(dataDir);
 const maxSize = 128 * 1024 * 1024;
 
 function isAuthorized(value: string | undefined, connectorOnly: boolean) {
@@ -172,6 +174,10 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
+    if (path === '/api/desktop-exports' || path.startsWith('/api/desktop-exports/')) {
+      await desktopExports.handle(req, res, path);
+      return;
+    }
     if (path === '/api/settings/rename-source-files') {
       if (method === 'GET') return json(res, 200, { enabled: naming.enabled() });
       if (method !== 'PUT') throw new RequestError(405, 'Use GET or PUT.');
@@ -260,6 +266,7 @@ server.listen(
   () => console.log(serverName + ' ready on port ' + (server.address() as { port: number }).port),
 );
 function stop() {
+  desktopExports.close();
   directoryImports.close();
   events.close();
   server.close(() => {
