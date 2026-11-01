@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import errno
 import gzip
+from html import unescape
 import json
 import os
 import re
@@ -99,7 +100,8 @@ class Output:
 def needs_original_layout(archive, entries):
     """Keep nested snapshots with parent paths, escaped URLs, or executable content intact."""
     opaque = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.woff', '.woff2', '.ttf', '.otf'}
-    uncertain = re.compile(rb"""(?<![.\w])\.\.(?:[/\\?#\s"'()<>]|$)|%2e|&#|&period;|\\|\x00|<script|javascript:|\bon[a-z]+\s*=""", re.I)
+    uncertain = re.compile(rb'&#|&(?:Tab|NewLine);|\\|\x00|<script|\bon[a-z]+\s*=', re.I)
+    parent_path = re.compile(r"""(?<![.\w])\.\.(?:[/\\?#\s"'()<>]|%2f|%5c|$)|%2e|javascript:""", re.I | re.ASCII)
     for info in entries:
         ext = PurePosixPath(info.filename).suffix.lower()
         if ext in opaque:
@@ -107,12 +109,20 @@ def needs_original_layout(archive, entries):
         if ext not in {'.html', '.htm', '.xhtml', '.svg', '.css', '.txt'}:
             return True
         with archive.open(info) as member:
-            tail = b''
+            tail = path_tail = b''
             while chunk := member.read(65536):
                 block = tail + chunk
                 if uncertain.search(block):
                     return True
-                tail = block[-64:]
+                # Browser URLs discard literal tabs and line breaks, and markup decodes character references.
+                paths = path_tail + chunk.translate(None, b'\t\r\n')
+                if b'&#' in paths:
+                    return True
+                decoded = unescape(paths.decode('latin-1'))
+                if parent_path.search(decoded):
+                    return True
+                # Keep enough raw URL bytes for a complete HTML5 named reference across a read boundary.
+                tail, path_tail = block[-64:], paths[-128:]
     return False
 
 

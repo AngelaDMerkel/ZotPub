@@ -309,6 +309,31 @@ class DesktopExportTest(unittest.TestCase):
             self.assertEqual(db.execute("""SELECT value FROM itemDataValues JOIN itemData USING(valueID)
                 JOIN fieldsCombined USING(fieldID) WHERE fieldName='filingDate'""").fetchone()[0], '2024-03-15 '+text)
 
+    def test_nested_snapshot_decodes_html_references_across_read_boundaries(self):
+        archive = self.nas/'files/snapshot'
+        primary = 'site/index.html'
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            record_zip_format(db,'ARCHABCD',primary,'text/html')
+        for label, reference, keep in [('leave-and-return','..&sol;site/assets/fig.png',True),
+                                       ('within-directory','assets&sol;fig.png',False)]:
+            with self.subTest(label=label):
+                start = '<img src="'+reference
+                html = ' '*(65534-start.index('&'))+start+'">'
+                with zipfile.ZipFile(archive,'w') as z:
+                    z.writestr(primary,html)
+                    z.writestr('site/assets/fig.png',b'figure')
+                out = self.root/label
+                warnings = export_library(self.nas,out)[3]
+                storage = out/'storage/ARCHABCD'
+                if keep:
+                    self.assertEqual([p.name for p in storage.iterdir()], ['index.html.zip'])
+                    self.assertEqual((storage/'index.html.zip').read_bytes(),archive.read_bytes())
+                    self.assertIn('original directory',warnings[0])
+                else:
+                    self.assertFalse(warnings)
+                    self.assertEqual((storage/'index.html').read_text(),html)
+                    self.assertEqual((storage/'assets/fig.png').read_bytes(),b'figure')
+
     def test_numeric_publication_dates(self):
         for value, prefix in [('03/15/2024','2024-03-15'),('15.03.2024','2024-03-15'),
                               ('2024/3/15','2024-03-15'),('3/2024','2024-03-00'),
