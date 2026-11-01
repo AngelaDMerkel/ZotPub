@@ -17,7 +17,7 @@ import zipfile
 
 from desktop_export_data import DesktopLibrary, read_records
 from directory_import import MAX_BYTES
-from import_zotero import bounded_copy, safe_name
+from import_zotero import TYPE_DATES, bounded_copy, safe_name, source_date_values
 from pdf_naming import clean_component, has_table, parent_fd
 
 TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
@@ -30,10 +30,19 @@ def pin_files(data, work):
         src.execute('BEGIN IMMEDIATE')
         records = read_records(src)
         files = records[1]
-        imported_items, imported_files = set(), set()
+        source_dates = ({key: json.loads(fields) for key, fields in src.execute('SELECT id,fields FROM zotero_source_dates')}
+                        if has_table(src, 'zotero_source_dates') else {})
+        imported_files = set()
         if has_table(src, 'zotero_imported'):
             imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
-            imported_items = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='item'")}
+            # Untouched legacy rows still contain their imported values. For edited rows without a
+            # baseline, preserve the NAS text literally until the original source is supplied again.
+            imports = src.execute("SELECT id,version FROM items JOIN zotero_imported USING(id) WHERE kind='item'")
+            for key, version in imports:
+                item = records[0].get(key)
+                if (key not in source_dates and version == 1 and item and item.get('key') == key
+                        and item['itemType'] in TYPE_DATES):
+                    source_dates[key] = source_date_values(item)
         formats = ({key: (primary, mime) for key, primary, mime in src.execute('SELECT * FROM zotero_zip_formats')}
                    if has_table(src, 'zotero_zip_formats') else {})
         for i, (key, file) in enumerate(files.items()):
@@ -50,7 +59,7 @@ def pin_files(data, work):
                 target = None
             file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
         src.rollback()
-        return (*records, imported_items)
+        return (*records, source_dates)
 
 
 def portable_name(name, fallback):
@@ -194,7 +203,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
     with tempfile.TemporaryDirectory(prefix='.desktop-pins-', dir=work_dir or data) as pins, \
             tempfile.TemporaryDirectory(prefix='.zotero-output-', dir=output_path.parent) as partial:
         work, staging = Path(pins), Path(partial)
-        items, files, collections, memberships, settings, aliases, imported_items = pin_files(data, work)
+        items, files, collections, memberships, settings, aliases, source_dates = pin_files(data, work)
         root = staging / 'Zotero'
         root.mkdir(mode=0o700)
         (root / 'storage').mkdir(mode=0o700)
@@ -212,7 +221,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
             output = Output(root, archive)
             with contextlib.closing(sqlite3.connect(db_path)) as db, db:
                 db.execute('PRAGMA foreign_keys=ON')
-                native = DesktopLibrary(db, items, collections, warnings, aliases, imported_items)
+                native = DesktopLibrary(db, items, collections, warnings, aliases, source_dates)
                 stored = {}
                 for key, file in files.items():
                     if not file['pinned']:

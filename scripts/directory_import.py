@@ -515,6 +515,7 @@ def materialize(src, dst, records, collections, data_by_key, report):
                 if not (legacy_child and json.loads(row[0]).get('parentItem') == parent):
                     raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
                 shared.mark(dst, 'item', key)
+            shared.remember_source_dates(dst, key, original, replay=True)
             return
         if (
             key in deleted
@@ -548,6 +549,7 @@ def materialize(src, dst, records, collections, data_by_key, report):
             (key, json.dumps(value, ensure_ascii=False), value['dateModified']),
         )
         shared.mark(dst, 'item', key)
+        shared.remember_source_dates(dst, key, original)
         if key not in embedded and key not in known_files:
             inserted.add(key)
 

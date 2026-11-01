@@ -180,16 +180,9 @@ def date_prefix(value):
     return '-'.join((year, month or '00', day or '00'))
 
 
-def multipart_date(value, *, native_field=False):
-    prefix, _, display = value.partition(' ')
-    if re.fullmatch(r'\d{4}-(?:0\d|1[012])-(?:[012]\d|3[01])', prefix) and display:
-        if native_field:
-            return value
-        calculated = date_prefix(display)
-        # A native prefix is authoritative, including dates imported from a day-first locale.
-        y, m, d = calculated.split('-')
-        if prefix in (calculated, f'{y}-{d}-{m}') or (prefix.startswith('0000-') and calculated.startswith('0000-')):
-            return value
+def multipart_date(value, *, original=None):
+    if value == original and re.match(r'^\d{4}-(?:0\d|1[012])-(?:[012]\d|3[01]) .', value, re.S):
+        return value
     return date_prefix(value) + ' ' + value
 
 
@@ -232,12 +225,12 @@ class NoteAttributes(HTMLParser):
 
 
 class DesktopLibrary:
-    def __init__(self, db, items, collections, warnings, aliases, imported_items=()):
+    def __init__(self, db, items, collections, warnings, aliases, source_dates=None):
         self.db = db
         self.items = items
         self.collections = collections
         self.item_keys = desktop_keys(items)
-        self.imported_items = imported_items
+        self.source_dates = source_dates or {}
         self.aliases_to_payload = aliases
         self.item_keys.update({alias: self.item_keys[key] for alias, key in aliases.items()})
         self.collection_keys = desktop_keys(collections)
@@ -346,8 +339,8 @@ class DesktopLibrary:
                 continue
             value = str(value)
             if fid in self.date_fields:
-                # The Desktop importer strips the native prefix only from the base date field.
-                value = multipart_date(value, native_field=key in self.imported_items and name != 'date')
+                original = self.source_dates.get(key, {}).get(name)
+                value = multipart_date(value, original=original)
             elif name == 'accessDate':
                 if value == 'CURRENT_TIMESTAMP':
                     value = timestamp(data.get('dateAdded'))

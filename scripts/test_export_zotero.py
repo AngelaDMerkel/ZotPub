@@ -1,5 +1,7 @@
 """Exercise the native catalog, both NAS item representations, and attached file packaging."""
+import argparse
 import contextlib
+import gzip
 import errno
 import os
 import re
@@ -13,7 +15,9 @@ from urllib.parse import quote, unquote
 import zipfile
 
 from desktop_export_data import multipart_date
-from export_zotero import export_library, publish_zip
+from export_zotero import TEMPLATE, export_library, publish_zip
+import directory_import
+import import_zotero
 from import_zotero import record_zip_format
 from test_import_zotero import TARGET
 
@@ -241,7 +245,7 @@ class DesktopExportTest(unittest.TestCase):
         stored = '2024-03-15 3/15/24'
         with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
             db.execute("INSERT INTO items(id,data,updated) VALUES(?,?,'2024-06-01T00:00:00Z')",
-                       ('PATENTAB',json.dumps({'itemType':'patent','title':'Patent','filingDate':stored})))
+                       ('PATENTAB',json.dumps({'key':'PATENTAB','itemType':'patent','title':'Patent','filingDate':stored})))
             db.execute("INSERT INTO zotero_imported VALUES('item','PATENTAB')")
         out = self.root/'patent'
         export_library(self.nas,out)
@@ -249,12 +253,70 @@ class DesktopExportTest(unittest.TestCase):
             self.assertEqual(db.execute("""SELECT value FROM itemDataValues JOIN itemData USING(valueID)
                 JOIN fieldsCombined USING(fieldID) WHERE fieldName='filingDate'""").fetchone()[0], stored)
 
+    def test_both_importers_preserve_edits_to_individual_native_date_fields(self):
+        source = self.root / 'source'
+        source.mkdir()
+        original = source / 'zotero.sqlite'
+        original.write_bytes(gzip.decompress(TEMPLATE.read_bytes()))
+        filing, issued = '2024-03-15 3/15/24', '2020-03-17 17 mars 2020'
+        with contextlib.closing(sqlite3.connect(original)) as db, db:
+            db.execute("""INSERT INTO items(itemID,itemTypeID,libraryID,key)
+                SELECT 1,itemTypeID,1,'PATENTAB' FROM itemTypes WHERE typeName='patent'""")
+            for field, value in [('filingDate', filing), ('issueDate', issued)]:
+                value_id = db.execute('INSERT INTO itemDataValues(value) VALUES(?)', (value,)).lastrowid
+                db.execute('INSERT INTO itemData SELECT 1,fieldID,? FROM fields WHERE fieldName=?', (value_id,field))
+        for mode in ('mounted', 'browser'):
+            with self.subTest(mode=mode):
+                nas = self.root/mode
+                nas.mkdir()
+                with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+                    db.executescript(TARGET)
+                def import_source():
+                    if mode == 'mounted':
+                        return import_zotero.run(argparse.Namespace(source=source, data=nas, webdav_dir=None,
+                                                                   webdav_url=None, max_file_mib=4))
+                    return directory_import.execute('import', source, nas, {
+                        'files': [{'path':'zotero.sqlite','size':original.stat().st_size}], 'resolutions': {}})
+
+                import_source()
+                for i, text in enumerate(('2024-03-15 (online first)', '2024-03-15 March 15, 2024')):
+                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db, db:
+                        db.execute("""UPDATE items SET data=json_set(data,'$.filingDate',?),version=version+1
+                            WHERE id='PATENTAB'""", (text,))
+                        if i == 1:
+                            db.execute('DROP TABLE zotero_source_dates')  # upgrade a previously edited library
+                    if i == 1:
+                        import_source()
+                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+                        baseline = db.execute("SELECT fields FROM zotero_source_dates WHERE id='PATENTAB'").fetchone()
+                        self.assertEqual(json.loads(baseline[0]), {'filingDate':filing, 'issueDate':issued})
+                    out = self.root/f'{mode}-{i}'
+                    export_library(nas,out)
+                    with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+                        dates = dict(db.execute("""SELECT fieldName,value FROM itemData JOIN itemDataValues USING(valueID)
+                            JOIN fieldsCombined USING(fieldID) WHERE fieldName IN ('issueDate','filingDate')"""))
+                    self.assertEqual(dates, {'filingDate':'2024-03-15 '+text,'issueDate':issued})
+
+    def test_edited_date_on_a_legacy_import_is_exported_as_entered(self):
+        text = '2024-03-15 (online first)'
+        with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+            db.execute("INSERT INTO items VALUES(?,?,'2024-06-01T00:00:00Z',2)",
+                       ('PATENTAB',json.dumps({'itemType':'patent','filingDate':text})))
+            db.execute("INSERT INTO zotero_imported VALUES('item','PATENTAB')")
+        out = self.root/'legacy-date'
+        export_library(self.nas,out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            self.assertEqual(db.execute("""SELECT value FROM itemDataValues JOIN itemData USING(valueID)
+                JOIN fieldsCombined USING(fieldID) WHERE fieldName='filingDate'""").fetchone()[0], '2024-03-15 '+text)
+
     def test_numeric_publication_dates(self):
         for value, prefix in [('03/15/2024','2024-03-15'),('15.03.2024','2024-03-15'),
                               ('2024/3/15','2024-03-15'),('3/2024','2024-03-00'),
                               ('2024-03-15 (online first)','2024-03-15')]:
             self.assertEqual(multipart_date(value), prefix+' '+value)
-        self.assertEqual(multipart_date('2024-03-15 March 15, 2024'),'2024-03-15 March 15, 2024')
+        stored = '2024-03-15 March 15, 2024'
+        self.assertEqual(multipart_date(stored, original=stored), stored)
+        self.assertEqual(multipart_date(stored), '2024-03-15 ' + stored)
 
     def test_zip_is_private_and_no_clobber_on_a_no_link_destination(self):
         out = self.root/'complete.zip'
