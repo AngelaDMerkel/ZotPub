@@ -8,3 +8,7 @@ server/*.test.ts
 !scripts/import_zotero.py
 !scripts/directory_import.py
 !scripts/pdf_naming.py
+!scripts/export_zotero.py
+!scripts/desktop_export_data.py
+!scripts/desktop-template.sqlite.gz
+!scripts/desktop-template-COPYING

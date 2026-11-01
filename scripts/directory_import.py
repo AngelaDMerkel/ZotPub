@@ -633,6 +633,10 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     )
     if spec['mime'].lower() == 'application/pdf':
         pdf_naming.queue_import(dst, key, rename_pdfs)
+    if spec['mime'] == 'application/zip':
+        original = spec.get('sourceFormat', {})
+        shared.record_zip_format(dst, key, spec['relative'] if 'snapshotMembers' in spec else None,
+                                 original.get('contentType', spec['mime']))
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')

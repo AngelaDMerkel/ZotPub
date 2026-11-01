@@ -297,6 +297,13 @@ def finish_pdf_naming(dst, root, keys):
         raise ImportProblem(f"PDF placement failed for {first['key']}: {first['error']}")
 
 
+def record_zip_format(dst, key, primary, content_type):
+    """Distinguish a packaged website from an ordinary ZIP when exporting back to Desktop."""
+    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_zip_formats(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primaryPath TEXT, contentType TEXT)""")
+    dst.execute('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)', (key, primary, content_type))
+
+
 def copy_files(options, src, dst, library, counts, rename_pdfs):
     source_keys = set()
     records = src.execute('''SELECT i.key, COALESCE(p.key,i.key) AS parent, a.path,a.linkMode,a.contentType
@@ -319,6 +326,7 @@ def copy_files(options, src, dst, library, counts, rename_pdfs):
                 staged = Path(tmp.name)
             try:
                 with staged.open('wb') as f:
+                    source_mime = mime
                     name, mime = file_bytes(options, key, relative, mime, f)
                 # Address by content so an interrupted import can safely reuse its file.
                 digest = hashlib.sha256()
@@ -336,6 +344,9 @@ def copy_files(options, src, dst, library, counts, rename_pdfs):
                         dst.execute('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)', (key, parent, name, mime, relative))
                         if mime.lower() == 'application/pdf':
                             pdf_naming.queue_import(dst, key, rename_pdfs)
+                        if mime == 'application/zip':
+                            packed = name == PurePosixPath(relative).name + '.zip'
+                            record_zip_format(dst, key, relative if packed else None, source_mime)
                         mark(dst, 'attachment', key)
                     except BaseException:
                         (options.data / relative).unlink(missing_ok=True)
