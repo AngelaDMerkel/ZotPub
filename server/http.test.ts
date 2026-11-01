@@ -157,10 +157,8 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal(Number(head.headers.get('content-length')), bytes.length);
     assert.ok(bytes.includes(Buffer.from('Zotero/zotero.sqlite')));
     assert.ok(bytes.includes(payload));
-    // Claim the other archive so the shutdown check starts with no outstanding downloads.
-    const second = await fetch(live.origin + (await next.json()).url, { headers });
-    assert.equal(second.status, 200);
-    await second.arrayBuffer();
+    // Leave the second completed ZIP unclaimed when stopping during the next preparation.
+    assert.equal((await fetch(live.origin + (await next.json()).url, { method: 'HEAD', headers })).status, 200);
 
     const lock = new DatabaseSync(join(root, 'library.sqlite'));
     try {
@@ -174,6 +172,7 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
       assert.ok(isPreparing());
       const [cancelled] = await Promise.all([pending, live.stop()]);
       assert.equal(cancelled.status, 503);
+      assert.deepEqual(readdirSync(root).filter(n => n.startsWith('.zotpub-desktop-export-')), []);
     } finally {
       lock.close();
     }

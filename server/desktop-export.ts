@@ -96,10 +96,10 @@ export async function createDesktopExports(root: string) {
         if (job.retired) await discard(id);
       }
     },
-    close() {
+    async close() {
       closing = true;
       preparing?.abort();
-      for (const job of ready.values()) clearTimeout(job.timer);
+      await Promise.all([...ready.keys()].map(discard));
     },
   };
 }

@@ -265,14 +265,18 @@ server.listen(
   process.env.BIND_HOST || '127.0.0.1',
   () => console.log(serverName + ' ready on port ' + (server.address() as { port: number }).port),
 );
+let stopping = false;
 function stop() {
-  desktopExports.close();
+  if (stopping) return;
+  stopping = true;
+  desktopExports.close().catch(error => {
+    console.error('Desktop export cleanup failed', error);
+    process.exitCode = 1;
+  });
   directoryImports.close();
   events.close();
-  server.close(() => {
-    db.close();
-    process.exit(0);
-  });
+  // Allow archive and worker cleanup to drain after the last HTTP connection closes.
+  server.close(() => db.close());
 }
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);
