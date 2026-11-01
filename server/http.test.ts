@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,11 +29,11 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
       throw new Error('Unexpected server output');
     }
     const origin = 'http://127.0.0.1:' + port[1];
+    const exited = once(child, 'exit');
     return {
       origin,
       stop: async () => {
-        const exited = once(child, 'exit');
-        child.kill('SIGTERM');
+        if (!child.killed) child.kill('SIGTERM');
         await exited;
       },
     };
@@ -143,6 +145,9 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal(download.missing, 0);
     assert.match(download.url, /^\/api\/desktop-exports\/[a-f0-9-]+$/);
     assert.equal((await fetch(live.origin + download.url)).status, 401);
+    const next = await httpPost(desktop, basic, {}, live.origin);
+    assert.equal(next.status, 201);
+    assert.equal((await httpPost(desktop, basic, {}, live.origin)).status, 429);
     const headers = { authorization: basic };
     const head = await fetch(live.origin + download.url, { method: 'HEAD', headers });
     assert.equal(head.status, 200);
@@ -152,6 +157,26 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal(Number(head.headers.get('content-length')), bytes.length);
     assert.ok(bytes.includes(Buffer.from('Zotero/zotero.sqlite')));
     assert.ok(bytes.includes(payload));
+    // Claim the other archive so the shutdown check starts with no outstanding downloads.
+    const second = await fetch(live.origin + (await next.json()).url, { headers });
+    assert.equal(second.status, 200);
+    await second.arrayBuffer();
+
+    const lock = new DatabaseSync(join(root, 'library.sqlite'));
+    try {
+      lock.exec('BEGIN IMMEDIATE'); // Hold the worker at its first database read.
+      const previous = new Set(readdirSync(root));
+      const pending = fetch(live.origin + desktop, {
+        method: 'POST', headers: { authorization: bearer }, signal: AbortSignal.timeout(8000),
+      });
+      const isPreparing = () => readdirSync(root).some(n => n.startsWith('.zotpub-desktop-export-') && !previous.has(n));
+      for (let i = 0; i < 200 && !isPreparing(); i++) await delay(10);
+      assert.ok(isPreparing());
+      const [cancelled] = await Promise.all([pending, live.stop()]);
+      assert.equal(cancelled.status, 503);
+    } finally {
+      lock.close();
+    }
   } finally {
     await live.stop();
     rmSync(root, { recursive: true, force: true });

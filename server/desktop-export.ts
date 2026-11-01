@@ -15,7 +15,8 @@ const prefix = '.zotpub-desktop-export-';
 const lifetime = 15 * 60_000;
 
 export async function createDesktopExports(root: string) {
-  const ready = new Map<string, { directory: string; timer: NodeJS.Timeout }>();
+  const ready = new Map<string, { directory: string; timer: NodeJS.Timeout; readers: number; retired: boolean }>();
+  let closing = false;
   let preparing: AbortController | undefined;
   // The single library service owns these private job directories. A restart invalidates its download URLs.
   for (const entry of await readdir(root, { withFileTypes: true })) {
@@ -26,15 +27,19 @@ export async function createDesktopExports(root: string) {
   async function discard(id: string) {
     const job = ready.get(id);
     if (!job) return;
-    ready.delete(id);
+    job.retired = true;
     clearTimeout(job.timer);
+    if (job.readers) return;
+    ready.delete(id);
     await rm(job.directory, { recursive: true, force: true });
   }
   return {
     async handle(req: IncomingMessage, res: ServerResponse, path: string) {
       res.setHeader('Cache-Control', 'no-store');
+      if (closing) throw new RequestError(503, 'The library service is shutting down.');
       if (path === endpoint && req.method === 'POST') {
         if (preparing) throw new RequestError(409, 'Another export is being prepared. Try again when it finishes.');
+        if (ready.size >= 2) throw new RequestError(429, 'Download an existing export or wait for it to expire.');
         const controller = new AbortController();
         preparing = controller;
         const cancel = () => controller.abort();
@@ -50,12 +55,15 @@ export async function createDesktopExports(root: string) {
           const id = randomUUID();
           const timer = setTimeout(() => { discard(id).catch(console.error); }, lifetime);
           timer.unref();
-          ready.set(id, { directory, timer });
+          ready.set(id, { directory, timer, readers: 0, retired: false });
           directory = undefined;
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ url: endpoint + '/' + id, missing }));
         } catch (err) {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted) {
+            if (res.destroyed) return;
+            throw new RequestError(503, 'Export cancelled while the library service was shutting down.');
+          }
           const detail = String((err as { stderr?: string }).stderr || '').trim();
           throw new RequestError(500, detail.startsWith('Export failed:') ? detail.slice(0, 600) : 'Could not prepare the Desktop export.');
         } finally {
@@ -69,24 +77,27 @@ export async function createDesktopExports(root: string) {
         throw new RequestError(405, 'Use POST to prepare an export and GET to download it.');
       }
       const id = path.slice(endpoint.length + 1), job = ready.get(id);
-      if (!job) throw new RequestError(404, 'Export expired. Prepare a new download.');
-      // Pin the archive before getting its size. Expiry or a concurrent completed download can unlink it.
-      const file = await open(join(job.directory, 'archive.zip'), 'r').catch((err: NodeJS.ErrnoException) => {
-        if (err.code === 'ENOENT') throw new RequestError(404, 'Export expired. Prepare a new download.');
-        throw err;
-      });
+      if (!job || job.retired) throw new RequestError(404, 'Export expired. Prepare a new download.');
+      ++job.readers;
       try {
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', 'attachment; filename="Zotero Desktop.zip"');
-        res.setHeader('Content-Length', (await file.stat()).size);
-        if (req.method === 'HEAD') return res.end();
-        await pipeline(file.createReadStream(), res);
+        const file = await open(join(job.directory, 'archive.zip'), 'r');
+        try {
+          res.setHeader('Content-Type', 'application/zip');
+          res.setHeader('Content-Disposition', 'attachment; filename="Zotero Desktop.zip"');
+          res.setHeader('Content-Length', (await file.stat()).size);
+          if (req.method === 'HEAD') return res.end();
+          await pipeline(file.createReadStream(), res);
+          job.retired = true;
+        } finally {
+          await file.close();
+        }
       } finally {
-        await file.close();
+        --job.readers;
+        if (job.retired) await discard(id);
       }
-      await discard(id);
     },
     close() {
+      closing = true;
       preparing?.abort();
       for (const job of ready.values()) clearTimeout(job.timer);
     },
