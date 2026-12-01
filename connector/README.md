@@ -1,6 +1,18 @@
 # Chrome Connector
 
-Build the unpacked Manifest V3 extension from the project root. The destination should be a private directory outside the checkout.
+## Install the release
+
+Download `zotero-connector.zip` from the repository's latest GitHub Release. Extract it to a permanent, private directory, then run the included pairing helper from the directory containing `manifest.json`. You need Python 3.
+
+```sh
+python3 pair.py . https://nas.example.ts.net
+```
+
+Enter your library token at the prompt. In Chrome, open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select that directory. Disable the stock Zotero Connector if both are installed in the same profile. To update, run `unzip -o /path/to/zotero-connector.zip` in the paired directory and click **Reload** in Chrome. This preserves your local pairing file.
+
+## Build from source
+
+To build the unpacked Manifest V3 extension yourself, run these commands from the project root. The destination should be a private directory outside the checkout.
 
 ```sh
 docker build --output type=local,dest="$HOME/nas-zotero-connector" connector

@@ -1,0 +1,64 @@
+name: Weekly containers and Chrome connector
+
+on:
+  schedule:
+    - cron: '17 5 * * 1' # Mondays at 05:17 UTC
+
+concurrency:
+  group: weekly-containers
+  cancel-in-progress: false
+
+jobs:
+  weekly-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: read
+    steps:
+      # Reruns repeat this checkout and the merge check under the same concurrency lock.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+
+      - name: Check main for unreleased merges
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check-weekly-release.sh
+
+      - name: Build both images and package the connector
+        if: steps.check.outputs.publish == 'true'
+        shell: bash
+        run: |
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          library="$prefix-library:latest"
+          connector="$prefix-connector:latest"
+          labels=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+                  --label "org.opencontainers.image.revision=$REVISION")
+          docker buildx create --driver docker-container --use
+          docker buildx build "${labels[@]}" --load --tag "$library" .
+          docker buildx build "${labels[@]}" --tag "$connector" --output type=docker \
+            --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
+
+          cp connector/pair.py "$RUNNER_TEMP/connector/"
+          cd "$RUNNER_TEMP/connector"
+          jq -e '.manifest_version == 3' manifest.json
+          test -s nas-translators/index.json
+          test ! -e nas-endpoint.json
+          zip -qr "$RUNNER_TEMP/zotero-connector.zip" .
+          echo "LIBRARY_IMAGE=$library" >> "$GITHUB_ENV"
+          echo "CONNECTOR_IMAGE=$connector" >> "$GITHUB_ENV"
+
+      - name: Publish images and attach the connector to the latest release
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$LIBRARY_IMAGE"
+          docker push "$CONNECTOR_IMAGE"
+          gh release create "weekly-$REVISION" "$RUNNER_TEMP/zotero-connector.zip" \
+            --target "$REVISION" --title "latest" --latest \
+            --notes "Download zotero-connector.zip, extract it, and follow the pairing instructions in [the connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."
