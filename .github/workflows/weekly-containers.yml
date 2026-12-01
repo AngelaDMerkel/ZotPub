@@ -9,70 +9,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-merges:
+  weekly-release:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
+      packages: write
       pull-requests: read
-    outputs:
-      publish: ${{ steps.check.outputs.publish }}
-      revision: ${{ steps.check.outputs.revision }}
     steps:
+      # Reruns repeat this checkout and the merge check under the same concurrency lock.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: refs/heads/main
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Check main for unreleased merges
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          # Start with the past week. After the first release, its tag is the checkpoint.
-          last_release=$(git describe --first-parent --tags --match 'weekly-*' --always --abbrev=0 HEAD)
-          if [[ "$last_release" == weekly-* ]]; then
-            history=("$last_release..HEAD")
-          else
-            history=(--since='7 days ago' HEAD)
-          fi
-
-          merge=$(git rev-list --first-parent --merges -1 "${history[@]}")
-          if [[ -z "$merge" ]]; then
-            # A squash or rebase merge has only one parent. Ask GitHub which PR introduced it.
-            commits=$(git rev-list --first-parent "${history[@]}")
-            for commit in $commits; do
-              merge=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" \
-                --jq '.[] | select(.merged_at != null and .base.ref == "main") | .number')
-              if [[ -n "$merge" ]]; then
-                break
-              fi
-            done
-          fi
-          if [[ -n "$merge" ]]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  publish:
-    needs: check-merges
-    if: needs.check-merges.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    env:
-      REVISION: ${{ needs.check-merges.outputs.revision }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.REVISION }}
-          persist-credentials: false
+        run: bash .github/scripts/check-weekly-release.sh
 
       - name: Build both images and package the connector
+        if: steps.check.outputs.publish == 'true'
         shell: bash
         run: |
           prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
@@ -95,6 +52,7 @@ jobs:
           echo "CONNECTOR_IMAGE=$connector" >> "$GITHUB_ENV"
 
       - name: Publish images and attach the connector to the latest release
+        if: steps.check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
