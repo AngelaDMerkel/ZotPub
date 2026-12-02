@@ -195,7 +195,7 @@ async function importOptions(req: IncomingMessage): Promise<StartOptions> {
   const options = await readJsonObject(req, 1024, true);
   for (const [name, value] of Object.entries(options)) {
     if ((name !== 'allowMissing' && name !== 'renameSourceFiles') || typeof value !== 'boolean') {
-      return bad('Import options must be boolean allowMissing or renameSourceFiles.');
+      return bad('Expected a boolean import option.');
     }
   }
   return options as StartOptions;
@@ -661,10 +661,14 @@ export function createDirectoryImports(
   function start(id: string, action: 'scan' | 'import', requested: StartOptions = {}) {
     const j = job(id), p = paths(id);
     const phase = action === 'scan' ? 'scanning' : 'importing';
-    if (
-      action === 'import' && j.rename_source_files !== null && requested.renameSourceFiles !== undefined &&
-      requested.renameSourceFiles !== !!j.rename_source_files
-    ) conflict('This import already started with a different PDF naming setting.');
+    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
+    const renameSourceFiles = action === 'import'
+      ? pinnedPolicy ?? options.getRenameSourceFiles?.() ?? true
+      : undefined;
+    // Older clients send the naming choice shown in their review dialog.
+    if (requested.renameSourceFiles !== undefined && requested.renameSourceFiles !== renameSourceFiles) {
+      conflict('The filename setting differs from the one shown. Reload the Web Library and review the import again.');
+    }
     if (j.phase === phase || (action === 'import' && j.phase === 'done')) {
       return;
     }
@@ -728,10 +732,6 @@ export function createDirectoryImports(
         }],
       ),
     );
-    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
-    const renameSourceFiles = action === 'import'
-      ? pinnedPolicy ?? requested.renameSourceFiles ?? options.getRenameSourceFiles?.() ?? true
-      : undefined;
     atomicJson(p.manifest, {
       files,
       resolutions,

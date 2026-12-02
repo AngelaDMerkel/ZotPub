@@ -1,4 +1,5 @@
-import {NasError, request} from '../nas-http.js';
+import { NasError, request } from '../nas-http.js';
+import { waitForRenameSettingSave } from '../nas-pdf-naming/policy';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createJob,
@@ -152,13 +153,12 @@ export default function useDirectoryImport() {
       accepted += file.size;
       progress(accepted);
     }
+    await waitForRenameSettingSave();
     signal.throwIfAborted();
     change({ page: 'commit', label: 'Importing and verifying…' });
-    const options = {
-      renameSourceFiles: approval.renameSourceFiles,
-      ...(status.missing.length ? { allowMissing: true } : {}),
-    };
-    const job = await request(jobURL(id, '/start'), 'POST', signal, options);
+    const options = status.missing.length ? { allowMissing: true } : undefined;
+    // Closing the dialog at this point should only stop polling the approved import.
+    const job = await request(jobURL(id, '/start'), 'POST', undefined, options);
     showJob(await waitForJob(job, signal));
   }, [change, showJob, waitForJob]);
 
@@ -189,13 +189,11 @@ export default function useDirectoryImport() {
       }
     }), [change, run, scan, transfer]);
 
-  const start = useCallback((reviewedJob, renameSourceFiles) => {
-    if (typeof renameSourceFiles !== 'boolean') return;
+  const start = useCallback((reviewedJob) => {
     // A retry may reuse this tab's choice only for the missing files shown at review.
     approvedImport.current = {
       id: reviewedJob.id,
       missingKeys: new Set(reviewedJob.missing.map((f) => f.key)),
-      renameSourceFiles,
     };
     return run((signal) => transfer(reviewedJob.id, signal));
   }, [run, transfer]);

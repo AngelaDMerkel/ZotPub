@@ -330,7 +330,11 @@ test('partial imports require an explicit boolean and only skip files absent fro
       ]
     ) assert.equal((await start(invalid)).status, 400);
     assert.equal((await f.req('POST', path + '/start', '{"allowMissing":true}')).status, 415);
-    const optIn = await start({ allowMissing: true, renameSourceFiles: false });
+    const stale = await start({ allowMissing: true, renameSourceFiles: false });
+    assert.equal(stale.status, 409);
+    assert.match((await stale.json()).error, /Reload the Web Library/);
+    assert.equal((await (await f.req('GET', path)).json()).phase, 'review');
+    const optIn = await start({ allowMissing: true, renameSourceFiles: true });
     assert.equal(optIn.status, 202);
     const done = await f.wait(id, 'done');
     const missing = [{
@@ -356,7 +360,7 @@ test('partial imports require an explicit boolean and only skip files absent fro
       status: 'missing',
     }]);
     assert.equal(full.verified.files, 2);
-    assert.equal(full.namingMode, false);
+    assert.equal(full.namingMode, true);
     assert.equal((await start()).status, 202); // Idempotent result; a retry never writes again.
   } finally {
     await f.finish();
@@ -404,8 +408,8 @@ test('retrying an interrupted partial job requires explicit consent again', asyn
     assert.equal(interrupted.error.code, 'interrupted');
     assert.equal(interrupted.renameSourceFiles, false);
     setting = true;
-    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 409);
     assert.equal((await f.post(p + '/start')).status, 409);
+    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 409);
     assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
     assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
     assert.equal((await (await f.req('GET', p + '/report')).json()).namingMode, false);
