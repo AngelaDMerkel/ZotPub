@@ -62,7 +62,7 @@ type Inventory = {
   images: number;
   annotations: number;
 };
-type StartOptions = { allowMissing?: boolean };
+type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean };
 type Job = {
   rename_source_files: number | null;
   id: string;
@@ -198,8 +198,7 @@ async function importOptions(req: IncomingMessage): Promise<StartOptions> {
       return bad('Expected a boolean import option.');
     }
   }
-  // Older web clients also send renameSourceFiles. The library setting governs new jobs.
-  return { allowMissing: options.allowMissing === true };
+  return options as StartOptions;
 }
 function reply(res: ServerResponse, status: number, data?: unknown) {
   res.writeHead(status, {
@@ -662,6 +661,14 @@ export function createDirectoryImports(
   function start(id: string, action: 'scan' | 'import', requested: StartOptions = {}) {
     const j = job(id), p = paths(id);
     const phase = action === 'scan' ? 'scanning' : 'importing';
+    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
+    const renameSourceFiles = action === 'import'
+      ? pinnedPolicy ?? options.getRenameSourceFiles?.() ?? true
+      : undefined;
+    // Older clients send the naming choice shown in their review dialog.
+    if (requested.renameSourceFiles !== undefined && requested.renameSourceFiles !== renameSourceFiles) {
+      conflict('The filename setting differs from the one shown. Reload the Web Library and review the import again.');
+    }
     if (j.phase === phase || (action === 'import' && j.phase === 'done')) {
       return;
     }
@@ -725,10 +732,6 @@ export function createDirectoryImports(
         }],
       ),
     );
-    const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
-    const renameSourceFiles = action === 'import'
-      ? pinnedPolicy ?? options.getRenameSourceFiles?.() ?? true
-      : undefined;
     atomicJson(p.manifest, {
       files,
       resolutions,

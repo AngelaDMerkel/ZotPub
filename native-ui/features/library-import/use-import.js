@@ -153,11 +153,12 @@ export default function useDirectoryImport() {
       accepted += file.size;
       progress(accepted);
     }
+    await waitForRenameSettingSave();
     signal.throwIfAborted();
     change({ page: 'commit', label: 'Importing and verifying…' });
-    await waitForRenameSettingSave();
     const options = status.missing.length ? { allowMissing: true } : undefined;
-    const job = await request(jobURL(id, '/start'), 'POST', signal, options);
+    // Closing the dialog at this point should only stop polling the approved import.
+    const job = await request(jobURL(id, '/start'), 'POST', undefined, options);
     showJob(await waitForJob(job, signal));
   }, [change, showJob, waitForJob]);
 
