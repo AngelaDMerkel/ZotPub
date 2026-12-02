@@ -62,7 +62,7 @@ type Inventory = {
   images: number;
   annotations: number;
 };
-type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean };
+type StartOptions = { allowMissing?: boolean };
 type Job = {
   rename_source_files: number | null;
   id: string;
@@ -195,10 +195,11 @@ async function importOptions(req: IncomingMessage): Promise<StartOptions> {
   const options = await readJsonObject(req, 1024, true);
   for (const [name, value] of Object.entries(options)) {
     if ((name !== 'allowMissing' && name !== 'renameSourceFiles') || typeof value !== 'boolean') {
-      return bad('Import options must be boolean allowMissing or renameSourceFiles.');
+      return bad('Expected a boolean import option.');
     }
   }
-  return options as StartOptions;
+  // Older web clients also send renameSourceFiles. The library setting governs new jobs.
+  return { allowMissing: options.allowMissing === true };
 }
 function reply(res: ServerResponse, status: number, data?: unknown) {
   res.writeHead(status, {
@@ -661,10 +662,6 @@ export function createDirectoryImports(
   function start(id: string, action: 'scan' | 'import', requested: StartOptions = {}) {
     const j = job(id), p = paths(id);
     const phase = action === 'scan' ? 'scanning' : 'importing';
-    if (
-      action === 'import' && j.rename_source_files !== null && requested.renameSourceFiles !== undefined &&
-      requested.renameSourceFiles !== !!j.rename_source_files
-    ) conflict('This import already started with a different PDF naming setting.');
     if (j.phase === phase || (action === 'import' && j.phase === 'done')) {
       return;
     }
@@ -730,7 +727,7 @@ export function createDirectoryImports(
     );
     const pinnedPolicy = j.rename_source_files === null ? undefined : !!j.rename_source_files;
     const renameSourceFiles = action === 'import'
-      ? pinnedPolicy ?? requested.renameSourceFiles ?? options.getRenameSourceFiles?.() ?? true
+      ? pinnedPolicy ?? options.getRenameSourceFiles?.() ?? true
       : undefined;
     atomicJson(p.manifest, {
       files,

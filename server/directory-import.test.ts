@@ -356,7 +356,8 @@ test('partial imports require an explicit boolean and only skip files absent fro
       status: 'missing',
     }]);
     assert.equal(full.verified.files, 2);
-    assert.equal(full.namingMode, false);
+    // An older client's per-import value cannot override the saved library setting.
+    assert.equal(full.namingMode, true);
     assert.equal((await start()).status, 202); // Idempotent result; a retry never writes again.
   } finally {
     await f.finish();
@@ -404,9 +405,8 @@ test('retrying an interrupted partial job requires explicit consent again', asyn
     assert.equal(interrupted.error.code, 'interrupted');
     assert.equal(interrupted.renameSourceFiles, false);
     setting = true;
-    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 409);
     assert.equal((await f.post(p + '/start')).status, 409);
-    assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
+    assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 202);
     assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
     assert.equal((await (await f.req('GET', p + '/report')).json()).namingMode, false);
   } finally {
