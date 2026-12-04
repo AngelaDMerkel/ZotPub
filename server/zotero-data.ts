@@ -256,12 +256,21 @@ export class SyncKeys {
             // Keep foreign account 1 distinct from the NAS's synthetic /users/1
             // namespace, including when the two accounts use the same item key.
             if (this.user !== 1) {
-              if (!outbound && /^https?:\/\/zotero\.org\/users\/1\/items\//i.test(target)) {
+              if (!outbound && /^https?:\/\/zotero\.org\/users\/1\/(?:items|collections)\//i.test(target)) {
                 return target.replace('://zotero.org/', '://www.zotero.org/');
               }
-              if (outbound && /^https?:\/\/www\.zotero\.org\/users\/1\/items\//i.test(target)) {
+              if (
+                outbound && /^https?:\/\/www\.zotero\.org\/users\/1\/(?:items|collections)\//i.test(target)
+              ) {
                 return target.replace('://www.zotero.org/', '://zotero.org/');
               }
+            }
+            const collection = /^(https?:\/\/zotero\.org\/users\/)(\d+)\/collections\/([\w-]+)$/i.exec(
+              target,
+            );
+            if (collection && collection[2] === String(outbound ? 1 : this.user)) {
+              return collection[1] + (outbound ? this.user : 1) + '/collections/' +
+                key('collections', collection[3]);
             }
             return translate(target, false);
           }),

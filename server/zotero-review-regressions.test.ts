@@ -512,3 +512,25 @@ test('group highlight keys and foreign personal highlights survive bidirectional
   assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
   assert.equal(f.cloud.items.get(a)!.data.note, '<p>Edited</p>' + cloudNote);
 });
+
+test('collection relation endpoints map both the collection key and account and preserve foreign owners', async (t) => {
+  const f = fixture(t), local = 'http://zotero.org/users/1/collections/custom-folder';
+  await f.write({ key: 'custom-folder', name: 'Target' }, 'collections');
+  await f.write({ key: a, name: 'Source', relations: { 'owl:sameAs': [local] } }, 'collections');
+  assert.equal((await f.first()).phase, 'Up to date');
+  const target = [...f.cloud.collections.values()].find((r) => r.data.name === 'Target')!;
+  const own = 'http://zotero.org/users/42/collections/' + target.key, foreign = own.replace('/42/', '/1/');
+  assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [own]);
+  f.cloud.save(
+    a,
+    { ...f.cloud.collections.get(a)!.data, relations: { 'owl:sameAs': [own, foreign] } },
+    f.cloud.collections,
+  );
+  await f.run();
+  const values = webEntity(f.db, 'collections', a)!.data.relations['owl:sameAs'];
+  assert.deepEqual(values.sort(), [local, foreign.replace('://zotero', '://www.zotero')].sort());
+  await f.restart();
+  await f.write({ key: a, name: 'Edited' }, 'collections');
+  await f.run();
+  assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'].sort(), [own, foreign].sort());
+});

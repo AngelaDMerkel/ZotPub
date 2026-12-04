@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { validKey } from './zotero-client.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { type SyncKeys } from './zotero-data.ts';
 
@@ -66,17 +67,19 @@ export function prepareLegacyChildren(db: DatabaseSync, keys: SyncKeys) {
 // Before foreign user-1 links had their own spelling, a NAS value could refer to
 // either account. Upgrade only links still present and proved by an acknowledged
 // remote receipt. New user edits are then unambiguous without consulting history.
-export function migrateRelationOwners(db: DatabaseSync, keys: SyncKeys) {
+export function migrateRelationOwners(db: DatabaseSync, keys: SyncKeys, resource: 'collections' | 'items') {
   db.exec('CREATE TABLE IF NOT EXISTS zotero_sync_migrations(name TEXT PRIMARY KEY)');
   if (
-    !db.prepare("INSERT OR IGNORE INTO zotero_sync_migrations VALUES('relation-owners')").run().changes ||
+    !db.prepare('INSERT OR IGNORE INTO zotero_sync_migrations VALUES(?)').run(
+      resource === 'items' ? 'relation-owners' : 'collection-relation-owners',
+    ).changes ||
     keys.user === 1
   ) return;
   const receipts = new Map<string, Record<string, string[]>>();
   for (
     const r of db.prepare(
-      "SELECT kind,key,remote FROM zotero_sync_base WHERE instr(remote,'/users/1/items/')>0",
-    ).iterate()
+      'SELECT kind,key,remote FROM zotero_sync_base WHERE instr(remote,?)>0',
+    ).iterate('/users/1/' + resource + '/')
   ) {
     receipts.set(
       r.kind + '/' + keys.local(r.kind as 'items' | 'collections', String(r.key)),
@@ -91,13 +94,15 @@ export function migrateRelationOwners(db: DatabaseSync, keys: SyncKeys) {
     for (const [predicate, raw] of Object.entries(data.relations)) {
       const prior = remote[predicate] || [];
       const values = (Array.isArray(raw) ? raw : [raw]).flatMap((uri: string) => {
-        if (!/^https?:\/\/zotero\.org\/users\/1\/items\//i.test(uri) || !prior.includes(uri)) return [uri];
+        const match = /^https?:\/\/zotero\.org\/users\/1\/(items|collections)\/([\w-]+)$/i.exec(uri);
+        if (match?.[1] !== resource || !prior.includes(uri)) return [uri];
+        if (resource === 'collections' && !validKey(match[2])) return [uri];
         changed = true;
         const alias = uri.replace('://zotero.org/', '://www.zotero.org/');
         const target = uri.split('/').pop()!;
         const own = uri.replace(
-          '/users/1/items/' + target,
-          '/users/' + keys.user + '/items/' + (keys.maps.items.get(target) || target),
+          '/users/1/' + resource + '/' + target,
+          '/users/' + keys.user + '/' + resource + '/' + (keys.maps[resource].get(target) || target),
         );
         return prior.includes(own) ? [uri, alias] : [alias];
       });
@@ -112,8 +117,8 @@ export function migrateRelationOwners(db: DatabaseSync, keys: SyncKeys) {
       'collections',
     ]]
   ) {
-    const rows = db.prepare(`SELECT ${pk} AS id,data FROM ${table} WHERE instr(data,'/users/1/items/')>0`)
-      .all();
+    const rows = db.prepare(`SELECT ${pk} AS id,data FROM ${table} WHERE instr(data,?)>0`)
+      .all('/users/1/' + resource + '/');
     const save = db.prepare(`UPDATE ${table} SET data=? WHERE ${pk}=?`);
     for (const r of rows) {
       const data = JSON.parse(String(r.data));

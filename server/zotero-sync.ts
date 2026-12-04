@@ -161,7 +161,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         const initialVersion = webVersion(db);
         if (!s.approved) db.exec('SAVEPOINT review_only');
         const keys = new SyncKeys(db, client.userID, remote);
-        migrateRelationOwners(db, keys);
+        for (const kind of kinds) migrateRelationOwners(db, keys, kind);
         prepareLegacyChildren(db, keys);
         const entries = plan(db, keys, remote);
         if (!s.approved) {
