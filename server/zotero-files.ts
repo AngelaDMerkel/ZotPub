@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  constants,
   createReadStream,
   createWriteStream,
   existsSync,
@@ -8,6 +9,7 @@ import {
   realpathSync,
   unlinkSync,
 } from 'node:fs';
+import { copyFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
@@ -16,7 +18,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, fileIdentity, queueFileRemoval } from './managed-files.ts';
-import { transaction } from './library.ts';
+import { ensureAttachmentOwner, transaction } from './library.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion } from './web-versions.ts';
@@ -60,6 +62,7 @@ function schema(db: DatabaseSync) {
   db.exec(
     `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER);
     CREATE TABLE IF NOT EXISTS zotero_sync_digests(key TEXT PRIMARY KEY,stamp TEXT NOT NULL,md5 TEXT NOT NULL,sha TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);
     CREATE TABLE IF NOT EXISTS zotero_sync_parts(path TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS zotero_sync_file_conflicts(key TEXT PRIMARY KEY,local TEXT,remote TEXT,choice TEXT);
     CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primaryPath TEXT,contentType TEXT);`,
@@ -140,6 +143,37 @@ async function upload(
   });
 }
 
+// Keep independent attachment paths. A filesystem that supports cloning can also
+// share their disk blocks until either document is edited.
+async function reuseFile(
+  db: DatabaseSync,
+  dir: string,
+  id: string,
+  md5: string,
+  dest: string,
+  signal: AbortSignal,
+) {
+  const candidates = db.prepare(
+    `SELECT a.path,d.sha,d.stamp FROM zotero_sync_digests d JOIN attachments a ON a.id=d.key
+    WHERE d.md5=? AND d.key!=?`,
+  ).all(md5, id);
+  if (new Set(candidates.map((c) => c.sha)).size !== 1) return;
+  for (const c of candidates) {
+    let source;
+    try {
+      source = existingManagedFile(dir, String(c.path));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    if (fileIdentity(lstatSync(source, { bigint: true })) !== c.stamp) continue;
+    await copyFile(source, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    const copy = await digest(db, id, dest, signal);
+    if (copy.sha === c.sha && copy.md5 === md5) return copy.sha;
+    unlinkSync(dest);
+  }
+}
+
 async function download(
   client: ZoteroClient,
   db: DatabaseSync,
@@ -147,6 +181,7 @@ async function download(
   id: string,
   row: RemoteObject,
   filename: string,
+  parent: string,
   verify: () => void,
 ) {
   let response = await client.request('/items/' + row.key + '/file', {}, true);
@@ -158,15 +193,6 @@ async function download(
   const compressed = ['1', 'yes', 'true'].includes(
     (response.headers.get('Zotero-File-Compressed') || '').toLowerCase(),
   );
-  if (response.status >= 300) {
-    const url = storageURL(response.headers.get('Location') || '');
-    await response.body?.cancel();
-    response = await client.fetcher(url, {
-      redirect: 'error',
-      signal: AbortSignal.any([client.signal, AbortSignal.timeout(600000)]),
-    });
-  }
-  if (!response.ok || !response.body) throw new Error('Could not download attachment ' + id + '.');
   const part = 'files/' + randomUUID() + (compressed ? '.zip' : '.sync');
   db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(part);
   if (realpathSync(join(realpathSync(dir), 'files')) !== join(realpathSync(dir), 'files')) {
@@ -187,20 +213,43 @@ async function download(
     },
   });
   try {
-    await pipeline(
-      Readable.fromWeb(response.body as any),
-      check,
-      createWriteStream(dest, { flags: 'wx', mode: 0o600 }),
-      { signal: client.signal },
-    );
-    const pkg = compressed ? await snapshot(dest, filename, client.signal) : null;
-    const hash = md5.digest('hex'), strong = sha.digest('hex');
-    if ((pkg?.md5 || hash) !== row.data.md5) throw new Error('Attachment checksum mismatch for ' + id + '.');
+    const reused = compressed ? undefined : await reuseFile(db, dir, id, row.data.md5, dest, client.signal);
+    let pkg: { primary: string; md5: string } | null = null;
+    let strong = reused;
+    if (reused) await response.body?.cancel();
+    else {
+      if (response.status >= 300) {
+        const url = storageURL(response.headers.get('Location') || '');
+        await response.body?.cancel();
+        response = await client.fetcher(url, {
+          redirect: 'error',
+          signal: AbortSignal.any([client.signal, AbortSignal.timeout(600000)]),
+        });
+      }
+      if (!response.ok || !response.body) throw new Error('Could not download attachment ' + id + '.');
+      await pipeline(
+        Readable.fromWeb(response.body as any),
+        check,
+        createWriteStream(dest, { flags: 'wx', mode: 0o600 }),
+        { signal: client.signal },
+      );
+      pkg = compressed ? await snapshot(dest, filename, client.signal) : null;
+      const hash = md5.digest('hex');
+      strong = sha.digest('hex');
+      if ((pkg?.md5 || hash) !== row.data.md5) {
+        throw new Error('Attachment checksum mismatch for ' + id + '.');
+      }
+      db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)').run(
+        id,
+        fileIdentity(lstatSync(dest, { bigint: true })),
+        hash,
+        strong,
+      );
+    }
     transaction(db, () => {
       verify();
       const before = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
-      const parent = currentIndex(db).items.get(id)?.data.parentItem || id;
-      if (!db.prepare('SELECT 1 FROM items WHERE id=?').get(parent)) {
+      if (!ensureAttachmentOwner(db, String(parent))) {
         throw new Error('Attachment owner changed.');
       }
       if (before) queueFileRemoval(db, dir, String(before.path));
@@ -227,7 +276,7 @@ async function download(
       db.prepare('INSERT OR REPLACE INTO zotero_sync_files VALUES(?,?,?,?)').run(
         row.key,
         row.data.md5,
-        strong,
+        strong!,
         Number(row.data.mtime) || null,
       );
     });
@@ -341,7 +390,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           const pull = !file || choice === 'remote' || (!choice && remoteHash && previous?.sha === info?.sha);
           if (pull) {
             report('Downloading files', i, files.length);
-            await download(client, db, dir, id, row, filename, verify);
+            await download(client, db, dir, id, row, filename, entity.data.parentItem || id, verify);
           } else {
             if (quota) continue;
             report('Uploading files', i, files.length);

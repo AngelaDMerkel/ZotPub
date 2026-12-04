@@ -18,11 +18,18 @@ function mockZotero() {
   const items = new Map<string, Fields>(),
     collections = new Map<string, Fields>(),
     files = new Map<string, Buffer>();
-  let version = 1, account = 42, storageCalls = 0, bodyUploads = 0, transfer: Buffer, params: URLSearchParams;
+  let version = 1,
+    account = 42,
+    storageCalls = 0,
+    bodyUploads = 0,
+    bodyDownloads = 0,
+    transfer: Buffer,
+    params: URLSearchParams;
   function save(key: string, data: Fields, kind = items) {
     version++;
     kind.set(key, { key, version, data: { ...data, key, version } });
   }
+  const compressed = new Set<string>();
   const writes: string[] = [];
   const fetcher = async (input: any, opts: RequestInit = {}) => {
     const url = new URL(input), h = new Headers(opts.headers);
@@ -33,6 +40,7 @@ function mockZotero() {
         transfer = Buffer.from(await (opts.body as Blob).arrayBuffer());
         return new Response(null, { status: 201 });
       }
+      bodyDownloads++;
       return new Response(files.get(url.pathname.slice(1)));
     }
     assert.equal(url.origin, 'https://api.zotero.org');
@@ -53,11 +61,21 @@ function mockZotero() {
       storageCalls++;
       const row = records.get(key)!;
       if (opts.method !== 'POST') {
-        return new Response(null, { status: 302, headers: { Location: 'https://storage.example/' + key } });
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: 'https://storage.example/' + key,
+            'Zotero-File-Compressed': compressed.has(key) ? 'Yes' : 'No',
+          },
+        });
       }
       const p = opts.body as URLSearchParams;
       if (p.has('upload')) {
-        assert.equal(createHash('md5').update(transfer).digest('hex'), params.get('md5'));
+        assert.equal(
+          createHash('md5').update(transfer).digest('hex'),
+          params.get('zipMD5') || params.get('md5'),
+        );
+        if (params.has('zipMD5')) compressed.add(key);
         files.set(key, transfer);
         save(key, { ...row.data, md5: params.get('md5'), mtime: +params.get('mtime')! });
         return new Response(null, { status: 204 });
@@ -113,6 +131,7 @@ function mockZotero() {
   return {
     items,
     files,
+    compressed,
     writes,
     save,
     fetcher: fetcher as typeof fetch,
@@ -122,6 +141,9 @@ function mockZotero() {
     },
     setAccount: (id: number) => {
       account = id;
+    },
+    get bodyDownloads() {
+      return bodyDownloads;
     },
     get bodyUploads() {
       return bodyUploads;
@@ -512,4 +534,66 @@ test('storage authorization can reuse identical bytes for independent attachment
   assert.equal(f.cloud.bodyUploads, 1);
   await f.run();
   assert.equal(f.cloud.bodyUploads, 1);
+});
+
+test('snapshot downloads verify the primary document and retain changes to the other archive members', async (t) => {
+  const f = fixture(t, true), key = 'AAAA2222', source = join(f.dir, 'fixture.zip');
+  function zip(path: string, asset: string) {
+    execFileSync('python3', [
+      '-c',
+      "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('index.html','Primary'); z.writestr('image.png',sys.argv[2]); z.close()",
+      path,
+      asset,
+    ]);
+  }
+  zip(source, 'original');
+  const md5 = createHash('md5').update('Primary').digest('hex');
+  f.cloud.save(key, {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    contentType: 'text/html',
+    filename: 'index.html',
+    md5,
+    mtime: 1600000000000,
+  });
+  f.cloud.files.set(key, readFileSync(source));
+  f.cloud.compressed.add(key);
+  const result = await f.first();
+  assert.equal(result.phase, 'Up to date', result.detail);
+  const path = join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)!.path));
+  assert.deepEqual(readFileSync(path), readFileSync(source));
+  assert.equal(
+    f.db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(key)!.primaryPath,
+    'index.html',
+  );
+  zip(path, 'changed second member');
+  const second = await f.run();
+  assert.equal(second.phase, 'Up to date', second.detail);
+  assert.deepEqual(f.cloud.files.get(key), readFileSync(path));
+  assert.equal(f.cloud.items.get(key)!.data.md5, md5);
+});
+
+test('matching stored file downloads reuse verified NAS bytes while keeping annotations and file edits independent', async (t) => {
+  const f = fixture(t, true),
+    pdf = Buffer.from('shared PDF'),
+    md5 = createHash('md5').update(pdf).digest('hex');
+  for (const key of ['AAAA2222', 'BBBB2222']) {
+    f.cloud.save(key, {
+      itemType: 'attachment',
+      linkMode: 'imported_file',
+      filename: key + '.pdf',
+      md5,
+      contentType: 'application/pdf',
+    });
+    f.cloud.files.set(key, pdf);
+  }
+  const state = await f.first();
+  assert.equal(state.phase, 'Up to date', state.detail);
+  assert.equal(f.cloud.bodyDownloads, 1);
+  const files = f.db.prepare('SELECT path FROM attachments ORDER BY id').all().map((r) =>
+    join(f.dir, String(r.path))
+  );
+  assert.equal(files.length, 2);
+  writeFileSync(files[0], 'revised PDF');
+  assert.deepEqual(readFileSync(files[1]), pdf);
 });

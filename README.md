@@ -24,7 +24,7 @@ Select two or more references of the same item type and click the **Merge Source
 
 ### Sync with zotero.org
 
-ZotPub can sync a personal library with zotero.org from the NAS. Configure a dedicated Zotero API key, enable **Sync with zotero.org** in Settings, and review the account and counts before the first transfer. References, collections, notes, annotations, and attachment records sync by default. File contents stay on the NAS unless you set `ZOTERO_SYNC_ATTACHMENT_FILES=true` in `.env`. [Setup, duplicate handling, and conflict review](DEPLOY.md#sync-with-zoteroorg)
+ZotPub can sync a personal library with zotero.org from the NAS. Configure a dedicated Zotero API key, enable **Sync with zotero.org** in Settings, and review the account and counts before the first transfer. References, collections, notes, annotations, and attachment records sync by default. ZotPub transfers file contents only when you set `ZOTERO_SYNC_ATTACHMENT_FILES=true` in `.env`. [Setup, duplicate handling, and conflict review](DEPLOY.md#sync-with-zoteroorg)
 
 ### File Renaming
 
