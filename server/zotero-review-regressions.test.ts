@@ -486,3 +486,29 @@ test('ambiguous import receipts keep an edited local reference and child held ac
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.items.get(d)!.data.parentItem, a);
 });
+
+test('group highlight keys and foreign personal highlights survive bidirectional note conversion', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: 'custom-ann', itemType: 'book', title: 'Key reservation' });
+  const annotation = (uri: string, key: string) =>
+    '<p><span data-annotation="' +
+    encodeURIComponent(JSON.stringify({ attachmentURI: uri, annotationKey: key })) + '">Text</span></p>';
+  const group = 'http://zotero.org/groups/123/items/' + b;
+  await f.write({ key: a, itemType: 'note', note: annotation(group, 'custom-ann') });
+  assert.equal((await f.first()).phase, 'Up to date');
+  assert.equal(f.cloud.items.get(a)!.data.note, annotation(group, 'custom-ann'));
+  const cloudKey = String(
+    f.db.prepare("SELECT desktop FROM zotero_desktop_keys WHERE source='custom-ann'").get()!.desktop,
+  );
+  const foreign = 'http://zotero.org/users/1/items/' + b, own = foreign.replace('/1/', '/42/');
+  const cloudNote = annotation(group, cloudKey) + annotation(foreign, cloudKey) + annotation(own, cloudKey);
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, note: cloudNote });
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(
+    state(f, a).note,
+    annotation(group, cloudKey) + annotation(foreign, cloudKey) + annotation(foreign, 'custom-ann'),
+  );
+  await f.write({ key: a, note: '<p>Edited</p>' + state(f, a).note });
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.items.get(a)!.data.note, '<p>Edited</p>' + cloudNote);
+});

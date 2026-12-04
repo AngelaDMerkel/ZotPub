@@ -227,20 +227,21 @@ export class SyncKeys {
     if (data.parentItem) data.parentItem = key('items', data.parentItem);
     if (data.parentCollection) data.parentCollection = key('collections', data.parentCollection);
     if (data.collections) data.collections = data.collections.map((k: string) => key('collections', k));
-    const translate = (text: string, note: boolean) => {
-      const flags = outbound && note ? this.notes.flags(localKey, text) : [];
-      let i = 0;
+    const flags = outbound && typeof data.note === 'string' ? this.notes.flags(localKey, data.note) : [];
+    let i = 0;
+    const translate = (text: string, note: boolean, onOwner?: (own: boolean) => void) => {
       return text.replace(uri, (whole, prefix, user, encoded, k) => {
         if (user || encoded) {
           const owner = user || encoded.replace(/%2f/gi, '/');
           const own = outbound ? (note ? flags[i++] : owner === '1') : owner === String(this.user);
           if (own === null) throw new Error('Ambiguous citation ownership in ' + localKey);
+          onOwner?.(!!own);
           if (!own) return whole;
           prefix = prefix.replace(
             /(\/users\/|%2fusers%2f).+(\/items\/|%2fitems%2f)$/i,
             (_m: string, a: string, b: string) => a + (outbound ? this.user : 1) + b,
           );
-        }
+        } else onOwner?.(true);
         return prefix + key('items', k);
       });
     };
@@ -268,37 +269,50 @@ export class SyncKeys {
       );
     }
     if (typeof data.note === 'string') {
-      const remapAttributes = (value: any): any => {
-        if (Array.isArray(value)) return value.map(remapAttributes);
-        if (value && typeof value === 'object') {
-          return Object.fromEntries(
-            Object.entries(value).map(([field, v]) => [
-              field,
-              typeof v === 'string' && ['attachmentKey', 'annotationKey'].includes(field)
-                ? key('items', v)
-                : remapAttributes(v),
-            ]),
-          );
+      // Consume ownership receipts in note order, including links inside encoded
+      // provenance. A bare annotation key belongs to the library of its attachment.
+      const remap = (value: any): any => {
+        if (typeof value === 'string') return translate(value, true);
+        if (Array.isArray(value)) return value.map(remap);
+        if (!value || typeof value !== 'object') return value;
+        const mapped: Fields = { ...value };
+        let own = !Object.hasOwn(value, 'attachmentURI');
+        for (const [field, v] of Object.entries(value)) {
+          if (field === 'attachmentURI' && typeof v === 'string') {
+            mapped[field] = translate(v, true, (local) => {
+              own = local;
+            });
+          } else mapped[field] = remap(v);
         }
-        return value;
+        if (own) {
+          for (const field of ['attachmentKey', 'annotationKey']) {
+            if (typeof mapped[field] === 'string') mapped[field] = key('items', mapped[field]);
+          }
+        }
+        return mapped;
       };
-      data.note = translate(data.note, true)
+      const note = data.note;
+      let result = '', end = 0;
+      for (const match of note.matchAll(/(data-(?:annotation|citation|citation-items)=)(["'])(.*?)\2/gi)) {
+        result += translate(note.slice(end, match.index), true);
+        end = match.index + match[0].length;
+        let value;
+        try {
+          value = JSON.parse(decodeURIComponent(match[3]));
+        } catch {
+          result += translate(match[0], true);
+          continue;
+        }
+        const mapped = remap(value);
+        result += same(value, mapped)
+          ? match[0]
+          : match[1] + match[2] + encodeURIComponent(JSON.stringify(mapped)).replaceAll("'", '%27') +
+            match[2];
+      }
+      data.note = (result + translate(note.slice(end), true))
         .replace(
           /(zotero:\/\/open-pdf\/library\/items\/[\w-]+\?[^"'<>\s]*?\bannotation=)([\w-]+)/gi,
           (_m: string, a: string, k: string) => a + key('items', k),
-        )
-        .replace(
-          /(data-(?:annotation|citation|citation-items)=)(["'])(.*?)\2/gi,
-          (m: string, attr: string, q: string, raw: string) => {
-            try {
-              const value = JSON.parse(decodeURIComponent(raw)), mapped = remapAttributes(value);
-              return same(value, mapped)
-                ? m
-                : attr + q + encodeURIComponent(JSON.stringify(mapped)).replaceAll("'", '%27') + q;
-            } catch {
-              return m;
-            }
-          },
         ).replace(
           /(data-attachment-key=["'])([\w-]+)(["'])/gi,
           (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,
