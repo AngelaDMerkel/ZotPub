@@ -387,3 +387,39 @@ test('a legacy paired catalog upgrades its foreign relations once and accepts la
   await f.run();
   assert.deepEqual(f.cloud.items.get(a)!.data.relations['dc:relation'], [own]);
 });
+
+test('the first comparison distinguishes a matched record, a previous merge, and held duplicate uploads', async (t) => {
+  const f = fixture(t);
+  const source = { itemType: 'journalArticle', title: 'Coast', DOI: '10.1234/example' };
+  await f.write({ key: a, ...source });
+  f.cloud.save(b, source);
+  const known = {
+    itemType: 'book',
+    title: 'Merged source',
+    relations: { 'dc:replaces': ['http://zotero.org/users/1/items/EEEE2222'] },
+  };
+  await f.write({ key: c, ...known });
+  f.cloud.save(c, { ...known, relations: { 'dc:replaces': ['http://zotero.org/users/42/items/EEEE2222'] } });
+  await f.write({
+    key: d,
+    itemType: 'attachment',
+    parentItem: c,
+    linkMode: 'imported_file',
+    filename: 'shared.pdf',
+  });
+  f.cloud.save('FFFF2222', {
+    itemType: 'attachment',
+    parentItem: c,
+    linkMode: 'imported_file',
+    filename: 'shared.pdf',
+  });
+  f.svc.enable(true);
+  await f.svc.settle();
+  const review = f.svc.status.comparison!;
+  assert.equal(review.matched, 1);
+  assert.equal(review.previousMerges, 1);
+  assert.equal(review.duplicateReferences, 1);
+  assert.equal(review.duplicateFiles, 1);
+  assert.equal(review.files, null);
+  assert.deepEqual(f.cloud.writes, []);
+});
