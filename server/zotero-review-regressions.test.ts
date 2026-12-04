@@ -1061,3 +1061,33 @@ test('a differing online primary still pins the ZIP when the NAS copy is plain',
   assert.equal(f.cloud.bodyUploads, 0);
   assert.equal(readFileSync(path, 'utf8'), 'edited NAS');
 });
+
+test('a verified NAS PDF seeds missing Zotero Storage while a different WebDAV checksum is preserved', async (t) => {
+  for (const matches of [true, false]) {
+    const f = fixture(t, true);
+    const info = {
+      itemType: 'attachment',
+      linkMode: 'imported_file',
+      filename: 'paper.pdf',
+      contentType: 'application/pdf',
+    };
+    await f.write({ key: a, ...info });
+    writeFileSync(join(f.dir, 'files/paper.pdf'), 'NAS');
+    f.db.prepare("INSERT INTO attachments VALUES(?,?,'paper.pdf','application/pdf','files/paper.pdf')").run(
+      a,
+      a,
+    );
+    f.cloud.save(a, { ...info, md5: checksum(matches ? 'NAS' : 'Elsewhere'), mtime: 100 });
+    const result = await f.first();
+    if (matches) {
+      assert.equal(result.phase, 'Up to date', result.detail);
+      assert.equal(f.cloud.files.get(a)!.toString(), 'NAS');
+      await f.run();
+      assert.equal(f.cloud.bodyUploads, 1);
+    } else {
+      assert.match(result.detail, /cannot verify/);
+      assert.equal(f.cloud.bodyUploads, 0);
+      assert(!f.cloud.files.has(a));
+    }
+  }
+});

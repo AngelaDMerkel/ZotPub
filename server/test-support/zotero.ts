@@ -66,6 +66,7 @@ function mockZotero() {
       storageCalls++;
       const row = records.get(key)!;
       if (opts.method !== 'POST') {
+        if (!files.has(key)) return new Response(null, { status: 404 });
         return new Response(null, {
           status: 302,
           headers: {
@@ -114,7 +115,7 @@ function mockZotero() {
         });
         return json({ exists: 1 });
       }
-      if (files.has(key)) assert.equal(h.get('If-Match'), row.data.md5);
+      if (row.data.md5) assert.equal(h.get('If-Match'), row.data.md5);
       else assert.equal(h.get('If-None-Match'), '*');
       return Response.json({
         url: 'https://storage.example/upload',

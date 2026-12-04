@@ -195,7 +195,7 @@ async function upload(
   stamp: string,
   sha: string,
   verify: () => void,
-  expected?: StoredContent,
+  expected?: StoredContent | null,
 ) {
   const path = '/items/' + row.key + '/file';
   const headers: Record<string, string> = row.data.md5
@@ -208,9 +208,9 @@ async function upload(
   }
   async function beforePublish() {
     verify();
-    if (!expected) return;
-    const current = await inspectFile(client, row);
-    if (current.compressed !== expected.compressed || current.md5 !== expected.md5) {
+    if (expected === undefined) return;
+    const current = await inspectIfStored(client, row);
+    if (current?.compressed !== expected?.compressed || current?.md5 !== expected?.md5) {
       throw new CloudError(412, 'The online attachment changed.');
     }
     verify();
@@ -366,6 +366,21 @@ async function inspectFile(
   const measured = hash.digest('hex');
   if (md5 && md5 !== measured) throw new CloudError(412, 'The online attachment changed.');
   return { compressed, md5: measured, sha: strong?.digest('hex') };
+}
+
+async function inspectIfStored(client: ZoteroClient, row: RemoteObject, legacySHA = false) {
+  try {
+    return await inspectFile(client, row, legacySHA);
+  } catch (error) {
+    if (!(error instanceof CloudError && error.status === 404)) throw error;
+    // WebDAV can set the item's checksum without creating a Zotero Storage object.
+    // Distinguish that case from a deletion or a newer attachment revision.
+    const current = await (await client.request('/items/' + row.key)).json();
+    if (current.key !== row.key || current.version !== row.version || current.data?.md5 !== row.data.md5) {
+      throw new CloudError(412, 'The online attachment changed.');
+    }
+    return null;
+  }
 }
 
 async function download(
@@ -632,7 +647,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         // file metadata is identical. A manual check also revalidates the archive.
         const cachedArchive = previous?.archiveMD5 && previous.archiveRevision === libraryVersion &&
           previous.version === row.version && previous.md5 === remoteHash && !timeChanged && !localChanged;
-        let storage: InspectedFile | undefined;
+        let storage: InspectedFile | null | undefined;
         if (
           remoteHash &&
           (archive ? manual || !cachedArchive : file && !equalHash && (!previous || localChanged) ||
@@ -642,10 +657,14 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           report('Checking files', i, files.length);
           const legacySHA = !!pkg?.primaryPath && localChanged && !previous?.archiveMD5 &&
             previous?.format !== 'plain' && previous?.md5 === remoteHash;
-          storage = await inspectFile(client, row, legacySHA);
+          storage = await inspectIfStored(client, row, legacySHA);
           verify();
+          if (storage === null && (!file || !equalHash)) {
+            throw new Error('Zotero Storage has no file and the NAS copy cannot verify the online checksum.');
+          }
         }
-        const compressed = storage ? storage.compressed : previous?.format === 'archive';
+        const missingStorage = storage === null;
+        const compressed = storage === undefined ? previous?.format === 'archive' : !!storage?.compressed;
         const remoteArchiveMD5 = storage
           ? (storage.compressed ? storage.md5 : null)
           : previous?.archiveMD5 ?? null;
@@ -654,7 +673,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           (compressed
             ? previous.archiveMD5 !== remoteArchiveMD5 && !matchesLegacy
             : previous.format === 'archive'));
-        const equalContents = equalHash &&
+        const equalContents = !missingStorage && equalHash &&
           (pkg?.primaryPath
             ? compressed && (remoteArchiveMD5 === info?.md5 || previous && !localChanged && !remoteChanged)
             : !compressed);
@@ -672,7 +691,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
           continue;
         } else {
-          const both = !expand && file && remoteHash && (!previous || (localChanged && remoteChanged));
+          const both = !missingStorage && !expand && file && remoteHash &&
+            (!previous || (localChanged && remoteChanged));
           let choice;
           if (both) {
             db.prepare(
@@ -692,8 +712,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               continue;
             }
           }
-          const pull = expand || !file || choice === 'remote' ||
-            (!choice && remoteHash && previous?.sha === info?.sha);
+          const pull = !missingStorage && (expand || !file || choice === 'remote' ||
+            (!choice && remoteHash && previous?.sha === info?.sha));
           if (pull) {
             downloaded = true;
             report('Downloading files', i, files.length);
@@ -709,7 +729,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               revision.published,
               pkg?.primaryPath ? String(pkg.primaryPath) : undefined,
               libraryVersion,
-              storage,
+              storage ?? undefined,
             );
           } else {
             if (quota) continue;
