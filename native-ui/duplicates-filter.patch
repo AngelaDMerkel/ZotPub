@@ -33,6 +33,14 @@ index 1442bea..de238a2 100644
  	qmode: current.qmode,
  	search: current.search,
  	tags: current.tags,
+@@ -170,6 +171,7 @@ const navigateExitSearch = () => {
+ 			attachmentKey: searchState.attachmentKey || null,
+ 			noteKey: searchState.noteKey || null,
+ 			publications: isMyPublications,
++			duplicates: state.current.isDuplicates,
+ 			view: searchState.triggerView ?
+ 				searchState.triggerView === 'item-details' ?
+ 					searchState.triggerItem ? 'item-details' : 'item-list'
 diff --git a/src/js/actions/tags.js b/src/js/actions/tags.js
 index 3f4213d..ed24813 100644
 --- a/src/js/actions/tags.js
