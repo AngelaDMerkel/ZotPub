@@ -115,6 +115,13 @@ class PDFNaming(unittest.TestCase):
         self.assertTrue(self.path('EPUB0002').endswith('Full Text v2.0.epub'))
         self.assertEqual(naming.file_extension('files/import-by-hash', 'Full Text v2.0', 'application/epub+zip'), '.epub')
 
+    def test_private_sync_staging_suffix_is_not_used_as_a_document_extension(self):
+        staged = 'files/12345678-1234-1234-1234-123456789abc.sync'
+        self.assertEqual(naming.file_extension(staged, 'refs.bib', 'text/plain'), '.bib')
+        self.assertEqual(naming.file_extension(staged, 'results.tsv', 'application/octet-stream'), '.tsv')
+        self.assertEqual(naming.file_extension(staged, 'document.sync', 'application/octet-stream'), '.sync')
+        self.assertEqual(naming.file_extension('files/document.sync', 'Full text', 'text/plain'), '.sync')
+
     def test_plain_text_bibliography_keeps_its_filename_extension(self):
         naming.initialize(self.db)
         self.add('BIB00001', name='references.bib', mime='text/plain', path='files/source.bib', item=False)
