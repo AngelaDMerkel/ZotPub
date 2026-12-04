@@ -32,8 +32,6 @@ Save references and available PDFs from Chrome directly to a ZotPub collection. 
 
 ## Docker Compose
 
-Save `compose.yaml` and `.env` in the same directory. The latest ZotPub release includes a ready-to-use Compose file.
-
 ### `compose.yaml`
 
 ```yaml
@@ -72,8 +70,6 @@ LIBRARY_TOKEN=
 # LIBRARY_USERNAME=reader
 # LIBRARY_PASSWORD=
 ```
-
-Run `docker compose up -d` and open `http://SERVER-IP:51234/library`. By default, sign in as `library` with your token. Docker creates a persistent volume for your library. [Upgrading an existing installation](DEPLOY.md#upgrading-a-bind-mounted-library)
 
 ### Optional Compose settings
 
