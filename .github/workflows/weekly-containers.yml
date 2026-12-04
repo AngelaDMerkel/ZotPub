@@ -44,7 +44,6 @@ jobs:
           docker buildx build "${labels[@]}" --tag "$connector" --output type=docker \
             --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
 
-          cp connector/pair.py "$RUNNER_TEMP/connector/"
           cd "$RUNNER_TEMP/connector"
           jq -e '.manifest_version == 3' manifest.json
           test -s nas-translators/index.json
