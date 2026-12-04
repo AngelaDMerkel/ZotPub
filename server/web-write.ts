@@ -149,6 +149,9 @@ function itemWrite(
     const parentKey = keyString(parent);
     const obj = webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
+    if (obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
+      reject(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
+    }
     const parentType = obj.data.itemType;
     const imageInNote = data.itemType === 'attachment' && data.linkMode === 'embedded_image';
     const ordinaryParent = !['note', 'annotation', 'attachment'].includes(String(parentType));
@@ -275,7 +278,7 @@ function settingsWrite(db: DatabaseSync, key: string, method: string, input: unk
   } else {
     const data = record(input);
     if (!('value' in data)) reject(400, 'Missing setting value');
-    if (key === 'nasDeduplicateImports' && typeof data.value !== 'boolean') reject(400, 'Expected a boolean setting');
+    if (['nasDeduplicateImports', 'nasAutomaticallyMergeDuplicates'].includes(key) && typeof data.value !== 'boolean') reject(400, 'Expected a boolean setting');
     db.prepare(
       'INSERT INTO web_settings VALUES(?,?,(SELECT batch FROM web_clock)) ON CONFLICT(key) DO UPDATE SET data=excluded.data,version=excluded.version',
     ).run(key, JSON.stringify(data.value));

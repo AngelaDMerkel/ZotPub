@@ -52,6 +52,14 @@ To merge sources, select two or more records of the same item type and click the
 
 When you merge source records, the NAS compares the attached files by content. Identical managed files become one attachment, preferring the copy on the record you keep. Its notes, tags, and annotations include those from the other copies. Different files are kept even when their names match. With **Rename Source Files** on, the merge organizes the surviving files under the merged year. The primary file of each media type uses the merged citation, and supplements and secondary files use their original names. A filename collision receives an attachment-key suffix. Files referenced only by a URL or an external path stay as separate attachment records.
 
+### Strict duplicate merging
+
+Select **Duplicates** in My Library to filter the usual item list. The filter includes active source records of the same type with a shared DOI, a matching whole-book ISBN, or the same normalized title, a shared author (surname and first initial, or the same organization), and publication years at most one year apart. Conflicting identifiers and differing book editions or volumes exclude a pair. Select rows and use the existing **Merge Source Records** action. A manual merge from this list retains both attachments when equal files have conflicting metadata.
+
+**Settings → Automatically Merge Duplicates** starts off. When enabled, the server checks the current library and later changes, including imports, after a quiet interval. Exactly two active, top-level sources of the same type must share an item-level DOI or, for whole books, a checksum-valid edition ISBN. Equivalent ISBN-10 and ISBN-13 forms match. The ISBN on a chapter or conference paper cannot identify that source. Titles, ordered creators and roles, and publication years must agree. Missing optional fields can be filled. Conflicting populated citation fields, ambiguous identifiers, and conflicting metadata on identical attachments require manual review.
+
+The server rechecks record versions, identifier ownership, attachment metadata and the setting before committing each automatic merge. The first source key in sort order survives. Mounted Desktop imports hold a transfer lock until their files are published. A pending PDF replacement delays consolidation of that file. The automatic worker retries temporary transfer and file errors with backoff. Switching the setting off stops further automatic merges. Restoring a retired source from Trash cannot undo attachment consolidation or citation-link updates.
+
 ## Import from the Web Library
 
 In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to identify the source folder. Quit Zotero before selecting it. In the native Web Library, the **Import entire Zotero library…** button is the building-and-arrow icon beside Settings. On narrow screens, open the navigation menu and select **Import Library…**.

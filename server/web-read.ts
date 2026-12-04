@@ -1,20 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
+
+import { schema } from './web-schema.ts';
+import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
+export { schema };
 
 type Fields = Record<string, any>;
 type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string };
 type Entity = { key: string; version: number; data: Fields; updated: string };
-type Schema = {
-  itemTypes: Record<string, { fields: string[]; titleField?: string; nativeDates?: string[]; creators: string[] }>;
-  labels: {
-    itemTypes: Record<string, string>;
-    fields: Record<string, string>;
-    creatorTypes: Record<string, string>;
-  };
-};
-export const schema: Schema = JSON.parse(readFileSync(new URL('./web-schema.json', import.meta.url), 'utf8'));
 const library = {
   type: 'user',
   id: 1,
@@ -84,9 +79,14 @@ function append(map: Map<string, string[]>, id: string, value: string) {
   else map.set(id, [value]);
 }
 
-export function syncMappedTitle(data: Fields, change: Fields = data) {
+export function syncMappedTitle(data: Fields, change?: Fields) {
   const field = schema.itemTypes[data.itemType]?.titleField;
-  if (field) data.title = data[field] = change[field] ?? change.title ?? data[field] ?? data.title ?? '';
+  if (!field) return;
+  // A single explicit edit may clear a title. Full or legacy records can instead
+  // carry the actual title in either alias.
+  const value = change && !(Object.hasOwn(change, field) && Object.hasOwn(change, 'title'))
+    ? change[field] ?? change.title : undefined;
+  data.title = data[field] = value ?? sourceTitle(data) ?? '';
 }
 
 function indexLibrary(db: DatabaseSync) {
@@ -439,6 +439,10 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   } else if (collection) source = (index.members.get(collection) || []).map((k) => index.items.get(k)!);
   else source = Array.from(index[resource].values());
 
+  if (resource === 'items' && params.get('searchKey') === 'nas-duplicates' && !parentKey) {
+    const candidates = nearDuplicateKeys(index.items);
+    source = source.filter(record => candidates.has(record.key));
+  }
   const keys = params.get(resource === 'items' ? 'itemKey' : 'collectionKey');
   const wanted = keys !== null ? new Set(keys.split(',')) : null;
   const search = (params.get(tagsRoute ? 'itemQ' : 'q') || '').trim().toLowerCase();

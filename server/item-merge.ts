@@ -3,7 +3,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks } from './note-links.ts';
-import { compareMergeFiles } from './merge-files.ts';
+import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
+import { attachmentConflict, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, compareStrictFiles } from './strict-duplicates.ts';
+import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
@@ -263,17 +265,7 @@ function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, n
 }
 
 function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string, links: NoteLinks) {
-  const lookup = db.prepare(`SELECT a.name,a.mime,a.item_id,i.data AS base,i.updated,f.data AS overlay FROM attachments a
-    LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
-  const copies = files.map(file => {
-    const row = lookup.get(file.id)!;
-    return {
-      key: file.id, updated: String(row.updated || now), hasItem: !!row.base,
-      data: { title: row.name, ...(row.base ? {} : {
-        itemType: 'attachment', filename: row.name, contentType: row.mime, linkMode: 'imported_file', parentItem: row.item_id,
-      }), ...JSON.parse(String(row.base || '{}')), ...JSON.parse(String(row.overlay || '{}')) },
-    };
-  });
+  const copies = attachmentCopies(db, files, now);
   const [keep, ...others] = copies;
   for (const copy of copies) promoteChildren(db, copy, keep.key);
   Object.assign(keep.data, combineTagsAndRelations(copies));
@@ -324,16 +316,28 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   }
 }
 
-export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string) {
+export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' | 'automatic' = 'manual', cache?: FileDigests) {
   ensureWebVersions(db);
+  if (mode !== 'manual' && (Object.keys(input).some(field => field !== 'items') ||
+      !Array.isArray(input.items) || input.items.length !== 2)) {
+    throw new RequestError(400, 'Expected one pair of source records.');
+  }
+  if (mode !== 'manual') refreshIdentifiers(db);
   const sources = readSources(db, input.items);
   // The first source is the record the user chose to keep.
   const [keep, ...others] = sources;
   const { data, dates } = combineMetadata(sources, object(input.fields ?? {}));
-  const files = await compareMergeFiles(db, dataDir, sources.map(source => source.key));
+  const compare = mode !== 'manual' ? compareStrictFiles : compareMergeFiles;
+  const files = await compare(db, dataDir, sources.map(source => source.key), undefined, cache);
   return transaction(db, () => {
-    readSources(db, input.items);
+    const current = readSources(db, input.items);
     files.verify();
+    checkMountedImport(dataDir);
+    if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
+    if (mode !== 'manual') assertStrictPair(db, current, files.duplicates);
+    const duplicates = mode === 'manual' && input.preserveAttachmentMetadata === true
+      ? files.duplicates.filter(group => !attachmentConflict(db, [group])) : files.duplicates;
+    checkPendingReplacements(db, duplicates);
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);
@@ -362,7 +366,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     reparentChildren(db, ids, keep.key, now);
     const links = new NoteLinks(db);
     const redirects = new Map(retired.map(key => [key, keep.key]));
-    for (const copies of files.duplicates) {
+    for (const copies of duplicates) {
       mergeAttachmentCopies(db, dataDir, copies, now, links);
       for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
     }

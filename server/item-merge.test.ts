@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { cleanDeletedFiles } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { connector } from './connector.ts';
+import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
-import { webEntity } from './web-read.ts';
+import { webEntity, webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
@@ -538,4 +539,390 @@ test('oversized combined attachment notes roll back without removing either file
   assert.equal(item('B').deleted, undefined);
   assert.equal(item('BPDF').parentItem, 'B');
   assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+});
+
+const article = {
+  itemType: 'journalArticle', title: 'Ocean circulation', DOI: '10.1234/Ocean',
+  creators: [{ creatorType: 'author', firstName: 'A', lastName: 'Dupré' }], date: '2024-11-08',
+};
+
+test('strict preview is read-only and only reviewed article pairs can be applied once', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  add('B', { ...article, pages: '1–9', notes: [{ key: 'N', note: 'Field notes' }] });
+  add('A', { ...article, title: ' Ocean   circulation ', DOI: ' https://dx.doi.org/10.1234/ocean ',
+    creators: [{ lastName: 'Dupre\u0301', firstName: 'A', creatorType: 'author' }] });
+  add('Z', { ...article, deleted: 1 });
+  add('CHILD', { itemType: 'attachment', parentItem: 'A', DOI: article.DOI });
+  const before = webVersion(db);
+  const { eligible, skipped } = await previewDuplicates(db, dir);
+  assert.equal(webVersion(db), before);
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(eligible, [{ doi: '10.1234/ocean', title: 'Ocean circulation', items: selection('A', 'B') }]);
+  const items = eligible[0].items;
+  await assert.rejects(mergeItems(db, { items: [...items].reverse() }, dir, 'strict'), { status: 409 });
+  await assert.rejects(mergeItems(db, { items, fields: { title: 'B' } }, dir, 'strict'), { status: 400 });
+  const result = await mergeItems(db, { items }, dir, 'strict');
+  assert.equal(result.key, 'A');
+  assert.equal(item('A').pages, '1–9');
+  assert.equal(item('B').deleted, 1);
+  assert.equal(item('N').parentItem, 'A');
+  await assert.rejects(mergeItems(db, { items }, dir, 'strict'), { status: 409 });
+  assert.deepEqual(await previewDuplicates(db, dir), { eligible: [], skipped: [] });
+});
+
+test('strict preview explains ambiguous groups, incomplete identities and citation conflicts', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const author = article.creators[0];
+  const cases: [string, Record<string, unknown>, Record<string, unknown>, RegExp][] = [
+    ['type', {}, { itemType: 'book' }, /same item type/],
+    ['title', {}, { title: 'Ocean circulations' }, /Titles/],
+    ['missing', { title: '' }, { title: '' }, /Titles/],
+    ['role', {}, { creators: [{ ...author, creatorType: 'editor' }] }, /Creators/],
+    ['empty', { creators: [{ lastName: 'A' }] }, { creators: [{ lastName: 'A' }] }, /Creators/],
+    ['order', { creators: [author, { ...author, lastName: 'B' }] }, { creators: [{ ...author, lastName: 'B' }, author] }, /Creators/],
+    ['range', { date: '2023–24' }, { date: '2023–24' }, /years/],
+    ['date', {}, { date: '2024' }, /date/],
+    ['pages', { pages: '8' }, { pages: '9' }, /pages/],
+    ['access', {}, { accessDate: 'CURRENT_TIMESTAMP' }, /access date/],
+    ['legacy', {}, { legacyTitle: 'Original' }, /legacyTitle/],
+  ];
+  for (const [id, a, b] of cases) {
+    add(id + 'A', { ...article, DOI: '10.1234/' + id, ...a });
+    add(id + 'B', { ...article, DOI: 'doi: 10.1234/' + id, ...b });
+  }
+  for (const id of ['A','B','C']) add(id, { ...article, itemType: id === 'C' ? 'book' : 'journalArticle' });
+  for (const id of ['X','Y']) add(id, { ...article, DOI: 'invalid' });
+  const { eligible, skipped } = await previewDuplicates(db, dir);
+  assert.deepEqual(eligible, []);
+  assert.equal(skipped.length, cases.length + 1);
+  for (const [id, , , reason] of cases) {
+    assert.match(skipped.find(group => group.doi === '10.1234/' + id)!.reason, reason);
+    await assert.rejects(mergeItems(db, { items: selection(id + 'A', id + 'B') }, dir, 'strict'), RequestError);
+  }
+  assert.match(skipped.find(group => group.keys.length === 3)!.reason, /two records/);
+  await assert.rejects(mergeItems(db, { items: selection('X', 'Y') }, dir, 'strict'), { status: 409 });
+});
+
+test('strict apply rejects stale metadata and a third DOI owner created while comparing files', async t => {
+  const { db, dir, add, item } = fixture(t);
+  add('A', article);
+  add('B', article);
+  for (const key of ['A','B']) {
+    writeFileSync(join(dir, 'files', key), '%PDF same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'Full text','application/pdf',?)").run(key + 'F', key, 'files/' + key);
+  }
+  const { eligible } = await previewDuplicates(db, dir);
+  const applying = mergeItems(db, { items: eligible[0].items }, dir, 'strict');
+  add('C', { ...article, itemType: 'book' });
+  await assert.rejects(applying, { status: 409 });
+  assert.ok(!item('B').deleted);
+  db.exec("DELETE FROM items WHERE id='C'");
+  const revised = (await previewDuplicates(db, dir)).eligible[0];
+  db.exec("UPDATE items SET data=json_set(data,'$.pages','15') WHERE id='B'");
+  await assert.rejects(mergeItems(db, { items: revised.items }, dir, 'strict'), { status: 409 });
+  assert.deepEqual(readFileSync(join(dir, 'files', 'B'), 'utf8'), '%PDF same');
+});
+
+test('identical files with conflicting metadata stay intact, including concurrent attachment edits', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  for (const key of ['A','B']) {
+    add(key, article);
+    writeFileSync(join(dir, 'files', key), '%PDF same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'Article.pdf','application/pdf',?)").run(key + 'F', key, 'files/' + key);
+    db.prepare('INSERT INTO web_file_data VALUES(?,?)').run(key + 'F', JSON.stringify({ rights: 'CC0' }));
+  }
+  const { eligible } = await previewDuplicates(db, dir);
+  const merging = mergeItems(db, { items: eligible[0].items }, dir, 'strict');
+  db.exec("UPDATE web_file_data SET data=json_set(data,'$.rights','CC BY') WHERE key='BF'");
+  await assert.rejects(merging, /rights/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 2);
+  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /rights/);
+  db.exec("UPDATE web_file_data SET data=json_set(data,'$.rights','CC0','$.title','Annotated') WHERE key='BF'");
+  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /title/);
+  db.exec("UPDATE web_file_data SET data=json_remove(data,'$.title') WHERE key='BF'");
+  db.exec(`CREATE TABLE pdf_naming_originals(id TEXT PRIMARY KEY,name TEXT NOT NULL);
+    INSERT INTO pdf_naming_originals VALUES('AF','main.pdf'),('BF','supplement.pdf')`);
+  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /original filenames/);
+  db.exec("UPDATE pdf_naming_originals SET name='main.pdf' WHERE id='BF'");
+  add('MARK', { itemType: 'annotation', parentItem: 'BF', annotationText: 'important' });
+  await mergeItems(db, { items: selection('A','B') }, dir, 'strict');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
+  assert.equal(item('MARK').parentItem, 'AF');
+});
+
+test('different attachment bytes preserve both files despite different rights metadata', async t => {
+  const { db, dir, add } = fixture(t);
+  for (const key of ['A','B']) {
+    add(key, article);
+    writeFileSync(join(dir, 'files', key), '%PDF' + key);
+    db.prepare("INSERT INTO attachments VALUES(?,?,'paper.pdf','application/pdf',?)").run(key + 'F', key, 'files/' + key);
+    db.prepare('INSERT INTO web_file_data VALUES(?,?)').run(key + 'F', JSON.stringify({ rights: key }));
+  }
+  const { eligible } = await previewDuplicates(db, dir);
+  await mergeItems(db, { items: eligible[0].items }, dir, 'strict');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM attachments WHERE item_id='A'").get()!.n, 2);
+});
+
+test('strict identity uses the item type, item-level DOI, or a single valid ISBN on whole books', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const book = { ...article, DOI: '', itemType: 'book', edition: 'Second' };
+  add('BA', { ...book, ISBN: '0-306-40615-2' });
+  add('BB', { ...book, ISBN: '9780306406157' });
+  for (const k of ['CA','CB']) add(k, { ...book, itemType: 'bookSection', ISBN: '9780306406157' });
+  for (const k of ['IA','IB']) add(k, { ...book, ISBN: '9780306406158' });
+  for (const k of ['PA','PB']) add(k, { ...article, itemType: 'preprint', DOI: '10.1234/preprint' });
+  for (const k of ['SA','SB']) add(k, { itemType: 'statute', nameOfAct: 'An Act', dateEnacted: '2021',
+    DOI: '10.1234/act', creators: [{ creatorType: 'author', name: 'Assembly' }] });
+  const pairs = (await previewDuplicates(db, dir)).eligible;
+  assert.deepEqual(pairs.map(p => p.items[0].key).sort(), ['BA','PA','SA']);
+  for (const pair of pairs) await mergeItems(db, { items: pair.items }, dir, 'strict');
+  assert.equal(item('BB').deleted, 1);
+  await assert.rejects(mergeItems(db, { items: selection('CA','CB') }, dir, 'strict'), { status: 409 });
+});
+
+test('two books cannot merge across conflicting editions, identifiers or overlapping identifier groups', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const book = { ...article, itemType: 'book', DOI: '10.1234/book', ISBN: '9780306406157', edition: '1' };
+  add('A', book); add('B', { ...book, edition: '2' });
+  await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), /edition/);
+  db.exec("UPDATE items SET data=json_set(data,'$.edition','1','$.DOI','10.1234/other') WHERE id='B'");
+  await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), /DOI/);
+  add('C', { ...book, DOI: '10.1234/other', ISBN: '' });
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), { status: 409 });
+});
+
+test('the Duplicates source exposes near matches through normal search, sorting and pagination', async t => {
+  const { db, dir, add } = fixture(t);
+  add('A', { ...article, DOI: '', title: 'RÍVER: flooding', date: '2023' });
+  add('B', { ...article, title: 'River flooding', date: '2024' });
+  add('C', { ...article, title: 'River flooding', DOI: '10.1234/else', date: '2027' });
+  add('D', { ...article, title: 'A different article', DOI: '' });
+  const url = 'http://test/users/1/items/top?searchKey=nas-duplicates&sort=date&direction=asc';
+  const response = await webRead(new Request(url + '&q=flooding&limit=1&start=1'), db, dir);
+  assert.equal(response!.headers.get('Total-Results'), '2');
+  assert.equal((await response!.json())[0].key, 'B');
+  assert.equal(await (await webRead(new Request(url + '&format=keys'), db, dir))!.text(), 'A\nB');
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  db.exec("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='A'");
+  assert.equal((await webRead(new Request(url), db, dir))!.headers.get('Total-Results'), '0');
+});
+
+test('automatic merging can be switched off while identical files are being checked', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  for (const k of ['A','B']) {
+    add(k, article);
+    writeFileSync(join(dir,'files',k), 'same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  const job = mergeItems(db, { items: selection('A','B') }, dir, 'automatic');
+  db.exec("UPDATE web_settings SET data='false' WHERE key='nasAutomaticallyMergeDuplicates'");
+  await assert.rejects(job, /off/);
+  assert.ok(!item('B').deleted);
+  db.exec("INSERT INTO web_file_data VALUES('AF','{\"rights\":\"CC0\"}'),('BF','{\"rights\":\"CC BY\"}')");
+  await mergeItems(db, { items: selection('A','B'), preserveAttachmentMetadata: true }, dir);
+  assert.equal(db.prepare("SELECT count(*) n FROM attachments WHERE item_id='A'").get()!.n, 2);
+});
+
+test('automatic worker handles stored preferences on startup and later saves without an open browser', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const worker = automaticMerges(db, dir, async () => {}, 10);
+  async function waitForMerge(key: string) {
+    const deadline = Date.now() + 3000;
+    while (!item(key).deleted && Date.now() < deadline) await delay(10);
+    assert.equal(item(key).deleted, 1);
+  }
+  try {
+    add('A', article); add('B', article);
+    await delay(60);
+    assert.ok(!item('B').deleted);
+    db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+    await waitForMerge('B');
+    add('W', { ...article, DOI: '10.1234/news', itemType: 'newspaperArticle' });
+    add('X', { ...article, DOI: '10.1234/news', itemType: 'newspaperArticle' });
+    await waitForMerge('X');
+    db.exec("UPDATE web_settings SET data='false' WHERE key='nasAutomaticallyMergeDuplicates'");
+    add('Y', { ...article, DOI: '10.1234/later' });
+    add('Z', { ...article, DOI: '10.1234/later' });
+    await delay(60);
+    assert.ok(!item('Z').deleted);
+  } finally { await worker.close(); }
+});
+
+test('strict merges keep legacy mapped titles and recognize unambiguous native Desktop dates', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const data = { ...article, itemType:'case',title:'Smith v. Lee',caseName:'',dateDecided:'2024-01-00 January 2024' };
+  add('A',data);add('B',data);
+  const scan=()=>previewDuplicates(db,dir);
+  for (const date of ['2023-01-00 January 2024','2024-00-00 2024–25','0000-00-00 n.d.']) {
+    db.prepare("UPDATE items SET data=json_set(data,'$.dateDecided',?)").run(date);
+    assert.equal((await scan()).eligible.length,0);
+  }
+  for (const date of ['2024-03-15 15 mars 2024','2024-03-15 3/15/24','2024-01-00 January 2024']) {
+    db.prepare("UPDATE items SET data=json_set(data,'$.dateDecided',?)").run(date);
+    assert.equal((await scan()).eligible.length,1);
+  }
+  const {eligible}=await scan();
+  await mergeItems(db,{items:eligible[0].items},dir,'strict');
+  assert.equal(item('A').caseName,data.title);
+  assert.equal(JSON.parse(String(db.prepare("SELECT data FROM items WHERE id='A'").get()!.data)).title,data.title);
+  assert.equal(item('A').dateDecided,data.dateDecided);
+});
+
+test('identifier lookups track external writes, deletes and rolled-back edits', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const { refreshIdentifiers, uniqueIdentifierPair } = await import('./duplicate-identifiers.ts');
+  add('A', article);add('B', article);
+  const external=openLibrary(dir);
+  try {
+    refreshIdentifiers(db);
+    assert.ok(uniqueIdentifierPair(db,['A','B']));
+    external.prepare("INSERT INTO items(id,data,updated) VALUES('C',?,'2025')").run(JSON.stringify(article));
+    await assert.rejects(mergeItems(db,{items:selection('A','B')},dir,'strict'),{status:409});
+    external.exec("DELETE FROM items WHERE id='C'");
+    refreshIdentifiers(db);
+    assert.ok(uniqueIdentifierPair(db,['A','B']));
+    db.exec("BEGIN IMMEDIATE; UPDATE items SET data=json_set(data,'$.DOI','10.1234/else') WHERE id='B'");
+    refreshIdentifiers(db);
+    assert.ok(!uniqueIdentifierPair(db,['A','B']));
+    db.exec('ROLLBACK');
+    refreshIdentifiers(db);
+    assert.ok(uniqueIdentifierPair(db,['A','B']));
+  } finally { external.close(); }
+});
+
+test('large title buckets and mixed book identifiers preserve wildcard compatibility', async () => {
+  const { nearDuplicateKeys } = await import('./duplicate-matching.ts');
+  const records = new Map();
+  for (let i = 0; i < 12000; i++) records.set(String(i), { data:article });
+  const book = { ...article, itemType:'book', title:'Book', DOI:'', ISBN:'' };
+  records.set('bookA', {data:{...book, DOI:'10.1234/a',edition:'1'}});
+  records.set('bookB', {data:{...book, ISBN:'9780306406157',volume:'3'}});
+  records.set('bookC', {data:{...book, DOI:'10.1234/c',ISBN:'9783161484100',edition:'2',volume:'4'}});
+  const result=nearDuplicateKeys(records);
+  assert.equal(result.size,12002);
+  assert.ok(result.has('bookA') && result.has('bookB') && !result.has('bookC'));
+});
+
+test('late child creation and moves to a retired source fail without discarding existing edits', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  const { saveItem } = await import('./library.ts');
+  add('AAAA0001',article); add('BBBB0001',article);
+  add('NOTE0001',{ itemType:'note',parentItem:'BBBB0001',note:'earlier' });
+  await mergeItems(db, { items:selection('AAAA0001','BBBB0001') },dir,'strict');
+  for (const itemType of ['note','attachment']) {
+    const child = { key:'LATE0001',itemType,parentItem:'BBBB0001',title:'late',note:'text' };
+    const req = new Request('http://local/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([child])});
+    const result = await (await webWrite(req,db,dir))!.json();
+    assert.equal(result.failed['0'].code,409);
+    assert.throws(() => saveItem(db,{data:child}), {status:409});
+  }
+  const moved = new Request('http://local/users/1/items/NOTE0001', {method:'PATCH',
+    headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(item('NOTE0001').version)},
+    body:JSON.stringify({parentItem:'BBBB0001'})});
+  assert.equal((await webWrite(moved,db,dir))!.status,409);
+  assert.equal(item('NOTE0001').parentItem,'AAAA0001');
+  assert.equal(db.prepare("SELECT count(*) n FROM items WHERE data->>'$.parentItem'='BBBB0001'").get()!.n,0);
+});
+
+test('a mounted transfer blocks an automatic commit and releases it without a library clock change', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const { DatabaseSync } = await import('node:sqlite');
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  add('A', article); add('B', article);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  const snapshot = webVersion(db);
+  const barrier = new DatabaseSync(join(dir, '.mounted-import-test.sqlite'));
+  const job = mergeItems(db, { items: selection('A','B') }, dir, 'automatic');
+  barrier.exec('BEGIN EXCLUSIVE');
+  await assert.rejects(job, /import is transferring/);
+  const worker = automaticMerges(db, dir, async () => {}, 10);
+  try {
+    await delay(80);
+    assert.equal(webVersion(db), snapshot);
+    barrier.exec('ROLLBACK');
+    const deadline = Date.now() + 3000;
+    while (!item('B').deleted && Date.now() < deadline) await delay(10);
+    assert.equal(item('B').deleted, 1);
+  } finally { barrier.close(); await worker.close(); }
+});
+
+test('a pending or ready replacement protects both members of an identical-file group', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const k of ['A','B']) {
+    add(k, article);
+    writeFileSync(join(dir,'files',k), 'same bytes');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same.pdf','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  db.exec("CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER); INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  for (const [key, phase] of [['AF','pending'],['BF','ready']]) {
+    const job = mergeItems(db,{ items:selection('A','B') },dir,'automatic');
+    db.prepare('INSERT INTO web_uploads VALUES(?,?,unixepoch()+3600)').run(key,phase);
+    await assert.rejects(job, /replacement is still in progress/);
+    assert.equal(db.prepare('SELECT count(*) n FROM attachments').get()!.n, 2);
+    assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+    db.exec('DELETE FROM web_uploads');
+  }
+  db.exec("INSERT INTO web_uploads VALUES('AF','pending',unixepoch()-1),('BF','committed',unixepoch()+3600)");
+  await mergeItems(db,{ items:selection('A','B') },dir,'automatic');
+  assert.equal(item('B').deleted, 1);
+});
+
+test('automatic file comparisons reuse digests, recheck stamps and still read current metadata', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const { compareMergeFiles } = await import('./merge-files.ts');
+  const digests = { previous: new Map(), current: new Map() };
+  for (const k of ['A','B']) {
+    add(k,article);
+    writeFileSync(join(dir,'files',k),'PDF1');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same.pdf','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  const renamed = realpathSync(join(dir,'files','B'));
+  const { open } = await import('node:fs/promises');
+  const handle = await open(renamed);
+  const reads = t.mock.method(Object.getPrototypeOf(handle), 'read');
+  await handle.close();
+  const first = await compareMergeFiles(db,dir,['A','B'],undefined,digests);
+  assert.equal(first.duplicates.length,1);
+  const original = digests.current.get(renamed)!;
+  digests.previous = digests.current;
+  digests.current = new Map();
+  const initialReads = reads.mock.callCount();
+  assert.ok(initialReads > 0);
+  db.exec("INSERT INTO web_file_data VALUES('AF','{\"rights\":\"CC0\"}'),('BF','{\"rights\":\"CC BY\"}')");
+  await assert.rejects(mergeItems(db,{ items:selection('A','B') },dir,'strict',digests),/rights/);
+  assert.equal(digests.current.get(renamed)!.hash,original.hash);
+  assert.equal(reads.mock.callCount(), initialReads);
+  writeFileSync(renamed,'PDF2');
+  assert.throws(()=>first.verify(), /changed/);
+  assert.equal((await compareMergeFiles(db,dir,['A','B'],undefined,digests)).duplicates.length,0);
+  assert.notEqual(digests.current.get(renamed)!.hash,original.hash);
+});
+
+test('transient file comparison failures retry when the filesystem recovers without a database write', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  for (const k of ['A','B']) {
+    add(k,article);
+    db.prepare("INSERT INTO attachments VALUES(?,?,'p','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  const a=join(dir,'files','A'), b=join(dir,'files','B');
+  writeFileSync(a,'same'); symlinkSync(a,b);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  const revision = webVersion(db);
+  const worker = automaticMerges(db,dir,async()=>{},10);
+  try {
+    await delay(100);
+    assert.equal(webVersion(db),revision);
+    assert.ok(!item('B').deleted);
+    unlinkSync(b); writeFileSync(b,'same');
+    const deadline=Date.now()+3000;
+    while (!item('B').deleted && Date.now()<deadline) await delay(10);
+    assert.equal(item('B').deleted,1);
+  } finally { await worker.close(); }
 });

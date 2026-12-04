@@ -149,6 +149,19 @@ class LibraryImport(unittest.TestCase):
         again = self.run_import(); self.assertEqual((again['attachments'],again['items'],again['collections']), (0,0,0))
         self.assertEqual(self.dst.execute('SELECT data FROM items').fetchone()[0],'{}'); self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(),[])
 
+    def test_mounted_import_holds_transfer_barrier_until_files_are_published(self):
+        copy_files = imp.copy_files
+        def while_copying(*args):
+            marker, = self.options.data.glob('.mounted-import-*.sqlite')
+            with contextlib.closing(sqlite3.connect(marker.as_uri() + '?mode=ro', uri=True, timeout=0)) as probe:
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    probe.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+            return copy_files(*args)
+        with mock.patch.object(imp, 'copy_files', side_effect=while_copying) as publishing:
+            self.run_import()
+        publishing.assert_called_once()
+        self.assertEqual(list(self.options.data.glob('.mounted-import-*.sqlite')), [])
+
     def test_mounted_import_releases_full_metadata_between_references(self):
         import weakref
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:

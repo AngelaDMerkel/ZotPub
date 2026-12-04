@@ -26,6 +26,8 @@ import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
+import { automaticMerges } from './automatic-merge.ts';
+import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
 
@@ -46,6 +48,10 @@ const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN
 const events = changeFeed(db);
 retryFileCleanup(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
+const autoMerge = automaticMerges(db, dataDir, async () => {
+  retryFileCleanup(db, dataDir);
+  await naming.flush();
+});
 const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(dataDir, {
   getRenameSourceFiles: naming.enabled,
@@ -242,8 +248,15 @@ const server = createServer(async (req, res) => {
     }
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
     if (path === '/api/items' && method === 'GET') return json(res, 200, listItems(db, url.searchParams));
-    if (path === '/api/items/merge' && method === 'POST') {
-      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir);
+    if (path === '/api/duplicates/preview' && method === 'GET') {
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      res.setTimeout(0);
+      return json(res, 200, await previewDuplicates(db, dataDir, client.signal));
+    }
+    if (method === 'POST' && (path === '/api/items/merge' || path === '/api/duplicates/apply')) {
+      const mode = path === '/api/duplicates/apply' ? 'strict' : 'manual';
+      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir, mode);
       retryFileCleanup(db, dataDir);
       await naming.flush();
       return json(res, 200, { ...merged, version: webVersion(db) });
@@ -289,7 +302,8 @@ function stop() {
   directoryImports.close();
   events.close();
   // Allow archive and worker cleanup to drain after the last HTTP connection closes.
-  server.close(() => db.close());
+  const drained = autoMerge.close();
+  server.close(() => drained.then(() => db.close()));
 }
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);
