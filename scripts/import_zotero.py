@@ -738,6 +738,17 @@ def copy_files(options, src, dst, library, counts, rename_pdfs, targets, enabled
     return source_keys
 
 
+@contextlib.contextmanager
+def mounted_transfer(root):
+    # One advisory SQLite lock per transfer allows concurrent importers. The server
+    # only needs read access to probe it. A crashed importer leaves an unlocked file.
+    with tempfile.NamedTemporaryFile(dir=root, prefix='.mounted-import-', suffix='.sqlite') as marker:
+        os.fchmod(marker.fileno(), 0o644)  # Empty coordination file; contains no library data.
+        with contextlib.closing(sqlite3.connect(marker.name)) as barrier:
+            barrier.execute('BEGIN EXCLUSIVE')
+            yield
+
+
 def run(opts):
     opts.source = opts.source.resolve()
     opts.data = opts.data.resolve()
@@ -762,7 +773,8 @@ def run(opts):
     if not app_db.is_file() or app_db.samefile(source_db):
         raise ImportProblem('start the application once to initialize library.sqlite in a separate data directory')
     with contextlib.closing(sqlite3.connect(source_db.as_uri() + '?mode=ro&immutable=1', uri=True)) as src, \
-            contextlib.closing(sqlite3.connect(app_db.as_uri() + '?mode=rw', uri=True, timeout=30)) as dst:
+            contextlib.closing(sqlite3.connect(app_db.as_uri() + '?mode=rw', uri=True, timeout=30)) as dst, \
+            mounted_transfer(opts.data):
         src.row_factory = sqlite3.Row
         src.execute('PRAGMA trusted_schema=OFF')
         dst.execute('PRAGMA foreign_keys=ON')

@@ -2,8 +2,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { type BigIntStats, constants, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { RequestError } from './library.ts';
+import { RetryMergeError } from './library.ts';
 import { existingManagedFile, fileIdentity } from './managed-files.ts';
+
+// Keep only files examined during the current/preceding worker pass. A hit saves
+// the byte read; ownership, metadata and stamps are still verified at commit.
+type DigestPass = Map<string, { stamp: string; hash: string }>;
+export type FileDigests = { previous: DigestPass; current: DigestPass };
 
 type FileRow = { id: string; path: string; owner: string };
 type Candidate = FileRow & { absolute: string; stamp: string; identity: string };
@@ -16,11 +21,11 @@ function filesFor(db: DatabaseSync, keys: string[]): FileRow[] {
 }
 
 function stamp(s: BigIntStats) {
-  return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
+  return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].join(':');
 }
 
 function changed(): never {
-  throw new RequestError(409, 'An attachment changed during comparison. Review the merge again.');
+  throw new RetryMergeError('An attachment changed during comparison. Review the merge again.');
 }
 
 async function digest(file: Candidate, buffer: Buffer, signal?: AbortSignal) {
@@ -43,7 +48,7 @@ async function digest(file: Candidate, buffer: Buffer, signal?: AbortSignal) {
 
 // Read bytes before taking the SQLite write lock. A changed file or selection
 // invalidates the comparison before any metadata or filesystem cleanup commits.
-export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal) {
+export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
   const rows = filesFor(db, keys);
   const sizes = new Map<bigint, Candidate[]>();
   for (const row of rows) {
@@ -64,10 +69,12 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
     if (candidates.length < 2) continue;
     const byHash = new Map<string, Candidate[]>();
     for (const file of candidates) {
-      const hash = await digest(file, buffer, signal).catch((err) => {
+      const cached = cache?.current.get(file.absolute) ?? cache?.previous.get(file.absolute);
+      const hash = cached?.stamp === file.stamp ? cached.hash : await digest(file, buffer, signal).catch((err) => {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') changed();
         throw err;
       });
+      cache?.current.set(file.absolute, { stamp: file.stamp, hash });
       const group = byHash.get(hash) || [];
       group.push(file);
       byHash.set(hash, group);

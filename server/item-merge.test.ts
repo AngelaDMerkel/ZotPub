@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { cleanDeletedFiles } from './managed-files.ts';
@@ -826,4 +826,103 @@ test('late child creation and moves to a retired source fail without discarding 
   assert.equal((await webWrite(moved,db,dir))!.status,409);
   assert.equal(item('NOTE0001').parentItem,'AAAA0001');
   assert.equal(db.prepare("SELECT count(*) n FROM items WHERE data->>'$.parentItem'='BBBB0001'").get()!.n,0);
+});
+
+test('a mounted transfer blocks an automatic commit and releases it without a library clock change', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const { DatabaseSync } = await import('node:sqlite');
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  add('A', article); add('B', article);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  const snapshot = webVersion(db);
+  const barrier = new DatabaseSync(join(dir, '.mounted-import-test.sqlite'));
+  const job = mergeItems(db, { items: selection('A','B') }, dir, 'automatic');
+  barrier.exec('BEGIN EXCLUSIVE');
+  await assert.rejects(job, /import is transferring/);
+  const worker = automaticMerges(db, dir, async () => {}, 10);
+  try {
+    await delay(80);
+    assert.equal(webVersion(db), snapshot);
+    barrier.exec('ROLLBACK');
+    const deadline = Date.now() + 3000;
+    while (!item('B').deleted && Date.now() < deadline) await delay(10);
+    assert.equal(item('B').deleted, 1);
+  } finally { barrier.close(); await worker.close(); }
+});
+
+test('a pending or ready replacement protects both members of an identical-file group', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const k of ['A','B']) {
+    add(k, article);
+    writeFileSync(join(dir,'files',k), 'same bytes');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same.pdf','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  db.exec("CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER); INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  for (const [key, phase] of [['AF','pending'],['BF','ready']]) {
+    const job = mergeItems(db,{ items:selection('A','B') },dir,'automatic');
+    db.prepare('INSERT INTO web_uploads VALUES(?,?,unixepoch()+3600)').run(key,phase);
+    await assert.rejects(job, /replacement is still in progress/);
+    assert.equal(db.prepare('SELECT count(*) n FROM attachments').get()!.n, 2);
+    assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+    db.exec('DELETE FROM web_uploads');
+  }
+  db.exec("INSERT INTO web_uploads VALUES('AF','pending',unixepoch()-1),('BF','committed',unixepoch()+3600)");
+  await mergeItems(db,{ items:selection('A','B') },dir,'automatic');
+  assert.equal(item('B').deleted, 1);
+});
+
+test('automatic file comparisons reuse digests, recheck stamps and still read current metadata', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const { compareMergeFiles } = await import('./merge-files.ts');
+  const digests = { previous: new Map(), current: new Map() };
+  for (const k of ['A','B']) {
+    add(k,article);
+    writeFileSync(join(dir,'files',k),'PDF1');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same.pdf','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  const renamed = realpathSync(join(dir,'files','B'));
+  const { open } = await import('node:fs/promises');
+  const handle = await open(renamed);
+  const reads = t.mock.method(Object.getPrototypeOf(handle), 'read');
+  await handle.close();
+  const first = await compareMergeFiles(db,dir,['A','B'],undefined,digests);
+  assert.equal(first.duplicates.length,1);
+  const original = digests.current.get(renamed)!;
+  digests.previous = digests.current;
+  digests.current = new Map();
+  const initialReads = reads.mock.callCount();
+  assert.ok(initialReads > 0);
+  db.exec("INSERT INTO web_file_data VALUES('AF','{\"rights\":\"CC0\"}'),('BF','{\"rights\":\"CC BY\"}')");
+  await assert.rejects(mergeItems(db,{ items:selection('A','B') },dir,'strict',digests),/rights/);
+  assert.equal(digests.current.get(renamed)!.hash,original.hash);
+  assert.equal(reads.mock.callCount(), initialReads);
+  writeFileSync(renamed,'PDF2');
+  assert.throws(()=>first.verify(), /changed/);
+  assert.equal((await compareMergeFiles(db,dir,['A','B'],undefined,digests)).duplicates.length,0);
+  assert.notEqual(digests.current.get(renamed)!.hash,original.hash);
+});
+
+test('transient file comparison failures retry when the filesystem recovers without a database write', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  for (const k of ['A','B']) {
+    add(k,article);
+    db.prepare("INSERT INTO attachments VALUES(?,?,'p','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  const a=join(dir,'files','A'), b=join(dir,'files','B');
+  writeFileSync(a,'same'); symlinkSync(a,b);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  const revision = webVersion(db);
+  const worker = automaticMerges(db,dir,async()=>{},10);
+  try {
+    await delay(100);
+    assert.equal(webVersion(db),revision);
+    assert.ok(!item('B').deleted);
+    unlinkSync(b); writeFileSync(b,'same');
+    const deadline=Date.now()+3000;
+    while (!item('B').deleted && Date.now()<deadline) await delay(10);
+    assert.equal(item('B').deleted,1);
+  } finally { await worker.close(); }
 });

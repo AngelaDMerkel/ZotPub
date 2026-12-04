@@ -3,8 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks } from './note-links.ts';
-import { attachmentCopies, compareMergeFiles } from './merge-files.ts';
-import { attachmentConflict, assertStrictPair, automaticMergeEnabled, compareStrictFiles } from './strict-duplicates.ts';
+import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
+import { attachmentConflict, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
@@ -316,7 +316,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   }
 }
 
-export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' | 'automatic' = 'manual') {
+export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' | 'automatic' = 'manual', cache?: FileDigests) {
   ensureWebVersions(db);
   if (mode !== 'manual' && (Object.keys(input).some(field => field !== 'items') ||
       !Array.isArray(input.items) || input.items.length !== 2)) {
@@ -328,14 +328,16 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
   const [keep, ...others] = sources;
   const { data, dates } = combineMetadata(sources, object(input.fields ?? {}));
   const compare = mode !== 'manual' ? compareStrictFiles : compareMergeFiles;
-  const files = await compare(db, dataDir, sources.map(source => source.key));
+  const files = await compare(db, dataDir, sources.map(source => source.key), undefined, cache);
   return transaction(db, () => {
     const current = readSources(db, input.items);
     files.verify();
+    checkMountedImport(dataDir);
     if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
     if (mode !== 'manual') assertStrictPair(db, current, files.duplicates);
     const duplicates = mode === 'manual' && input.preserveAttachmentMetadata === true
       ? files.duplicates.filter(group => !attachmentConflict(db, [group])) : files.duplicates;
+    checkPendingReplacements(db, duplicates);
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);

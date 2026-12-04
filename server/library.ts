@@ -11,6 +11,11 @@ export class RequestError extends Error {
   }
 }
 
+// File/transfer conditions can clear without changing the library clock.
+export class RetryMergeError extends RequestError {
+  constructor(message: string) { super(409, message); }
+}
+
 // SQLite needs a real item row when a managed image moves under a legacy embedded note.
 export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
   if (db.prepare('SELECT 1 FROM items WHERE id=?').get(key)) return true;

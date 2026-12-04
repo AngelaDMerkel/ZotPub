@@ -1,7 +1,9 @@
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
+import { readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { RequestError } from './library.ts';
-import { attachmentCopies, compareMergeFiles } from './merge-files.ts';
+import { RequestError, RetryMergeError } from './library.ts';
+import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { schema } from './web-schema.ts';
 import { refreshIdentifiers, uniqueIdentifierPair } from './duplicate-identifiers.ts';
 import { bookISBN, isSource, normalizedDOI, sourceDate, sourceTitle } from './duplicate-matching.ts';
@@ -88,6 +90,34 @@ function sourceConflict(sources: Source[]) {
   return '';
 }
 
+// Probe again under the library's write lock, before retiring any source. An importer
+// that starts after that check cannot publish its metadata until the merge commits.
+export function checkMountedImport(root: string) {
+  for (const name of readdirSync(root)) {
+    if (!name.startsWith('.mounted-import-') || !name.endsWith('.sqlite')) continue;
+    const path = join(root, name);
+    let barrier: DatabaseSync | undefined;
+    try {
+      barrier = new DatabaseSync(path, { readOnly: true });
+      barrier.prepare('SELECT count(*) FROM sqlite_schema').get();
+    } catch (err) {
+      const code = ((err as { errcode?: number }).errcode ?? 0) % 256;
+      if (code === 14 && !statSync(path, { throwIfNoEntry: false })) continue; // finished during the probe
+      if (code === 5) throw new RetryMergeError('A mounted Desktop import is transferring files.');
+      throw err;
+    } finally { barrier?.close(); }
+  }
+}
+
+export function checkPendingReplacements(db: DatabaseSync, groups: FileGroups) {
+  if (!groups.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='web_uploads'").get()) return;
+  const ids = groups.flatMap(group => group.map(file => file.id));
+  if (db.prepare(`SELECT 1 FROM web_uploads WHERE phase!='committed' AND expires>=unixepoch()
+      AND item IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids))) {
+    throw new RetryMergeError('An attachment replacement is still in progress.');
+  }
+}
+
 export function attachmentConflict(db: DatabaseSync, groups: FileGroups) {
   if (!groups.length) return '';
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
@@ -122,13 +152,13 @@ export function attachmentConflict(db: DatabaseSync, groups: FileGroups) {
   return '';
 }
 
-export async function compareStrictFiles(db: DatabaseSync, dir: string, keys: string[], signal?: AbortSignal) {
+export async function compareStrictFiles(db: DatabaseSync, dir: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
   try {
-    return await compareMergeFiles(db, dir, keys, signal);
+    return await compareMergeFiles(db, dir, keys, signal, cache);
   } catch (err) {
     if ((err instanceof RequestError && err.status === 403) ||
         ['EACCES', 'EPERM', 'EIO', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code || '')) {
-      throw new RequestError(409, 'An attachment could not be read for comparison.');
+      throw new RetryMergeError('An attachment could not be read for comparison.');
     }
     throw err;
   }
@@ -184,6 +214,7 @@ export async function previewDuplicates(db: DatabaseSync, dir: string, signal?: 
     try {
       const files = await compareStrictFiles(db, dir, keys, signal);
       files.verify();
+      checkPendingReplacements(db, files.duplicates);
       const reason = attachmentConflict(db, files.duplicates);
       if (reason) throw new RequestError(409, reason);
       eligible.push(pair);

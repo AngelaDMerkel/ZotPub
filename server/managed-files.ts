@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { RequestError, transaction } from './library.ts';
+import { RequestError, RetryMergeError, transaction } from './library.ts';
 
 /** Resolve an existing managed file, including legacy names and readable year folders. */
 export function existingManagedFile(root: string, relative: string): string {
@@ -33,11 +33,11 @@ export function queueFileRemoval(db: DatabaseSync, root: string, relative: strin
   try {
     receipt = identity(existingManagedFile(root, relative));
   } catch {
-    if (expected) throw new RequestError(409, 'The duplicate attachment changed. Review the merge again.');
+    if (expected) throw new RetryMergeError('The duplicate attachment changed. Review the merge again.');
     // Missing, inaccessible or unmanaged file. Preserve any future occupant of this path.
     return;
   }
-  if (expected && receipt !== expected) throw new RequestError(409, 'The duplicate attachment changed. Review the merge again.');
+  if (expected && receipt !== expected) throw new RetryMergeError('The duplicate attachment changed. Review the merge again.');
   db.prepare('INSERT OR IGNORE INTO web_pending_unlinks(path) VALUES(?)').run(relative);
   db.prepare('INSERT OR REPLACE INTO web_unlink_identities(path,identity) VALUES(?,?)').run(
     relative,
