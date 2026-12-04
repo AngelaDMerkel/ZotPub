@@ -190,6 +190,18 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       remote: JSON.parse(String(r.remote)),
     });
   }
+  const retiredWithLocalEdits = new Set<string>();
+  for (const [key, data] of local.items) {
+    if (!cloudRetired.size) break;
+    if (data.deleted || same(data, bases.get(label('items', key))?.local)) continue;
+    const seen = new Set<string>();
+    let ancestor: string | undefined = key;
+    while (ancestor && !seen.has(ancestor)) {
+      if (cloudRetired.has(ancestor)) retiredWithLocalEdits.add(ancestor);
+      seen.add(ancestor);
+      ancestor = local.items.get(ancestor)?.parentItem;
+    }
+  }
   const unpublishedTrash = new Set<string>();
   function underUnpublishedTrash(key: string) {
     const path = new Set<string>();
@@ -290,7 +302,10 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       if (!base && kind === 'items' && l && !r && importHolds.has(id)) {
         reason = 'Possible duplicate: prior imports matched ' + importHolds.get(id)!.join(', ');
       }
-      if (kind === 'items' && l && !l.deleted && cloudRetired.has(key) && ((!r && !base) || r?.deleted)) {
+      if (
+        kind === 'items' && l && !l.deleted && cloudRetired.has(key) &&
+        (!r || r.deleted) && (!base || retiredWithLocalEdits.has(key))
+      ) {
         reason = 'This key was merged online: reconcile it with the surviving reference';
       }
       if (kind === 'items' && !l && r?.deleted && retired.has(key)) {
@@ -414,16 +429,23 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
     if (d?.parentItem) deps.push(['items', d.parentItem]);
     if (d?.parentCollection) deps.push(['collections', d.parentCollection]);
     for (const c of d?.collections || []) deps.push(['collections', c]);
+    // Check unchanged intermediate attachments as well as direct children.
+    if (cloudRetired.size && e.local && d?.parentItem && !d.deleted && !same(d, e.remote)) {
+      const seen = new Set<string>();
+      let ancestor: string | undefined = d.parentItem;
+      while (ancestor && !seen.has(ancestor)) {
+        seen.add(ancestor);
+        const parent = entries.get(label('items', ancestor));
+        const data = parent ? parent.next : local.items.get(ancestor) || remote.items.get(ancestor)?.data;
+        if (cloudRetired.has(ancestor) && (!data || data.deleted || parent?.conflict)) {
+          e.conflict = 'Move the child to the surviving reference before syncing';
+          break;
+        }
+        ancestor = data?.parentItem;
+      }
+    }
     for (const [kind, key] of deps) {
       const parent = entries.get(label(kind, key));
-      // A choice to keep the online predecessor in Trash must not publish new
-      // NAS children under it. Moving the child to the survivor releases it.
-      if (
-        kind === 'items' && !e.remote && !e.next?.deleted && cloudRetired.has(key) &&
-        (parent ? parent.next?.deleted : remote.items.get(key)?.data.deleted)
-      ) {
-        e.conflict = 'Move the child to the surviving reference before syncing';
-      }
       if (parent) {
         visit(parent);
         if (parent.conflict || !parent.next) e.conflict = 'Waiting for ' + kind + '/' + key;

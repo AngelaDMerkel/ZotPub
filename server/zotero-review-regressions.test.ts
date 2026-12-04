@@ -1091,3 +1091,40 @@ test('a verified NAS PDF seeds missing Zotero Storage while a different WebDAV c
     }
   }
 });
+
+test('a confirmed library applies a clean online merge and protects edits below an unchanged attachment', async (t) => {
+  for (const newNote of [false, true]) {
+    for (const emptied of [false, true]) {
+      const f = fixture(t);
+      f.cloud.save(a, { itemType: 'book', title: 'Retired' });
+      f.cloud.save(c, {
+        itemType: 'attachment',
+        parentItem: a,
+        linkMode: 'imported_file',
+        filename: 'p.pdf',
+      });
+      await f.first();
+      await f.run();
+      if (newNote) {
+        await f.write({
+          key: d,
+          itemType: 'annotation',
+          parentItem: c,
+          annotationType: 'highlight',
+          annotationText: 'NAS',
+        });
+      }
+      f.cloud.save(b, {
+        itemType: 'book',
+        title: 'Survivor',
+        relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + a },
+      });
+      if (emptied) f.cloud.remove(a);
+      else f.cloud.save(a, { ...f.cloud.items.get(a)!.data, deleted: 1 });
+      const result = await f.run();
+      assert.equal(result.phase, newNote ? 'Review needed' : 'Up to date', result.detail);
+      assert.equal(Boolean(state(f, a).deleted), !newNote);
+      assert(!f.cloud.items.has(d));
+    }
+  }
+});
