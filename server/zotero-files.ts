@@ -25,6 +25,7 @@ import { objectVersion, setWebFileHash } from './web-versions.ts';
 import { hasPendingFileWrites } from './strict-duplicates.ts';
 import {
   CloudError,
+  type Fields,
   type Progress,
   type RemoteLibrary,
   type RemoteObject,
@@ -425,6 +426,36 @@ async function download(
   }
 }
 
+function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, key: string, blocked?: Set<string>) {
+  const item = items.get(key)?.data;
+  if (
+    item?.itemType !== 'attachment' ||
+    !['imported_file', 'imported_url', 'embedded_image'].includes(item.linkMode)
+  ) return false;
+  const seen = new Set<string>();
+  while (key) {
+    if (items.get(key)?.data.deleted || blocked?.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    key = items.get(key)?.data.parentItem;
+  }
+  return true;
+}
+
+export function pruneFileConflicts(db: DatabaseSync, remote: RemoteLibrary, keys: SyncKeys) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_file_conflicts'").get()) return;
+  const conflicts = db.prepare('SELECT key FROM zotero_sync_file_conflicts').all();
+  if (!conflicts.length) return;
+  const localItems = currentIndex(db).items;
+  // A metadata hold can temporarily postpone a real file conflict. Retire
+  // the choice only when one copy is gone, trashed or no longer a stored file.
+  for (const conflict of conflicts) {
+    const key = String(conflict.key);
+    if (!activeAttachment(remote.items, key) || !activeAttachment(localItems, keys.local('items', key))) {
+      db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(key);
+    }
+  }
+}
+
 export function attachmentSync(db: DatabaseSync, dir: string) {
   return async (
     client: ZoteroClient,
@@ -442,31 +473,15 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         discardPart(db, dir, String(row.path));
       }
     });
-    const files = [...remote.items.values()].filter((row) => {
-      if (
-        row.data.itemType !== 'attachment' ||
-        !['imported_file', 'imported_url', 'embedded_image'].includes(row.data.linkMode)
-      ) return false;
-      const seen = new Set<string>();
-      let owner: RemoteObject | undefined = row;
-      while (owner) {
-        if (owner.data.deleted || held.has(owner.key) || seen.has(owner.key)) return false;
-        seen.add(owner.key);
-        owner = remote.items.get(owner.data.parentItem);
-      }
-      return true;
-    });
     const localItems = currentIndex(db).items;
+    const files = [...remote.items.values()].filter((row) => activeAttachment(remote.items, row.key, held));
     const problems: string[] = [];
     let quota = false, pendingUploads = 0;
     for (const [i, row] of files.entries()) {
       revision.check();
       const id = keys.local('items', row.key);
       const entity = localItems.get(id);
-      if (
-        !entity || entity.data.deleted ||
-        !['imported_url', 'imported_file', 'embedded_image'].includes(entity.data.linkMode)
-      ) continue;
+      if (!entity || !activeAttachment(localItems, id)) continue;
       const version = entity.version;
       if (objectVersion(db, 'items', id) !== version) {
         throw new LocalSyncChange('NAS attachment changed while preparing transfers.');
@@ -551,8 +566,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             !previous?.format || previous.md5 !== localHash || previous.sha !== info!.sha ||
             previous.mtime !== time || resource
           ) save(time);
-        } else if (!file && !remoteHash) continue;
-        else {
+        } else if (!file && !remoteHash) {
+          db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
+          continue;
+        } else {
           const both = !expand && file && remoteHash && (!previous || (localChanged && remoteChanged));
           let choice;
           if (both) {

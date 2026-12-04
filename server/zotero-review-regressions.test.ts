@@ -651,3 +651,27 @@ test('an unreadable snapshot does not block the next pending file or erase the p
   assert.deepEqual(f.db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(a), previous);
   assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'damaged archive');
 });
+
+test('retiring a conflicted attachment clears its file review entry with transfers disabled', async (t) => {
+  const f = fixture(t, true);
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_file',
+    filename: 'p.pdf',
+    contentType: 'application/pdf',
+  };
+  f.cloud.save(a, { ...data, md5: checksum('one') });
+  f.cloud.files.set(a, Buffer.from('one'));
+  await f.first();
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  writeFileSync(join(f.dir, path), 'local');
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, md5: checksum('two') });
+  f.cloud.files.set(a, Buffer.from('two'));
+  assert.match((await f.run()).detail, /Different attachment/);
+  assert.equal(JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'list', 'files'])).length, 1);
+  await f.restart(false);
+  f.cloud.remove(a);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.deepEqual(JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'list', 'files'])), []);
+  assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'local');
+});

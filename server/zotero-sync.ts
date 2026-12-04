@@ -1,3 +1,4 @@
+import { pruneFileConflicts } from './zotero-files.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
 import { type Entry, fingerprint, label, plan, recordConflicts } from './zotero-plan.ts';
@@ -461,6 +462,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       transaction(db, () => {
         checkLocal();
         recordConflicts(db, entries);
+        pruneFileConflicts(db, remote, keys);
       });
       retryFileCleanup(db, dir);
       await options.afterWrite?.();
