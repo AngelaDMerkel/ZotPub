@@ -49,7 +49,6 @@ services:
       LIBRARY_TOKEN: "${LIBRARY_TOKEN:?Set LIBRARY_TOKEN in .env}"
       LIBRARY_USERNAME: "${LIBRARY_USERNAME:-library}"
       LIBRARY_PASSWORD: "${LIBRARY_PASSWORD:-}"
-      TRANSLATION_SERVER_URL: http://translation:1969
     ports:
       - "51234:8080"
     volumes:
