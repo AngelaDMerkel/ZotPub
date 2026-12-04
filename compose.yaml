@@ -12,13 +12,7 @@ services:
     user: "${LIBRARY_UID:-1000}:${LIBRARY_GID:-1000}"
     ports:
       - "${LIBRARY_BIND_ADDRESS:-0.0.0.0}:${LIBRARY_PORT:-51234}:8080"
-    environment:
-      LIBRARY_TOKEN: "${LIBRARY_TOKEN:?Set LIBRARY_TOKEN in .env to a random secret of at least 32 characters}"
-      LIBRARY_USERNAME: "${LIBRARY_USERNAME:-library}"
-      LIBRARY_PASSWORD: "${LIBRARY_PASSWORD:-}"
-      DIRECTORY_IMPORT_MAX_GIB: "${DIRECTORY_IMPORT_MAX_GIB:-32}"
-      DIRECTORY_IMPORT_MAX_ENTRIES: "${DIRECTORY_IMPORT_MAX_ENTRIES:-100000}"
-      APP_ORIGIN: "${APP_ORIGIN:-}"
+    env_file: .env
     volumes:
       - "${LIBRARY_DATA:-library-data}:/data"
     healthcheck:

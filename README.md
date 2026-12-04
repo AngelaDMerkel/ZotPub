@@ -32,23 +32,16 @@ Save references and available PDFs from Chrome directly to a ZotPub collection. 
 
 ## Docker Compose
 
-1. Download `compose.yaml` from the latest ZotPub release into an empty directory.
-2. In that directory, create a file named `.env` containing `LIBRARY_TOKEN=` followed by a random secret of at least 32 characters. You can generate one with `openssl rand -hex 32`.
-3. Run `docker compose up -d`. Open `http://SERVER-IP:51234/library` on your local network. By default, sign in as `library` with your token. To choose a browser login, set `LIBRARY_USERNAME` and `LIBRARY_PASSWORD` in `.env` and rerun `docker compose up -d`. The Connector uses `LIBRARY_TOKEN`.
+Save `compose.yaml` and `.env` in the same directory. The latest ZotPub release includes a ready-to-use Compose file.
 
-Docker creates a persistent volume for your library. [Upgrading an existing installation](DEPLOY.md#upgrading-a-bind-mounted-library)
-
-### Compose example
+### `compose.yaml`
 
 ```yaml
 services:
   library:
     image: ghcr.io/angeladmerkel/zotpub-library:latest
     restart: unless-stopped
-    environment:
-      LIBRARY_TOKEN: "${LIBRARY_TOKEN:?Set LIBRARY_TOKEN in .env}"
-      LIBRARY_USERNAME: "${LIBRARY_USERNAME:-library}"
-      LIBRARY_PASSWORD: "${LIBRARY_PASSWORD:-}"
+    env_file: .env
     ports:
       - "51234:8080"
     volumes:
@@ -68,7 +61,23 @@ volumes:
   library-data:
 ```
 
+### `.env`
+
+Generate a token with `openssl rand -hex 32` and paste it after `LIBRARY_TOKEN=`.
+
+```dotenv
+LIBRARY_TOKEN=
+
+# Optional browser login
+# LIBRARY_USERNAME=reader
+# LIBRARY_PASSWORD=
+```
+
+Run `docker compose up -d` and open `http://SERVER-IP:51234/library`. By default, sign in as `library` with your token. Docker creates a persistent volume for your library. [Upgrading an existing installation](DEPLOY.md#upgrading-a-bind-mounted-library)
+
 ### Optional Compose settings
+
+The [release Compose file](compose.yaml) supports these overrides in `.env`.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
