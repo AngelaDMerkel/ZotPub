@@ -4,7 +4,7 @@ import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles } from './merge-files.ts';
-import { assertStrictPair, compareStrictFiles } from './strict-duplicates.ts';
+import { assertStrictPair, automaticMergeEnabled, compareStrictFiles } from './strict-duplicates.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
@@ -315,22 +315,23 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
   }
 }
 
-export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' = 'manual') {
+export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' | 'automatic' = 'manual') {
   ensureWebVersions(db);
-  if (mode === 'strict' && (Object.keys(input).some(field => field !== 'items') ||
+  if (mode !== 'manual' && (Object.keys(input).some(field => field !== 'items') ||
       !Array.isArray(input.items) || input.items.length !== 2)) {
-    throw new RequestError(400, 'Expected one reviewed pair of journal articles.');
+    throw new RequestError(400, 'Expected one pair of source records.');
   }
   const sources = readSources(db, input.items);
   // The first source is the record the user chose to keep.
   const [keep, ...others] = sources;
   const { data, dates } = combineMetadata(sources, object(input.fields ?? {}));
-  const compare = mode === 'strict' ? compareStrictFiles : compareMergeFiles;
+  const compare = mode !== 'manual' ? compareStrictFiles : compareMergeFiles;
   const files = await compare(db, dataDir, sources.map(source => source.key));
   return transaction(db, () => {
     const current = readSources(db, input.items);
     files.verify();
-    if (mode === 'strict') assertStrictPair(db, current, files.duplicates);
+    if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
+    if (mode !== 'manual') assertStrictPair(db, current, files.duplicates);
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);

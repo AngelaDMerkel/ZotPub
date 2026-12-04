@@ -26,6 +26,7 @@ import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
+import { automaticMerges } from './automatic-merge.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
@@ -47,6 +48,10 @@ const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN
 const events = changeFeed(db);
 retryFileCleanup(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
+const autoMerge = automaticMerges(db, dataDir, async () => {
+  retryFileCleanup(db, dataDir);
+  await naming.flush();
+});
 const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(dataDir, {
   getRenameSourceFiles: naming.enabled,
@@ -297,7 +302,8 @@ function stop() {
   directoryImports.close();
   events.close();
   // Allow archive and worker cleanup to drain after the last HTTP connection closes.
-  server.close(() => db.close());
+  const drained = autoMerge.close();
+  server.close(() => drained.then(() => db.close()));
 }
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);

@@ -574,7 +574,7 @@ test('strict preview explains ambiguous groups, incomplete identities and citati
   const { db, dir, add, selection } = fixture(t);
   const author = article.creators[0];
   const cases: [string, Record<string, unknown>, Record<string, unknown>, RegExp][] = [
-    ['type', {}, { itemType: 'book' }, /journal article/],
+    ['type', {}, { itemType: 'book' }, /same item type/],
     ['title', {}, { title: 'Ocean circulations' }, /Titles/],
     ['missing', { title: '' }, { title: '' }, /Titles/],
     ['role', {}, { creators: [{ ...author, creatorType: 'editor' }] }, /Creators/],
@@ -661,4 +661,74 @@ test('different attachment bytes preserve both files despite different rights me
   const { eligible } = await previewDuplicates(db, dir);
   await mergeItems(db, { items: eligible[0].items }, dir, 'strict');
   assert.equal(db.prepare("SELECT count(*) AS n FROM attachments WHERE item_id='A'").get()!.n, 2);
+});
+
+test('strict identity uses the item type, item-level DOI, or a single valid ISBN on whole books', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const book = { ...article, DOI: '', itemType: 'book', edition: 'Second' };
+  add('BA', { ...book, ISBN: '0-306-40615-2' });
+  add('BB', { ...book, ISBN: '9780306406157' });
+  for (const k of ['CA','CB']) add(k, { ...book, itemType: 'bookSection', ISBN: '9780306406157' });
+  for (const k of ['IA','IB']) add(k, { ...book, ISBN: '9780306406158' });
+  for (const k of ['PA','PB']) add(k, { ...article, itemType: 'preprint', DOI: '10.1234/preprint' });
+  for (const k of ['SA','SB']) add(k, { itemType: 'statute', nameOfAct: 'An Act', dateEnacted: '2021',
+    DOI: '10.1234/act', creators: [{ creatorType: 'author', name: 'Assembly' }] });
+  const pairs = (await previewDuplicates(db, dir)).eligible;
+  assert.deepEqual(pairs.map(p => p.items[0].key).sort(), ['BA','PA','SA']);
+  for (const pair of pairs) await mergeItems(db, { items: pair.items }, dir, 'strict');
+  assert.equal(item('BB').deleted, 1);
+  await assert.rejects(mergeItems(db, { items: selection('CA','CB') }, dir, 'strict'), { status: 409 });
+});
+
+test('two books cannot merge across conflicting editions, identifiers or overlapping identifier groups', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const book = { ...article, itemType: 'book', DOI: '10.1234/book', ISBN: '9780306406157', edition: '1' };
+  add('A', book); add('B', { ...book, edition: '2' });
+  await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), /edition/);
+  db.exec("UPDATE items SET data=json_set(data,'$.edition','1','$.DOI','10.1234/other') WHERE id='B'");
+  await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), /DOI/);
+  add('C', { ...book, DOI: '10.1234/other', ISBN: '' });
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), { status: 409 });
+});
+
+test('automatic merging can be switched off while identical files are being checked', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  for (const k of ['A','B']) {
+    add(k, article);
+    writeFileSync(join(dir,'files',k), 'same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same','application/pdf',?)").run(k+'F',k,'files/'+k);
+  }
+  const job = mergeItems(db, { items: selection('A','B') }, dir, 'automatic');
+  db.exec("UPDATE web_settings SET data='false' WHERE key='nasAutomaticallyMergeDuplicates'");
+  await assert.rejects(job, /off/);
+  assert.ok(!item('B').deleted);
+});
+
+test('automatic worker handles stored preferences on startup and later saves without an open browser', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const worker = automaticMerges(db, dir, async () => {}, 10);
+  async function waitForMerge(key: string) {
+    const deadline = Date.now() + 3000;
+    while (!item(key).deleted && Date.now() < deadline) await delay(10);
+    assert.equal(item(key).deleted, 1);
+  }
+  try {
+    add('A', article); add('B', article);
+    await delay(60);
+    assert.ok(!item('B').deleted);
+    db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+    await waitForMerge('B');
+    add('W', { ...article, DOI: '10.1234/news', itemType: 'newspaperArticle' });
+    add('X', { ...article, DOI: '10.1234/news', itemType: 'newspaperArticle' });
+    await waitForMerge('X');
+    db.exec("UPDATE web_settings SET data='false' WHERE key='nasAutomaticallyMergeDuplicates'");
+    add('Y', { ...article, DOI: '10.1234/later' });
+    add('Z', { ...article, DOI: '10.1234/later' });
+    await delay(60);
+    assert.ok(!item('Z').deleted);
+  } finally { await worker.close(); }
 });

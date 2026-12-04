@@ -1,20 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
+
+import { schema } from './web-schema.ts';
+export { schema };
 
 type Fields = Record<string, any>;
 type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string };
 type Entity = { key: string; version: number; data: Fields; updated: string };
-type Schema = {
-  itemTypes: Record<string, { fields: string[]; titleField?: string; nativeDates?: string[]; creators: string[] }>;
-  labels: {
-    itemTypes: Record<string, string>;
-    fields: Record<string, string>;
-    creatorTypes: Record<string, string>;
-  };
-};
-export const schema: Schema = JSON.parse(readFileSync(new URL('./web-schema.json', import.meta.url), 'utf8'));
 const library = {
   type: 'user',
   id: 1,

@@ -44,11 +44,9 @@ When you merge source records, the NAS compares the attached files by content. I
 
 ### Strict duplicate merging
 
-Open **Settings → Duplicate Articles → Preview merges…** to scan My Library. A pair qualifies when exactly two active, top-level references share a normalized DOI, both are journal articles, and their titles, ordered creators and publication year agree. Other populated citation fields must agree, including the full date when both records supply one. The scan ignores differences in DOI case and resolver prefixes. Records without a valid DOI are outside the scan.
+**Settings → Automatically Merge Duplicates** starts off. When enabled, the server checks the current library and later changes, including imports, after a quiet interval. Exactly two active, top-level sources of the same type must share an item-level DOI or, for whole books, a checksum-valid edition ISBN. Equivalent ISBN-10 and ISBN-13 forms match. The ISBN on a chapter or conference paper cannot identify that source. Titles, ordered creators and roles, and publication years must agree. Missing optional fields can be filled. Conflicting populated citation fields, ambiguous identifiers, and conflicting metadata on identical attachments require manual review.
 
-Expand **Eligible pairs** to see which record key will survive. The first key in sort order is kept. **Manual review** lists other repeated DOI groups and the reason each was skipped. Conflicting metadata on byte-identical attachments, such as titles or rights statements, also requires review.
-
-**Merge** rechecks each displayed pair before applying it. **Stop after this pair** leaves the remaining pairs for a later scan. A merge transfers child items and updates citation links. Restoring the retired source from Trash cannot undo the whole merge.
+The server rechecks record versions, identifier ownership, attachment metadata and the setting before committing each automatic merge. The first source key in sort order survives. Switching the setting off stops further automatic merges. Restoring a retired source from Trash cannot undo attachment consolidation or citation-link updates.
 
 ## Import from the Web Library
 
