@@ -67,6 +67,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
   const importHolds = applyBindings(db, keys, remote);
   for (const kind of kinds) for (const k of remote[kind].keys()) keys.local(kind, k);
   const index = currentIndex(db);
+  const ambiguousNotes = new Set<string>();
   const local: Objects = { items: new Map(), collections: new Map() };
   const retired = new Set<string>(),
     wrappers = new Map<string, string>(),
@@ -144,7 +145,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
           }
         }
       }
-      const data = project(kind, keys.convert(raw, id, true, kind));
+      const data = project(kind, keys.convert(raw, id, true, kind, () => ambiguousNotes.add(id)));
       local[kind].set(keys.cloud(kind, id), data);
       for (const uri of data.relations?.['dc:replaces'] || []) {
         const prefix = 'http://zotero.org/users/' + keys.user + '/items/';
@@ -236,7 +237,9 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
         }
       }
       const tag = label(kind, key), base = bases.get(tag);
-      if (base && same(base.local, l) && same(base.remote, r)) continue;
+      if (
+        base && !(kind === 'items' && ambiguousNotes.has(id)) && same(base.local, l) && same(base.remote, r)
+      ) continue;
       if (!r && l?.deleted && (!base || !base.remote && base.local?.deleted)) continue; // Never publish previously unlinked trash.
       let localStorage: Fields | undefined, remoteStorage: Fields | undefined;
       const storageFields = ['linkMode', 'filename', 'path'];
@@ -315,7 +318,10 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
         remoteStorage,
         base,
       };
-      if (reason) {
+      if (kind === 'items' && ambiguousNotes.has(id)) {
+        entry.conflict = 'Edit the note to identify ambiguous citation links before syncing';
+        entry.signature = fingerprint(entry.conflict, entry.source?.note, l, r);
+      } else if (reason) {
         entry.signature = fingerprint(reason, l, r);
         const saved = db.prepare(
           'SELECT choice FROM zotero_sync_conflicts WHERE kind=? AND key=? AND signature=?',

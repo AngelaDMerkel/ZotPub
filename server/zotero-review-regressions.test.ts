@@ -5,6 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { NoteLinks } from './note-links.ts';
 import { fixture, python } from './test-support/zotero.ts';
 import { webEntity } from './web-read.ts';
 const a = 'AAAA2222', b = 'BBBB2222', c = 'CCCC2222', d = 'DDDD2222';
@@ -1006,4 +1007,25 @@ test('an expired worker cannot rewind a new lease holder’s checkpoint, cache o
   assert.equal(f.db.prepare('SELECT version FROM zotero_sync_checkpoint').get()!.version, 99);
   assert.equal(f.db.prepare('SELECT version FROM zotero_sync_cache WHERE key=?').get(a)!.version, 99);
   assert.equal(f.db.prepare('SELECT choice FROM zotero_sync_conflicts WHERE key=?').get(a)!.choice, 'local');
+});
+
+test('ambiguous citation links hold only their note and editing it resumes sync', async (t) => {
+  const f = fixture(t);
+  const para = (label: string) =>
+    '<p><a href="http://zotero.org/users/1/items/' + b + '">' + label + '</a></p>';
+  const before = para('Personal') + para('Foreign');
+  await f.write({ key: a, itemType: 'note', note: before });
+  new NoteLinks(f.db).save(a, before, [true, false]);
+  await f.write({ key: a, note: para('Personal') + para('Personal') });
+  await f.write({ key: c, itemType: 'book', title: 'Independent' });
+  assert.equal((await f.first()).phase, 'Review needed');
+  assert(!f.cloud.items.has(a));
+  assert.equal(f.cloud.items.get(c)!.data.title, 'Independent');
+  assert.match(
+    String(f.db.prepare('SELECT reason FROM zotero_sync_conflicts WHERE key=?').get(a)!.reason),
+    /Edit the note/,
+  );
+  await f.write({ key: a, note: 'Corrected note' });
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.items.get(a)!.data.note, 'Corrected note');
 });

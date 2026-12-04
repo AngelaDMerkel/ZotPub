@@ -221,7 +221,13 @@ export class SyncKeys {
     this.bind(kind, id, key);
     return id;
   }
-  convert(input: Fields, localKey: string, outbound: boolean, kind: WebKind = 'items') {
+  convert(
+    input: Fields,
+    localKey: string,
+    outbound: boolean,
+    kind: WebKind = 'items',
+    onAmbiguous?: () => void,
+  ) {
     const key = (kind: WebKind, k: string) => outbound ? this.cloud(kind, k) : this.local(kind, k);
     const data = { ...input };
     if (data.parentItem) data.parentItem = key('items', data.parentItem);
@@ -234,7 +240,11 @@ export class SyncKeys {
         if (user || encoded) {
           const owner = user || encoded.replace(/%2f/gi, '/');
           const own = outbound ? (note ? flags[i++] : owner === '1') : owner === String(this.user);
-          if (own === null) throw new Error('Ambiguous citation ownership in ' + localKey);
+          if (own === null) {
+            if (!onAmbiguous) throw new Error('Ambiguous citation ownership in ' + localKey);
+            onAmbiguous();
+            return whole;
+          }
           onOwner?.(!!own);
           if (!own) return whole;
           prefix = prefix.replace(
