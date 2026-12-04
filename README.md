@@ -90,7 +90,7 @@ The [release Compose file](compose.yaml) supports these overrides in `.env`.
 ## Install the ZotPub Connector
 
 1. Extract `zotero-connector.zip` from the latest GitHub Release. In `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**. Select the folder containing `manifest.json`.
-2. Right-click the Connector icon and open **Options → General → Server connection**. On the Docker host, enter `http://127.0.0.1:51234` (or your chosen port). From another computer, enter the same base address you use to open the Web Library, such as `http://nas` through Tailscale Serve or `https://research.example.net`. [Tailscale HTTP setup](DEPLOY.md#http-with-tailscale-serve)
+2. Right-click the Connector icon and open **Options → General → Server connection**. On the Docker host, enter `http://127.0.0.1:51234` (or your chosen port). From another computer, enter the same base address you use to open the Web Library, such as `http://nas.example.ts.net` through Tailscale Serve or `https://research.example.net`. [Tailscale HTTP setup](DEPLOY.md#http-with-tailscale-serve)
 3. Paste the `LIBRARY_TOKEN` value from your `.env` and click **Connect**. [Connector installation and updates](connector/README.md#install-the-release)
 
 ![Pairing the Chrome Connector with a local ZotPub server and confirming the Connected status.](assets/connector-pairing.gif)

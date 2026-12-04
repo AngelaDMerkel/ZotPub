@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("directory", type=Path, help="unpacked extension directory")
-parser.add_argument("origin", help="HTTP or HTTPS server address, such as http://nas")
+parser.add_argument("origin", help="HTTP or HTTPS server address, such as http://nas.example.ts.net")
 parser.add_argument("--token-file", type=Path, help="read the bearer token from this file")
 args = parser.parse_args()
 if not (args.directory / "manifest.json").is_file() or not (args.directory / "nas-translators/index.json").is_file():

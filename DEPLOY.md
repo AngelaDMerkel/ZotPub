@@ -32,7 +32,7 @@ On the NAS, expose the library on port 80 within your tailnet. This example uses
 tailscale serve --bg --http=80 http://127.0.0.1:51234
 ```
 
-If the NAS has the Tailscale name `nas`, set `APP_ORIGIN=http://nas` in `.env` and run `docker compose up -d`. Use `http://nas` both to open the Web Library and to pair the Connector. If you choose another Serve port, include it in all three places. Tailscale encrypts the connection between tailnet devices. Use HTTPS for access across an untrusted network outside the tunnel. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve#use-https-and-http-servers)
+Copy the NAS’s full MagicDNS name from the Machines page in the Tailscale admin console. For example, if the name is `nas.example.ts.net`, set `APP_ORIGIN=http://nas.example.ts.net` in `.env` and run `docker compose up -d`. Use that same address to open the Web Library and pair the Connector. The full name avoids collisions with machines named `nas` when you move between networks. If you choose another Serve port, include it in all three places. Tailscale encrypts the connection between tailnet devices. Use HTTPS for access across an untrusted network outside the tunnel. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve#use-https-and-http-servers)
 
 ## Pair Chrome
 
