@@ -18,7 +18,7 @@ Select two or more references of the same item type and click the **Merge Source
 
 ![Three copies of a book compared side by side, with the title and publication date selected from different records.](assets/merge-source-records-dark.png)
 
-**Settings → Automatically Merge Duplicates** enables background merging for unambiguous same-type pairs with a shared DOI or, for whole books, an edition ISBN. It starts off. [Strict matching rules](DEPLOY.md#strict-duplicate-merging)
+**Duplicates** filters the normal library list to possible matches, including records with a matching title, author and nearby publication year. Select the records you want to merge and use **Merge Source Records**. **Settings → Automatically Merge Duplicates** enables background merging for unambiguous same-type pairs with a shared DOI or, for whole books, an edition ISBN. It starts off. [Strict matching rules](DEPLOY.md#strict-duplicate-merging)
 
 **Settings → Deduplicate Imports** is on by default. ZotPub matches incoming references by Zotero key, previous merges, or a unique DOI within the same item type. It fills missing fields, keeps local edits, and lists any ambiguous matches it skips in the import report.
 

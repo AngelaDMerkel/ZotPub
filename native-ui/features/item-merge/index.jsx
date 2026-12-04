@@ -64,6 +64,7 @@ function fieldOptions(records, field) {
 function MergeReview({ keys, queryOrder, close }) {
   const dispatch = useDispatch();
   const libraryKey = useSelector(state => state.current.libraryKey);
+  const inDuplicates = useSelector(state => state.current.isDuplicates);
   const compact = useSelector(state => state.device.isTouchOrSmall);
   const { itemTypeFields, mappings } = useSelector(state => state.meta);
   const [records, setRecords] = useState([]);
@@ -126,10 +127,13 @@ function MergeReview({ keys, queryOrder, close }) {
     try {
       const result = await request('/api/items/merge', 'POST', undefined, {
         items: ordered.map(({ key, version }) => ({ key, version })), fields: choices,
+        ...(inDuplicates && { preserveAttachmentMetadata: true }),
       });
       dispatch(remoteLibraryUpdate(libraryKey, result.version));
       dispatch(triggerSelectMode(false));
-      dispatch(navigate({ items: [result.key], noteKey: null, attachmentKey: null, view: 'item-details' }));
+      if (inDuplicates) dispatch({ type: 'NAS_REFRESH_DUPLICATES' });
+      dispatch(navigate({ items: inDuplicates ? [] : [result.key], noteKey: null, attachmentKey: null,
+        view: inDuplicates ? 'item-list' : 'item-details' }));
       close();
     } catch (err) {
       setError(err.message);

@@ -9,7 +9,7 @@ import { connector } from './connector.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
-import { webEntity } from './web-read.ts';
+import { webEntity, webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
@@ -692,6 +692,22 @@ test('two books cannot merge across conflicting editions, identifiers or overlap
   await assert.rejects(mergeItems(db, { items: selection('A','B') }, dir, 'strict'), { status: 409 });
 });
 
+test('the Duplicates source exposes near matches through normal search, sorting and pagination', async t => {
+  const { db, dir, add } = fixture(t);
+  add('A', { ...article, DOI: '', title: 'RÍVER: flooding', date: '2023' });
+  add('B', { ...article, title: 'River flooding', date: '2024' });
+  add('C', { ...article, title: 'River flooding', DOI: '10.1234/else', date: '2027' });
+  add('D', { ...article, title: 'A different article', DOI: '' });
+  const url = 'http://test/users/1/items/top?searchKey=nas-duplicates&sort=date&direction=asc';
+  const response = await webRead(new Request(url + '&q=flooding&limit=1&start=1'), db, dir);
+  assert.equal(response!.headers.get('Total-Results'), '2');
+  assert.equal((await response!.json())[0].key, 'B');
+  assert.equal(await (await webRead(new Request(url + '&format=keys'), db, dir))!.text(), 'A\nB');
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  db.exec("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='A'");
+  assert.equal((await webRead(new Request(url), db, dir))!.headers.get('Total-Results'), '0');
+});
+
 test('automatic merging can be switched off while identical files are being checked', async t => {
   const { db, dir, add, item, selection } = fixture(t);
   db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
@@ -704,6 +720,9 @@ test('automatic merging can be switched off while identical files are being chec
   db.exec("UPDATE web_settings SET data='false' WHERE key='nasAutomaticallyMergeDuplicates'");
   await assert.rejects(job, /off/);
   assert.ok(!item('B').deleted);
+  db.exec("INSERT INTO web_file_data VALUES('AF','{\"rights\":\"CC0\"}'),('BF','{\"rights\":\"CC BY\"}')");
+  await mergeItems(db, { items: selection('A','B'), preserveAttachmentMetadata: true }, dir);
+  assert.equal(db.prepare("SELECT count(*) n FROM attachments WHERE item_id='A'").get()!.n, 2);
 });
 
 test('automatic worker handles stored preferences on startup and later saves without an open browser', async t => {

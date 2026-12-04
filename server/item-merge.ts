@@ -4,7 +4,7 @@ import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles } from './merge-files.ts';
-import { assertStrictPair, automaticMergeEnabled, compareStrictFiles } from './strict-duplicates.ts';
+import { attachmentConflict, assertStrictPair, automaticMergeEnabled, compareStrictFiles } from './strict-duplicates.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
@@ -332,6 +332,8 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     files.verify();
     if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
     if (mode !== 'manual') assertStrictPair(db, current, files.duplicates);
+    const duplicates = mode === 'manual' && input.preserveAttachmentMetadata === true
+      ? files.duplicates.filter(group => !attachmentConflict(db, [group])) : files.duplicates;
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);
@@ -360,7 +362,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     reparentChildren(db, ids, keep.key, now);
     const links = new NoteLinks(db);
     const redirects = new Map(retired.map(key => [key, keep.key]));
-    for (const copies of files.duplicates) {
+    for (const copies of duplicates) {
       mergeAttachmentCopies(db, dataDir, copies, now, links);
       for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
     }

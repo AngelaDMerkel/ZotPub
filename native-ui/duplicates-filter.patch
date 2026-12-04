@@ -1,0 +1,297 @@
+diff --git a/src/js/actions/items-read.js b/src/js/actions/items-read.js
+index 872ea61..bc9233a 100644
+--- a/src/js/actions/items-read.js
++++ b/src/js/actions/items-read.js
+@@ -18,6 +18,10 @@ const fetchItems = (
+ 		const state = getState();
+ 		const config = 'config' in overrides ? overrides.config : state.config;
+ 		const { libraryKey } = 'current' in overrides ? overrides.current : state.current;
++		if (type === 'ITEMS_BY_QUERY' && state.current.isDuplicates) {
++			queryOptions = { ...queryOptions, searchKey: 'nas-duplicates' };
++			queryConfig = { ...queryConfig, duplicateRevision: state.query.duplicateRevision || 0 };
++		}
+ 		const api = getApiForItems({ config, libraryKey }, type, queryConfig);
+ 		const id = requestId || requestTracker.id++;
+ 		const abortController = getAbortController();
+@@ -348,6 +352,7 @@ const fetchItemKeys = (type, libraryKey, queryConfig = {}, queryOptions = {}) =>
+ 	return async (dispatch, getState) => {
+ 		const config = getState().config;
+ 		const api = getApiForItems({ config, libraryKey }, type, queryConfig);
++		if (type === 'ITEMS_BY_QUERY' && getState().current.isDuplicates) queryOptions = { ...queryOptions, searchKey: 'nas-duplicates' };
+ 		const response = await api.get({ ...escapeBooleanSearches(queryOptions, 'tag'), format: 'keys' });
+ 		const keys = (await response.getData().text()).split("\n").filter(k => k !== "");
+ 		return keys;
+diff --git a/src/js/actions/navigate.js b/src/js/actions/navigate.js
+index 1442bea..de238a2 100644
+--- a/src/js/actions/navigate.js
++++ b/src/js/actions/navigate.js
+@@ -31,6 +31,7 @@ const currentToPath = current => ({
+ 	library: current.libraryKey,
+ 	noteKey: current.noteKey,
+ 	publications: current.isMyPublications,
++	duplicates: current.isDuplicates,
+ 	qmode: current.qmode,
+ 	search: current.search,
+ 	tags: current.tags,
+diff --git a/src/js/actions/tags.js b/src/js/actions/tags.js
+index 3f4213d..ed24813 100644
+--- a/src/js/actions/tags.js
++++ b/src/js/actions/tags.js
+@@ -71,6 +71,10 @@ const fetchTagsBase = (type, queryConfig, queryOptions = {}) => {
+ 		const config = state.config;
+ 		const { libraryKey } = state.current;
+ 
++		if (type.endsWith('_IN_ITEMS_BY_QUERY') && state.current.isDuplicates) {
++			queryOptions = { ...queryOptions, searchKey: 'nas-duplicates' };
++			queryConfig = { ...queryConfig, duplicateRevision: state.query.duplicateRevision || 0 };
++		}
+ 		const api = getApi({ config, libraryKey }, type, queryConfig);
+ 
+ 		dispatch({
+diff --git a/src/js/common/navigation.js b/src/js/common/navigation.js
+index 2c2044c..3147702 100644
+--- a/src/js/common/navigation.js
++++ b/src/js/common/navigation.js
+@@ -1,6 +1,7 @@
+ const getQueryFromParams = params => {
+ 	const { collection, tags, search = '', qmode = 'titleCreatorYear' } = params;
+ 	const query = { collection, tag: tagsFromUrlPart(tags) || [], q: decodeURIComponent(search), qmode };
++	if(params.source === 'duplicates') query.duplicates = true;
+ 	if(typeof(query.collection) === 'undefined') {
+ 		delete query.collection;
+ 	}
+@@ -12,7 +13,7 @@ const tagsFromUrlPart = tags => tags ? tags.split(',').map(t => decodeURICompone
+ const tagsToUrlPart = tags => tags.map(t => encodeURIComponent(t)).join(',');
+ 
+ const makePath = (config, { library = null, collection = null,
+-	items = null, trash = false, publications = false, tags = null,
++	items = null, trash = false, publications = false, duplicates = false, tags = null,
+ 	search = null, qmode = null, view = null, noteKey = null, attachmentKey = null,
+ 	location = null } = {}
+ 	) => {
+@@ -34,6 +35,8 @@ const makePath = (config, { library = null, collection = null,
+ 		path.push('publications');
+ 	} else if(collection) {
+ 		path.push('collections', collection);
++	} else if(duplicates) {
++		path.push('duplicates');
+ 	}
+ 
+ 	if(tags && tags.length) {
+diff --git a/src/js/component/libraries.jsx b/src/js/component/libraries.jsx
+index 1e14ca3..cd66179 100644
+--- a/src/js/component/libraries.jsx
++++ b/src/js/component/libraries.jsx
+@@ -162,6 +162,7 @@ const Libraries = forwardRef((props, ref) => {
+ 	const { excludeLibraries, includeLibraries, pickerMode, libraryKey,
+ 		collectionKey, itemsSource, view } = props;
+ 	const dispatch = useDispatch();
++	const isDuplicates = useSelector(state => state.current.isDuplicates);
+ 	const libraries = useSelector(state => state.config.libraries);
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+ 	const treeRef = useRef();
+@@ -298,7 +299,7 @@ const Libraries = forwardRef((props, ref) => {
+ 		const isOpen = (!isTouchOrSmall && opened.includes(key)) ||
+ 			(isTouchOrSmall && view !== 'libraries' && libraryKey == key);
+ 		const isSelected = !isTouchOrSmall && libraryKey === key &&
+-			!collectionKey && ['top', 'query'].includes(itemsSource);
++			!collectionKey && (pickerMode || !isDuplicates) && ['top', 'query'].includes(itemsSource);
+ 
+ 		return {
+ 			libraryKey: key, shouldBeTabbableOnTouch, shouldBeTabbable, isOpen, isSelected,
+diff --git a/src/js/component/libraries/collection-tree.jsx b/src/js/component/libraries/collection-tree.jsx
+index ebe812f..b35d332 100644
+--- a/src/js/component/libraries/collection-tree.jsx
++++ b/src/js/component/libraries/collection-tree.jsx
+@@ -833,6 +833,7 @@ const CollectionTree = props => {
+ 	const levelWrapperRef = useRef(null);
+ 	const dataObjects = useSelector(state => state.libraries[parentLibraryKey]?.dataObjects);
+ 	const libraries = useSelector(state => state.config.libraries);
++	const isDuplicates = useSelector(state => state.current.isDuplicates);
+ 	const isTrash = useSelector(state => state.current.isTrash);
+ 	const isMyPublications = useSelector(state => state.current.isMyPublications);
+ 	const stateSelectedLibraryKey = useSelector(state => state.current.libraryKey);
+@@ -1050,6 +1051,18 @@ const CollectionTree = props => {
+ 				shouldBeTabbable = { shouldBeTabbable }
+ 				{ ...pick(rest, ['onFocusNext', 'onFocusPrev']) }
+ 			/>
++			{isMyLibrary && !pickerMode && <Node
++				aria-label="Duplicates" aria-selected={isCurrentLibrary && isDuplicates} aria-level={2}
++				className={cx('duplicates', { selected: isCurrentLibrary && isDuplicates })}
++				tabIndex={shouldBeTabbable ? "-2" : null}
++				onSelect={() => selectNode({ duplicates: true })}
++				dndData={{ targetType: 'duplicates', libraryKey: parentLibraryKey }} isReadOnly isFileUploadAllowed={false}
++				{...pick(rest, ['onFocusNext', 'onFocusPrev'])}
++			>
++				<Icon type="16/duplicate" className="touch" width="28" height="28" />
++				<Icon type="16/duplicate" className="mouse" width="16" height="16" />
++				<div className="truncate" title="Duplicates">Duplicates</div>
++			</Node>}
+ 			<TrashNode
+ 				level={ 2 }
+ 				pickerMode={pickerMode }
+diff --git a/src/js/component/title-updater.jsx b/src/js/component/title-updater.jsx
+index 51ade35..084c677 100644
+--- a/src/js/component/title-updater.jsx
++++ b/src/js/component/title-updater.jsx
+@@ -6,6 +6,7 @@ import { unescapeHTML } from '../utils';
+ const TitleUpdater = () => {
+ 	const libraryKey = useSelector(state => state.current.libraryKey);
+ 	const libraryName = useSelector(state => (state.config.libraries.find(l => l.key === libraryKey) || {}).name);
++	const isDuplicates = useSelector(state => state.current.isDuplicates);
+ 	const itemsSource = useSelector(state => state.current.itemsSource);
+ 	const collectionKey = useSelector(state => state.current.collectionKey);
+ 	const attachmentKey = useSelector(state => state.current.attachmentKey);
+@@ -24,7 +25,7 @@ const TitleUpdater = () => {
+ 
+ 		switch(itemsSource) {
+ 			case 'query':
+-				title.push('Search Results');
++				title.push(isDuplicates ? 'Duplicates' : 'Search Results');
+ 			break;
+ 			case 'trash':
+ 				title.push('Trash');
+@@ -55,7 +56,7 @@ const TitleUpdater = () => {
+ 	}, 50);
+ 
+ 	useEffect(() => { debouncedNotify(); } , [
+-		attachmentKey, attachmentItem, debouncedNotify, libraryName, itemsSource, item, selectedItemsKeys
++		attachmentKey, attachmentItem, debouncedNotify, libraryName, itemsSource, isDuplicates, item, selectedItemsKeys
+ 	]);
+ 
+ 	return null;
+diff --git a/src/js/component/touch-header-wrap.jsx b/src/js/component/touch-header-wrap.jsx
+index d811c28..b12de29 100644
+--- a/src/js/component/touch-header-wrap.jsx
++++ b/src/js/component/touch-header-wrap.jsx
+@@ -27,6 +27,7 @@ const TouchHeaderWrap = memo(({ className, variant }) => {
+ 	));
+ 	const attachmentKey = useSelector(state => state.current.attachmentKey);
+ 	const collectionKey = useSelector(state => state.current.collectionKey);
++	const isDuplicates = useSelector(state => state.current.isDuplicates);
+ 	const isMyPublications = useSelector(state => state.current.isMyPublications);
+ 	const isTrash = useSelector(state => state.current.isTrash);
+ 	const itemsSource = useSelector(state => state.current.itemsSource);
+@@ -75,14 +76,15 @@ const TouchHeaderWrap = memo(({ className, variant }) => {
+ 			collection: collectionKey,
+ 			library: libraryKey,
+ 			publications: isMyPublications,
++			duplicates: isDuplicates,
+ 			qmode,
+ 			search,
+ 			tags,
+ 			trash: isTrash,
+ 			view: 'item-list',
+ 		},
+-		label: itemsSourceLabel(itemsSource)
+-	}), [collectionKey, isMyPublications, isTrash, itemsSource, libraryKey, qmode, search, tags]);
++		label: isDuplicates ? 'Duplicates' : itemsSourceLabel(itemsSource)
++	}), [collectionKey, isDuplicates, isMyPublications, isTrash, itemsSource, libraryKey, qmode, search, tags]);
+ 
+ 	const itemNode = useMemo(() => {
+ 		if(!item || isSelectMode) {
+diff --git a/src/js/hooks/use-items-state.js b/src/js/hooks/use-items-state.js
+index 303d8a7..1d0aee3 100644
+--- a/src/js/hooks/use-items-state.js
++++ b/src/js/hooks/use-items-state.js
+@@ -53,13 +53,14 @@ const useSourceSignature = () => {
+ 	const libraryKey = useSelector(s => s.current.libraryKey);
+ 	const collectionKey = useSelector(s => s.current.collectionKey);
+ 	const search = useSelector(s => s.current.search);
++	const isDuplicates = useSelector(s => s.current.isDuplicates);
+ 	const qmode = useSelector(s => s.current.qmode);
+ 	const tags = useSelector(s => s.current.tags, shallowEqual);
+ 
+ 	if(itemsSource == 'collection') {
+ 		return `${libraryKey}-${collectionKey}`;
+ 	} else if(itemsSource == 'query') {
+-		return `${libraryKey}-query-${collectionKey}-${tags.join('-')}-${search}-${qmode}`;
++		return `${libraryKey}-query-${isDuplicates ? 'duplicates' : ''}-${collectionKey}-${tags.join('-')}-${search}-${qmode}`;
+ 	} else {
+ 		return `${libraryKey}-${itemsSource}`;
+ 	}
+diff --git a/src/js/reducers/current.js b/src/js/reducers/current.js
+index 4bebee2..fec98cb 100644
+--- a/src/js/reducers/current.js
++++ b/src/js/reducers/current.js
+@@ -81,6 +81,7 @@ const current = (state = stateDefault, action, { config = {}, device = {}, prefe
+ 			var params = getParamsFromPath(action.payload.location.pathname);
+ 			var search = params.search ? decodeURIComponent(params.search) : '';
+ 			var qmode = params.qmode || 'titleCreatorYear';
++			var isDuplicates = params.source === 'duplicates';
+ 			var isTrash = params.source === 'trash';
+ 			var isMyPublications = params.source === 'publications';
+ 			var collectionKey = params.collection || null;
+@@ -91,7 +92,7 @@ const current = (state = stateDefault, action, { config = {}, device = {}, prefe
+ 			var isSelectMode = itemKeys.length > 1 ? true : state.isSelectMode;
+ 			var view = params.view;
+ 			var libraryKey = getLibraryKey(params, config);
+-			var itemsSource = getItemsSource({ tags, search, collectionKey, isTrash, isMyPublications });
++			var itemsSource = isDuplicates ? 'query' : getItemsSource({ tags, search, collectionKey, isTrash, isMyPublications });
+ 			var searchState = state.searchState;
+ 			var itemKey = itemKeys && itemKeys.length === 1 ? itemKeys[0] : null
+ 			var location = params.locationType && params.locationValue ? {
+@@ -137,6 +138,7 @@ const current = (state = stateDefault, action, { config = {}, device = {}, prefe
+ 				isMyPublications,
+ 				isSearchMode: (itemsSource === 'query' && search.length > 0) || state.isSearchMode,
+ 				isSelectMode,
++				isDuplicates,
+ 				isTrash,
+ 				itemKey,
+ 				itemKeys: shallowEqual(itemKeys, state.itemKeys) ? state.itemKeys : itemKeys,
+diff --git a/src/js/reducers/query.js b/src/js/reducers/query.js
+index b5cc5c0..5a4682b 100644
+--- a/src/js/reducers/query.js
++++ b/src/js/reducers/query.js
+@@ -10,7 +10,7 @@ REQUEST_ITEMS_BY_QUERY, REQUEST_TAGS_IN_ITEMS_BY_QUERY, SORT_ITEMS, RESET_QUERY,
+ DROP_TAGS_IN_ITEMS_BY_QUERY, DROP_ITEMS_BY_QUERY, REQUEST_COLORED_TAGS_IN_ITEMS_BY_QUERY,
+ ERROR_COLORED_TAGS_IN_ITEMS_BY_QUERY, DROP_COLORED_TAGS_IN_ITEMS_BY_QUERY, RECEIVE_LIBRARY_SETTINGS,
+ RECEIVE_UPDATE_LIBRARY_SETTINGS, RECEIVE_DELETE_LIBRARY_SETTINGS, RECEIVE_UPDATE_MULTIPLE_ITEMS,
+-LOCATION_CHANGE } from '../constants/actions.js';
++LOCATION_CHANGE, COMPLETE_CATCHUP, RECEIVE_CREATE_ITEM, RECEIVE_CREATE_ITEMS } from '../constants/actions.js';
+ 
+ import { getParamsFromPath } from '../common/state';
+ import { getQueryFromParams } from '../common/navigation';
+@@ -34,6 +34,17 @@ const defaultState = {
+ };
+ 
+ const query = (state = defaultState, action, entireState) => {
++	// A change to either source can also remove its untouched partner from the filtered list.
++	if (state.current.duplicates && [RECEIVE_CREATE_ITEM, RECEIVE_CREATE_ITEMS, RECEIVE_UPDATE_ITEM,
++		RECEIVE_UPDATE_MULTIPLE_ITEMS, RECEIVE_DELETE_ITEM, RECEIVE_DELETE_ITEMS, RECEIVE_MOVE_ITEMS_TRASH,
++		RECEIVE_RECOVER_ITEMS_TRASH, COMPLETE_CATCHUP, 'NAS_REFRESH_DUPLICATES'].includes(action.type)) {
++		return { ...defaultState, current: state.current, duplicateRevision: (state.duplicateRevision || 0) + 1 };
++	}
++	if ([RECEIVE_ITEMS_BY_QUERY, RECEIVE_TAGS_IN_ITEMS_BY_QUERY, RECEIVE_COLORED_TAGS_IN_ITEMS_BY_QUERY].includes(action.type) &&
++		((action.queryOptions?.searchKey === 'nas-duplicates') !== Boolean(state.current.duplicates) ||
++		(state.current.duplicates && action.duplicateRevision !== (state.duplicateRevision || 0)))) {
++		return state;
++	}
+ 	const isTrash = entireState?.current?.isTrash;
+ 	const collectionKey = entireState?.current?.collectionKey;
+ 	const meta = entireState?.meta;
+@@ -42,9 +53,11 @@ const query = (state = defaultState, action, entireState) => {
+ 			var params = getParamsFromPath(action.payload.location.pathname);
+ 			var query = getQueryFromParams(params);
+ 			var isChanged = !deepEqual(query, state.current);
++			var scopeChanged = Boolean(query.duplicates) !== Boolean(state.current.duplicates);
+ 			return {
+ 				...state,
+ 				current: query,
++				...(scopeChanged && { requests: [], duplicateRevision: (state.duplicateRevision || 0) + 1 }),
+ 				totalResults: isChanged ? undefined : state.totalResults,
+ 				keys: isChanged ? [] : state.keys,
+ 				isFetching: false,
+diff --git a/src/js/routes.js b/src/js/routes.js
+index da2057e..6066d91 100644
+--- a/src/js/routes.js
++++ b/src/js/routes.js
+@@ -13,7 +13,7 @@ const location = `(?<locationType>pageNumber|annotationID|position|href)/(?<loca
+ 
+ const group = `/groups/(?<groupid>${any})/(?<groupslug>${anyOrEmpty})`;
+ const user = `/(?<userslug>${any})`;
+-const source = `(?<source>collections|trash|publications)`;
++const source = `(?<source>collections|trash|publications|duplicates)`;
+ const collection = `(?<collection>${singleId})`;
+ 
+ 

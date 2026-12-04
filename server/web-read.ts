@@ -4,6 +4,7 @@ import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
 
 import { schema } from './web-schema.ts';
+import { nearDuplicateKeys } from './duplicate-matching.ts';
 export { schema };
 
 type Fields = Record<string, any>;
@@ -433,6 +434,10 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   } else if (collection) source = (index.members.get(collection) || []).map((k) => index.items.get(k)!);
   else source = Array.from(index[resource].values());
 
+  if (resource === 'items' && params.get('searchKey') === 'nas-duplicates' && !parentKey) {
+    const candidates = nearDuplicateKeys(index.items);
+    source = source.filter(record => candidates.has(record.key));
+  }
   const keys = params.get(resource === 'items' ? 'itemKey' : 'collectionKey');
   const wanted = keys !== null ? new Set(keys.split(',')) : null;
   const search = (params.get(tagsRoute ? 'itemQ' : 'q') || '').trim().toLowerCase();
