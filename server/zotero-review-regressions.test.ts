@@ -457,3 +457,32 @@ test('fresh generated keys avoid the online manifest while earlier Desktop reser
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.items.size, 3);
 });
+
+test('ambiguous import receipts keep an edited local reference and child held across downloads and restart', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'Red wood' });
+  await f.write({ key: d, itemType: 'note', parentItem: a, note: 'Comment' });
+  f.db.exec(
+    "CREATE TABLE zotero_import_matches(source TEXT PRIMARY KEY,target TEXT);INSERT INTO zotero_import_matches VALUES('BBBB2222','AAAA2222'),('CCCC2222','AAAA2222')",
+  );
+  f.cloud.save(b, { itemType: 'book', title: 'Calcium' });
+  f.cloud.save(c, { itemType: 'book', title: 'Sodium' });
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert.equal(f.svc.status.comparison!.duplicateReferences, 1);
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await f.run()).phase, 'Review needed');
+    assert.equal(f.cloud.items.size, 2);
+    assert(!f.cloud.items.has(a) && !f.cloud.items.has(d));
+    assert.match(
+      String(f.db.prepare('SELECT reason FROM zotero_sync_conflicts WHERE key=?').get(a)!.reason),
+      /BBBB2222, CCCC2222/,
+    );
+    await f.restart();
+  }
+  await f.run();
+  await f.run();
+  choose(f, 'items', a, 'local');
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.items.get(d)!.data.parentItem, a);
+});

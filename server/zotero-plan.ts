@@ -32,37 +32,39 @@ export function fingerprint(...values: unknown[]) {
   return createHash('sha256').update(encode(values)).digest('hex');
 }
 function applyBindings(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_import_matches'").get()) return;
+  const held = new Map<string, string[]>();
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_import_matches'").get()) return held;
   const candidates = new Map<string, string[]>();
   const localItems = currentIndex(db).items;
-  for (const r of db.prepare('SELECT source,target FROM zotero_import_matches').iterate()) {
+  for (const r of db.prepare('SELECT source,target FROM zotero_import_matches ORDER BY source').iterate()) {
     const source = String(r.source), target = String(r.target);
-    if (
-      source === target || !remote.items.has(source) || !localItems.has(target) || localItems.has(source) ||
-      remote.items.has(keys.cloud('items', target)) ||
-      (keys.reverse.items.has(source) && keys.reverse.items.get(source) !== source)
-    ) continue;
+    if (source === target || !remote.items.has(source) || !localItems.has(target)) continue;
     const matches = candidates.get(target) || [];
     matches.push(source);
     candidates.set(target, matches);
   }
   for (const [target, matches] of candidates) {
-    if (matches.length !== 1) continue;
+    const key = keys.cloud('items', target);
     if (
-      db.prepare("SELECT 1 FROM zotero_sync_base WHERE kind='items' AND key=?").get(
-        keys.cloud('items', target),
-      )
+      remote.items.has(key) ||
+      db.prepare("SELECT 1 FROM zotero_sync_base WHERE kind='items' AND key=?").get(key)
     ) continue;
+    const source = matches[0], owner = keys.reverse.items.get(source);
+    if (matches.length !== 1 || localItems.has(source) || (owner && owner !== source)) {
+      held.set(target, matches);
+      continue;
+    }
     db.prepare("INSERT OR IGNORE INTO zotero_sync_bindings VALUES('items',?,?)").run(target, matches[0]);
     const saved = db.prepare("SELECT remote FROM zotero_sync_bindings WHERE kind='items' AND local=?").get(
       target,
     );
     if (saved?.remote === matches[0]) keys.bind('items', target, matches[0]);
   }
+  return held;
 }
 
 export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
-  applyBindings(db, keys, remote);
+  const importHolds = applyBindings(db, keys, remote);
   for (const kind of kinds) for (const k of remote[kind].keys()) keys.local(kind, k);
   const index = currentIndex(db);
   const local: Objects = { items: new Map(), collections: new Map() };
@@ -281,6 +283,9 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
         ) {
           reason = 'Possible duplicate attachment: compare files before uploading another copy';
         }
+      }
+      if (!base && kind === 'items' && l && !r && importHolds.has(id)) {
+        reason = 'Possible duplicate: prior imports matched ' + importHolds.get(id)!.join(', ');
       }
       if (!base && kind === 'items' && l && !r && cloudRetired.has(key)) {
         reason = 'This key was merged online: reconcile it with the surviving reference';
