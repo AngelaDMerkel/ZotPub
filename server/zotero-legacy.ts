@@ -97,13 +97,26 @@ export function migrateRelationOwners(db: DatabaseSync, keys: SyncKeys, resource
         const match = /^https?:\/\/zotero\.org\/users\/1\/(items|collections)\/([\w-]+)$/i.exec(uri);
         if (match?.[1] !== resource || !prior.includes(uri)) return [uri];
         if (resource === 'collections' && !validKey(match[2])) return [uri];
-        changed = true;
         const alias = uri.replace('://zotero.org/', '://www.zotero.org/');
         const target = uri.split('/').pop()!;
         const own = uri.replace(
           '/users/1/' + resource + '/' + target,
           '/users/' + keys.user + '/' + resource + '/' + (keys.maps[resource].get(target) || target),
         );
+        if (
+          resource === 'collections' && !prior.includes(own) &&
+          db.prepare('SELECT 1 FROM collections WHERE id=?').get(target)
+        ) {
+          // Earlier sync published the literal /users/1/ URI for a NAS collection,
+          // so an identical remote receipt does not prove a foreign destination.
+          // Leave both interpretations visible to the normal field conflict review.
+          db.prepare(
+            "UPDATE zotero_sync_base SET local=json_remove(local,'$.relations'),remote=json_remove(remote,'$.relations') WHERE kind=? AND key=?",
+          )
+            .run(kind, keys.cloud(kind as 'items' | 'collections', id));
+          return [uri];
+        }
+        changed = true;
         return prior.includes(own) ? [uri, alias] : [alias];
       });
       if (changed) data.relations[predicate] = [...new Set(values)];

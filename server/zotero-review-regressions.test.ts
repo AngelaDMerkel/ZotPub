@@ -778,3 +778,28 @@ test('a regular PDF discovers supplemental files on a new object revision even w
   const stored = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
   assert.deepEqual(readFileSync(join(f.dir, stored)), readFileSync(zip));
 });
+
+test('ambiguous legacy collection ownership requires a choice and preserves the selected destination', async (t) => {
+  for (const side of ['local', 'remote']) {
+    const f = fixture(t), uri = 'http://zotero.org/users/1/collections/' + b;
+    f.cloud.save(b, { name: 'Matching local key' }, f.cloud.collections);
+    f.cloud.save(a, { name: 'Shelf', relations: { 'owl:sameAs': [uri] } }, f.cloud.collections);
+    await f.first();
+    f.db.prepare("UPDATE web_collection_data SET data=json_set(data,'$.relations',json(?)) WHERE key=?").run(
+      JSON.stringify({ 'owl:sameAs': [uri] }),
+      a,
+    );
+    f.db.exec("DELETE FROM zotero_sync_migrations WHERE name='collection-relation-owners'");
+    await f.restart();
+    const pending = await f.run();
+    assert.equal(pending.phase, 'Review needed', pending.detail);
+    assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [uri]);
+    choose(f, 'collections', a, side);
+    assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+    const expected = side === 'local' ? uri.replace('/1/', '/42/') : uri;
+    assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [expected]);
+    await f.restart();
+    assert.equal((await f.run()).phase, 'Up to date');
+    assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [expected]);
+  }
+});
