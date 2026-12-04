@@ -287,7 +287,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       if (!base && kind === 'items' && l && !r && importHolds.has(id)) {
         reason = 'Possible duplicate: prior imports matched ' + importHolds.get(id)!.join(', ');
       }
-      if (!base && kind === 'items' && l && !r && cloudRetired.has(key)) {
+      if (kind === 'items' && l && !l.deleted && cloudRetired.has(key) && ((!r && !base) || r?.deleted)) {
         reason = 'This key was merged online: reconcile it with the surviving reference';
       }
       if (kind === 'items' && !l && r?.deleted && retired.has(key)) {
@@ -410,6 +410,14 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
     for (const c of d?.collections || []) deps.push(['collections', c]);
     for (const [kind, key] of deps) {
       const parent = entries.get(label(kind, key));
+      // A choice to keep the online predecessor in Trash must not publish new
+      // NAS children under it. Moving the child to the survivor releases it.
+      if (
+        kind === 'items' && !e.remote && !e.next?.deleted && cloudRetired.has(key) &&
+        (parent ? parent.next?.deleted : remote.items.get(key)?.data.deleted)
+      ) {
+        e.conflict = 'Move the child to the surviving reference before syncing';
+      }
       if (parent) {
         visit(parent);
         if (parent.conflict || !parent.next) e.conflict = 'Waiting for ' + kind + '/' + key;

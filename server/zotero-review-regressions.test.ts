@@ -943,3 +943,25 @@ test('a missing archive checksum falls back to bounded byte verification and a c
   assert.deepEqual(readFileSync(stored()), primaryOnly);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
 });
+
+test('first sync holds a live NAS predecessor and its new note while the online predecessor is in Trash', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'Original', publisher: 'NAS addition' });
+  await f.write({ key: c, itemType: 'note', parentItem: a, note: 'Field notes' });
+  f.cloud.save(a, { itemType: 'book', title: 'Original', deleted: 1 });
+  f.cloud.save(b, {
+    itemType: 'book',
+    title: 'Survivor',
+    relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + a },
+  });
+  assert.equal((await f.first()).phase, 'Review needed');
+  assert(!state(f, a).deleted);
+  assert(!f.cloud.items.has(c));
+  assert.equal(f.cloud.items.get(a)!.data.publisher, undefined);
+  choose(f, 'items', a, 'remote');
+  await f.run();
+  assert(!f.cloud.items.has(c));
+  await f.write({ key: c, parentItem: b });
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.items.get(c)!.data.parentItem, b);
+});
