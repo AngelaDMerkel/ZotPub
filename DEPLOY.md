@@ -87,7 +87,7 @@ For conflicting fields, choose the NAS or online values with `--keep local` or `
 docker compose exec library python3 scripts/zotero_sync_review.py resolve items ABCD2345 --keep local --revision REVIEW_REVISION
 ```
 
-Select Sync or let the next background pass apply the decision. A subsequent edit invalidates the reviewed choice. For an archived snapshot, ZotPub compares the checksum of the complete stored ZIP. A change to an image or stylesheet downloads even when the primary document and its timestamp are unchanged. If both copies changed, the file stays in review until you choose which one to keep. The choice applies to the specific archive you reviewed. A permanent API validation error is listed against its object. Correct its data and sync again; unrelated records can proceed.
+Select Sync or let the next background pass apply the decision. A subsequent edit invalidates the reviewed choice. For an archived snapshot, ZotPub compares the checksum of the complete stored ZIP. A change to an image or stylesheet downloads even when the primary document and its timestamp are unchanged. If both copies changed, the file stays in review until you choose which one to keep. The choice applies to the specific archive you reviewed. The Web Library opens the primary document of a bundled PDF in its reader. The attachment download retains the original ZIP and supplements. A permanent API validation error is listed against its object. Correct its data and sync again; unrelated records can proceed.
 
 ## PDF filenames on disk
 

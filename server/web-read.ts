@@ -8,7 +8,7 @@ import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
 export { schema };
 
 type Fields = Record<string, any>;
-type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string };
+type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string; pdfMember?: string };
 type Entity = { key: string; version: number; data: Fields; updated: string };
 const library = {
   type: 'user',
@@ -134,6 +134,13 @@ function indexLibrary(db: DatabaseSync) {
     data.dateModified = updated;
     items.set(key, { key, data, version, updated });
   }
+  const pdfMembers = new Map<string, string>();
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()) {
+    const members = db.prepare("SELECT id,primaryPath FROM zotero_zip_formats WHERE primaryPath IS NOT NULL AND contentType='application/pdf'");
+    for (const z of members.iterate()) {
+      pdfMembers.set(String(z.id), String(z.primaryPath));
+    }
+  }
   for (
     const row of db.prepare(
       `SELECT a.*,o.data AS overlay,h.md5 AS storedHash FROM attachments a
@@ -141,6 +148,7 @@ function indexLibrary(db: DatabaseSync) {
     ).iterate()
   ) {
     const file = row as unknown as FileInfo;
+    if (file.mime === 'application/zip') file.pdfMember = pdfMembers.get(file.id);
     files.set(file.id, file);
     const existing = items.get(file.id);
     const parent = items.get(file.item_id);
@@ -157,6 +165,7 @@ function indexLibrary(db: DatabaseSync) {
       ...existing?.data,
       ...JSON.parse(String(row.overlay || '{}')),
     };
+    if (file.pdfMember) data.contentType = 'application/pdf';
     if (row.storedHash) {
       if (data.md5 !== row.storedHash) delete data.mtime;
       data.md5 = String(row.storedHash);
@@ -240,19 +249,19 @@ function envelope(index: LibraryIndex, kind: WebKind, record: Entity, dataDir?: 
     const file = index.files.get(key);
     if (file) {
       links.enclosure = {
-        href: '/files/' + encodeURIComponent(key),
+        href: '/files/' + encodeURIComponent(key) + (file.pdfMember ? '/archive' : ''),
         type: file.mime,
         length: fileSize(dataDir, file),
         title: file.name,
       };
     }
     const candidates = childKeys.map((k) => index.files.get(k)).filter((f): f is FileInfo => Boolean(f));
-    const best = candidates.find((f) => f.mime === 'application/pdf') || candidates[0];
+    const best = candidates.find((f) => f.pdfMember || f.mime === 'application/pdf') || candidates[0];
     if (best) {
       links.attachment = {
         ...self(href('items', best.id)),
-        attachmentType: best.mime,
-        attachmentSize: fileSize(dataDir, best),
+        attachmentType: best.pdfMember ? 'application/pdf' : best.mime,
+        ...(best.pdfMember ? {} : { attachmentSize: fileSize(dataDir, best) }),
       };
     }
   }
@@ -400,7 +409,8 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
     const file = '/files/' + encodeURIComponent(item);
     if (route.slice(3).join('/') === 'view/url') return response(file, revision, undefined, 200, true);
     if (route.length === 3 || route.slice(3).join('/') === 'view') {
-      return new Response(null, { status: 302, headers: { Location: file } });
+      const location = route.length === 3 && stored.pdfMember ? file + '/archive' : file;
+      return new Response(null, { status: 302, headers: { Location: location } });
     }
     return error(404, 'Unknown file endpoint.');
   }

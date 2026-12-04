@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -236,6 +236,63 @@ test('the strict apply route rechecks a preview even when the two reviewed versi
     assert.equal(response.status, 200);
     assert.equal((await response.json()).key, 'A');
     assert.equal((await apply()).status, 409);
+  } finally {
+    db.close();
+    await live.stop();
+  }
+});
+
+test('a bundled PDF opens inline with byte ranges and the raw download retains its supplemental files', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-pdf-view-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const token = randomBytes(32).toString('hex');
+  const live = await start(root, token);
+  const headers = { authorization: 'Bearer ' + token };
+  const db = new DatabaseSync(join(root, 'library.sqlite'));
+  try {
+    const path = join(root, 'files', 'paper.zip');
+    const archive = (value: string) =>
+      execFileSync('python3', [
+        '-c',
+        "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); z.writestr('folder/paper.pdf',sys.argv[2]); z.writestr('extra.txt','supplement'); z.close()",
+        path,
+        value,
+      ]);
+    const pdf = '%PDF-1.7 archived bytes';
+    archive(pdf);
+    const insert = db.prepare("INSERT INTO items(id,data,updated) VALUES(?,?,'2026-01-01')");
+    insert.run('BOOK', JSON.stringify({ itemType: 'book', title: 'Book' }));
+    insert.run(
+      'PDF',
+      JSON.stringify({
+        itemType: 'attachment',
+        parentItem: 'BOOK',
+        linkMode: 'imported_file',
+        contentType: 'application/pdf',
+        filename: 'paper.pdf',
+      }),
+    );
+    db.exec(
+      "INSERT INTO attachments VALUES('PDF','BOOK','paper.pdf.zip','application/zip','files/paper.zip'); CREATE TABLE zotero_zip_formats(id TEXT PRIMARY KEY,primaryPath TEXT,contentType TEXT); INSERT INTO zotero_zip_formats VALUES('PDF','folder/paper.pdf','application/pdf')",
+    );
+    const api = live.origin + '/zapi/users/1/items/';
+    const meta = await (await fetch(api + 'BOOK', { headers })).json();
+    assert.equal(meta.links.attachment.attachmentType, 'application/pdf');
+    const view = live.origin + await (await fetch(api + 'PDF/file/view/url', { headers })).text();
+    const head = await fetch(view, { method: 'HEAD', headers });
+    assert.equal(head.headers.get('content-length'), String(pdf.length));
+    assert.equal(head.headers.get('content-type'), 'application/pdf');
+    assert.match(head.headers.get('content-disposition')!, /^inline/);
+    const parts = await Promise.all(
+      ['bytes=0-4', 'bytes=-5'].map((range) => fetch(view, { headers: { ...headers, range } })),
+    );
+    assert(parts.every((r) => r.status === 206));
+    assert.deepEqual(await Promise.all(parts.map((r) => r.text())), ['%PDF-', 'bytes']);
+    const original = await fetch(api + 'PDF/file', { headers });
+    assert.deepEqual(Buffer.from(await original.arrayBuffer()), readFileSync(path));
+    const revised = '%PDF-1.7 replacement';
+    archive(revised);
+    assert.equal(await (await fetch(view, { headers })).text(), revised);
   } finally {
     db.close();
     await live.stop();

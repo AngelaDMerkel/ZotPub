@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { archivedPdfReader } from './archived-pdf.ts';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -92,8 +93,14 @@ function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
+const pdfReader = archivedPdfReader();
 function openAttachment(id: string) {
-  const lookup = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
+  const hasArchives = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get();
+  const lookup = hasArchives
+    ? db.prepare(`SELECT a.name,a.mime,a.path,z.primaryPath AS pdfMember FROM attachments a
+        LEFT JOIN zotero_zip_formats z ON z.id=a.id AND z.contentType='application/pdf'
+          AND a.mime='application/zip' WHERE a.id=?`)
+    : db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
   for (let attempt = 0; attempt < 2; attempt++) {
     const row = lookup.get(id);
     if (!row) throw new RequestError(404, 'Attachment not found.');
@@ -111,8 +118,22 @@ function openAttachment(id: string) {
   }
   throw new RequestError(404, 'Attachment file is missing.');
 }
-function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
-  const { fd, row, path } = openAttachment(id);
+async function attachment(req: IncomingMessage, res: ServerResponse, id: string, archive: boolean) {
+  const { fd: stored, row, path } = openAttachment(id);
+  let fd = stored;
+  if (row.pdfMember && !archive) {
+    try {
+      fd = await pdfReader.open(stored, String(row.pdfMember));
+    } finally {
+      closeSync(stored);
+    }
+    row.mime = 'application/pdf';
+    row.name = basename(String(row.pdfMember));
+  }
+  if (res.destroyed) {
+    closeSync(fd);
+    return;
+  }
   const size = fstatSync(fd).size;
   // The native note editor displays imported raster images from this endpoint.
   const mime = String(row.mime);
@@ -260,9 +281,9 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    const file = /^\/files\/([^/]+)$/.exec(path);
+    const file = /^\/files\/([^/]+)(\/archive)?$/.exec(path);
     if (file && ['GET', 'HEAD'].includes(method)) {
-      await attachment(req, res, file[1]);
+      await attachment(req, res, file[1], !!file[2]);
       return;
     }
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
@@ -322,7 +343,7 @@ function stop() {
   events.close();
   // Allow archive and worker cleanup to drain after the last HTTP connection closes.
   const drained = Promise.all([autoMerge.close(), zoteroSync?.close()]);
-  server.close(() => drained.then(() => db.close()));
+  server.close(() => Promise.all([drained, pdfReader.close()]).then(() => db.close()));
 }
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);

@@ -3,6 +3,7 @@ import copy
 import hashlib
 import shutil
 import json
+import os
 import sys
 import zipfile
 from pathlib import PurePosixPath
@@ -46,7 +47,16 @@ def renamed_archive(source, primary, filename, destination):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 5:
+    if len(sys.argv) == 3 and sys.argv[1] == '--read-pdf':
+        # Both descriptors are pinned by the HTTP server. No archive member is
+        # used as a destination path.
+        with os.fdopen(3, 'rb') as source, os.fdopen(4, 'wb') as output, zipfile.ZipFile(source) as archive:
+            entry = zip_members(archive)[sys.argv[2]]
+            if entry.file_size > 1024**3:
+                raise ValueError('PDF exceeds the 1 GiB reader limit.')
+            with archive.open(entry) as reader:
+                shutil.copyfileobj(reader, output, length=256 * 1024)
+    elif len(sys.argv) == 5:
         print(json.dumps(renamed_archive(*sys.argv[1:])))
     else:
         print(json.dumps(primary_digest(sys.argv[1], sys.argv[2])))
