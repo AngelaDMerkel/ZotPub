@@ -3,7 +3,10 @@ import { schema } from './web-schema.ts';
 type Fields = Record<string, any>;
 export const isSource = (d: Fields) => !d.deleted && !d.parentItem && Object.hasOwn(schema.itemTypes, d.itemType) &&
   !['attachment', 'annotation', 'note'].includes(d.itemType);
-export const sourceTitle = (d: Fields) => d[schema.itemTypes[d.itemType]?.titleField || 'title'] || d.title;
+export function sourceTitle(data: Fields) {
+  const native = data[schema.itemTypes[data.itemType]?.titleField || 'title'];
+  return typeof native === 'string' && native.trim() ? native : data.title;
+}
 export const sourceDate = (d: Fields) => d[schema.itemTypes[d.itemType]?.nativeDates?.find(f => f !== 'filingDate') || 'date'];
 
 export function normalizedDOI(value: unknown) {

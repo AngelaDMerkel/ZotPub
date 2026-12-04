@@ -751,3 +751,23 @@ test('automatic worker handles stored preferences on startup and later saves wit
     assert.ok(!item('Z').deleted);
   } finally { await worker.close(); }
 });
+
+test('strict merges keep legacy mapped titles and recognize unambiguous native Desktop dates', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const data = { ...article, itemType:'case',title:'Smith v. Lee',caseName:'',dateDecided:'2024-01-00 January 2024' };
+  add('A',data);add('B',data);
+  const scan=()=>previewDuplicates(db,dir);
+  for (const date of ['2023-01-00 January 2024','2024-00-00 2024–25','0000-00-00 n.d.']) {
+    db.prepare("UPDATE items SET data=json_set(data,'$.dateDecided',?)").run(date);
+    assert.equal((await scan()).eligible.length,0);
+  }
+  for (const date of ['2024-03-15 15 mars 2024','2024-03-15 3/15/24','2024-01-00 January 2024']) {
+    db.prepare("UPDATE items SET data=json_set(data,'$.dateDecided',?)").run(date);
+    assert.equal((await scan()).eligible.length,1);
+  }
+  const {eligible}=await scan();
+  await mergeItems(db,{items:eligible[0].items},dir,'strict');
+  assert.equal(item('A').caseName,data.title);
+  assert.equal(JSON.parse(String(db.prepare("SELECT data FROM items WHERE id='A'").get()!.data)).title,data.title);
+  assert.equal(item('A').dateDecided,data.dateDecided);
+});

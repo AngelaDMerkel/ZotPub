@@ -19,8 +19,25 @@ const empty = (v: unknown) => v == null || (typeof v === 'string' && !v.trim()) 
 // Recognize a single year, a numeric date, or a date with a spelled-out month.
 // Unknown formats, ranges and approximate dates go to manual review.
 const month = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\b/i;
-function publicationYear(value: unknown) {
-  const date = text(value).replace(month, 'MONTH');
+function publicationYear(data: Data) {
+  let value = text(sourceDate(data));
+  // Desktop retains the sortable prefix on mapped date fields (e.g. dateDecided).
+  // Compare its year with the display date; keep ambiguous ranges and contradictions out.
+  const native = schema.itemTypes[data.itemType]?.nativeDates &&
+    /^(0000|1\d{3}|20\d{2})-(?:0\d|1[0-2])-(?:[0-2]\d|3[01]) (.+)$/.exec(value);
+  if (native) {
+    const [, prefix, display] = native;
+    value = display;
+    if (prefix !== '0000') {
+      const numeric = /^(?:0?[1-9]|[12]\d|3[01])([/.\-])(?:0?[1-9]|[12]\d|3[01])\1(\d{2}|\d{4})$/.exec(display);
+      if (numeric && prefix.endsWith(numeric[2])) return prefix;
+      const localized = /^(?:\d{1,2}\s+\p{L}+\.?\s+|\p{L}+\.?\s+\d{1,2},?\s+)(\d{4})$/u.exec(display);
+      if (localized && localized[1] === prefix) return prefix;
+      const stated = display.match(/\b(?:1\d{3}|20\d{2})\b/g);
+      if (stated?.length !== 1 || stated[0] !== prefix) return '';
+    }
+  }
+  const date = value.replace(month, 'MONTH');
   const year = date.match(/\b(?:1\d{3}|20\d{2})\b/g);
   if (year?.length !== 1) return '';
   const format = date.replace(year[0], 'YEAR');
@@ -50,11 +67,11 @@ function sourceConflict(sources: Source[]) {
   const spec = schema.itemTypes[a.itemType], citationFields = new Set(spec.fields);
   const titleField = spec.titleField || 'title';
   if (!text(sourceTitle(a)) || text(sourceTitle(a)) !== text(sourceTitle(b)) ||
-      [a, b].some(d => d.title && d[titleField] && text(d.title) !== text(d[titleField]))) return 'Titles differ or are missing.';
+      [a, b].some(d => text(d.title) && text(d[titleField]) && text(d.title) !== text(d[titleField]))) return 'Titles differ or are missing.';
   const contributors = creators(a.creators, spec.creators);
   if (!contributors || !isDeepStrictEqual(contributors, creators(b.creators, spec.creators))) return 'Creators differ or are incomplete.';
-  const year = publicationYear(sourceDate(a));
-  if (!year || year !== publicationYear(sourceDate(b))) return 'Publication years differ or are unclear.';
+  const year = publicationYear(a);
+  if (!year || year !== publicationYear(b)) return 'Publication years differ or are unclear.';
   // The Web Library resolves this legacy marker against the source's own dateAdded.
   if ([a, b].some(data => data.accessDate === 'CURRENT_TIMESTAMP')) return 'The stored access date needs review.';
   for (const field of citationFields) {

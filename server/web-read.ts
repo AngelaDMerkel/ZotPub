@@ -4,7 +4,7 @@ import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
 
 import { schema } from './web-schema.ts';
-import { nearDuplicateKeys } from './duplicate-matching.ts';
+import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
 export { schema };
 
 type Fields = Record<string, any>;
@@ -79,9 +79,14 @@ function append(map: Map<string, string[]>, id: string, value: string) {
   else map.set(id, [value]);
 }
 
-export function syncMappedTitle(data: Fields, change: Fields = data) {
+export function syncMappedTitle(data: Fields, change?: Fields) {
   const field = schema.itemTypes[data.itemType]?.titleField;
-  if (field) data.title = data[field] = change[field] ?? change.title ?? data[field] ?? data.title ?? '';
+  if (!field) return;
+  // A single explicit edit may clear a title. Full or legacy records can instead
+  // carry the actual title in either alias.
+  const value = change && !(Object.hasOwn(change, field) && Object.hasOwn(change, 'title'))
+    ? change[field] ?? change.title : undefined;
+  data.title = data[field] = value ?? sourceTitle(data) ?? '';
 }
 
 function indexLibrary(db: DatabaseSync) {
