@@ -58,7 +58,12 @@ export function estimateTransfers(
       try {
         stat = lstatSync(existingManagedFile(dir, file.path), { bigint: true });
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          // Transfer preparation will report this file individually. A repaired
+          // path changes the signature and requires a fresh first-sync estimate.
+          signature.update(JSON.stringify([key, 'inaccessible', r?.md5, r?.mtime]));
+          continue;
+        }
       }
     }
     const stamp = stat ? fileIdentity(stat) + ':' + stat.ctimeNs : '';

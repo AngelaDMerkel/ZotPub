@@ -534,3 +534,41 @@ test('collection relation endpoints map both the collection key and account and 
   await f.run();
   assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'].sort(), [own, foreign].sort());
 });
+
+test('an unreadable snapshot does not block the next pending file or erase the previous receipt', async (t) => {
+  const f = fixture(t, true), zip = join(f.dir, 'online.zip');
+  archive(zip, 'asset');
+  f.cloud.compressed.add(a);
+  f.cloud.save(a, {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+    md5: checksum('Primary'),
+    mtime: 100,
+  });
+  f.cloud.files.set(a, readFileSync(zip));
+  assert.equal((await f.first()).phase, 'Up to date');
+  const previous = f.db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(a);
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  writeFileSync(join(f.dir, path), 'damaged archive');
+  f.cloud.save(b, {
+    itemType: 'attachment',
+    linkMode: 'imported_file',
+    filename: 'b.pdf',
+    contentType: 'application/pdf',
+    md5: checksum('Healthy PDF'),
+  });
+  f.cloud.files.set(b, Buffer.from('Healthy PDF'));
+  const result = await f.run();
+  assert.equal(result.phase, 'Sync paused');
+  assert.equal(
+    readFileSync(
+      join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(b)!.path)),
+      'utf8',
+    ),
+    'Healthy PDF',
+  );
+  assert.deepEqual(f.db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(a), previous);
+  assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'damaged archive');
+});

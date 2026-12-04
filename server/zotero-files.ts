@@ -453,52 +453,52 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
       if (objectVersion(db, 'items', id) !== version) {
         throw new LocalSyncChange('NAS attachment changed while preparing transfers.');
       }
-      const stored = db.prepare(
-        'SELECT a.path,a.name,h.md5 AS knownHash FROM attachments a LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path WHERE a.id=?',
-      ).get(id);
-      let file: string | undefined;
       try {
-        if (stored) file = existingManagedFile(dir, String(stored.path));
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
-      const info = file ? await digest(db, id, file, client.signal) : null;
-      const pkg = db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(id);
-      const filename = fileName(row.data.filename) ||
-        (pkg?.primaryPath ? fileName(basename(String(pkg.primaryPath))) : null) || fileName(stored?.name);
-      if (!filename) {
-        if (file || row.data.md5) problems.push('Missing filename for ' + id);
-        continue;
-      }
-      const localHash = file && pkg?.primaryPath
-        ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal)
-        : info?.md5;
-      const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
-        ? row.data.md5
-        : null;
-      const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key);
-      const localChanged = !!previous && previous.sha !== info?.sha;
-      const remoteChanged = !!previous && (previous.md5 !== remoteHash ||
-        (pkg?.primaryPath && previous.mtime !== null && Number(row.data.mtime) !== previous.mtime));
-      const save = (mtime: number | null) =>
-        db.prepare('INSERT OR REPLACE INTO zotero_sync_files VALUES(?,?,?,?)').run(
-          row.key,
-          localHash!,
-          info!.sha,
-          mtime,
-        );
-      const verify = () => {
-        revision.check();
-        if (hasPendingFileWrites(db, [id])) {
-          throw new PendingBrowserUpload('Waiting for a Web Library file replacement.');
+        const stored = db.prepare(
+          'SELECT a.path,a.name,h.md5 AS knownHash FROM attachments a LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path WHERE a.id=?',
+        ).get(id);
+        let file: string | undefined;
+        try {
+          if (stored) file = existingManagedFile(dir, String(stored.path));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
-        if (
-          objectVersion(db, 'items', id) !== version ||
-          (!file && stored && existsSync(join(dir, String(stored.path)))) ||
-          file && currentStamp(file) !== info!.stamp
-        ) throw new LocalSyncChange('Attachment changed on the NAS.');
-      };
-      try {
+        const info = file ? await digest(db, id, file, client.signal) : null;
+        const pkg = db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(id);
+        const filename = fileName(row.data.filename) ||
+          (pkg?.primaryPath ? fileName(basename(String(pkg.primaryPath))) : null) || fileName(stored?.name);
+        if (!filename) {
+          if (file || row.data.md5) problems.push('Missing filename for ' + id);
+          continue;
+        }
+        const localHash = file && pkg?.primaryPath
+          ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal)
+          : info?.md5;
+        const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
+          ? row.data.md5
+          : null;
+        const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key);
+        const localChanged = !!previous && previous.sha !== info?.sha;
+        const remoteChanged = !!previous && (previous.md5 !== remoteHash ||
+          (pkg?.primaryPath && previous.mtime !== null && Number(row.data.mtime) !== previous.mtime));
+        const save = (mtime: number | null) =>
+          db.prepare('INSERT OR REPLACE INTO zotero_sync_files VALUES(?,?,?,?)').run(
+            row.key,
+            localHash!,
+            info!.sha,
+            mtime,
+          );
+        const verify = () => {
+          revision.check();
+          if (hasPendingFileWrites(db, [id])) {
+            throw new PendingBrowserUpload('Waiting for a Web Library file replacement.');
+          }
+          if (
+            objectVersion(db, 'items', id) !== version ||
+            (!file && stored && existsSync(join(dir, String(stored.path)))) ||
+            file && currentStamp(file) !== info!.stamp
+          ) throw new LocalSyncChange('Attachment changed on the NAS.');
+        };
         verify();
         let downloaded = false;
         if (
@@ -620,7 +620,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           throw err;
         }
         if (err instanceof CloudError && err.status === 413) quota = true;
-        problems.push(err instanceof Error ? err.message : 'Attachment transfer failed.');
+        problems.push(row.key + ': ' + (err instanceof Error ? err.message : 'Attachment transfer failed.'));
       }
     }
     revision.check();
