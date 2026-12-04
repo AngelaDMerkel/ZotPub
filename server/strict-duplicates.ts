@@ -109,11 +109,14 @@ export function checkMountedImport(root: string) {
   }
 }
 
+export function hasPendingFileWrites(db: DatabaseSync, ids: string[]) {
+  if (!ids.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='web_uploads'").get()) return false;
+  return !!db.prepare(`SELECT 1 FROM web_uploads WHERE phase!='committed' AND expires>=unixepoch()
+      AND item IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids));
+}
+
 export function checkPendingReplacements(db: DatabaseSync, groups: FileGroups) {
-  if (!groups.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='web_uploads'").get()) return;
-  const ids = groups.flatMap(group => group.map(file => file.id));
-  if (db.prepare(`SELECT 1 FROM web_uploads WHERE phase!='committed' AND expires>=unixepoch()
-      AND item IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids))) {
+  if (hasPendingFileWrites(db, groups.flatMap(group => group.map(file => file.id)))) {
     throw new RetryMergeError('An attachment replacement is still in progress.');
   }
 }

@@ -6,7 +6,7 @@ import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, queueFileRemoval } from './managed-files.ts';
 import { RequestError, transaction } from './library.ts';
-import { objectVersion, webVersion } from './web-versions.ts';
+import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
 const maxBytes = 128 * 1024 * 1024;
 const configured = new WeakSet<DatabaseSync>();
@@ -45,14 +45,13 @@ function discard(path: string) {
 }
 function initialize(db: DatabaseSync) {
   if (configured.has(db)) return;
+  ensureWebVersions(db);
   db.exec(
     `CREATE TABLE IF NOT EXISTS web_uploads(token TEXT PRIMARY KEY,item TEXT NOT NULL, filename TEXT NOT NULL,
     md5 TEXT NOT NULL, bytes INTEGER NOT NULL, mtime INTEGER NOT NULL, path TEXT NOT NULL UNIQUE, previous TEXT,
     phase TEXT NOT NULL, expires INTEGER NOT NULL, version INTEGER);
     CREATE TABLE IF NOT EXISTS web_upload_parts(path TEXT PRIMARY KEY,expires INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS web_uploads_expiry ON web_uploads(expires);
-    CREATE TABLE IF NOT EXISTS web_file_hashes(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
-      path TEXT NOT NULL, md5 TEXT NOT NULL);`,
+    CREATE INDEX IF NOT EXISTS web_uploads_expiry ON web_uploads(expires);`,
   );
   configured.add(db);
 }
@@ -137,9 +136,7 @@ function finish(db: DatabaseSync, dataDir: string, key: string, token: string, r
    ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime=excluded.mime,path=excluded.path,item_id=excluded.item_id`)
     .run(key, parent, upload.filename, upload.path);
   if (existing) queueFileRemoval(db, dataDir, String(existing.path));
-  db.prepare(
-    'INSERT INTO web_file_hashes VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET path=excluded.path,md5=excluded.md5',
-  ).run(key, upload.path, upload.md5);
+  setWebFileHash(db, key, upload.path, upload.md5);
   metadata(db, key, upload);
   const version = objectVersion(db, 'items', key);
   db.prepare("UPDATE web_uploads SET phase='committed',version=? WHERE token=?").run(version, token);

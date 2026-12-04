@@ -18,9 +18,9 @@ const counts = [
   ['annotations', 'Document annotations'],
 ];
 
-function Counts({ values }) {
+export function ReviewCounts({ values, label = 'Import counts' }) {
   return (
-    <ul aria-label='Import counts'>
+    <ul aria-label={label}>
       {values.map(([label, value]) => (
         <li className='flex-row justify-content-between' key={label}>
           <span>{label}</span>
@@ -267,14 +267,13 @@ export default function DirectoryImport() {
               <p>
                 <Icon type='16/folder' width='16' height='16' /> {job.folder} · My Library
               </p>
-              <Counts
+              <ReviewCounts
                 values={[
                   ...counts.map(([k, name]) => [name, inv[k]]),
                   ['Missing documents', missing.length],
                   ...(job.duplicateCount ? [['Duplicate references', job.duplicateCount]] : []),
                 ]}
               />
-              {locateFiles && <div>Missing documents will be listed in the report.</div>}
               {small && locateFiles}
             </>
           )}
@@ -314,7 +313,7 @@ export default function DirectoryImport() {
           {page === 'done' && checks && inv && (
             <>
               {job.previouslyImported && <p>Library already imported</p>}
-              <Counts
+              <ReviewCounts
                 values={[
                   ['Notes verified', checks.notes + ' / ' + inv.notes],
                   ['File checksums matched', checks.files + ' / ' + (inv.documents + inv.images)],

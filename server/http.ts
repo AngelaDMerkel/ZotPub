@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { archivedPdfReader } from './archived-pdf.ts';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -26,6 +27,9 @@ import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
+import { syncConfig } from './zotero-client.ts';
+import { createZoteroSync } from './zotero-sync.ts';
+import { attachmentSync } from './zotero-files.ts';
 import { automaticMerges } from './automatic-merge.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
@@ -51,6 +55,9 @@ const naming = await createPdfNaming(db, dataDir);
 const autoMerge = automaticMerges(db, dataDir, async () => {
   retryFileCleanup(db, dataDir);
   await naming.flush();
+});
+const zoteroSync = createZoteroSync(db, dataDir, syncConfig(), {
+  files: attachmentSync(db, dataDir), afterWrite: async () => { retryFileCleanup(db, dataDir); await naming.flush(); },
 });
 const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(dataDir, {
@@ -86,8 +93,14 @@ function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
+const pdfReader = archivedPdfReader();
 function openAttachment(id: string) {
-  const lookup = db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
+  const hasArchives = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get();
+  const lookup = hasArchives
+    ? db.prepare(`SELECT a.name,a.mime,a.path,z.primaryPath AS pdfMember FROM attachments a
+        LEFT JOIN zotero_zip_formats z ON z.id=a.id AND z.contentType='application/pdf'
+          AND a.mime='application/zip' WHERE a.id=?`)
+    : db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
   for (let attempt = 0; attempt < 2; attempt++) {
     const row = lookup.get(id);
     if (!row) throw new RequestError(404, 'Attachment not found.');
@@ -105,8 +118,22 @@ function openAttachment(id: string) {
   }
   throw new RequestError(404, 'Attachment file is missing.');
 }
-function attachment(req: IncomingMessage, res: ServerResponse, id: string) {
-  const { fd, row, path } = openAttachment(id);
+async function attachment(req: IncomingMessage, res: ServerResponse, id: string, archive: boolean) {
+  const { fd: stored, row, path } = openAttachment(id);
+  let fd = stored;
+  if (row.pdfMember && !archive) {
+    try {
+      fd = await pdfReader.open(stored, String(row.pdfMember));
+    } finally {
+      closeSync(stored);
+    }
+    row.mime = 'application/pdf';
+    row.name = basename(String(row.pdfMember));
+  }
+  if (res.destroyed) {
+    closeSync(fd);
+    return;
+  }
   const size = fstatSync(fd).size;
   // The native note editor displays imported raster images from this endpoint.
   const mime = String(row.mime);
@@ -187,6 +214,19 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
+    if (zoteroSync && path === '/api/zotero-sync') {
+      if (method === 'PUT') {
+        const body = await readJsonObject(req, 4096);
+        if (typeof body.enabled !== 'boolean') throw new RequestError(400, 'Expected a boolean sync setting.');
+        zoteroSync.enable(body.enabled);
+      } else if (method === 'POST') {
+        const body=req.headers['content-type']?.startsWith('application/json')?await readJsonObject(req,4096):{};
+        if(body.reviewToken!==undefined&&typeof body.reviewToken!=='string')throw new RequestError(400,'Invalid review token.');
+        zoteroSync.run(body.reviewToken as string|undefined);
+      }
+      else if (method !== 'GET') throw new RequestError(405, 'Use GET, PUT or POST.');
+      return json(res, 200, zoteroSync.status);
+    }
     if (path === '/api/desktop-exports' || path.startsWith('/api/desktop-exports/')) {
       await desktopExports.handle(req, res, path);
       return;
@@ -237,13 +277,13 @@ const server = createServer(async (req, res) => {
       if (await staticAsset(res, method, publicDir, path)) return;
       if (path === '/' || path === '/mylibrary' || path === '/library' || path.startsWith('/library/')) {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(method === 'HEAD' ? undefined : shell(origin));
+        res.end(method === 'HEAD' ? undefined : shell(origin, Boolean(zoteroSync)));
         return;
       }
     }
-    const file = /^\/files\/([^/]+)$/.exec(path);
+    const file = /^\/files\/([^/]+)(\/archive)?$/.exec(path);
     if (file && ['GET', 'HEAD'].includes(method)) {
-      await attachment(req, res, file[1]);
+      await attachment(req, res, file[1], !!file[2]);
       return;
     }
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
@@ -302,8 +342,8 @@ function stop() {
   directoryImports.close();
   events.close();
   // Allow archive and worker cleanup to drain after the last HTTP connection closes.
-  const drained = autoMerge.close();
-  server.close(() => drained.then(() => db.close()));
+  const drained = Promise.all([autoMerge.close(), zoteroSync?.close()]);
+  server.close(() => Promise.all([drained, pdfReader.close()]).then(() => db.close()));
 }
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);

@@ -3,6 +3,8 @@ import { useDispatch, useSelector } from 'react-redux';
 import { Button, Spinner, Switcher } from 'web-common/components';
 import { fetchLibrarySettings, updateLibrarySettings } from '../../actions';
 
+import { SyncSetting } from '../nas-cloud-sync';
+
 function LibrarySwitch({ setting, label, defaultValue }) {
   const id = useId();
   const dispatch = useDispatch();
@@ -50,5 +52,6 @@ export default function ImportSettings() {
   return <>
     <LibrarySwitch setting="nasDeduplicateImports" label="Deduplicate Imports" defaultValue={true} />
     <LibrarySwitch setting="nasAutomaticallyMergeDuplicates" label="Automatically Merge Duplicates" defaultValue={false} />
+    <SyncSetting />
   </>;
 }

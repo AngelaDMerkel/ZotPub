@@ -22,6 +22,10 @@ Select two or more references of the same item type and click the **Merge Source
 
 **Settings → Deduplicate Imports** is on by default. ZotPub matches incoming references by Zotero key, previous merges, or a unique DOI within the same item type. It fills missing fields, keeps local edits, and lists any ambiguous matches it skips in the import report.
 
+### Sync with zotero.org
+
+ZotPub can sync a personal library with zotero.org from the NAS. Configure a dedicated Zotero API key, enable **Sync with zotero.org** in Settings, and review the account and counts before the first transfer. References, collections, notes, annotations, and attachment records sync by default. ZotPub transfers file contents only when you set `ZOTERO_SYNC_ATTACHMENT_FILES=true` in `.env`. [Setup, duplicate handling, and conflict review](DEPLOY.md#sync-with-zoteroorg)
+
 ### File Renaming
 
 With **Settings → Rename Source Files** enabled, ZotPub names primary PDFs by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names.
@@ -71,6 +75,10 @@ LIBRARY_TOKEN=
 # Optional browser login
 # LIBRARY_USERNAME=reader
 # LIBRARY_PASSWORD=
+
+# Optional zotero.org sync
+# ZOTERO_API_KEY=
+ZOTERO_SYNC_ATTACHMENT_FILES=false
 ```
 
 ### Optional Compose settings
@@ -81,6 +89,9 @@ The [release Compose file](compose.yaml) supports these overrides in `.env`.
 | --- | --- | --- |
 | `LIBRARY_USERNAME` | `library` | Browser sign-in name. |
 | `LIBRARY_PASSWORD` | Value of `LIBRARY_TOKEN` | Browser sign-in password. |
+| `ZOTERO_API_KEY` | Empty | Dedicated personal-library key used by the NAS sync worker. |
+| `ZOTERO_API_KEY_FILE` | Empty | Container path to a mounted secret containing the key. |
+| `ZOTERO_SYNC_ATTACHMENT_FILES` | `false` | Set to `true` to upload and download stored attachment files through Zotero Storage. |
 | `LIBRARY_PORT` | `51234` | Host port. Set `0` for a free port and find it with `docker compose port library 8080`. |
 | `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set `127.0.0.1` for host-only access. |
 | `LIBRARY_DATA` | `library-data` | Use an existing host directory for the database and attachments. |

@@ -146,10 +146,15 @@ def file_extension(source, original, mime):
     if mime == 'application/pdf':
         return '.pdf'
     stored, label = Path(source).suffix, Path(clean_component(original)).suffix
+    # Synced downloads use a private UUID staging name. Its suffix describes
+    # the transfer, not the document (e.g. a .bib served as text/plain).
+    sync_staging = re.fullmatch(r'files/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.sync', source)
+    if sync_staging:
+        stored = ''
     generic = mime in ('text/plain', 'application/octet-stream')
     if stored and (stored.lower() == label.lower() or generic):
         return stored
-    if generic and label and source.startswith('files/import-') and not stored:
+    if generic and label and (sync_staging or source.startswith('files/import-')) and not stored:
         # Imported bytes are addressed by their digest; the original filename carries the suffix.
         return label
     valid = mimetypes.guess_all_extensions(mime, strict=False)

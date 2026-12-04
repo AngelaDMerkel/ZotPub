@@ -1,6 +1,6 @@
 # Running the library
 
-The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the connector. The library service owns a SQLite database and attachment files in a Docker volume. Chrome saves directly to that service. No Zotero account or desktop process is required. Library operations use the NAS and the sites you choose to capture.
+The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the connector. The library service owns a SQLite database and attachment files in a Docker volume. Chrome saves directly to that service. No Zotero account or desktop process is required. Optional account sync connects the NAS to zotero.org.
 
 ## Start on the NAS
 
@@ -39,6 +39,55 @@ Copy the NAS’s full MagicDNS name from the Machines page in the Tailscale admi
 Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same base address and your library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
 The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
+
+## Sync with zotero.org
+
+The library container connects to Zotero over outbound HTTPS. Create a dedicated key with personal library, notes, and write access. Grant file access if you intend to transfer stored files. The server verifies the account and permissions and binds the first confirmed sync to the returned Zotero user ID. You can rotate the key for the same account. A key for another account pauses sync. [Zotero account keys](https://www.zotero.org/settings/keys) · [Zotero sync protocol](https://www.zotero.org/support/dev/web_api/v3/syncing)
+
+Put the key in `ZOTERO_API_KEY` in the library service's `.env`. Alternatively, mount a read-only secret and point `ZOTERO_API_KEY_FILE` at its path inside the container. A nonempty `ZOTERO_API_KEY` takes precedence. Only the availability flag is sent to the browser. With neither source configured, Settings, the toolbar, and the narrow menu omit sync.
+
+```dotenv
+ZOTERO_SYNC_ATTACHMENT_FILES=false
+```
+
+The default above syncs bibliographic data, collections, membership, tags, notes, annotations, and attachment records. Set the variable to `true` to transfer stored PDFs, snapshots, embedded note images, and other managed files in both directions. Apply environment changes with `docker compose up -d library`. Previously uploaded files continue to occupy their Zotero Storage space. Linked-file paths and linked URLs travel as metadata. Each stored file transfer supports up to 1 GiB. [Zotero Storage file protocol](https://www.zotero.org/support/dev/web_api/v3/file_upload)
+
+1. Enable **Settings → Sync with zotero.org**. The first pass compares the two libraries and reports the account, download and upload counts, and records requiring review.
+2. The **Review first sync** dialog shows the verified account, record counts, matched records, previous merges, and possible duplicate references and files held for review. If file transfers are enabled, it also estimates upload size and transfer counts. Select **Confirm sync** to apply that comparison, or **Cancel** to leave it pending. Reopen it from the sync icon or the narrow navigation menu. If the plan changes, ZotPub presents the updated comparison for confirmation.
+3. After confirmation, the NAS checks for local changes and polls Zotero in the background. Select the sync action for an immediate check. The tooltip or menu reports progress, a completed sync time, conflicts, or a service error.
+
+### Existing libraries, imports, and merges
+
+ZotPub compares stable object keys and previously acknowledged versions. Custom NAS keys use the stable key reservations shared with Zotero Desktop export. If the NAS already contains an imported library, a unique recorded import match can bind the existing NAS reference to its online key. Conflicting edits to the same populated field are held for review. Linked and stored attachments can represent the same key differently on the two systems. Sync preserves the existing link mode on each side and reconciles their editable metadata. Independent changes, such as a title correction on the NAS and a new publication place in Zotero, can sync together.
+
+If sync runs first, later Desktop imports use **Deduplicate Imports** and the existing key, DOI, and merge-history matching rules. If an existing NAS reference and an online reference have different keys and qualify as possible duplicates, ZotPub can download the online record and hold the new NAS upload and its dependent records. Review the pair under **Duplicates** or use the existing **Automatically Merge Duplicates** setting for eligible strict pairs. For a known replacement with different metadata, select the sources in My Library. The surviving record, collection memberships, children, and replacement links propagate on the next sync. If an online merge would hide new NAS notes or edited attachments, move that work to the surviving reference before accepting the removal.
+
+Merging source records uses the existing size and SHA-256 comparison for managed files. Byte-identical copies can share the surviving attachment and its annotations. Different content and unverified files keep separate identities. A similar filename on the same parent can prompt review before a new upload. With file transfers enabled, ZotPub checks the last acknowledged contents and uses Zotero's upload authorization to reuse bytes already in Storage. For repeated downloads of a regular file, ZotPub can reuse a NAS copy after checking its SHA-256 and the checksum supplied by Zotero. Distinct attachment records retain independently editable paths and annotations. A filesystem with copy-on-write cloning can share their disk blocks. Independently edited local and remote files are held for review. If a WebDAV-backed item has a checksum but no file in Zotero Storage, ZotPub can upload a NAS copy that matches that checksum. A quota error leaves the NAS file available and appears in sync status.
+
+When an item has been permanently removed on one side, sync can retain its counterpart in Trash. This preserves recoverable attachment bytes. Repeat syncs remember the deletion. A deletion racing with an edit is held for review.
+
+### Imports and filename changes during sync
+
+A mounted Desktop import holds sync while it publishes its records and files. A reviewed browser import uses the deduplication and naming choices saved with that job. If either importer changes the library during a transfer, ZotPub checks the new library revision and reconciles the outstanding work. It keeps track of writes that Zotero has already accepted, including successful items in a partially rejected batch.
+
+Enabling **Rename Source Files** can change the filename on an attachment record. Sync sends the updated filename as metadata. A rename alone uses no additional file transfer. Disabling renaming keeps existing paths. If a file is renamed or replaced during upload, sync verifies the open file and its contents before registering the upload. A browser PDF replacement can finish before sync publishes another version of the same attachment. If both copies changed, including while file sync was off, ZotPub keeps both versions for review.
+
+### Review sync conflicts
+
+On the NAS, list pending records, then inspect a specific pair. The keys in this example are illustrative.
+
+```sh
+docker compose exec library python3 scripts/zotero_sync_review.py list
+docker compose exec library python3 scripts/zotero_sync_review.py show items ABCD2345
+```
+
+For conflicting fields, choose the NAS or online values with `--keep local` or `--keep remote`. Use the revision printed by `show`. Independent field edits are retained. For a held NAS-only duplicate, choosing local authorizes a separate online record. To combine two references, merge them in the library first. If a note’s citation links are ambiguous, edit the affected links in the note. Other records continue syncing. Use `files` for a binary conflict and `collections` for a collection conflict.
+
+```sh
+docker compose exec library python3 scripts/zotero_sync_review.py resolve items ABCD2345 --keep local --revision REVIEW_REVISION
+```
+
+Select Sync or let the next background pass apply the decision. A subsequent edit invalidates the reviewed choice. For an archived snapshot, ZotPub compares the checksum of the complete stored ZIP. A change to an image or stylesheet downloads even when the primary document and its timestamp are unchanged. If both copies changed, the file stays in review until you choose which one to keep. The choice applies to the specific archive you reviewed. The Web Library opens the primary document of a bundled PDF in its reader. The attachment download retains the original ZIP and supplements. A permanent API validation error is listed against its object. Correct its data and sync again; unrelated records can proceed.
 
 ## PDF filenames on disk
 
@@ -129,4 +178,4 @@ For a Web Library update, change its revision in `native-ui/build.sh`, then rebu
 
 Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The library volume persists across container recreation.
 
-This release supports a personal local library. The NAS implements the Web API operations used for library browsing, editing, collections, tags, notes, PDF annotations, local bibliographies, and managed attachments. Some commands exposed by the upstream frontend require other Zotero services, including identifier translation, advanced export formats, and cloud sharing. Desktop word-processor integration and synchronization with zotero.org are outside this release.
+This release supports a personal local library. The NAS implements the Web API operations used for library browsing, editing, collections, tags, notes, PDF annotations, local bibliographies, and managed attachments. Some commands exposed by the upstream frontend require other Zotero services, including identifier translation, advanced export formats, and cloud sharing. The optional zotero.org worker syncs the personal library. Desktop word-processor integration remains outside this release.
