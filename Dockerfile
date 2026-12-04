@@ -10,6 +10,7 @@ COPY server/ ./server/
 COPY scripts/import_zotero.py scripts/import_duplicates.py scripts/directory_import.py scripts/pdf_naming.py scripts/export_zotero.py scripts/desktop_export_data.py scripts/desktop-template.sqlite.gz scripts/desktop-template-COPYING ./scripts/
 COPY --from=native_web_library /build/build/static/web-library/ /app/public/static/web-library/
 ENV NODE_ENV=production APP_DATA=/data TOKEN_FILE=/run/secrets/library-token BIND_HOST=0.0.0.0 PORT=8080
+RUN install -d -m 0700 -o node -g node /data
 USER node
 EXPOSE 8080
 CMD ["node", "server/http.ts"]

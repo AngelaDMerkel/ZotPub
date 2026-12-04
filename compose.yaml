@@ -1,8 +1,7 @@
 name: zotero-nas
 services:
   library:
-    image: "${LIBRARY_IMAGE:-nas-zotero-library:local}"
-    build: .
+    image: "${LIBRARY_IMAGE:-ghcr.io/angeladmerkel/zotpub-library:latest}"
     depends_on:
       - translation
     networks:
@@ -12,20 +11,17 @@ services:
     restart: unless-stopped
     user: "${LIBRARY_UID:-1000}:${LIBRARY_GID:-1000}"
     ports:
-      - "127.0.0.1:${LIBRARY_PORT:-8080}:8080"
+      - "${LIBRARY_BIND_ADDRESS:-0.0.0.0}:${LIBRARY_PORT:-51234}:8080"
     environment:
+      LIBRARY_TOKEN: "${LIBRARY_TOKEN:?Set LIBRARY_TOKEN in .env to a random secret of at least 32 characters}"
+      LIBRARY_USERNAME: "${LIBRARY_USERNAME:-library}"
+      LIBRARY_PASSWORD: "${LIBRARY_PASSWORD:-}"
       DIRECTORY_IMPORT_MAX_GIB: "${DIRECTORY_IMPORT_MAX_GIB:-32}"
       DIRECTORY_IMPORT_MAX_ENTRIES: "${DIRECTORY_IMPORT_MAX_ENTRIES:-100000}"
       TRANSLATION_SERVER_URL: http://translation:1969
       APP_ORIGIN: "${APP_ORIGIN:-}"
     volumes:
-      - type: bind
-        source: "${LIBRARY_DATA:-./data}"
-        target: /data
-      - type: bind
-        source: "${LIBRARY_TOKEN_FILE:-./secrets/library-token}"
-        target: /run/secrets/library-token
-        read_only: true
+      - "${LIBRARY_DATA:-library-data}:/data"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -33,8 +29,7 @@ services:
       retries: 3
 
   translation:
-    image: "${TRANSLATION_IMAGE:-nas-zotero-translation:local}"
-    build: ./translation
+    image: "${TRANSLATION_IMAGE:-ghcr.io/angeladmerkel/zotpub-translation:latest}"
     init: true
     restart: unless-stopped
     networks:
@@ -43,3 +38,6 @@ services:
 networks:
   import-service:
     internal: true
+
+volumes:
+  library-data:

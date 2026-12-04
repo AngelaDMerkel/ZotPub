@@ -4,7 +4,7 @@
 
 Download `zotero-connector.zip` from the latest GitHub Release and extract it to a permanent directory. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the directory containing `manifest.json`. Disable the stock Zotero Connector if you have both in the same profile.
 
-Right-click the connector toolbar icon, choose **Options**, and open **General → Server connection**. Enter your NAS HTTPS address (for example, `https://nas.example.ts.net`) and the library token from `secrets/library-token`. Click **Connect**. The connector verifies the token before saving it in the extension’s local Chrome profile. Use **Edit connection…** to change servers or **Check connection** to verify access. HTTP is available for loopback testing. If you change servers during a save, reload the source page to start a capture on the new server.
+Right-click the connector toolbar icon, choose **Options**, and open **General → Server connection**. Enter your NAS HTTPS address (for example, `https://nas.example.ts.net`) and the `LIBRARY_TOKEN` value from your deployment’s `.env`. Click **Connect**. The connector verifies the token before saving it in the extension’s local Chrome profile. Use **Edit connection…** to change servers or **Check connection** to verify access. HTTP is available for loopback testing. If you change servers during a save, reload the source page to start a capture on the new server.
 
 **Automatic File Importing** lets you import citation files from websites into the connected library. Use its hostname list to manage sites you have authorized for automatic import. For updates, extract the new ZIP over the same directory and click **Reload** in Chrome.
 

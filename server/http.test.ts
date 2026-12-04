@@ -11,34 +11,38 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
+async function start(root: string, token: string, username = '', password = '') {
+  const entry = fileURLToPath(new URL('./http.ts', import.meta.url));
+  const child = spawn(process.execPath, [entry], {
+    env: {
+      ...process.env, APP_DATA: root, LIBRARY_TOKEN: token, APP_ORIGIN: '', PORT: '0',
+      LIBRARY_USERNAME: username, LIBRARY_PASSWORD: password,
+    },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const line = String((await once(child.stdout, 'data'))[0]);
+  const port = /port (\d+)/.exec(line);
+  if (!port) {
+    child.kill();
+    throw new Error('Unexpected server output');
+  }
+  const origin = 'http://127.0.0.1:' + port[1];
+  const exited = once(child, 'exit');
+  return {
+    origin,
+    stop: async () => {
+      if (!child.killed) child.kill('SIGTERM');
+      await exited;
+    },
+  };
+}
+
 test('HTTP authenticates Connector saves and protects browser writes across container-style restarts', async () => {
   const root = mkdtempSync(join(tmpdir(), 'nas-http-'));
   const token = randomBytes(32).toString('hex');
   const basic = 'Basic ' + Buffer.from('library:' + token).toString('base64');
   const bearer = 'Bearer ' + token;
-  const entry = fileURLToPath(new URL('./http.ts', import.meta.url));
-  async function start() {
-    const child = spawn(process.execPath, [entry], {
-      env: { ...process.env, APP_DATA: root, LIBRARY_TOKEN: token, APP_ORIGIN: '', PORT: '0' },
-      stdio: ['ignore', 'pipe', 'inherit'],
-    });
-    const line = String((await once(child.stdout, 'data'))[0]);
-    const port = /port (\d+)/.exec(line);
-    if (!port) {
-      child.kill();
-      throw new Error('Unexpected server output');
-    }
-    const origin = 'http://127.0.0.1:' + port[1];
-    const exited = once(child, 'exit');
-    return {
-      origin,
-      stop: async () => {
-        if (!child.killed) child.kill('SIGTERM');
-        await exited;
-      },
-    };
-  }
-  let live = await start();
+  let live = await start(root, token);
   try {
     const health = await fetch(live.origin + '/health');
     assert.equal(health.status, 200);
@@ -101,7 +105,7 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     });
     assert.equal(save.status, 201);
     await live.stop();
-    live = await start();
+    live = await start(root, token);
     const response = await fetch(live.origin + '/zapi/users/1/items/top', {
       headers: { authorization: basic },
     });
@@ -178,6 +182,28 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     }
   } finally {
     await live.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('browser credentials can be changed independently of the Connector token', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nas-browser-login-'));
+  const token = randomBytes(32).toString('hex');
+  const password = 'sample:' + randomBytes(16).toString('hex');
+  const basic = (username: string, password: string) =>
+    'Basic ' + Buffer.from(username + ':' + password).toString('base64');
+  const server = await start(root, token, 'reader', password);
+  try {
+    const status = async (path: string, authorization: string) =>
+      (await fetch(server.origin + path, { headers: { authorization } })).status;
+    assert.equal(await status('/library', basic('reader', password)), 200);
+    assert.equal(await status('/library', basic('reader', token)), 401);
+    assert.equal(await status('/library', basic('library', password)), 401);
+    assert.equal(await status('/connector/ping', basic('reader', password)), 401);
+    assert.equal(await status('/connector/ping', 'Bearer ' + password), 401);
+    assert.equal(await status('/connector/ping', 'Bearer ' + token), 200);
+  } finally {
+    await server.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });
