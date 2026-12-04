@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16" viewBox="0 0 16 16">
+  <symbol id="merge-source-records" viewBox="0 0 16 16">
+    <path fill="currentColor" d="
+      M 8 0.793
+      L 4.5 4.293
+      L 5.207 5
+      L 7.5 2.707
+      L 7.5 5.8787
+      A 1 1 0 0 1 7.2071 6.5858
+      L 2.0858 11.7071
+      A 2 2 0 0 0 1.5 13.1213
+      L 1.5 16
+      L 2.5 16
+      L 2.5 13.1213
+      A 1 1 0 0 1 2.7929 12.4142
+      L 7.2929 7.9142
+      A 1 1 0 0 1 8 7.6213
+      A 1 1 0 0 1 8.7071 7.9142
+      L 13.2071 12.4142
+      A 1 1 0 0 1 13.5 13.1213
+      L 13.5 16
+      L 14.5 16
+      L 14.5 13.1213
+      A 2 2 0 0 0 13.9142 11.7071
+      L 8.7929 6.5858
+      A 1 1 0 0 1 8.5 5.8787
+      L 8.5 2.707
+      L 10.793 5
+      L 11.5 4.293
+      L 8 0.793 Z" />
+  </symbol>
+  <use xlink:href="#merge-source-records" />
+</svg>

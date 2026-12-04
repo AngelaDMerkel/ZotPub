@@ -38,7 +38,7 @@ Each import uses the saved setting when the NAS starts importing and keeps that 
 
 Only the NAS-managed copy is organized. Reader links and annotations keep their attachment keys. If the server reports that a PDF could not be placed, check NAS permissions and free space. A restart retries pending placements. The data directory needs a filesystem with SQLite locking and same-filesystem hard-link support.
 
-To merge sources, select two or more records of the same item type and choose **More → Merge Source Records…**. The top selected record is the default keeper. Choose the values to keep, then select **Merge records**.
+To merge sources, select two or more records of the same item type and click the **Merge Source Records** icon in the toolbar. On touch devices, it appears in the bottom toolbar in selection mode. The top selected record is the default keeper. Choose the values to keep, then select **Merge records**.
 
 When you merge source records, the NAS compares the attached files by content. Identical managed files become one attachment, preferring the copy on the record you keep. Its notes, tags, and annotations include those from the other copies. Different files are kept even when their names match. With **Rename Source Files** on, the merge organizes the surviving files under the merged year. The primary file of each media type uses the merged citation, and supplements and secondary files use their original names. A filename collision receives an attachment-key suffix. Files referenced only by a URL or an external path stay as separate attachment records.
 

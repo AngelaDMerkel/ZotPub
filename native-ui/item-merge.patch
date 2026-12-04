@@ -1,29 +1,39 @@
---- a/src/js/component/item/actions/more-actions.jsx
-+++ b/src/js/component/item/actions/more-actions.jsx
-@@ -2,6 +2,7 @@
- import { Dropdown, DropdownToggle, DropdownMenu, DropdownItem, Icon } from 'web-common/components';
- import { useDispatch, useSelector } from 'react-redux';
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -11,6 +11,7 @@
+ import AddByIdentifier from './actions/add-by-identifier';
+ import { useCanRecognize, useCanReparent, useItemActionHandlers } from '../../hooks';
+ import { currentGoToSubscribeUrl, toggleSelectMode } from '../../actions';
++import { MergeButton } from '../nas-item-merge';
+ import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
  
-+import { useMergeAction } from '../../nas-item-merge';
- import { getDOIURL } from '../../../utils';
- import { currentGoToSubscribeUrl, pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
- import { useItemActionHandlers, useItemsActions } from '../../../hooks';
-@@ -9,6 +10,7 @@
- import { setModalFocusRestore } from '../../../common/modal-focus-restore';
+ const ItemActionsTouch = memo(() => {
+@@ -258,6 +259,7 @@
+ 								)}
+ 							</Fragment>
+ 						)}
++						{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
+ 						{!isTrash && (
+ 							<Button
+ 								disabled={selectedCount === 0}
+--- a/src/js/component/touch-footer.jsx
++++ b/src/js/component/touch-footer.jsx
+@@ -3,6 +3,7 @@
+ import { Button, Icon } from 'web-common/components';
  
- const useMoreActionsGroups = toggleRef => {
-+	const mergeAction = useMergeAction(toggleRef);
- 	const dispatch = useDispatch();
- 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
- 	const isRecognizerAvailable = useSelector(state => state.config.isRecognizerAvailable);
-@@ -56,6 +58,7 @@
- 			isViewOnline && { key: 'view-online', label: 'View Online', onClick: handleViewOnlineClick },
- 		],
- 		[
-+			mergeAction,
- 			canDuplicate && { key: 'duplicate', label: 'Duplicate Item', onClick: handleDuplicate },
- 		],
- 		[
+ import { Toolbar, ToolGroup } from './ui/toolbars';
++import { MergeButton } from './nas-item-merge';
+ import { MoreActionsDropdownTouch } from './item/actions/more-actions';
+ import { useItemActionHandlers } from '../hooks';
+ 
+@@ -35,6 +36,7 @@
+ 											<Icon type={'32/remove-from-collection'} width="32" height="32" />
+ 										</Button>
+ 									)}
++								{!isTrash && <MergeButton size={24} />}
+ 								{
+ 									!isTrash && (
+ 										<Button icon onClick={handleTrash} disabled={selectedItemsCount === 0} >
 --- a/src/js/component/modal-manager.jsx
 +++ b/src/js/component/modal-manager.jsx
 @@ -19,6 +19,7 @@

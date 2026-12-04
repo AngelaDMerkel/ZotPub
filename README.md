@@ -14,7 +14,7 @@ ZotPub supports round-trip import and export of personal Zotero Desktop librarie
 
 ### Merge and Deduplication
 
-Select two or more references of the same item type and choose **More → Merge Source Records…**. Pick the citation fields to keep. The merged record retains their notes, tags, and collections. Identical attachment files become one copy with all their annotations.
+Select two or more references of the same item type and click the **Merge Source Records** icon in the toolbar. Pick the citation fields to keep. The merged record retains their notes, tags, and collections. Identical attachment files become one copy with all their annotations.
 
 ![Three copies of a book compared side by side, with the title and publication date selected from different records.](assets/merge-source-records-dark.png)
 

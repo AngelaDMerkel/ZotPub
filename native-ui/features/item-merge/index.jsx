@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import deepEqual from 'fast-deep-equal';
-import { Button, FocusTrap } from 'web-common/components';
+import { Button, FocusTrap, Icon } from 'web-common/components';
 import { navigate, remoteLibraryUpdate, toggleModal, triggerSelectMode } from '../../actions';
 import { isRegularItem } from '../../common/item';
 import { getItemKeysPath } from '../../common/state';
@@ -14,12 +14,11 @@ import { request } from '../nas-http.js';
 
 export const MERGE_ITEMS = 'NAS_MERGE_ITEMS';
 
-export function useMergeAction(toggleRef) {
+export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
   const dispatch = useDispatch();
-  const keys = useSelector(state => state.current.itemKeys);
   const store = useStore();
   const allowed = useSelector(state => {
-    const { libraryKey, isTrash } = state.current;
+    const { libraryKey, isTrash, itemKeys: keys } = state.current;
     if (libraryKey !== state.config.defaultLibraryKey || isTrash || keys.length < 2 || keys.length > 100 ||
         state.config.libraries.find(library => library.key === libraryKey)?.isReadOnly) return false;
     const items = state.libraries[libraryKey]?.dataObjects;
@@ -28,23 +27,28 @@ export function useMergeAction(toggleRef) {
       return isRegularItem(item) && !item.parentItem && !item.deleted && item.itemType === items[keys[0]]?.itemType;
     });
   });
-  return allowed && {
-    key: 'merge', label: 'Merge Source Records…',
-    onClick: () => {
-      if (toggleRef?.current) setModalFocusRestore(toggleRef.current);
-      const state = store.getState();
-      const sourceKeys = get(state, [...getItemKeysPath(state.current), 'keys'], []);
-      const sortColumn = state.preferences.columns.find(column => column.sort);
-      const selected = new Set(keys);
-      const listed = sourceKeys.filter(key => selected.has(key));
-      // A deep link can select items on pages the library has not fetched yet.
-      const queryOrder = listed.length === keys.length ? undefined : {
-        sort: columnProperties[sortColumn?.field]?.sortKey || 'title',
-        direction: sortColumn?.sort?.toLowerCase() || 'asc',
-      };
-      dispatch(toggleModal(MERGE_ITEMS, true, { keys: queryOrder ? keys : listed, queryOrder }));
-    },
-  };
+  function openReview(event) {
+    setModalFocusRestore(event.currentTarget);
+    const state = store.getState();
+    const keys = state.current.itemKeys;
+    const sourceKeys = get(state, [...getItemKeysPath(state.current), 'keys'], []);
+    const sortColumn = state.preferences.columns.find(column => column.sort);
+    const selected = new Set(keys);
+    const listed = sourceKeys.filter(key => selected.has(key));
+    // A deep link can select items on pages the library has not fetched yet.
+    const queryOrder = listed.length === keys.length ? undefined : {
+      sort: columnProperties[sortColumn?.field]?.sortKey || 'title',
+      direction: sortColumn?.sort?.toLowerCase() || 'asc',
+    };
+    dispatch(toggleModal(MERGE_ITEMS, true, { keys: queryOrder ? keys : listed, queryOrder }));
+  }
+
+  return (
+    <Button icon className="nas-merge-button" disabled={!allowed} title="Merge Source Records" aria-label="Merge Source Records"
+      aria-haspopup="dialog" onClick={openReview} onKeyDown={onKeyDown} tabIndex={tabIndex}>
+      <Icon type={`${size}/merge-source-records`} width={size} height={size} />
+    </Button>
+  );
 }
 
 function fieldOptions(records, field) {

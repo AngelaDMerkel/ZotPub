@@ -1,3 +1,10 @@
+.nas-merge-button {
+  position: relative;
+  inset-inline-start: 1px;
+
+  .touch-footer & { inset-inline-start: 2px; }
+}
+
 .modal.nas-merge-desktop {
   width: min(540px, calc(100% - 32px));
   &.merge-many { width: min(730px, calc(100% - 32px)); }
