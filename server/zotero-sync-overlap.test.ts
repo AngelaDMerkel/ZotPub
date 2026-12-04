@@ -558,10 +558,14 @@ test('a genuine concurrent online filename edit survives a rename during metadat
   await f.first();
   await addPaper(f);
   await naming.flush();
-  f.onResponse(isMetadata, async () => {
-    await naming.set(true);
-    f.cloud.save(pdf, { ...f.cloud.items.get(pdf)!.data, filename: 'web-edition.pdf' });
-  });
+  f.onResponse(
+    (url, init) =>
+      isMetadata(url, init) && JSON.parse(String(init.body)).some((v: { key: string }) => v.key === pdf),
+    async () => {
+      await naming.set(true);
+      f.cloud.save(pdf, { ...f.cloud.items.get(pdf)!.data, filename: 'web-edition.pdf' });
+    },
+  );
   const state = await f.run();
   assert.equal(state.phase, 'Review needed', state.detail);
   assert.match(state.detail, /filename/);

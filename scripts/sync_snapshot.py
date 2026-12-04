@@ -1,11 +1,13 @@
 """Inspect the primary document in a Zotero Storage snapshot without extracting it."""
+import copy
 import hashlib
+import shutil
 import json
 import sys
 import zipfile
 from pathlib import PurePosixPath
 
-from import_zotero import zip_members
+from import_zotero import safe_name, zip_members
 
 
 def primary_digest(path, filename):
@@ -23,5 +25,28 @@ def primary_digest(path, filename):
         return {'primary': matches[0], 'md5': digest.hexdigest()}
 
 
+def renamed_archive(source, primary, filename, destination):
+    if PurePosixPath(safe_name(filename)).name != filename:
+        raise ValueError('Invalid snapshot filename.')
+    with zipfile.ZipFile(source) as archive:
+        entries = zip_members(archive)
+        renamed = str(PurePosixPath(primary).with_name(filename))
+        if primary not in entries or renamed in entries or sum(i.file_size for i in entries.values()) > 1024**3:
+            raise ValueError('The snapshot cannot be packaged with this filename.')
+        with zipfile.ZipFile(destination, 'x', compression=zipfile.ZIP_DEFLATED) as out:
+            for name, info in entries.items():
+                entry = copy.copy(info)
+                entry.filename = renamed if name == primary else name
+                with archive.open(info) as reader, out.open(entry, 'w') as writer:
+                    shutil.copyfileobj(reader, writer, length=256 * 1024)
+    def digest(algorithm):
+        with open(destination, 'rb') as file:
+            return hashlib.file_digest(file, algorithm).hexdigest()
+    return {'md5': digest('md5'), 'sha': digest('sha256')}
+
+
 if __name__ == '__main__':
-    print(json.dumps(primary_digest(sys.argv[1], sys.argv[2])))
+    if len(sys.argv) == 5:
+        print(json.dumps(renamed_archive(*sys.argv[1:])))
+    else:
+        print(json.dumps(primary_digest(sys.argv[1], sys.argv[2])))

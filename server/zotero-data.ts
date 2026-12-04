@@ -152,6 +152,15 @@ export class SyncKeys {
       this.maps[kind].set(String(row.source), String(row.desktop));
       this.reverse[kind].set(String(row.desktop), String(row.source));
     }
+    // Explicit sync bindings override Desktop export reservations in both directions.
+    const bindings = db.prepare('SELECT kind,local,remote FROM zotero_sync_bindings').all();
+    for (const r of bindings) {
+      const kind = r.kind as WebKind, local = String(r.local);
+      const old = this.maps[kind].get(local);
+      if (old && this.reverse[kind].get(old) === local) this.reverse[kind].delete(old);
+      this.maps[kind].delete(local);
+    }
+    for (const r of bindings) this.bind(r.kind as WebKind, String(r.local), String(r.remote));
     const index = currentIndex(db);
     for (const kind of kinds) {
       const keys = [...index[kind].keys()];
@@ -164,21 +173,52 @@ export class SyncKeys {
     if (known) return known;
     let target = key;
     const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
-    for (let salt = 0; !validKey(target) || this.reverse[kind].has(target); salt++) {
+    const reservation = this.db.prepare('SELECT source FROM zotero_desktop_keys WHERE kind=? AND desktop=?');
+    const occupied = (candidate: string) => {
+      const owner = reservation.get(kind, candidate)?.source;
+      return this.reverse[kind].has(candidate) || (owner !== undefined && owner !== key);
+    };
+    for (let salt = 0; !validKey(target) || occupied(target); salt++) {
       target = Array.from(
         createHash('sha256').update(key + '/' + salt).digest().subarray(0, 8),
         (v) => alphabet[v % alphabet.length],
       ).join('');
     }
-    this.db.prepare('INSERT INTO zotero_desktop_keys VALUES(?,?,?)').run(kind, key, target);
+    const original = this.db.prepare('SELECT desktop FROM zotero_desktop_keys WHERE kind=? AND source=?').get(
+      kind,
+      key,
+    );
+    if (!original) this.db.prepare('INSERT INTO zotero_desktop_keys VALUES(?,?,?)').run(kind, key, target);
+    else if (original.desktop !== target) {
+      this.db.prepare('INSERT INTO zotero_sync_bindings VALUES(?,?,?)').run(kind, key, target);
+    }
     this.maps[kind].set(key, target);
     this.reverse[kind].set(target, key);
     return target;
   }
-  local(kind: WebKind, key: string) {
-    return this.reverse[kind].get(key) || key;
+  bind(kind: WebKind, local: string, remote: string) {
+    const prior = this.maps[kind].get(local);
+    if (prior && this.reverse[kind].get(prior) === local) this.reverse[kind].delete(prior);
+    const displaced = this.reverse[kind].get(remote);
+    if (displaced && displaced !== local && this.maps[kind].get(displaced) === remote) {
+      this.maps[kind].delete(displaced);
+    }
+    this.maps[kind].set(local, remote);
+    this.reverse[kind].set(remote, local);
   }
-  convert(input: Fields, localKey: string, outbound: boolean) {
+  local(kind: WebKind, key: string) {
+    const known = this.reverse[kind].get(key);
+    if (known) return known;
+    if (!this.maps[kind].has(key)) return key;
+    let id, salt = 0;
+    do {
+      id = 'sync-' + createHash('sha256').update(kind + '/' + key + '/' + salt++).digest('hex').slice(0, 24);
+    } while (this.maps[kind].has(id));
+    this.db.prepare('INSERT INTO zotero_sync_bindings VALUES(?,?,?)').run(kind, id, key);
+    this.bind(kind, id, key);
+    return id;
+  }
+  convert(input: Fields, localKey: string, outbound: boolean, kind: WebKind = 'items') {
     const key = (kind: WebKind, k: string) => outbound ? this.cloud(kind, k) : this.local(kind, k);
     const data = { ...input };
     if (data.parentItem) data.parentItem = key('items', data.parentItem);
@@ -207,15 +247,59 @@ export class SyncKeys {
           [predicate, values],
         ) => [
           predicate,
-          (Array.isArray(values) ? values : [values]).map((v) => translate(String(v), false)),
+          (Array.isArray(values) ? values : [values]).map((v) => {
+            const target = String(v);
+            // Keep foreign account 1 distinct from the NAS's synthetic /users/1
+            // namespace, including when the two accounts use the same item key.
+            if (this.user !== 1) {
+              if (!outbound && /^https?:\/\/zotero\.org\/users\/1\/items\//i.test(target)) {
+                return target.replace('://zotero.org/', '://www.zotero.org/');
+              }
+              if (outbound && /^https?:\/\/www\.zotero\.org\/users\/1\/items\//i.test(target)) {
+                return target.replace('://www.zotero.org/', '://zotero.org/');
+              }
+            }
+            return translate(target, false);
+          }),
         ]),
       );
     }
     if (typeof data.note === 'string') {
-      data.note = translate(data.note, true).replace(
-        /(data-attachment-key=["'])([\w-]+)(["'])/gi,
-        (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,
-      );
+      const remapAttributes = (value: any): any => {
+        if (Array.isArray(value)) return value.map(remapAttributes);
+        if (value && typeof value === 'object') {
+          return Object.fromEntries(
+            Object.entries(value).map(([field, v]) => [
+              field,
+              typeof v === 'string' && ['attachmentKey', 'annotationKey'].includes(field)
+                ? key('items', v)
+                : remapAttributes(v),
+            ]),
+          );
+        }
+        return value;
+      };
+      data.note = translate(data.note, true)
+        .replace(
+          /(zotero:\/\/open-pdf\/library\/items\/[\w-]+\?[^"'<>\s]*?\bannotation=)([\w-]+)/gi,
+          (_m: string, a: string, k: string) => a + key('items', k),
+        )
+        .replace(
+          /(data-(?:annotation|citation|citation-items)=)(["'])(.*?)\2/gi,
+          (m: string, attr: string, q: string, raw: string) => {
+            try {
+              const value = JSON.parse(decodeURIComponent(raw)), mapped = remapAttributes(value);
+              return same(value, mapped)
+                ? m
+                : attr + q + encodeURIComponent(JSON.stringify(mapped)).replaceAll("'", '%27') + q;
+            } catch {
+              return m;
+            }
+          },
+        ).replace(
+          /(data-attachment-key=["'])([\w-]+)(["'])/gi,
+          (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,
+        );
     }
     return data;
   }

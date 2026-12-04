@@ -1,0 +1,389 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fixture, python } from './test-support/zotero.ts';
+import { webEntity } from './web-read.ts';
+const a = 'AAAA2222', b = 'BBBB2222', c = 'CCCC2222', d = 'DDDD2222';
+type Fixture = ReturnType<typeof fixture>;
+const state = (f: Fixture, key: string) => webEntity(f.db, 'items', key)!.data;
+function choose(f: Fixture, kind: string, key: string, side: string) {
+  const [row] = JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'show', kind, key]));
+  python('zotero_sync_review.py', [
+    '--data',
+    f.dir,
+    'resolve',
+    kind,
+    key,
+    '--revision',
+    row.revision,
+    '--keep',
+    side,
+  ]);
+}
+test('an incoming key whose NAS spelling is bound to another online book gets its own durable identity', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'First' });
+  f.db.exec('CREATE TABLE zotero_import_matches(source TEXT PRIMARY KEY,target TEXT)');
+  f.db.prepare('INSERT INTO zotero_import_matches VALUES(?,?)').run(b, a);
+  f.cloud.save(b, { itemType: 'book', title: 'First' });
+  await f.first();
+  f.cloud.save(a, { itemType: 'book', title: 'Second' });
+  f.cloud.save(c, { itemType: 'note', parentItem: a, note: 'Second book' });
+  await f.run();
+  await f.restart();
+  await f.run();
+  assert.equal(state(f, a).title, 'First');
+  assert.notEqual(state(f, c).parentItem, a);
+  assert.equal(state(f, state(f, c).parentItem).title, 'Second');
+  assert.equal(f.cloud.items.get(b)!.data.title, 'First');
+  assert.equal(f.cloud.items.get(a)!.data.title, 'Second');
+});
+test('foreign account-one relations remain distinct from same-key local relations after edit and restart', async (t) => {
+  const f = fixture(t);
+  const foreign = 'http://zotero.org/users/1/items/' + b, own = foreign.replace('/1/', '/42/');
+  f.cloud.save(a, { itemType: 'book', title: 'Refs', relations: { 'dc:relation': [own, foreign] } });
+  await f.first();
+  await f.write({ key: a, title: 'New title' });
+  await f.restart();
+  await f.run();
+  assert.deepEqual([...f.cloud.items.get(a)!.data.relations['dc:relation']].sort(), [foreign, own].sort());
+});
+test('detaching a file-only attachment into a collection saves persistent membership', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'Parent' });
+  writeFileSync(join(f.dir, 'files/p.pdf'), 'paper');
+  f.db.prepare("INSERT INTO attachments VALUES(?,?,'p.pdf','application/pdf','files/p.pdf')").run(b, a);
+  f.cloud.save(c, { name: 'New collection' }, f.cloud.collections);
+  await f.first();
+  f.cloud.save(b, { ...f.cloud.items.get(b)!.data, parentItem: false, collections: [c] });
+  await f.run();
+  await f.run();
+  assert.deepEqual(state(f, b).collections, [c]);
+  assert.deepEqual(f.cloud.items.get(b)!.data.collections, [c]);
+});
+test('first sync assigns stable identities to historical unkeyed notes and absent annotation parents', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'Source' });
+  f.db.prepare("UPDATE items SET data=json_set(data,'$.notes',json(?),'$.annotations',json(?)) WHERE id=?")
+    .run(
+      JSON.stringify(['Legacy note', { note: 'Second note' }]),
+      JSON.stringify([{ key: c, parentItem: b, annotationType: 'highlight', annotationText: 'Mark' }]),
+      a,
+    );
+  const before = f.db.prepare('SELECT data FROM items WHERE id=?').get(a)!.data;
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert.equal(f.db.prepare('SELECT data FROM items WHERE id=?').get(a)!.data, before);
+  const result = await f.run();
+  assert.equal(result.phase, 'Up to date', result.detail);
+  const notes = [...f.cloud.items.values()].filter((r) => r.data.itemType === 'note');
+  assert.equal(notes.length, 2);
+  assert.equal(f.cloud.items.get(c)!.data.parentItem, b);
+  assert.equal(f.cloud.items.get(b)!.data.parentItem, a);
+  await f.restart();
+  await f.run();
+  assert.equal(f.cloud.items.size, 5);
+});
+test('orphan uploads from unsynced trash are deferred until the parent is restored', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'Trash' });
+  await f.write({ key: b, itemType: 'note', parentItem: a, note: 'Keep' });
+  await f.write({ key: a, deleted: 1 });
+  await f.first();
+  assert.equal(f.cloud.items.size, 0);
+  await f.write({ key: a, deleted: 0 });
+  await f.run();
+  assert.equal(f.cloud.items.get(b)!.data.parentItem, a);
+});
+test('both decisions on a collection deleted online are applied with membership changes', async (t) => {
+  for (const side of ['local', 'remote']) {
+    const f = fixture(t);
+    f.cloud.save(a, { name: 'Shelf' }, f.cloud.collections);
+    f.cloud.save(b, { itemType: 'book', title: 'Book' });
+    await f.first();
+    await f.write({ key: b, collections: [a] });
+    f.cloud.removeCollection(a);
+    assert.equal((await f.run()).phase, 'Review needed');
+    choose(f, 'collections', a, side);
+    const res = await f.run();
+    assert.equal(res.phase, 'Up to date', res.detail);
+    await f.run();
+    assert.equal(f.cloud.collections.has(a), side === 'local');
+    assert.deepEqual(state(f, b).collections, side === 'local' ? [a] : []);
+  }
+});
+test('a retrieved standalone Connector PDF retains its payload, annotations and online parent', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'attachment', title: 'Standalone', linkMode: 'imported_file' });
+  f.db.prepare("INSERT INTO attachments VALUES(?,?,'paper.pdf','application/pdf','files/p.pdf')").run(b, a);
+  await f.write({
+    key: c,
+    itemType: 'annotation',
+    parentItem: b,
+    annotationType: 'highlight',
+    annotationText: 'Mark',
+  });
+  await f.first();
+  f.cloud.save(d, { itemType: 'book', title: 'Retrieved metadata' });
+  f.cloud.save(b, { ...f.cloud.items.get(b)!.data, parentItem: d });
+  const res = await f.run();
+  assert.equal(res.phase, 'Up to date', res.detail);
+  await f.restart();
+  await f.run();
+  assert.equal(state(f, a).parentItem, d);
+  assert.equal(f.cloud.items.get(b)!.data.parentItem, d);
+  assert.equal(state(f, c).parentItem, b);
+  assert(!f.cloud.items.has(a));
+});
+test('note links remap the PDF key, highlight query and encoded annotation keys together', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: 'custom-pdf', itemType: 'attachment', linkMode: 'imported_file', filename: 'p.pdf' });
+  await f.write({
+    key: 'custom-ann',
+    itemType: 'annotation',
+    parentItem: 'custom-pdf',
+    annotationType: 'highlight',
+  });
+  const payload = encodeURIComponent(
+    JSON.stringify({ annotationKey: 'custom-ann', attachmentKey: 'custom-pdf' }),
+  );
+  await f.write({
+    key: a,
+    itemType: 'note',
+    note:
+      '<a href="zotero://open-pdf/library/items/custom-pdf?page=2&amp;annotation=custom-ann" data-annotation="' +
+      payload + '">Go</a>',
+  });
+  await f.first();
+  const rows = [...f.cloud.items.values()];
+  const ann = rows.find((r) => r.data.itemType === 'annotation')!,
+    file = rows.find((r) => r.data.itemType === 'attachment')!;
+  const html = decodeURIComponent(f.cloud.items.get(a)!.data.note);
+  assert(html.includes('annotation=' + ann.key));
+  assert(html.includes('"annotationKey":"' + ann.key + '"'));
+  assert(html.includes('/items/' + file.key));
+  assert(html.includes('"attachmentKey":"' + file.key + '"'));
+  assert(!html.includes('custom-'));
+});
+test('native date provenance distinguishes stored multipart dates from literal subsequent edits', async (t) => {
+  const f = fixture(t), value = '2024-03-15 March 15, 2024';
+  await f.write({ key: a, itemType: 'case', caseName: 'Case', dateDecided: value });
+  f.db.exec('CREATE TABLE zotero_source_dates(id TEXT PRIMARY KEY,fields TEXT)');
+  f.db.prepare('INSERT INTO zotero_source_dates VALUES(?,?)').run(a, JSON.stringify({ dateDecided: value }));
+  f.cloud.save(a, { itemType: 'case', caseName: 'Case', dateDecided: 'March 15, 2024' });
+  assert.equal((await f.first()).phase, 'Up to date');
+  await f.write({ key: a, dateDecided: '2025-02-01 literal text' });
+  await f.run();
+  assert.equal(f.cloud.items.get(a)!.data.dateDecided, '2025-02-01 literal text');
+});
+test('new online items preserve the historical modification timestamp', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'book', title: 'Old' });
+  f.db.prepare('UPDATE items SET updated=? WHERE id=?').run('2011-01-02T03:04:05Z', a);
+  await f.first();
+  assert.equal(f.cloud.items.get(a)!.data.dateModified, '2011-01-02T03:04:05Z');
+});
+test('different immutable attachment storage modes retain each side’s representation', async (t) => {
+  const f = fixture(t, true);
+  await f.write({
+    key: a,
+    itemType: 'attachment',
+    title: 'PDF',
+    filename: 'paper.pdf',
+    linkMode: 'imported_file',
+  });
+  f.cloud.save(a, {
+    itemType: 'attachment',
+    title: 'PDF',
+    linkMode: 'linked_file',
+    path: 'attachments:paper.pdf',
+  });
+  await f.first();
+  await f.write({ key: a, title: 'Revised' });
+  await f.run();
+  await f.restart();
+  await f.run();
+  assert.equal(f.cloud.items.get(a)!.data.title, 'Revised');
+  assert.equal(f.cloud.items.get(a)!.data.linkMode, 'linked_file');
+  assert.equal(state(f, a).linkMode, 'imported_file');
+  assert.equal(f.cloud.storageCalls, 0);
+});
+
+function archive(path: string, asset: string) {
+  execFileSync('python3', [
+    '-c',
+    "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('index.html','Primary'); z.writestr('asset',sys.argv[2]); z.close()",
+    path,
+    asset,
+  ]);
+}
+const checksum = (v: string) => createHash('md5').update(v).digest('hex');
+test('snapshot metadata may be renamed independently of its primary archive member', async (t) => {
+  const f = fixture(t, true);
+  const zip = join(f.dir, 'fixture.zip');
+  archive(zip, 'one');
+  f.cloud.save(a, {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+    md5: checksum('Primary'),
+    mtime: 100,
+  });
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  await f.first();
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, filename: 'renamed.html' });
+  await f.run();
+  await f.restart();
+  await f.run();
+  assert.equal(f.cloud.items.get(a)!.data.filename, 'renamed.html');
+  assert.equal(f.db.prepare('SELECT primaryPath FROM zotero_zip_formats').get()!.primaryPath, 'index.html');
+  assert.equal(f.cloud.bodyDownloads, 1);
+  // No data changes: neither primary decompression results nor accepted-byte receipts need writing.
+  f.db.exec(
+    "CREATE TEMP TRIGGER no_hash BEFORE INSERT ON zotero_sync_primary_hashes BEGIN SELECT RAISE(ABORT,'unnecessary rehash');END;CREATE TEMP TRIGGER no_receipt BEFORE INSERT ON zotero_sync_files BEGIN SELECT RAISE(ABORT,'unnecessary receipt');END;",
+  );
+  const idle = await f.run();
+  assert.equal(idle.phase, 'Up to date', idle.detail);
+  f.db.exec('DROP TRIGGER no_hash; DROP TRIGGER no_receipt');
+  const stored = join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path));
+  archive(stored, 'updated secondary');
+  const uploaded = await f.run();
+  assert.equal(uploaded.phase, 'Up to date', uploaded.detail);
+  writeFileSync(zip, f.cloud.files.get(a)!);
+  const members = (path: string) =>
+    execFileSync(
+      'python3',
+      ['-c', 'import sys,zipfile;print(zipfile.ZipFile(sys.argv[1]).namelist())', path],
+      { encoding: 'utf8' },
+    );
+  assert.match(members(zip), /renamed.html/);
+  assert.match(members(stored), /index.html/);
+});
+test('snapshot review choices expire when only the online secondary resources change', async (t) => {
+  const f = fixture(t, true), zip = join(f.dir, 'example.zip');
+  archive(zip, 'one');
+  const md5 = checksum('Primary');
+  f.cloud.save(a, {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+    md5,
+    mtime: 100,
+  });
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  await f.first();
+  const local = join(f.dir, String(f.db.prepare('SELECT path FROM attachments').get()!.path));
+  archive(local, 'NAS');
+  archive(zip, 'web');
+  f.cloud.files.set(a, readFileSync(zip));
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, mtime: 200 });
+  assert.match((await f.run()).detail, /Different attachment/);
+  choose(f, 'files', a, 'local');
+  archive(zip, 'new online asset');
+  f.cloud.files.set(a, readFileSync(zip));
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, mtime: 300 });
+  await f.restart();
+  assert.match((await f.run()).detail, /Different attachment/);
+  assert.equal(f.cloud.bodyUploads, 0);
+  assert.deepEqual(f.cloud.files.get(a), readFileSync(zip));
+});
+test('an expired worker cleans only its own download, leaving a new lease holder’s staged file intact', async (t) => {
+  const f = fixture(t, true);
+  f.cloud.save(a, {
+    itemType: 'attachment',
+    linkMode: 'imported_file',
+    filename: 'a.pdf',
+    contentType: 'application/pdf',
+    md5: checksum('x'),
+  });
+  f.cloud.files.set(a, Buffer.from('x'));
+  const part = 'files/other-worker.sync';
+  f.onResponse((url) => url.hostname === 'storage.example', () => {
+    f.db.prepare("UPDATE zotero_sync_lease SET owner='other',expires=unixepoch()+60").run();
+    f.db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(part);
+    writeFileSync(join(f.dir, part), 'new worker');
+  });
+  await f.first();
+  assert(existsSync(join(f.dir, part)));
+  assert.equal(f.db.prepare('SELECT path FROM zotero_sync_parts').get()!.path, part);
+});
+test('first confirmation includes storage estimates and only accepts the token of the current comparison', async (t) => {
+  const f = fixture(t, true);
+  await f.write({
+    key: a,
+    itemType: 'attachment',
+    linkMode: 'imported_file',
+    contentType: 'application/pdf',
+    filename: 'a.pdf',
+  });
+  writeFileSync(join(f.dir, 'files/a.pdf'), '12345678');
+  f.db.prepare("INSERT INTO attachments VALUES(?,?,'a.pdf','application/pdf','files/a.pdf')").run(a, a);
+  f.svc.enable(true);
+  await f.svc.settle();
+  const one = f.svc.status.comparison!;
+  assert.equal(one.files!.uploads, 1);
+  assert.equal(one.files!.bytes, 8);
+  writeFileSync(join(f.dir, 'files/a.pdf'), 'longer content');
+  f.svc.run(one.token);
+  await f.svc.settle();
+  const two = f.svc.status.comparison!;
+  assert.notEqual(two.token, one.token);
+  assert.equal(two.files!.bytes, 14);
+  f.svc.run(one.token);
+  await f.svc.settle();
+  assert(f.svc.status.review);
+  assert.equal(f.cloud.writes.length, 0);
+  f.svc.run();
+  await f.svc.settle();
+  assert(f.svc.status.review);
+  f.svc.run(two.token);
+  await f.svc.settle();
+  assert.equal(f.cloud.bodyUploads, 1);
+});
+test('a permanently rejected collection is reviewable while unrelated records sync', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, name: 'Rejected shelf' }, 'collections');
+  await f.write({ key: b, itemType: 'book', title: 'Needs shelf', collections: [a] });
+  f.cloud.save(c, { itemType: 'book', title: 'Online book' });
+  await f.write({ key: d, itemType: 'book', title: 'NAS book' });
+  f.cloud.rejectAlways.add(a);
+  const result = await f.first();
+  assert.equal(result.phase, 'Review needed', result.detail);
+  assert(!f.cloud.items.has(b));
+  assert(f.cloud.items.has(d));
+  assert.equal(state(f, c).title, 'Online book');
+  const [conflict] = JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'show', 'collections', a]));
+  assert.match(conflict.reason, /Invalid field/);
+  await f.run();
+  assert(!f.cloud.collections.has(a));
+  f.cloud.rejectAlways.clear();
+  await f.write({ key: a, name: 'Corrected shelf' }, 'collections');
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert(f.cloud.items.has(b));
+});
+
+test('a legacy paired catalog upgrades its foreign relations once and accepts later NAS links to the same key', async (t) => {
+  const f = fixture(t),
+    foreign = 'http://zotero.org/users/1/items/' + b,
+    own = foreign.replace('/1/', '/42/');
+  f.cloud.save(a, { itemType: 'book', title: 'Ref', relations: { 'dc:relation': foreign } });
+  await f.first();
+  f.db.prepare("UPDATE items SET data=json_set(data,'$.relations',json(?)) WHERE id=?").run(
+    JSON.stringify({ 'dc:relation': [foreign] }),
+    a,
+  );
+  f.db.exec("DELETE FROM zotero_sync_migrations WHERE name='relation-owners'");
+  await f.restart();
+  await f.run();
+  assert.deepEqual(f.cloud.items.get(a)!.data.relations['dc:relation'], foreign);
+  await f.write({ key: a, relations: { 'dc:relation': [foreign] } });
+  await f.run();
+  assert.deepEqual(f.cloud.items.get(a)!.data.relations['dc:relation'], [own]);
+});

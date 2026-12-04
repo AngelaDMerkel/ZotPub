@@ -118,7 +118,7 @@ export function itemWrite(
 ) {
   const file = db.prepare('SELECT id,item_id FROM attachments WHERE id=?').get(key);
   const hasRow = !!db.prepare('SELECT 1 FROM items WHERE id=?').get(key);
-  const fileOnly = !!file && !hasRow;
+  let fileOnly = !!file && !hasRow;
   const original = hasRow
     ? jsonRow(db, 'items', key)
     : fileOnly
@@ -173,6 +173,7 @@ export function itemWrite(
     if (parent && !ensureAttachmentOwner(db, String(parent))) reject(409, 'The destination note could not be identified.');
     if (!parent) {
       db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(data), new Date().toISOString());
+      fileOnly=false;
     }
     db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(String(parent || key),key);
   }
@@ -197,7 +198,7 @@ export function itemWrite(
     db.prepare("UPDATE web_file_data SET data=json_remove(data,'$.parentItem') WHERE key=? AND json_type(data,'$.parentItem') IS NOT NULL")
       .run(key);
   }
-  if (fromSync && file && hasRow) {
+  if (fromSync && file && !fileOnly) {
     const overlay = jsonRow(db, 'web_file_data', key);
     for (const field of Object.keys(change)) delete overlay[field];
     db.prepare('UPDATE web_file_data SET data=? WHERE key=?').run(JSON.stringify(overlay),key);

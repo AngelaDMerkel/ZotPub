@@ -1,0 +1,76 @@
+import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
+import { existingManagedFile, fileIdentity } from './managed-files.ts';
+import { currentIndex } from './web-read.ts';
+import type { Data, SyncKeys } from './zotero-data.ts';
+import type { RemoteLibrary } from './zotero-client.ts';
+import type { WebKind } from './web-versions.ts';
+
+type Change = {
+  kind: WebKind;
+  key: string;
+  next: Data;
+  conflict?: string;
+  localStorage?: Data;
+  remoteStorage?: Data;
+};
+export function estimateTransfers(
+  db: DatabaseSync,
+  dir: string,
+  keys: SyncKeys,
+  remote: RemoteLibrary,
+  entries: Change[],
+) {
+  const index = currentIndex(db), metadata = new Map([...remote.items].map(([key, row]) => [key, row.data]));
+  const blocked = new Set<string>();
+  for (const e of entries) {
+    if (e.kind !== 'items') continue;
+    if (e.conflict) blocked.add(e.key);
+    if (e.next) metadata.set(e.key, { ...e.next, ...e.remoteStorage });
+    else metadata.delete(e.key);
+  }
+  let downloads = 0, uploads = 0, bytes = 0;
+  const signature = createHash('sha256');
+  const digestTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_digests'").get();
+  const digest = digestTable
+    ? db.prepare('SELECT md5 FROM zotero_sync_digests WHERE key=? AND stamp=?')
+    : null;
+  const packaged = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()
+    ? db.prepare('SELECT 1 FROM zotero_zip_formats WHERE id=? AND primaryPath IS NOT NULL')
+    : null;
+  for (const key of [...metadata.keys()].sort()) {
+    const item = metadata.get(key)!;
+    if (
+      item.itemType !== 'attachment' ||
+      !['imported_url', 'imported_file', 'embedded_image'].includes(item.linkMode)
+    ) continue;
+    let ancestor = key;
+    const seen = new Set<string>();
+    while (ancestor && !seen.has(ancestor) && !blocked.has(ancestor) && !metadata.get(ancestor)?.deleted) {
+      seen.add(ancestor);
+      ancestor = metadata.get(ancestor)?.parentItem;
+    }
+    if (ancestor) continue;
+    const id = keys.local('items', key), file = index.files.get(id), r = remote.items.get(key)?.data;
+    let stat;
+    if (file) {
+      try {
+        stat = lstatSync(existingManagedFile(dir, file.path), { bigint: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    const stamp = stat ? fileIdentity(stat) + ':' + stat.ctimeNs : '';
+    signature.update(JSON.stringify([key, stamp, r?.md5, r?.mtime]));
+    if (!stat) {
+      if (r?.md5) downloads++;
+      continue;
+    }
+    if (!packaged?.get(id) && r?.md5 && digest?.get(id, stamp)?.md5 === r.md5) continue;
+    uploads++;
+    bytes += Number(stat.size);
+    if (r?.md5) downloads++;
+  }
+  return { downloads, uploads, bytes, signature: signature.digest('hex') };
+}

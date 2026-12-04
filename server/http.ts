@@ -198,7 +198,11 @@ const server = createServer(async (req, res) => {
         const body = await readJsonObject(req, 4096);
         if (typeof body.enabled !== 'boolean') throw new RequestError(400, 'Expected a boolean sync setting.');
         zoteroSync.enable(body.enabled);
-      } else if (method === 'POST') zoteroSync.run();
+      } else if (method === 'POST') {
+        const body=req.headers['content-type']?.startsWith('application/json')?await readJsonObject(req,4096):{};
+        if(body.reviewToken!==undefined&&typeof body.reviewToken!=='string')throw new RequestError(400,'Invalid review token.');
+        zoteroSync.run(body.reviewToken as string|undefined);
+      }
       else if (method !== 'GET') throw new RequestError(405, 'Use GET, PUT or POST.');
       return json(res, 200, zoteroSync.status);
     }

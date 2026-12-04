@@ -58,7 +58,7 @@ The default above syncs bibliographic data, collections, membership, tags, notes
 
 ### Existing libraries, imports, and merges
 
-ZotPub compares stable object keys and previously acknowledged versions. Custom NAS keys use the stable key reservations shared with Zotero Desktop export. If the NAS already contains an imported library, a unique recorded import match can bind the existing NAS reference to its online key. Conflicting edits to the same populated field are held for review. Independent changes, such as a title correction on the NAS and a new publication place in Zotero, can sync together.
+ZotPub compares stable object keys and previously acknowledged versions. Custom NAS keys use the stable key reservations shared with Zotero Desktop export. If the NAS already contains an imported library, a unique recorded import match can bind the existing NAS reference to its online key. Conflicting edits to the same populated field are held for review. Linked and stored attachments can represent the same key differently on the two systems. Sync preserves the existing link mode on each side and reconciles their editable metadata. Independent changes, such as a title correction on the NAS and a new publication place in Zotero, can sync together.
 
 If sync runs first, later Desktop imports use **Deduplicate Imports** and the existing key, DOI, and merge-history matching rules. If an existing NAS reference and an online reference have different keys and qualify as possible duplicates, ZotPub can download the online record and hold the new NAS upload and its dependent records. Review the pair under **Duplicates** or use the existing **Automatically Merge Duplicates** setting for eligible strict pairs. For a known replacement with different metadata, select the sources in My Library. The surviving record, collection memberships, children, and replacement links propagate on the next sync.
 
@@ -87,7 +87,7 @@ For conflicting fields, choose the NAS or online values with `--keep local` or `
 docker compose exec library python3 scripts/zotero_sync_review.py resolve items ABCD2345 --keep local --revision REVIEW_REVISION
 ```
 
-Select Sync or let the next background pass apply the decision. A subsequent edit invalidates the reviewed choice.
+Select Sync or let the next background pass apply the decision. A subsequent edit invalidates the reviewed choice. For a snapshot, the review includes the online item revision and file modification time because an image or stylesheet can change while the primary HTML checksum stays the same. A permanent API validation error is listed against its object. Correct its data and sync again; unrelated records can proceed.
 
 ## PDF filenames on disk
 

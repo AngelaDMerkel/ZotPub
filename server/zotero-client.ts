@@ -184,6 +184,7 @@ export class ZoteroClient {
     payload: Fields[],
     version: number,
     acknowledge?: (rows: Map<string, RemoteObject>) => void,
+    reject?: (key: string, error: CloudError) => void,
   ) {
     const res = await this.request('/' + kind, {
       method: 'POST',
@@ -202,10 +203,12 @@ export class ZoteroClient {
     for (const [i, object] of payload.entries()) {
       const error = result.failed?.[i];
       if (error) {
-        failure ??= new CloudError(
+        const problem = new CloudError(
           Number(error.code),
           'Zotero rejected ' + kind + '/' + object.key + ': ' + String(error.message).slice(0, 250),
         );
+        if (reject && [400, 403, 413, 422].includes(problem.status)) reject(object.key, problem);
+        else failure ??= problem;
         continue;
       }
       const row = result.successful?.[i];

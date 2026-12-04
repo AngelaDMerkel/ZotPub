@@ -30,7 +30,7 @@ function mockZotero() {
   }
   const compressed = new Set<string>();
   const writes: string[] = [];
-  const rejectOnce = new Set<string>();
+  const rejectOnce = new Set<string>(), rejectAlways = new Set<string>();
   const prefix = '--zotero-test\r\n', suffix = '\r\n--zotero-test--\r\n';
   const fetcher = async (input: any, opts: RequestInit = {}) => {
     const url = new URL(input), h = new Headers(opts.headers);
@@ -125,6 +125,10 @@ function mockZotero() {
       }
       const successful: Record<number, Fields> = {}, failed: Record<number, Fields> = {};
       for (const [index, patch] of JSON.parse(String(opts.body)).entries()) {
+        if (rejectAlways.has(patch.key)) {
+          failed[index] = { code: 400, message: 'Invalid field' };
+          continue;
+        }
         if (rejectOnce.delete(patch.key)) {
           failed[index] = { code: 409, message: 'Item temporarily locked' };
           continue;
@@ -149,9 +153,15 @@ function mockZotero() {
   };
   return {
     items,
+    collections,
+    removeCollection(key: string) {
+      collections.delete(key);
+      version++;
+    },
     files,
     compressed,
     rejectOnce,
+    rejectAlways,
     writes,
     save,
     fetcher: fetcher as typeof fetch,
@@ -217,7 +227,7 @@ export function fixture(t: TestContext, files = false, interval = 86400000) {
     assert.deepEqual(result.failed, {});
   }
   async function run() {
-    service.run();
+    service.run(service.status.comparison?.token);
     await service.settle();
     return service.status;
   }
