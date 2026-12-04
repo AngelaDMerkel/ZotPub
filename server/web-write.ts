@@ -64,7 +64,7 @@ function jsonRow(
   return row ? JSON.parse(String(row.data)) : {};
 }
 
-function collectionWrite(db: DatabaseSync, key: string, change: Data, replace: boolean) {
+export function collectionWrite(db: DatabaseSync, key: string, change: Data, replace: boolean) {
   const previous = db.prepare('SELECT name,parent_id FROM collections WHERE id=?').get(key);
   const current = replace ? undefined : previous;
   const name = change.name ?? current?.name;
@@ -108,12 +108,13 @@ function removeEmbedded(db: DatabaseSync, key: string) {
     }
   }
 }
-function itemWrite(
+export function itemWrite(
   db: DatabaseSync,
   key: string,
   change: Data,
   replace: boolean,
   previous: Data | undefined,
+  fromSync = false,
 ) {
   const file = db.prepare('SELECT id,item_id FROM attachments WHERE id=?').get(key);
   const hasRow = !!db.prepare('SELECT 1 FROM items WHERE id=?').get(key);
@@ -147,9 +148,10 @@ function itemWrite(
   const parent = data.parentItem || null;
   if (parent) {
     const parentKey = keyString(parent);
-    const obj = webEntity(db, 'items', parentKey);
+    const storedParent=fromSync?db.prepare('SELECT data FROM items WHERE id=?').get(parentKey):undefined;
+    const obj = storedParent ? {data:JSON.parse(String(storedParent.data))} : webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
-    if (obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
+    if (!fromSync && obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
       reject(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
     }
     const parentType = obj.data.itemType;
@@ -167,9 +169,13 @@ function itemWrite(
   }
   if (data.itemType === 'annotation' && !parent) reject(400, 'An annotation requires a parent attachment');
   if (fileOnly && (parent || null) !== (file!.item_id === key ? null : file!.item_id)) {
-    reject(400, 'Changing a stored file’s parent requires an attachment move');
+    if (!fromSync) reject(400, 'Changing a stored file’s parent requires an attachment move');
+    if (!parent) {
+      db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(data), new Date().toISOString());
+    }
+    db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(String(parent || key),key);
   }
-  const now = new Date().toISOString();
+  const now = fromSync && typeof change.dateModified === 'string' ? change.dateModified : new Date().toISOString();
   data.dateAdded = original.dateAdded || data.dateAdded || now;
   data.dateModified = change.dateModified || now;
   if (Buffer.byteLength(JSON.stringify(data)) > 1048576) reject(413, 'Item metadata is too large');
@@ -179,7 +185,7 @@ function itemWrite(
       key,
       JSON.stringify(data),
     );
-    return;
+    return data;
   }
   if (file && (replace || 'parentItem' in change)) {
     const owner = String(parent || key);
@@ -190,6 +196,11 @@ function itemWrite(
     db.prepare("UPDATE web_file_data SET data=json_remove(data,'$.parentItem') WHERE key=? AND json_type(data,'$.parentItem') IS NOT NULL")
       .run(key);
   }
+  if (fromSync && file && hasRow) {
+    const overlay = jsonRow(db, 'web_file_data', key);
+    for (const field of Object.keys(change)) delete overlay[field];
+    db.prepare('UPDATE web_file_data SET data=? WHERE key=?').run(JSON.stringify(overlay),key);
+  }
   if (previous && !hasRow) removeEmbedded(db, key);
   db.prepare(
     'INSERT INTO items(id,data,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated,version=items.version+1',
@@ -199,6 +210,7 @@ function itemWrite(
     const insert = db.prepare('INSERT INTO memberships VALUES(?,?)');
     for (const collection of new Set((memberships || []) as string[])) insert.run(key, collection);
   }
+  return data;
 }
 function writeObject(
   db: DatabaseSync,
@@ -234,7 +246,7 @@ function writeObject(
   else itemWrite(db, key, change, replace, existing?.data);
   return key;
 }
-function removeObject(db: DatabaseSync, kind: WebKind, key: string, dataDir: string) {
+export function removeObject(db: DatabaseSync, kind: WebKind, key: string, dataDir: string) {
   if (kind === 'collections') {
     // Keep library items and reparent nested collections when permanently deleting their parent.
     const parent = db.prepare('SELECT parent_id FROM collections WHERE id=?').get(key);

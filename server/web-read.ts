@@ -195,7 +195,7 @@ function indexLibrary(db: DatabaseSync) {
 
 type LibraryIndex = ReturnType<typeof indexLibrary>;
 const cache = new WeakMap<DatabaseSync, { version: number; changes: number; index: LibraryIndex }>();
-function currentIndex(db: DatabaseSync): LibraryIndex {
+export function currentIndex(db: DatabaseSync): LibraryIndex {
   const version = webVersion(db);
   const changes = Number(db.prepare('SELECT total_changes() AS n').get()!.n);
   const previous = cache.get(db);

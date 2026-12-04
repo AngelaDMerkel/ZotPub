@@ -26,6 +26,9 @@ import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
+import { syncConfig } from './zotero-client.ts';
+import { createZoteroSync } from './zotero-sync.ts';
+import { attachmentSync } from './zotero-files.ts';
 import { automaticMerges } from './automatic-merge.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
@@ -51,6 +54,9 @@ const naming = await createPdfNaming(db, dataDir);
 const autoMerge = automaticMerges(db, dataDir, async () => {
   retryFileCleanup(db, dataDir);
   await naming.flush();
+});
+const zoteroSync = createZoteroSync(db, dataDir, syncConfig(), {
+  files: attachmentSync(db, dataDir), afterWrite: async () => { retryFileCleanup(db, dataDir); await naming.flush(); },
 });
 const dedupSetting = db.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(dataDir, {
@@ -187,6 +193,15 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
+    if (zoteroSync && path === '/api/zotero-sync') {
+      if (method === 'PUT') {
+        const body = await readJsonObject(req, 4096);
+        if (typeof body.enabled !== 'boolean') throw new RequestError(400, 'Expected a boolean sync setting.');
+        zoteroSync.enable(body.enabled);
+      } else if (method === 'POST') zoteroSync.run();
+      else if (method !== 'GET') throw new RequestError(405, 'Use GET, PUT or POST.');
+      return json(res, 200, zoteroSync.status);
+    }
     if (path === '/api/desktop-exports' || path.startsWith('/api/desktop-exports/')) {
       await desktopExports.handle(req, res, path);
       return;
@@ -237,7 +252,7 @@ const server = createServer(async (req, res) => {
       if (await staticAsset(res, method, publicDir, path)) return;
       if (path === '/' || path === '/mylibrary' || path === '/library' || path.startsWith('/library/')) {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(method === 'HEAD' ? undefined : shell(origin));
+        res.end(method === 'HEAD' ? undefined : shell(origin, Boolean(zoteroSync)));
         return;
       }
     }
@@ -302,7 +317,7 @@ function stop() {
   directoryImports.close();
   events.close();
   // Allow archive and worker cleanup to drain after the last HTTP connection closes.
-  const drained = autoMerge.close();
+  const drained = Promise.all([autoMerge.close(), zoteroSync?.close()]);
   server.close(() => drained.then(() => db.close()));
 }
 process.once('SIGTERM', stop);

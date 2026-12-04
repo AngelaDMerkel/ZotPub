@@ -1,0 +1,208 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual as equal } from 'node:util';
+import type { DatabaseSync } from 'node:sqlite';
+import { currentIndex, schema } from './web-read.ts';
+import { NoteLinks } from './note-links.ts';
+import { type Fields, validKey } from './zotero-client.ts';
+import type { WebKind } from './web-versions.ts';
+
+export const kinds = ['collections', 'items'] as const;
+export type Data = Fields | null;
+export const same = (a: unknown, b: unknown) => equal(a, b);
+const empty = (v: any) =>
+  v == null || v === '' || v === false || v === 0 ||
+  (typeof v === 'object' && !Object.keys(v).length);
+const uri =
+  /(https?:\/\/zotero\.org\/users\/(local\/[\w-]+|\d+)\/items\/|https?%3a%2f%2fzotero\.org%2fusers%2f(local%2f[\w-]+|\d+)%2fitems%2f|zotero:\/\/(?:select|open-pdf)\/library\/items\/|zotero%3a%2f%2f(?:select|open-pdf)%2flibrary%2fitems%2f)([\w-]+)/gi;
+
+export function project(kind: WebKind, raw: Fields): Fields {
+  const allowed = kind === 'collections' ? ['name', 'parentCollection', 'relations', 'deleted'] : [
+    'itemType',
+    'parentItem',
+    'collections',
+    'relations',
+    'tags',
+    'deleted',
+    'inPublications',
+    'dateAdded',
+    ...(schema.itemTypes[raw.itemType]?.fields || []),
+  ];
+  if (kind === 'items') {
+    if (raw.itemType === 'attachment') {
+      allowed.push('linkMode', 'contentType', 'charset', 'note');
+      if (raw.linkMode === 'linked_file') allowed.push('path');
+      else if (raw.linkMode !== 'linked_url') allowed.push('filename');
+    } else if (raw.itemType === 'note') allowed.push('note');
+    else if (raw.itemType === 'annotation') {
+      allowed.push(
+        ...Object.keys(raw).filter((k) => k.startsWith('annotation') && k !== 'annotationIsExternal'),
+      );
+    } else allowed.push('creators');
+  }
+  const data: Fields = {};
+  for (const field of allowed) {
+    let val = raw[field];
+    if (empty(val)) continue;
+    if (field === 'dateAdded' || field === 'accessDate') {
+      if (typeof val === 'string' && /^\d{4}-\d\d-\d\dT/.test(val) && Number.isFinite(Date.parse(val))) {
+        val = new Date(val).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      }
+    }
+    if (field === 'deleted' || field === 'inPublications') val = 1;
+    if (field === 'collections') val = [...new Set(val)].sort();
+    if (field === 'tags') {
+      val = val.map((t: Fields) => t.type ? { tag: t.tag, type: t.type } : { tag: t.tag }).sort((
+        a: Fields,
+        b: Fields,
+      ) => String(a.tag).localeCompare(b.tag) || Number(a.type || 0) - Number(b.type || 0));
+    }
+    if (field === 'relations') {
+      val = Object.fromEntries(
+        Object.entries(val).map(([k, v]) => [k, [...new Set(Array.isArray(v) ? v : [v])].sort()]),
+      );
+    }
+    if (field === 'creators') val = val.filter((c: Fields) => c.name || c.firstName || c.lastName);
+    if (!empty(val)) data[field] = val;
+  }
+  return data;
+}
+
+export function changes(before: Fields, after: Fields) {
+  const patch: Fields = {};
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (same(before[key], after[key])) continue;
+    patch[key] = after[key] ??
+      (Array.isArray(before[key])
+        ? []
+        : key === 'relations'
+        ? {}
+        : ['deleted', 'parentItem', 'parentCollection', 'inPublications'].includes(key)
+        ? false
+        : '');
+  }
+  return patch;
+}
+
+export type Baseline = { local: Data; remote: Data };
+export type Decision = { data: Data; conflict?: string };
+export function reconcile(local: Data, remote: Data, base?: Baseline): Decision {
+  if (same(local, remote)) return { data: local };
+  if (!base && (!local || !remote)) return { data: local || remote };
+  if (base && same(local, base.local)) return { data: remote };
+  if (base && same(remote, base.remote)) return { data: local };
+  if (!local || !remote) return { data: null, conflict: 'Deletion conflicts with an edit' };
+  const data: Fields = {}, conflicts: string[] = [];
+  for (
+    const key of new Set([
+      ...Object.keys(local),
+      ...Object.keys(remote),
+      ...Object.keys(base?.local || {}),
+      ...Object.keys(base?.remote || {}),
+    ])
+  ) {
+    const l = local[key], r = remote[key], a = base?.local?.[key], b = base?.remote?.[key];
+    let value;
+    if (same(l, r) || same(r, b)) value = l;
+    else if (same(l, a)) value = r;
+    else if (key === 'dateAdded') value = [l, r].filter(Boolean).sort()[0];
+    else if (['tags', 'collections'].includes(key)) {
+      const stringify = (v: unknown) => JSON.stringify(v);
+      const ls = new Set((l || []).map(stringify)), rs = new Set((r || []).map(stringify));
+      const prior = new Set([...(a || []), ...(b || [])].map(stringify));
+      value = [...new Set([...ls, ...rs])].filter((v) => !prior.has(v) || ls.has(v) && rs.has(v)).sort().map(
+        (v) => JSON.parse(String(v)),
+      );
+    } else conflicts.push(key);
+    if (!empty(value)) data[key] = value;
+  }
+  return { data, conflict: conflicts.length ? 'Different ' + conflicts.join(', ') : undefined };
+}
+
+// Share key reservations with native Desktop exports. Custom NAS keys cannot be
+// sent to Zotero; references and merges must use the same stable key on every retry.
+export class SyncKeys {
+  db: DatabaseSync;
+  user: number;
+  maps = { items: new Map<string, string>(), collections: new Map<string, string>() };
+  reverse = { items: new Map<string, string>(), collections: new Map<string, string>() };
+  notes: NoteLinks;
+  constructor(db: DatabaseSync, user: number) {
+    this.db = db;
+    this.user = user;
+    this.notes = new NoteLinks(db);
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT NOT NULL,PRIMARY KEY(kind,source),UNIQUE(kind,desktop))',
+    );
+    for (const row of db.prepare('SELECT * FROM zotero_desktop_keys').iterate()) {
+      const kind = row.kind as WebKind;
+      this.maps[kind].set(String(row.source), String(row.desktop));
+      this.reverse[kind].set(String(row.desktop), String(row.source));
+    }
+    const index = currentIndex(db);
+    for (const kind of kinds) {
+      const keys = [...index[kind].keys()];
+      for (const key of keys.filter(validKey)) this.cloud(kind, key);
+      for (const key of keys) this.cloud(kind, key);
+    }
+  }
+  cloud(kind: WebKind, key: string): string {
+    const known = this.maps[kind].get(key);
+    if (known) return known;
+    let target = key;
+    const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
+    for (let salt = 0; !validKey(target) || this.reverse[kind].has(target); salt++) {
+      target = Array.from(
+        createHash('sha256').update(key + '/' + salt).digest().subarray(0, 8),
+        (v) => alphabet[v % alphabet.length],
+      ).join('');
+    }
+    this.db.prepare('INSERT INTO zotero_desktop_keys VALUES(?,?,?)').run(kind, key, target);
+    this.maps[kind].set(key, target);
+    this.reverse[kind].set(target, key);
+    return target;
+  }
+  local(kind: WebKind, key: string) {
+    return this.reverse[kind].get(key) || key;
+  }
+  convert(input: Fields, localKey: string, outbound: boolean) {
+    const key = (kind: WebKind, k: string) => outbound ? this.cloud(kind, k) : this.local(kind, k);
+    const data = { ...input };
+    if (data.parentItem) data.parentItem = key('items', data.parentItem);
+    if (data.parentCollection) data.parentCollection = key('collections', data.parentCollection);
+    if (data.collections) data.collections = data.collections.map((k: string) => key('collections', k));
+    const translate = (text: string, note: boolean) => {
+      const flags = outbound && note ? this.notes.flags(localKey, text) : [];
+      let i = 0;
+      return text.replace(uri, (whole, prefix, user, encoded, k) => {
+        if (user || encoded) {
+          const owner = user || encoded.replace(/%2f/gi, '/');
+          const own = outbound ? (note ? flags[i++] : owner === '1') : owner === String(this.user);
+          if (own === null) throw new Error('Ambiguous citation ownership in ' + localKey);
+          if (!own) return whole;
+          prefix = prefix.replace(
+            /(\/users\/|%2fusers%2f).+(\/items\/|%2fitems%2f)$/i,
+            (_m: string, a: string, b: string) => a + (outbound ? this.user : 1) + b,
+          );
+        }
+        return prefix + key('items', k);
+      });
+    };
+    if (data.relations) {
+      data.relations = Object.fromEntries(
+        Object.entries(data.relations).map((
+          [predicate, values],
+        ) => [
+          predicate,
+          (Array.isArray(values) ? values : [values]).map((v) => translate(String(v), false)),
+        ]),
+      );
+    }
+    if (typeof data.note === 'string') {
+      data.note = translate(data.note, true).replace(
+        /(data-attachment-key=["'])([\w-]+)(["'])/gi,
+        (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,
+      );
+    }
+    return data;
+  }
+}
