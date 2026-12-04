@@ -216,10 +216,19 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
         l = local[kind].get(key) || null,
         row = remote[kind].get(key),
         r = row ? project(kind, row.data) : null;
-      if (l && r && kind === 'items' && !dates.has(id)) {
+      if (l && r && kind === 'items') {
         for (const field of schema.itemTypes[l.itemType]?.nativeDates || []) {
+          if (Object.hasOwn(dates.get(id) || {}, field)) continue;
           const value = l[field];
           if (typeof value === 'string' && /^\d{4}-\d\d-\d\d /.test(value) && value.slice(11) === r[field]) {
+            const original = { ...dates.get(id), [field]: value };
+            db.exec(
+              'CREATE TABLE IF NOT EXISTS zotero_source_dates(id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)',
+            );
+            db.prepare(
+              'INSERT INTO zotero_source_dates VALUES(?,?) ON CONFLICT(id) DO UPDATE SET fields=excluded.fields',
+            ).run(id, JSON.stringify(original));
+            dates.set(id, original);
             l[field] = r[field];
           }
         }

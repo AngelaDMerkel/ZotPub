@@ -423,3 +423,15 @@ test('the first comparison distinguishes a matched record, a previous merge, and
   assert.equal(review.files, null);
   assert.deepEqual(f.cloud.writes, []);
 });
+
+test('a native date identified from an old import remains comparable after an online edit', async (t) => {
+  const f = fixture(t);
+  await f.write({ key: a, itemType: 'case', caseName: 'Example', dateDecided: '2024-03-15 March 15, 2024' });
+  f.cloud.save(a, { itemType: 'case', caseName: 'Example', dateDecided: 'March 15, 2024' });
+  assert.equal((await f.first()).phase, 'Up to date');
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, dateDecided: 'March 16, 2024' });
+  await f.restart();
+  const res = await f.run();
+  assert.equal(res.phase, 'Up to date', res.detail);
+  assert.equal(state(f, a).dateDecided, 'March 16, 2024');
+});
