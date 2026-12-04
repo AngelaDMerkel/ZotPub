@@ -535,6 +535,85 @@ test('collection relation endpoints map both the collection key and account and 
   assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'].sort(), [own, foreign].sort());
 });
 
+test('a matching single-file snapshot discovers new archived resources and upgrades a legacy receipt', async (t) => {
+  const f = fixture(t, true);
+  const info = {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+  };
+  await f.write({ key: a, ...info });
+  writeFileSync(join(f.dir, 'files/index.html'), 'Primary');
+  f.db.prepare("INSERT INTO attachments VALUES(?,?,'index.html','text/html','files/index.html')").run(a, a);
+  f.cloud.files.set(a, Buffer.from('Primary'));
+  f.cloud.save(a, { ...info, md5: checksum('Primary'), mtime: 100 });
+  assert.equal((await f.first()).phase, 'Up to date');
+  assert.equal(f.cloud.storageCalls, 1);
+  assert.equal(f.cloud.bodyDownloads, 0);
+  await f.run();
+  assert.equal(f.cloud.storageCalls, 1);
+  const zip = join(f.dir, 'online.zip');
+  archive(zip, 'style.css contents');
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, mtime: 200 });
+  // An older server would already have acknowledged this mtime on the hash alone.
+  f.db.exec('ALTER TABLE zotero_sync_files DROP COLUMN format;UPDATE zotero_sync_files SET mtime=200');
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  const stored = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!;
+  assert.deepEqual(readFileSync(join(f.dir, String(stored.path))), readFileSync(zip));
+  await f.run();
+  assert.equal(f.cloud.bodyDownloads, 1);
+  assert.equal(f.cloud.storageCalls, 2);
+});
+
+test('first sync expands a matching HTML primary into the complete Zotero snapshot', async (t) => {
+  const f = fixture(t, true), zip = join(f.dir, 'online.zip');
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+  };
+  await f.write({ key: a, ...data });
+  writeFileSync(join(f.dir, 'files/index.html'), 'Primary');
+  f.db.prepare("INSERT INTO attachments VALUES(?,?,'index.html','text/html','files/index.html')").run(a, a);
+  archive(zip, 'missing image');
+  f.cloud.save(a, { ...data, md5: checksum('Primary'), mtime: 100 });
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  assert.equal((await f.first()).phase, 'Up to date');
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  assert.deepEqual(readFileSync(join(f.dir, path)), readFileSync(zip));
+  assert.equal(f.cloud.storageCalls, 1);
+  assert.equal(f.cloud.bodyUploads, 0);
+});
+
+test('a regular HTML file discovers an online archive even when the primary hash and mtime stay the same', async (t) => {
+  const f = fixture(t, true);
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+    md5: checksum('Primary'),
+    mtime: 100,
+  };
+  f.cloud.save(a, data);
+  f.cloud.files.set(a, Buffer.from('Primary'));
+  await f.first();
+  const zip = join(f.dir, 'new.zip');
+  archive(zip, 'new assets');
+  f.cloud.files.set(a, readFileSync(zip));
+  f.cloud.compressed.add(a);
+  f.cloud.save(a, data);
+  assert.equal((await f.run()).phase, 'Up to date');
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  assert.deepEqual(readFileSync(join(f.dir, path)), readFileSync(zip));
+});
+
 test('an unreadable snapshot does not block the next pending file or erase the previous receipt', async (t) => {
   const f = fixture(t, true), zip = join(f.dir, 'online.zip');
   archive(zip, 'asset');

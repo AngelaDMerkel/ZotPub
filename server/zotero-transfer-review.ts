@@ -39,6 +39,12 @@ export function estimateTransfers(
   const packaged = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()
     ? db.prepare('SELECT 1 FROM zotero_zip_formats WHERE id=? AND primaryPath IS NOT NULL')
     : null;
+  const verified =
+    db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='version'").get()
+      ? db.prepare(
+        "SELECT 1 FROM zotero_sync_files WHERE key=? AND format='plain' AND md5=? AND mtime IS ? AND version=?",
+      )
+      : null;
   for (const key of [...metadata.keys()].sort()) {
     const item = metadata.get(key)!;
     if (
@@ -72,7 +78,10 @@ export function estimateTransfers(
       if (r?.md5) downloads++;
       continue;
     }
-    if (!packaged?.get(id) && r?.md5 && digest?.get(id, stamp)?.md5 === r.md5) continue;
+    if (
+      !packaged?.get(id) && r?.md5 && digest?.get(id, stamp)?.md5 === r.md5 &&
+      verified?.get(key, r.md5, Number(r.mtime) || null, remote.items.get(key)!.version)
+    ) continue;
     uploads++;
     bytes += Number(stat.size);
     if (r?.md5) downloads++;

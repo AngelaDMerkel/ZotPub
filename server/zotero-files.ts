@@ -80,7 +80,7 @@ function fileName(value: unknown) {
 }
 function schema(db: DatabaseSync) {
   db.exec(
-    `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER);
+    `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER,format TEXT,version INTEGER);
     CREATE TABLE IF NOT EXISTS zotero_sync_digests(key TEXT PRIMARY KEY,stamp TEXT NOT NULL,md5 TEXT NOT NULL,sha TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_primary_hashes(key TEXT PRIMARY KEY,sha TEXT NOT NULL,member TEXT NOT NULL,md5 TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);
@@ -88,6 +88,12 @@ function schema(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_sync_file_conflicts(key TEXT PRIMARY KEY,local TEXT,remote TEXT,choice TEXT);
     CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primaryPath TEXT,contentType TEXT);`,
   );
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='format'").get()) {
+    db.exec('ALTER TABLE zotero_sync_files ADD COLUMN format TEXT');
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='version'").get()) {
+    db.exec('ALTER TABLE zotero_sync_files ADD COLUMN version INTEGER');
+  }
 }
 async function digest(db: DatabaseSync, key: string, file: string, signal: AbortSignal) {
   const handle = await openManaged(file);
@@ -269,6 +275,19 @@ async function reuseFile(
   }
 }
 
+async function storageFile(client: ZoteroClient, row: RemoteObject) {
+  const response = await client.request('/items/' + row.key + '/file', {}, true);
+  const reported = response.headers.get('Zotero-File-MD5');
+  if (reported && reported !== row.data.md5) {
+    await response.body?.cancel();
+    throw new CloudError(412, 'The online attachment changed.');
+  }
+  const compressed = ['1', 'yes', 'true'].includes(
+    (response.headers.get('Zotero-File-Compressed') || '').toLowerCase(),
+  );
+  return { response, compressed };
+}
+
 async function download(
   client: ZoteroClient,
   db: DatabaseSync,
@@ -280,16 +299,11 @@ async function download(
   verify: () => void,
   published: () => void,
   priorMember?: string,
+  resource?: Awaited<ReturnType<typeof storageFile>>,
 ) {
-  let response = await client.request('/items/' + row.key + '/file', {}, true);
-  const reported = response.headers.get('Zotero-File-MD5');
-  if (reported && reported !== row.data.md5) {
-    await response.body?.cancel();
-    throw new CloudError(412, 'The online attachment changed.');
-  }
-  const compressed = ['1', 'yes', 'true'].includes(
-    (response.headers.get('Zotero-File-Compressed') || '').toLowerCase(),
-  );
+  const source = resource ?? await storageFile(client, row);
+  let response = source.response;
+  const compressed = source.compressed;
   const part = 'files/' + randomUUID() + (compressed ? '.zip' : '.sync');
   transaction(db, () => {
     verify();
@@ -394,11 +408,15 @@ async function download(
         setWebFileHash(db, id, part, row.data.md5);
       } else db.prepare('DELETE FROM web_file_hashes WHERE item=?').run(id);
       db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(part);
-      db.prepare('INSERT OR REPLACE INTO zotero_sync_files VALUES(?,?,?,?)').run(
+      db.prepare(
+        'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version) VALUES(?,?,?,?,?,?)',
+      ).run(
         row.key,
         row.data.md5,
         strong!,
         Number(row.data.mtime) || null,
+        compressed ? 'archive' : 'plain',
+        row.version,
       );
       published();
     });
@@ -479,14 +497,18 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           : null;
         const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key);
         const localChanged = !!previous && previous.sha !== info?.sha;
-        const remoteChanged = !!previous && (previous.md5 !== remoteHash ||
-          (pkg?.primaryPath && previous.mtime !== null && Number(row.data.mtime) !== previous.mtime));
+        const time = Number(row.data.mtime) || null;
+        const remoteChanged = !!previous && (previous.md5 !== remoteHash || previous.mtime !== time);
         const save = (mtime: number | null) =>
-          db.prepare('INSERT OR REPLACE INTO zotero_sync_files VALUES(?,?,?,?)').run(
+          db.prepare(
+            'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version) VALUES(?,?,?,?,?,?)',
+          ).run(
             row.key,
             localHash!,
             info!.sha,
             mtime,
+            pkg?.primaryPath ? 'archive' : 'plain',
+            row.version,
           );
         const verify = () => {
           revision.check();
@@ -500,18 +522,38 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           ) throw new LocalSyncChange('Attachment changed on the NAS.');
         };
         verify();
+        const equalHash = !!localHash && localHash === remoteHash;
+        const snapshotType = row.data.linkMode === 'imported_url' ||
+          /html/i.test(String(row.data.contentType)) || /\.x?html?$/i.test(filename);
+        const snapshotRevision = snapshotType && previous?.version !== row.version;
+        let resource;
+        if (
+          equalHash && !pkg?.primaryPath && previous?.format !== 'archive' &&
+          (previous?.format !== 'plain' || remoteChanged || snapshotRevision)
+        ) {
+          // Zotero's MD5 covers the primary file, even when Storage serves a ZIP.
+          resource = await storageFile(client, row);
+          try {
+            verify();
+          } catch (error) {
+            await resource.response.body?.cancel();
+            throw error;
+          }
+          if (!resource.compressed) await resource.response.body?.cancel();
+        }
+        const expand = resource?.compressed;
         let downloaded = false;
         if (
-          localHash && localHash === remoteHash &&
-          (!pkg?.primaryPath || previous && !localChanged && !remoteChanged)
+          equalHash && !expand &&
+          (pkg?.primaryPath ? previous && !localChanged && !remoteChanged : previous?.format !== 'archive')
         ) {
-          const time = Number(row.data.mtime) || null;
           if (
-            !previous || previous.md5 !== localHash || previous.sha !== info!.sha || previous.mtime !== time
+            !previous?.format || previous.md5 !== localHash || previous.sha !== info!.sha ||
+            previous.mtime !== time || resource
           ) save(time);
         } else if (!file && !remoteHash) continue;
         else {
-          const both = file && remoteHash && (!previous || (localChanged && remoteChanged));
+          const both = !expand && file && remoteHash && (!previous || (localChanged && remoteChanged));
           let choice;
           if (both) {
             db.prepare(
@@ -526,7 +568,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               continue;
             }
           }
-          const pull = !file || choice === 'remote' || (!choice && remoteHash && previous?.sha === info?.sha);
+          const pull = expand || !file || choice === 'remote' ||
+            (!choice && remoteHash && previous?.sha === info?.sha);
           if (pull) {
             downloaded = true;
             report('Downloading files', i, files.length);
@@ -541,6 +584,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               verify,
               revision.published,
               pkg?.primaryPath ? String(pkg.primaryPath) : undefined,
+              resource,
             );
           } else {
             if (quota) continue;
