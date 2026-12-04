@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -17,16 +18,27 @@ def server_host(url):
             raise ValueError("invalid IPv6 host")
         return f"[{ipaddress.IPv6Address(url.hostname)}]"
 
-    decoded = unquote(url.hostname, errors="strict")
-    host = decoded.encode("idna").decode("ascii").lower()
+    # urlsplit().hostname already lowercases Unicode, which can change the IDNA result.
+    decoded = unquote(authority.partition(":")[0], errors="strict")
+    if decoded.isascii():
+        host = decoded.lower()
+    else:
+        if sys.version_info < (3, 10):
+            raise SystemExit("Unicode hostnames require Python 3.10+ or the hostname's ASCII spelling.")
+        wheel = Path(__file__).resolve().parent / "vendor" / "uts46-0.2.0-py3-none-any.whl"
+        sys.path.insert(0, str(wheel))
+        from uts46.whatwg import domain_to_ascii
+
+        host = domain_to_ascii(decoded, be_strict=False)
     if re.search(r"[\x00-\x20\x7f#%/:<>?@\[\]\\^|]", host):
         raise ValueError("invalid host character")
 
     # Browsers parse hosts ending in a number as IPv4, including shorthand such as 127.1.
-    parts = host.rstrip(".").split(".")
+    parts = host.split(".")
+    if len(parts) > 1 and parts[-1] == "":
+        parts.pop()
     if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", parts[-1]):
-        # Chrome handles Unicode domains using newer IDNA rules than Python's built-in codec.
-        return host if decoded.isascii() else url.hostname
+        return host
     if len(parts) > 4:
         raise ValueError("too many IPv4 address components")
     numbers = []

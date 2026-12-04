@@ -12,3 +12,5 @@ RUN python3 /tmp/bundle-translators.py /translators /source/build/manifestv3
 FROM scratch
 COPY --from=build /source/build/manifestv3 /
 COPY settings/ /nas-settings/
+COPY pair.py /pair.py
+COPY vendor/ /vendor/

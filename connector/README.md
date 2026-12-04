@@ -16,10 +16,12 @@ To build the unpacked Manifest V3 extension yourself, run these commands from th
 docker build --output type=local,dest="$HOME/nas-zotero-connector" connector
 ```
 
-Load and connect the generated directory using the instructions above. Existing installations paired with `connector/pair.py` continue to use their private `nas-endpoint.json` until a connection is saved in Options. For scripted pairing, run `python3 connector/pair.py DIRECTORY ORIGIN` and enter the token at the prompt.
+Load and connect the generated directory using the instructions above. Existing installations paired with `connector/pair.py` continue to use their private `nas-endpoint.json` until a connection is saved in Options. For scripted pairing, run `python3 connector/pair.py DIRECTORY ORIGIN` and enter the token at the prompt. In an unpacked release, use the included `pair.py`. For internationalized hostnames, use Python 3.10 or newer, or supply the ASCII (Punycode) spelling.
 
 The extension reads its pinned translators from the unpacked directory and sends saves to the paired origin. It fetches linked PDFs using the browsing session. A failed NAS save cannot fall back to the Zotero online library. The local application handles the supported capture endpoints. Other desktop integrations, such as word processor citation dialogs, require additional server capabilities.
 
 ## Source
 
 The Dockerfile pins the [official Connector revision](https://github.com/zotero/zotero-connectors/tree/27ec478f25542a51b2091a388448ccbb407a9308) and [translator revision](https://github.com/zotero/translators/tree/b8ffbf0fae5f4017ecf6250b95072e25ca7f6d5d). The upstream Connector ships its AGPL license in `COPYING`. Each packaged translator retains its original source and license notices. The integration patches are `nas.patch` and `settings.patch`. The connection settings code lives in `settings/`.
+
+The pairing script validates Unicode hostnames offline with the bundled [uts46 0.2.0 wheel](https://pypi.org/project/uts46/0.2.0/). Its MIT license is included in the wheel. The upstream wheel’s SHA-256 is `78faa09204bba3496b12178ddae48e547393afddc591f3c42fe273a10ba8a6a3`.

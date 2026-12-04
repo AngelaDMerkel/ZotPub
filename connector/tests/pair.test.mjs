@@ -22,11 +22,12 @@ test('CLI pairs with valid server origins and preserves the previous pairing on 
   for (const address of [
     'http://NAS.example.ts.net:80/', 'http://100.64.0.10:51234', 'http://[fd7a:115c:a1e0::1]:8080',
     'https://library.example:443/', 'http://127.1', 'http://0x7f.0.0.1', 'http://bücher.example',
-    'http://fa%C3%9F.example',
+    'http://fa%C3%9F.example', 'https://ΟΣ.example', 'http://☕.example',
+    'http://क्\u200dष.example', 'http://نامه\u200cای.example', 'http://1.2.3.4..',
   ]) {
     const result = pair(address);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(new URL(JSON.parse(readFileSync(endpoint)).origin).origin, new URL(address).origin);
+    assert.equal(JSON.parse(readFileSync(endpoint)).origin, new URL(address).origin);
   }
 
   const saved = readFileSync(endpoint);
@@ -34,6 +35,8 @@ test('CLI pairs with valid server origins and preserves the previous pairing on 
     'http://100.64.0.999', 'http://4294967297', 'http://nas.123', 'http://100.64.0.08',
     'http://bad host', 'http://bad%20host', 'http://[fd7a::1%25eth0]', 'http://[::1]extra',
     'http://nas.example.ts.net:65536', 'https://nas.example.ts.net/library',
+    'http://na%E2%80%8Ds.example', 'http://1%E2%80%8D.2.3.4', 'http://na\u200cs.example',
+    'http://\u0301nas.example', 'http://\u00ad',
   ]) {
     const result = pair(address);
     assert.equal(result.status, 2, address);
