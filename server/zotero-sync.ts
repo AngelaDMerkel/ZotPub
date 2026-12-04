@@ -53,6 +53,8 @@ type FileSync = (
   held: Set<string>,
   report: (phase: string, n: number, total: number) => void,
   revision: LocalRevision,
+  libraryVersion: number,
+  manual: boolean,
 ) => Promise<void>;
 const encode = JSON.stringify;
 function tables(db: DatabaseSync) {
@@ -128,7 +130,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
   const report = (phase: string, done: number, total: number) => {
     status = { ...status, phase, detail: '', done, total };
   };
-  async function execute(confirm: string | undefined, signal: AbortSignal) {
+  async function execute(confirm: string | undefined, signal: AbortSignal, manual: boolean) {
     const client = new ZoteroClient(config!, signal, options.fetcher);
     try {
       report('Checking for changes', 0, 0);
@@ -531,6 +533,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
               localVersion = webVersion(db);
             },
           },
+          cloudVersion,
+          manual,
         );
       }
       await options.afterWrite?.();
@@ -560,7 +564,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       nextRun = Math.max(nextRun, client.waitUntil);
     }
   }
-  function start(confirm?: string) {
+  function start(confirm?: string, manual = false) {
     if (active || closed || !status.enabled || Date.now() < nextRun) return;
     const lease = db.prepare(`INSERT INTO zotero_sync_lease VALUES(1,?,unixepoch()+60)
       ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires WHERE expires<=unixepoch()`)
@@ -583,11 +587,11 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     }, 15000);
     heartbeat.unref();
     retryPending = false;
-    active = execute(confirm, ac.signal).catch((err) => {
+    active = execute(confirm, ac.signal, manual).catch((err) => {
       // A completed rename or import usually needs just one fresh plan. An active
       // mounted transfer or a continually changing library yields to the next tick.
       if (err instanceof LocalSyncChange && !ac.signal.aborted && ownsLease() && Date.now() >= nextRun) {
-        return execute(undefined, ac.signal);
+        return execute(undefined, ac.signal, manual);
       }
       throw err;
     }).catch((err) => {
@@ -647,7 +651,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     },
     run(reviewToken?: string) {
       if (!status.enabled) throw new RequestError(409, 'Enable Zotero sync in Settings first.');
-      start(reviewToken);
+      start(reviewToken, true);
     },
     async settle() {
       await active;

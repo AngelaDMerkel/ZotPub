@@ -264,6 +264,13 @@ test('snapshot metadata may be renamed independently of its primary archive memb
     );
   assert.match(members(zip), /renamed.html/);
   assert.match(members(stored), /index.html/);
+  const receipt = f.db.prepare('SELECT archiveMD5 FROM zotero_sync_files WHERE key=?').get(a)!;
+  assert.equal(receipt.archiveMD5, createHash('md5').update(f.cloud.files.get(a)!).digest('hex'));
+  assert.notEqual(receipt.archiveMD5, createHash('md5').update(readFileSync(stored)).digest('hex'));
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.bodyDownloads, 1);
+  assert.match(members(stored), /index.html/);
 });
 test('snapshot review choices expire when only the online secondary resources change', async (t) => {
   const f = fixture(t, true), zip = join(f.dir, 'example.zip');
@@ -567,7 +574,7 @@ test('a matching single-file snapshot discovers new archived resources and upgra
   assert.deepEqual(readFileSync(join(f.dir, String(stored.path))), readFileSync(zip));
   await f.run();
   assert.equal(f.cloud.bodyDownloads, 1);
-  assert.equal(f.cloud.storageCalls, 2);
+  assert.equal(f.cloud.storageCalls, 3); // The manual check reads the archive checksum without fetching its body.
 });
 
 test('first sync expands a matching HTML primary into the complete Zotero snapshot', async (t) => {
@@ -802,4 +809,137 @@ test('ambiguous legacy collection ownership requires a choice and preserves the 
     assert.equal((await f.run()).phase, 'Up to date');
     assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [expected]);
   }
+});
+
+async function pairedSnapshot(t: Parameters<typeof fixture>[0]) {
+  const f = fixture(t, true);
+  const zip = join(f.dir, 'cloud.zip');
+  function online(asset: string) {
+    archive(zip, asset);
+    const bytes = readFileSync(zip);
+    f.cloud.files.set(a, bytes);
+    return bytes;
+  }
+  online('base');
+  f.cloud.compressed.add(a);
+  f.cloud.save(a, {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    contentType: 'text/html',
+    filename: 'index.html',
+    md5: checksum('Primary'),
+    mtime: 100,
+  });
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const stored = () =>
+    join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path));
+  return { f, online, stored };
+}
+
+test('an archive-only storage update downloads after a library revision with identical item metadata', async (t) => {
+  const { f, online, stored } = await pairedSnapshot(t);
+  const originalVersion = f.cloud.items.get(a)!.version;
+  const calls = f.cloud.storageCalls, downloads = f.cloud.bodyDownloads;
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert.equal(f.cloud.storageCalls, calls, 'an idle background pass should use the verified receipt');
+  const updated = online('new!');
+  f.cloud.save(b, { itemType: 'book', title: 'Another change in the online library' });
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert.equal(f.svc.status.phase, 'Up to date', f.svc.status.detail);
+  assert.deepEqual(readFileSync(stored()), updated);
+  assert.equal(f.cloud.items.get(a)!.version, originalVersion);
+  assert.equal(f.cloud.items.get(a)!.data.mtime, 100);
+  assert.equal(f.cloud.bodyDownloads, downloads + 1);
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert.equal(f.cloud.bodyDownloads, downloads + 1);
+  assert.equal(f.cloud.bodyUploads, 0);
+});
+
+test('ZIP conflicts pin the complete online archive and both review choices protect secondary-only edits', async (t) => {
+  for (const side of ['local', 'remote']) {
+    const { f, online, stored } = await pairedSnapshot(t);
+    archive(stored(), 'NAS!');
+    const nas = readFileSync(stored());
+    online('web1');
+    const version = f.cloud.items.get(a)!.version;
+    assert.match((await f.run()).detail, /Different attachment/);
+    choose(f, 'files', a, side);
+    const replacement = online('web2');
+    await f.restart();
+    assert.match((await f.run()).detail, /Different attachment/);
+    assert.equal(f.cloud.items.get(a)!.version, version);
+    assert.deepEqual(readFileSync(stored()), nas);
+    assert.deepEqual(f.cloud.files.get(a), replacement);
+    assert.equal(f.cloud.bodyUploads, 0);
+    assert.equal(
+      f.db.prepare('SELECT choice FROM zotero_sync_file_conflicts WHERE key=?').get(a)!.choice,
+      null,
+    );
+    choose(f, 'files', a, side);
+    await f.restart();
+    assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+    const expected = side === 'local' ? nas : replacement;
+    assert.deepEqual(f.cloud.files.get(a), expected);
+    assert.deepEqual(readFileSync(stored()), expected);
+    assert.equal(f.db.prepare('SELECT key FROM zotero_sync_file_conflicts WHERE key=?').get(a), undefined);
+  }
+});
+
+test('the upload registration rechecks an online ZIP modified while the local upload was in flight', async (t) => {
+  const { f, online, stored } = await pairedSnapshot(t);
+  archive(stored(), 'local');
+  const nas = readFileSync(stored());
+  f.onResponse((url, init) => url.hostname === 'storage.example' && init.method === 'POST', () => {
+    online('remote during transfer');
+  });
+  assert.match((await f.run()).detail, /online attachment changed/i);
+  assert.deepEqual(readFileSync(stored()), nas);
+  assert.notDeepEqual(f.cloud.files.get(a), nas);
+  assert.equal(f.cloud.bodyUploads, 1);
+  await f.restart();
+  assert.match((await f.run()).detail, /Different attachment/);
+});
+
+test('a pre-upgrade ZIP receipt safely recognizes unchanged remote bytes before a local-only upload', async (t) => {
+  const { f, stored } = await pairedSnapshot(t);
+  f.db.exec(
+    'ALTER TABLE zotero_sync_files DROP COLUMN archiveMD5;ALTER TABLE zotero_sync_files DROP COLUMN archiveRevision',
+  );
+  archive(stored(), 'local-only edit');
+  const nas = readFileSync(stored());
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.deepEqual(f.cloud.files.get(a), nas);
+  assert.equal(
+    f.db.prepare('SELECT archiveMD5 FROM zotero_sync_files WHERE key=?').get(a)!.archiveMD5,
+    createHash('md5').update(nas).digest('hex'),
+  );
+});
+
+test('a missing archive checksum falls back to bounded byte verification and a corrupt ZIP is never published', async (t) => {
+  const { f, online, stored } = await pairedSnapshot(t);
+  const updated = online('asset without a header');
+  const fileRedirect = (url: URL) => url.hostname === 'api.zotero.org' && url.pathname.endsWith('/file');
+  f.onResponse(fileRedirect, (response) => {
+    response.headers.delete('Zotero-File-MD5');
+  });
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.deepEqual(readFileSync(stored()), updated);
+  const primaryOnly = online('primary-only header');
+  f.onResponse(fileRedirect, (response) => {
+    response.headers.set('Zotero-File-MD5', checksum('Primary'));
+  });
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.deepEqual(readFileSync(stored()), primaryOnly);
+  online('different asset');
+  f.onResponse(fileRedirect, (response) => {
+    response.headers.set('Zotero-File-MD5', '0'.repeat(32));
+  });
+  assert.match((await f.run()).detail, /checksum mismatch/);
+  assert.deepEqual(readFileSync(stored()), primaryOnly);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
 });

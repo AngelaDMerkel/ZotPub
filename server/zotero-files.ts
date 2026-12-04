@@ -87,7 +87,7 @@ export function hasVerifiedFileReceipts(db: DatabaseSync) {
 
 function schema(db: DatabaseSync) {
   db.exec(
-    `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER,format TEXT,version INTEGER);
+    `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER,format TEXT,version INTEGER,archiveMD5 TEXT,archiveRevision INTEGER);
     CREATE TABLE IF NOT EXISTS zotero_sync_digests(key TEXT PRIMARY KEY,stamp TEXT NOT NULL,md5 TEXT NOT NULL,sha TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_primary_hashes(key TEXT PRIMARY KEY,sha TEXT NOT NULL,member TEXT NOT NULL,md5 TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);
@@ -100,6 +100,11 @@ function schema(db: DatabaseSync) {
   }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='version'").get()) {
     db.exec('ALTER TABLE zotero_sync_files ADD COLUMN version INTEGER');
+  }
+  for (const [name, type] of [['archiveMD5', 'TEXT'], ['archiveRevision', 'INTEGER']]) {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name=?").get(name)) {
+      db.exec('ALTER TABLE zotero_sync_files ADD COLUMN ' + name + ' ' + type);
+    }
   }
 }
 async function digest(db: DatabaseSync, key: string, file: string, signal: AbortSignal) {
@@ -190,6 +195,7 @@ async function upload(
   stamp: string,
   sha: string,
   verify: () => void,
+  expected?: StoredContent,
 ) {
   const path = '/items/' + row.key + '/file';
   const headers: Record<string, string> = row.data.md5
@@ -200,6 +206,15 @@ async function upload(
     auth.set('zipMD5', zipHash);
     auth.set('zipFilename', row.key + '.zip');
   }
+  async function beforePublish() {
+    verify();
+    if (!expected) return;
+    const current = await inspectFile(client, row);
+    if (current.compressed !== expected.compressed || current.md5 !== expected.md5) {
+      throw new CloudError(412, 'The online attachment changed.');
+    }
+    verify();
+  }
   verify();
   // Pin the file we hashed before releasing control to the network. Naming and
   // imports can move it and can give its former path to a different document.
@@ -208,6 +223,7 @@ async function upload(
     if (fileStamp(await handle.stat({ bigint: true })) !== stamp) {
       throw new LocalSyncChange('The NAS file changed before upload.');
     }
+    await beforePublish();
     const authorization = await client.request(path, { method: 'POST', headers, body: auth });
     const data = await authorization.json();
     if (data.exists === 1) return authorization;
@@ -240,7 +256,7 @@ async function upload(
     });
     if (!response.ok) throw new Error('Zotero Storage upload failed (HTTP ' + response.status + ').');
     await response.body?.cancel();
-    verify();
+    await beforePublish();
     return await client.request(path, {
       method: 'POST',
       headers,
@@ -283,17 +299,73 @@ async function reuseFile(
   }
 }
 
+type FileReceipt = {
+  md5: string;
+  sha: string;
+  mtime: number | null;
+  format: string | null;
+  version: number | null;
+  archiveMD5: string | null;
+  archiveRevision: number | null;
+};
+type StoredContent = { compressed: boolean; md5: string };
+type InspectedFile = StoredContent & { sha?: string; redirect?: Response };
+
 async function storageFile(client: ZoteroClient, row: RemoteObject) {
   const response = await client.request('/items/' + row.key + '/file', {}, true);
-  const reported = response.headers.get('Zotero-File-MD5');
-  if (reported && reported !== row.data.md5) {
-    await response.body?.cancel();
-    throw new CloudError(412, 'The online attachment changed.');
-  }
   const compressed = ['1', 'yes', 'true'].includes(
     (response.headers.get('Zotero-File-Compressed') || '').toLowerCase(),
   );
-  return { response, compressed };
+  const reported = response.headers.get('Zotero-File-MD5')?.toLowerCase();
+  if (reported && (!/^[a-f0-9]{32}$/.test(reported) || !compressed && reported !== row.data.md5)) {
+    await response.body?.cancel();
+    throw new CloudError(412, 'The online attachment changed.');
+  }
+  // Zotero Storage reports the ZIP's checksum here; item.md5 belongs to the primary member.
+  const archiveMD5 = reported && reported !== row.data.md5 ? reported : null;
+  const md5 = compressed ? archiveMD5 : String(row.data.md5);
+  return { response, compressed, md5 };
+}
+
+async function fileBody(client: ZoteroClient, response: Response, key: string) {
+  if (response.status >= 300) {
+    const url = storageURL(response.headers.get('Location') || '');
+    await response.body?.cancel();
+    response = await client.fetcher(url, {
+      redirect: 'error',
+      signal: AbortSignal.any([client.signal, AbortSignal.timeout(600000)]),
+    });
+  }
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    throw new Error('Could not download attachment ' + key + '.');
+  }
+  return Readable.fromWeb(response.body as any);
+}
+
+async function inspectFile(
+  client: ZoteroClient,
+  row: RemoteObject,
+  legacySHA = false,
+): Promise<InspectedFile> {
+  const { response, compressed, md5 } = await storageFile(client, row);
+  if (md5 && !(compressed && legacySHA)) {
+    await response.body?.cancel();
+    return { compressed, md5, redirect: response.status >= 300 ? response : undefined };
+  }
+  // Older receipts have only the local SHA-256, and a proxy can omit the ZIP checksum.
+  // In either case pin the comparison to the bounded stream of actual bytes.
+  const hash = createHash('md5'), strong = legacySHA ? createHash('sha256') : undefined;
+  let size = 0;
+  for await (const chunk of await fileBody(client, response, row.key)) {
+    size += chunk.length;
+    if (size > fileLimit) throw new Error('Attachment exceeds the 1 GiB transfer limit.');
+    hash.update(chunk);
+    strong?.update(chunk);
+  }
+  const measured = hash.digest('hex');
+  if (md5 && md5 !== measured) throw new CloudError(412, 'The online attachment changed.');
+  return { compressed, md5: measured, sha: strong?.digest('hex') };
 }
 
 async function download(
@@ -306,11 +378,21 @@ async function download(
   parent: string,
   verify: () => void,
   published: () => void,
-  priorMember?: string,
-  resource?: Awaited<ReturnType<typeof storageFile>>,
+  priorMember: string | undefined,
+  libraryVersion: number,
+  inspected?: InspectedFile,
 ) {
-  const source = resource ?? await storageFile(client, row);
-  let response = source.response;
+  const source = inspected?.redirect
+    ? { ...inspected, response: inspected.redirect }
+    : await storageFile(client, row);
+  const response = source.response;
+  if (
+    inspected && (inspected.compressed !== source.compressed || source.md5 && inspected.md5 !== source.md5)
+  ) {
+    await response.body?.cancel();
+    throw new CloudError(412, 'The online attachment changed.');
+  }
+  const expected = inspected?.md5 || source.md5;
   const compressed = source.compressed;
   const part = 'files/' + randomUUID() + (compressed ? '.zip' : '.sync');
   transaction(db, () => {
@@ -337,20 +419,11 @@ async function download(
   try {
     const reused = compressed ? undefined : await reuseFile(db, dir, id, row.data.md5, dest, client.signal);
     let pkg: { primary: string; md5: string } | null = null;
-    let strong = reused;
+    let strong = reused, archiveMD5: string | null = null;
     if (reused) await response.body?.cancel();
     else {
-      if (response.status >= 300) {
-        const url = storageURL(response.headers.get('Location') || '');
-        await response.body?.cancel();
-        response = await client.fetcher(url, {
-          redirect: 'error',
-          signal: AbortSignal.any([client.signal, AbortSignal.timeout(600000)]),
-        });
-      }
-      if (!response.ok || !response.body) throw new Error('Could not download attachment ' + id + '.');
       await pipeline(
-        Readable.fromWeb(response.body as any),
+        await fileBody(client, response, id),
         check,
         createWriteStream(dest, { flags: 'wx', mode: 0o600 }),
         { signal: client.signal },
@@ -365,9 +438,10 @@ async function download(
       }
       const hash = md5.digest('hex');
       strong = sha.digest('hex');
-      if ((pkg?.md5 || hash) !== row.data.md5) {
+      if ((expected && hash !== expected) || (pkg?.md5 || hash) !== row.data.md5) {
         throw new Error('Attachment checksum mismatch for ' + id + '.');
       }
+      if (compressed) archiveMD5 = hash;
       db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)').run(
         id,
         fileStamp(lstatSync(dest, { bigint: true })),
@@ -417,7 +491,7 @@ async function download(
       } else db.prepare('DELETE FROM web_file_hashes WHERE item=?').run(id);
       db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(part);
       db.prepare(
-        'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version) VALUES(?,?,?,?,?,?)',
+        'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version,archiveMD5,archiveRevision) VALUES(?,?,?,?,?,?,?,?)',
       ).run(
         row.key,
         row.data.md5,
@@ -425,6 +499,8 @@ async function download(
         Number(row.data.mtime) || null,
         compressed ? 'archive' : 'plain',
         row.version,
+        archiveMD5,
+        compressed ? libraryVersion : null,
       );
       published();
     });
@@ -471,6 +547,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     held: Set<string>,
     report: Progress,
     revision: LocalRevision,
+    libraryVersion: number,
+    manual: boolean,
   ) => {
     if (!client.config.files) return;
     revision.check();
@@ -517,13 +595,15 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
           ? row.data.md5
           : null;
-        const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key);
+        const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key) as
+          | FileReceipt
+          | undefined;
         const localChanged = !!previous && previous.sha !== info?.sha;
         const time = Number(row.data.mtime) || null;
         const timeChanged = !!previous && previous.mtime !== time;
-        const save = (mtime: number | null, version: number | null = row.version) =>
+        const save = (mtime: number | null, version: number | null, archiveMD5: string | null) =>
           db.prepare(
-            'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version) VALUES(?,?,?,?,?,?)',
+            'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version,archiveMD5,archiveRevision) VALUES(?,?,?,?,?,?,?,?)',
           ).run(
             row.key,
             localHash!,
@@ -531,6 +611,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             mtime,
             pkg?.primaryPath ? 'archive' : 'plain',
             version,
+            archiveMD5,
+            archiveMD5 ? libraryVersion : null,
           );
         const verify = () => {
           revision.check();
@@ -545,36 +627,45 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         };
         verify();
         const equalHash = !!localHash && localHash === remoteHash;
-        let resource;
+        const archive = !!pkg?.primaryPath || previous?.format === 'archive';
+        // A storage registration advances the library revision even if the primary
+        // file metadata is identical. A manual check also revalidates the archive.
+        const cachedArchive = previous?.archiveMD5 && previous.archiveRevision === libraryVersion &&
+          previous.version === row.version && previous.md5 === remoteHash && !timeChanged && !localChanged;
+        let storage: InspectedFile | undefined;
         if (
-          remoteHash && (equalHash || previous?.md5 === remoteHash) &&
-          !pkg?.primaryPath && previous?.format !== 'archive' &&
-          (previous?.format !== 'plain' || timeChanged || previous.version !== row.version)
+          remoteHash && (archive ? manual || !cachedArchive : (equalHash || previous?.md5 === remoteHash) &&
+            (previous?.format !== 'plain' || timeChanged || previous.version !== row.version))
         ) {
-          // Zotero's MD5 covers the primary file, even when Storage serves a ZIP.
-          resource = await storageFile(client, row);
-          try {
-            verify();
-          } catch (error) {
-            await resource.response.body?.cancel();
-            throw error;
-          }
-          if (!equalHash || !resource.compressed) await resource.response.body?.cancel();
+          report('Checking files', i, files.length);
+          const legacySHA = !!pkg?.primaryPath && localChanged && !previous?.archiveMD5 &&
+            previous?.format !== 'plain' && previous?.md5 === remoteHash;
+          storage = await inspectFile(client, row, legacySHA);
+          verify();
         }
-        // A regular file's timestamp can change independently of its contents.
-        // A new archive, however, can contain changes outside the primary file.
+        const compressed = storage ? storage.compressed : previous?.format === 'archive';
+        const remoteArchiveMD5 = storage
+          ? (storage.compressed ? storage.md5 : null)
+          : previous?.archiveMD5 ?? null;
+        const matchesLegacy = !!storage?.sha && storage.sha === previous?.sha;
         const remoteChanged = !!previous && (previous.md5 !== remoteHash ||
-          (pkg?.primaryPath || previous.format === 'archive') && timeChanged || resource?.compressed);
-        const expand = equalHash && resource?.compressed;
+          (compressed
+            ? previous.archiveMD5 !== remoteArchiveMD5 && !matchesLegacy
+            : previous.format === 'archive'));
+        const equalContents = equalHash &&
+          (pkg?.primaryPath
+            ? compressed && (remoteArchiveMD5 === info?.md5 || previous && !localChanged && !remoteChanged)
+            : !compressed);
+        const expand = equalHash && !pkg?.primaryPath && compressed && previous?.format !== 'archive';
         let downloaded = false;
-        if (
-          equalHash && !expand &&
-          (pkg?.primaryPath ? previous && !localChanged && !remoteChanged : previous?.format !== 'archive')
-        ) {
+        if (equalContents) {
           if (
             !previous?.format || previous.md5 !== localHash || previous.sha !== info!.sha ||
-            previous.mtime !== time || resource
-          ) save(time);
+            timeChanged || previous.version !== row.version || previous.archiveMD5 !== remoteArchiveMD5 ||
+            remoteArchiveMD5 && previous.archiveRevision !== libraryVersion
+          ) {
+            save(time, row.version, remoteArchiveMD5);
+          }
         } else if (!file && !remoteHash) {
           db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
           continue;
@@ -586,7 +677,12 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               `INSERT INTO zotero_sync_file_conflicts VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET
               choice=CASE WHEN local=excluded.local AND remote=excluded.remote THEN choice END,local=excluded.local,remote=excluded.remote`,
             )
-              .run(row.key, info!.sha, remoteHash + '@' + row.version + '/' + (row.data.mtime || 0));
+              .run(
+                row.key,
+                info!.sha,
+                remoteHash + '@' + row.version + '/' + (row.data.mtime || 0) +
+                  (remoteArchiveMD5 ? '/' + remoteArchiveMD5 : ''),
+              );
             choice = db.prepare('SELECT choice FROM zotero_sync_file_conflicts WHERE key=?').get(row.key)
               ?.choice;
             if (!choice) {
@@ -610,14 +706,15 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               verify,
               revision.published,
               pkg?.primaryPath ? String(pkg.primaryPath) : undefined,
-              expand ? resource : undefined,
+              libraryVersion,
+              storage,
             );
           } else {
             if (quota) continue;
             report('Uploading files', i, files.length);
             if (Number(info!.info.size) > fileLimit) throw new Error('Attachment exceeds 1 GiB: ' + id);
             const mtime = Number(info!.info.mtimeMs);
-            let temp: string | undefined, accepted: Response;
+            let temp: string | undefined, accepted: Response, sentArchiveMD5: string | null = null;
             try {
               let source = file!,
                 stat = info!.info,
@@ -645,6 +742,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
                 stamp = fileStamp(stat);
                 if (Number(stat.size) > fileLimit) throw new Error('Snapshot upload exceeds 1 GiB.');
               }
+              sentArchiveMD5 = pkg?.primaryPath ? archiveMD5 : null;
               accepted = await upload(
                 client,
                 row,
@@ -653,21 +751,23 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
                 localHash!,
                 Number(stat.size),
                 mtime,
-                pkg?.primaryPath ? archiveMD5 : undefined,
+                sentArchiveMD5 ?? undefined,
                 stamp,
                 sha,
                 verify,
+                storage && (storage.compressed || sentArchiveMD5) ? storage : undefined,
               );
             } finally {
               if (temp) await rm(temp, { recursive: true, force: true });
             }
             // The server accepted these exact bytes, even if a replacement or
             // rename arrived while the registration response was in flight.
-            const header = accepted.headers.get('Last-Modified-Version');
+            const header = accepted.headers.get('Last-Modified-Version') ||
+              accepted.headers.get('Zotero-Library-Version');
             const acceptedVersion = header && /^\d+$/.test(header) && Number.isSafeInteger(Number(header))
               ? Number(header)
               : null;
-            revision.recordReceipt(() => save(mtime, acceptedVersion));
+            revision.recordReceipt(() => save(mtime, acceptedVersion, sentArchiveMD5));
             verify();
           }
         }

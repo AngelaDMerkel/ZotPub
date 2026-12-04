@@ -71,6 +71,12 @@ function mockZotero() {
           headers: {
             Location: 'https://storage.example/' + key,
             'Zotero-File-Compressed': compressed.has(key) ? 'Yes' : 'No',
+            ...(files.has(key) &&
+              {
+                'Zotero-File-MD5': compressed.has(key)
+                  ? createHash('md5').update(files.get(key)!).digest('hex')
+                  : row.data.md5,
+              }),
           },
         });
       }
@@ -81,6 +87,7 @@ function mockZotero() {
           params.get('zipMD5') || params.get('md5'),
         );
         if (params.has('zipMD5')) compressed.add(key);
+        else compressed.delete(key);
         files.set(key, transfer);
         save(key, {
           ...row.data,
@@ -91,11 +98,14 @@ function mockZotero() {
         return new Response(null, { status: 204, headers: { 'Last-Modified-Version': String(version) } });
       }
       params = p;
-      const copy = [...files.values()].find((file) =>
-        createHash('md5').update(file).digest('hex') === p.get('md5')
+      const copy = [...files.entries()].find(([id, file]) =>
+        compressed.has(id) === p.has('zipMD5') &&
+        createHash('md5').update(file).digest('hex') === (p.get('zipMD5') || p.get('md5'))
       );
       if (copy) {
-        files.set(key, copy);
+        files.set(key, copy[1]);
+        if (p.has('zipMD5')) compressed.add(key);
+        else compressed.delete(key);
         save(key, {
           ...row.data,
           md5: p.get('md5'),
@@ -187,7 +197,10 @@ export function fixture(t: TestContext, files = false, interval = 86400000) {
   const dir = mkdtempSync(join(tmpdir(), 'zotpub-sync-')), db = openLibrary(dir), cloud = mockZotero();
   const config = { apiKey: 'fixture', files };
   let afterWrite: (() => Promise<void>) | undefined;
-  type Hook = { matches: (url: URL, init: RequestInit) => boolean; run: () => void | Promise<void> };
+  type Hook = {
+    matches: (url: URL, init: RequestInit) => boolean;
+    run: (response: Response) => void | Promise<void>;
+  };
   let pending: Hook | undefined;
   const start = () =>
     createZoteroSync(db, dir, config, {
@@ -199,7 +212,7 @@ export function fixture(t: TestContext, files = false, interval = 86400000) {
         if (pending?.matches(new URL(String(input)), init)) {
           const { run } = pending;
           pending = undefined;
-          await run();
+          await run(response);
         }
         return response;
       },
