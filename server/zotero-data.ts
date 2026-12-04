@@ -83,6 +83,12 @@ export function changes(before: Fields, after: Fields) {
   return patch;
 }
 
+export class LocalSyncChange extends Error {
+  constructor(message = 'The NAS library changed. Refreshing the sync plan.') {
+    super(message);
+  }
+}
+
 export type Baseline = { local: Data; remote: Data };
 export type Decision = { data: Data; conflict?: string };
 export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: 'local' | 'remote'): Decision {

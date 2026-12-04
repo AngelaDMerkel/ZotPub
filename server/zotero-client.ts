@@ -179,7 +179,12 @@ export class ZoteroClient {
     return { version: result.version, row: result.rows.get(key)! };
   }
 
-  async writeBatch(kind: WebKind, payload: Fields[], version: number) {
+  async writeBatch(
+    kind: WebKind,
+    payload: Fields[],
+    version: number,
+    acknowledge?: (rows: Map<string, RemoteObject>) => void,
+  ) {
     const res = await this.request('/' + kind, {
       method: 'POST',
       headers: {
@@ -189,23 +194,40 @@ export class ZoteroClient {
       body: JSON.stringify(payload),
     });
     const result = await res.json(), rows = new Map<string, RemoteObject>();
+    const libraryVersion = revision(res);
+    let failure: Error | undefined;
+    // Zotero may accept some siblings in a rejected batch. A later failed object
+    // must not discard the acknowledgment of an earlier (or later) successful one.
+    const unchanged: Fields[] = [];
     for (const [i, object] of payload.entries()) {
-      const failure = result.failed?.[i];
-      if (failure) {
-        throw new CloudError(
-          Number(failure.code),
-          'Zotero rejected ' + kind + '/' + object.key + ': ' + String(failure.message).slice(0, 250),
+      const error = result.failed?.[i];
+      if (error) {
+        failure ??= new CloudError(
+          Number(error.code),
+          'Zotero rejected ' + kind + '/' + object.key + ': ' + String(error.message).slice(0, 250),
         );
+        continue;
       }
-      let row = result.successful?.[i] as RemoteObject | undefined;
-      if (!row && result.unchanged?.[i] === object.key) {
-        row = await (await this.request('/' + kind + '/' + object.key)).json();
-      }
-      if (row?.key !== object.key || !row.data || !Number.isSafeInteger(row.version)) {
-        throw new Error('Zotero did not acknowledge ' + object.key + '.');
-      }
-      rows.set(object.key, row);
+      const row = result.successful?.[i];
+      if (
+        row?.key === object.key && row.data?.key === object.key && Number.isSafeInteger(row.version) &&
+        row.version <= libraryVersion
+      ) rows.set(object.key, row);
+      else if (result.unchanged?.[i] === object.key) unchanged.push(object);
+      else failure ??= new Error('Zotero did not acknowledge ' + object.key + '.');
     }
-    return { rows, version: revision(res) };
+    try {
+      for (const object of unchanged) {
+        const row = await (await this.request('/' + kind + '/' + object.key)).json();
+        if (row?.key !== object.key || row.data?.key !== object.key || row.version !== object.version) {
+          throw new CloudError(412, 'Zotero changed after acknowledging ' + object.key + '.');
+        }
+        rows.set(object.key, row);
+      }
+    } finally {
+      if (rows.size) acknowledge?.(rows);
+    }
+    if (failure) throw failure;
+    return { rows, version: libraryVersion };
   }
 }

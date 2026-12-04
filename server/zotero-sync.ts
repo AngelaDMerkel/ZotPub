@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { RequestError, transaction } from './library.ts';
+import { RequestError, RetryMergeError, transaction } from './library.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
 import { currentIndex } from './web-read.ts';
@@ -13,6 +13,7 @@ import {
   changes,
   type Data,
   kinds,
+  LocalSyncChange,
   project,
   reconcile,
   same,
@@ -37,12 +38,18 @@ export type JobStatus = {
   enabled: boolean;
   review: boolean;
 };
+export type LocalRevision = {
+  check: () => void;
+  published: () => void;
+  recordReceipt: (save: () => void) => void;
+};
 type FileSync = (
   client: ZoteroClient,
   remote: RemoteLibrary,
   keys: SyncKeys,
   held: Set<string>,
   report: (phase: string, n: number, total: number) => void,
+  revision: LocalRevision,
 ) => Promise<void>;
 type Entry = {
   kind: WebKind;
@@ -406,6 +413,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
   tables(db);
   const state = () => db.prepare('SELECT * FROM zotero_sync_state WHERE id=1').get()!;
   const initial = state(), worker = randomUUID();
+  const ownsLease = () =>
+    db.prepare('SELECT owner FROM zotero_sync_lease WHERE id=1 AND expires>unixepoch()').get()?.owner ===
+      worker;
   let status: JobStatus = {
     phase: 'Ready to sync',
     detail: '',
@@ -420,6 +430,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     controller: AbortController | undefined,
     closed = false,
     nextRun = 0,
+    retryPending = false,
     observed = -1;
   let preview: { user: number; local: number; remote: number } | undefined;
   const report = (phase: string, done: number, total: number) => {
@@ -429,6 +440,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     const client = new ZoteroClient(config!, signal, options.fetcher);
     try {
       report('Checking for changes', 0, 0);
+      checkMountedImport(dir);
       await client.identify();
       const s = state();
       if (s.account && s.account !== client.userID) {
@@ -453,14 +465,22 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         checkpoint ? Number(checkpoint.version) : undefined,
       );
       signal.throwIfAborted();
-      checkMountedImport(dir);
-      let localVersion = webVersion(db), cloudVersion = version;
-      const keys = transaction(db, () => new SyncKeys(db, client.userID));
-      const entries = transaction(db, () => {
+      const planSnapshot = transaction(db, () => {
+        checkMountedImport(dir);
+        const keys = new SyncKeys(db, client.userID);
         saveCache(db, prior, remote);
         db.prepare('INSERT OR REPLACE INTO zotero_sync_checkpoint VALUES(?,?)').run(client.userID, version);
-        return plan(db, keys, remote);
+        return { keys, entries: plan(db, keys, remote), version: webVersion(db) };
       });
+      const { keys, entries } = planSnapshot;
+      let localVersion = planSnapshot.version, cloudVersion = version;
+      const checkLocal = () => {
+        signal.throwIfAborted();
+        checkMountedImport(dir);
+        if (!state().enabled) throw new Error('Sync was disabled.');
+        if (!ownsLease()) throw new LocalSyncChange('Another sync worker took over.');
+        if (webVersion(db) !== localVersion) throw new LocalSyncChange();
+      };
       const issues = entries.filter((e) => e.conflict);
       transaction(db, () => recordConflicts(db, entries));
       if (!s.approved) {
@@ -480,20 +500,36 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           };
           return;
         }
-        db.prepare('UPDATE zotero_sync_state SET account=?,approved=1 WHERE id=1').run(client.userID);
+        transaction(db, () => {
+          checkLocal();
+          db.prepare('UPDATE zotero_sync_state SET account=?,approved=1 WHERE id=1').run(client.userID);
+        });
         preview = undefined;
         status.review = false;
       }
-      const checkLocal = () => {
-        signal.throwIfAborted();
-        checkMountedImport(dir);
-        if (!state().enabled) throw new Error('Sync was disabled.');
-        if (webVersion(db) !== localVersion) {
-          throw new CloudError(412, 'The NAS library changed. Refreshing before retry.');
-        }
-      };
+      // Remote acknowledgments survive a local edit. Only the worker that still
+      // owns the account's lease may advance them, even if an old response arrives late.
+      const recordReceipt = (save: () => void) =>
+        transaction(db, () => {
+          if (!ownsLease()) throw new LocalSyncChange('Another sync worker took over.');
+          save();
+        });
       const saveBase = db.prepare('INSERT OR REPLACE INTO zotero_sync_base VALUES(?,?,?,?)');
       const saveRemote = db.prepare('INSERT OR REPLACE INTO zotero_sync_cache VALUES(?,?,?,?)');
+      // An online ACK belongs to the snapshot that was sent. Persist it for every accepted
+      // batch member before testing whether an import/rename invalidated the remaining NAS work.
+      // Remote-only fields still waiting to be applied must remain visible on the next pull.
+      function acknowledge(entry: Entry, row: RemoteObject | null) {
+        const seen = entry.local, intended = entry.next;
+        const online = row ? project(entry.kind, row.data) : null;
+        if (online && seen && intended) {
+          for (const field of Object.keys(changes(seen, intended))) {
+            if (Object.hasOwn(seen, field)) online[field] = seen[field];
+            else delete online[field];
+          }
+        }
+        saveBase.run(entry.kind, entry.key, encode(seen), encode(online));
+      }
       let count = 0;
       const uploaded = new Map<string, RemoteObject>();
       for (const [position, e] of entries.entries()) {
@@ -516,20 +552,31 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             uploaded.delete(tag);
           } else if (patch && e.next) {
             const payload: Fields[] = [];
+            const sending = new Map<string, Entry>();
             for (const next of entries.slice(position, position + 50)) {
               if (next.kind !== kind || next.conflict || !next.next || same(next.next, next.remote)) break;
+              sending.set(next.key, next);
               payload.push({
                 ...changes(next.remote || {}, next.next),
                 key: next.key,
                 version: next.row?.version || 0,
               });
             }
-            const batch = await client.writeBatch(kind, payload, cloudVersion);
+            const batch = await client.writeBatch(
+              kind,
+              payload,
+              cloudVersion,
+              (rows) =>
+                recordReceipt(() => {
+                  for (const [k, v] of rows) acknowledge(sending.get(k)!, v);
+                }),
+            );
             cloudVersion = batch.version;
             returned = batch.rows.get(key);
             for (const [k, v] of batch.rows) if (k !== key) uploaded.set(label(kind, k), v);
           } else {
             const result = await client.write(kind, key, patch, cloudVersion, e.row?.version || 0);
+            recordReceipt(() => acknowledge(e, result.row));
             cloudVersion = result.version;
             returned = result.row || undefined;
           }
@@ -593,6 +640,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       }
       retryFileCleanup(db, dir);
       await options.afterWrite?.();
+      checkLocal();
       if (config!.files) {
         await options.files?.(
           client,
@@ -600,12 +648,21 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           keys,
           new Set(issues.map((e) => e.key)),
           report,
+          {
+            check: checkLocal,
+            recordReceipt,
+            published: () => {
+              localVersion = webVersion(db);
+            },
+          },
         );
       }
       await options.afterWrite?.();
-      signal.throwIfAborted();
       const last = new Date().toISOString();
-      db.prepare('UPDATE zotero_sync_state SET last=? WHERE id=1').run(last);
+      transaction(db, () => {
+        checkLocal();
+        db.prepare('UPDATE zotero_sync_state SET last=? WHERE id=1').run(last);
+      });
       status = {
         ...status,
         phase: issues.length ? 'Review needed' : 'Up to date',
@@ -641,18 +698,33 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       }
     }, 15000);
     heartbeat.unref();
+    retryPending = false;
     active = execute(confirm, ac.signal).catch((err) => {
+      // A completed rename or import usually needs just one fresh plan. An active
+      // mounted transfer or a continually changing library yields to the next tick.
+      if (err instanceof LocalSyncChange && !ac.signal.aborted && ownsLease() && Date.now() >= nextRun) {
+        return execute(false, ac.signal);
+      }
+      throw err;
+    }).catch((err) => {
       if (ac.signal.aborted) return;
+      const localBusy = err instanceof RetryMergeError || err instanceof LocalSyncChange;
+      retryPending = true;
       status = {
         ...status,
-        phase: 'Sync paused',
+        phase: localBusy ? 'Waiting to sync' : 'Sync paused',
         detail: err instanceof Error ? err.message : 'Unable to sync.',
         done: 0,
         total: 0,
       };
       nextRun = Math.max(
         nextRun,
-        Date.now() + (err instanceof CloudError && err.status === 412 ? 5000 : 60000),
+        Date.now() +
+          (localBusy
+            ? options.interval ?? 5000
+            : err instanceof CloudError && err.status === 412
+            ? 5000
+            : 60000),
       );
     }).finally(() => {
       clearInterval(heartbeat);
@@ -666,8 +738,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
   const tick = () => {
     if (closed) return;
     status.enabled = !!state().enabled;
-    if (!status.enabled || active || status.review) return;
-    if (Date.now() >= pollAt || webVersion(db) !== observed) {
+    if (!status.enabled || active || (status.review && !retryPending) || Date.now() < nextRun) return;
+    if (retryPending || Date.now() >= pollAt || webVersion(db) !== observed) {
       pollAt = Date.now() + 60000;
       start();
     }

@@ -136,14 +136,15 @@ function indexLibrary(db: DatabaseSync) {
   }
   for (
     const row of db.prepare(
-      'SELECT a.*,o.data AS overlay FROM attachments a LEFT JOIN web_file_data o ON o.key=a.id',
+      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash FROM attachments a
+       LEFT JOIN web_file_data o ON o.key=a.id LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path`,
     ).iterate()
   ) {
     const file = row as unknown as FileInfo;
     files.set(file.id, file);
     const existing = items.get(file.id);
     const parent = items.get(file.item_id);
-    const data = {
+    const data: Fields = {
       title: file.name,
       itemType: 'attachment',
       linkMode: 'imported_file',
@@ -156,6 +157,10 @@ function indexLibrary(db: DatabaseSync) {
       ...existing?.data,
       ...JSON.parse(String(row.overlay || '{}')),
     };
+    if (row.storedHash) {
+      if (data.md5 !== row.storedHash) delete data.mtime;
+      data.md5 = String(row.storedHash);
+    }
     data.tags = normalizedTags(data.tags);
     items.set(file.id, {
       key: file.id,

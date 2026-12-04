@@ -66,6 +66,12 @@ Merging source records uses the existing size and SHA-256 comparison for managed
 
 When an item has been permanently removed on one side, sync can retain its counterpart in Trash. This preserves recoverable attachment bytes. Repeat syncs remember the deletion. A deletion racing with an edit is held for review.
 
+### Imports and filename changes during sync
+
+A mounted Desktop import holds sync while it publishes its records and files. A reviewed browser import uses the deduplication and naming choices saved with that job. If either importer changes the library during a transfer, ZotPub checks the new library revision and reconciles the outstanding work. It keeps track of writes that Zotero has already accepted, including successful items in a partially rejected batch.
+
+Enabling **Rename Source Files** can change the filename on an attachment record. Sync sends the updated filename as metadata. A rename alone uses no additional file transfer. Disabling renaming keeps existing paths. If a file is renamed or replaced during upload, sync verifies the open file and its contents before registering the upload. A browser PDF replacement can finish before sync publishes another version of the same attachment. If both copies changed, including while file sync was off, ZotPub keeps both versions for review.
+
 ### Review sync conflicts
 
 On the NAS, list pending records, then inspect a specific pair. The keys in this example are illustrative.

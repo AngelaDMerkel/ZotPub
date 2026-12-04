@@ -13,6 +13,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS web_item_versions_since ON web_versions(version,key) WHERE kind='items';
     CREATE INDEX IF NOT EXISTS web_item_deletions_since ON web_deleted(version,key) WHERE kind='items';
     CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
+    CREATE TABLE IF NOT EXISTS web_file_hashes(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL,md5 TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
     CREATE VIEW IF NOT EXISTS web_attachment_owners AS
       SELECT a.id, a.item_id AS stored_owner, a.path,
@@ -56,6 +57,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     );
     trigger('web_collection_data', op, mark('collections', 'new.key'));
     trigger('web_file_data', op, mark('items', 'new.key'));
+    trigger('web_file_hashes', op, mark('items', 'new.item'));
   }
   trigger('items', 'delete', remove('items', 'old.id'));
   trigger('collections', 'delete', remove('collections', 'old.id'));
@@ -88,4 +90,11 @@ export function objectVersion(db: DatabaseSync, kind: WebKind, key: string): num
   return Number(
     db.prepare('SELECT version FROM web_versions WHERE kind=? AND key=?').get(kind, key)?.version ?? 1,
   );
+}
+
+/** A verified local payload supplies the Web Library's replacement precondition. */
+export function setWebFileHash(db: DatabaseSync, item: string, path: string, md5: string) {
+  db.prepare(`INSERT INTO web_file_hashes(item,path,md5) VALUES(?,?,?)
+    ON CONFLICT(item) DO UPDATE SET path=excluded.path,md5=excluded.md5
+    WHERE web_file_hashes.path!=excluded.path OR web_file_hashes.md5!=excluded.md5`).run(item, path, md5);
 }

@@ -1,15 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  type BigIntStats,
   constants,
   createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
-  openAsBlob,
   realpathSync,
   unlinkSync,
 } from 'node:fs';
-import { copyFile } from 'node:fs/promises';
+import { copyFile, type FileHandle, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
@@ -18,10 +18,10 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, fileIdentity, queueFileRemoval } from './managed-files.ts';
-import { ensureAttachmentOwner, transaction } from './library.ts';
-import { checkMountedImport } from './strict-duplicates.ts';
+import { ensureAttachmentOwner, RetryMergeError, transaction } from './library.ts';
 import { currentIndex } from './web-read.ts';
-import { objectVersion } from './web-versions.ts';
+import { objectVersion, setWebFileHash } from './web-versions.ts';
+import { hasPendingFileWrites } from './strict-duplicates.ts';
 import {
   CloudError,
   type Progress,
@@ -29,11 +29,30 @@ import {
   type RemoteObject,
   type ZoteroClient,
 } from './zotero-client.ts';
-import type { SyncKeys } from './zotero-data.ts';
+import { LocalSyncChange, type SyncKeys } from './zotero-data.ts';
+import type { LocalRevision } from './zotero-sync.ts';
 
 const execute = promisify(execFile);
 const snapshotScript = fileURLToPath(new URL('../scripts/sync_snapshot.py', import.meta.url));
 const fileLimit = 1024 ** 3;
+class PendingBrowserUpload extends RetryMergeError {}
+function fileStamp(info: BigIntStats) {
+  return fileIdentity(info) + ':' + info.ctimeNs;
+}
+function currentStamp(file: string) {
+  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  return info && fileStamp(info);
+}
+async function openManaged(file: string) {
+  try {
+    return await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new LocalSyncChange('The NAS file moved before it could be read.');
+    }
+    throw error;
+  }
+}
 async function snapshot(
   file: string,
   name: string,
@@ -69,25 +88,30 @@ function schema(db: DatabaseSync) {
   );
 }
 async function digest(db: DatabaseSync, key: string, file: string, signal: AbortSignal) {
-  const info = lstatSync(file, { bigint: true }), stamp = fileIdentity(info);
-  const old = db.prepare('SELECT md5,sha FROM zotero_sync_digests WHERE key=? AND stamp=?').get(key, stamp);
-  if (old) return { stamp, info, md5: String(old.md5), sha: String(old.sha) };
-  const md5 = createHash('md5'), sha = createHash('sha256');
-  for await (const bytes of createReadStream(file, { signal })) {
-    md5.update(bytes);
-    sha.update(bytes);
+  const handle = await openManaged(file);
+  try {
+    const info = await handle.stat({ bigint: true }), stamp = fileStamp(info);
+    const old = db.prepare('SELECT md5,sha FROM zotero_sync_digests WHERE key=? AND stamp=?').get(key, stamp);
+    if (old) return { stamp, info, md5: String(old.md5), sha: String(old.sha) };
+    const md5 = createHash('md5'), sha = createHash('sha256');
+    for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
+      md5.update(chunk);
+      sha.update(chunk);
+    }
+    if (currentStamp(file) !== stamp || fileStamp(await handle.stat({ bigint: true })) !== stamp) {
+      throw new LocalSyncChange('The NAS file changed while hashing ' + key + '.');
+    }
+    const result = { info, stamp, md5: md5.digest('hex'), sha: sha.digest('hex') };
+    db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)').run(
+      key,
+      stamp,
+      result.md5,
+      result.sha,
+    );
+    return result;
+  } finally {
+    await handle.close();
   }
-  if (fileIdentity(lstatSync(file, { bigint: true })) !== stamp) {
-    throw new Error('Attachment changed while hashing ' + key + '.');
-  }
-  const result = { info, stamp, md5: md5.digest('hex'), sha: sha.digest('hex') };
-  db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)').run(
-    key,
-    stamp,
-    result.md5,
-    result.sha,
-  );
-  return result;
 }
 function cleanParts(db: DatabaseSync, dir: string) {
   for (const row of db.prepare('SELECT path FROM zotero_sync_parts').all()) {
@@ -98,6 +122,30 @@ function cleanParts(db: DatabaseSync, dir: string) {
     db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(path);
   }
 }
+async function* uploadBody(
+  handle: FileHandle,
+  size: number,
+  sha: string,
+  prefix: Buffer,
+  suffix: Buffer,
+  signal: AbortSignal,
+) {
+  const hash = createHash('sha256');
+  yield prefix;
+  for (let offset = 0; offset < size;) {
+    signal.throwIfAborted();
+    const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, size - offset));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+    if (!bytesRead) throw new LocalSyncChange('The NAS file changed during upload.');
+    const chunk = buffer.subarray(0, bytesRead);
+    hash.update(chunk);
+    yield chunk;
+    offset += bytesRead;
+  }
+  if (hash.digest('hex') !== sha) throw new LocalSyncChange('The NAS file changed during upload.');
+  yield suffix;
+}
+
 async function upload(
   client: ZoteroClient,
   row: RemoteObject,
@@ -107,6 +155,8 @@ async function upload(
   bytes: number,
   mtime: number,
   zipHash: string | undefined,
+  stamp: string,
+  sha: string,
   verify: () => void,
 ) {
   const path = '/items/' + row.key + '/file';
@@ -119,28 +169,53 @@ async function upload(
     auth.set('zipFilename', row.key + '.zip');
   }
   verify();
-  const data = await (await client.request(path, { method: 'POST', headers, body: auth })).json();
-  if (data.exists === 1) return;
-  if (
-    typeof data.prefix !== 'string' || typeof data.suffix !== 'string' ||
-    typeof data.uploadKey !== 'string' || typeof data.contentType !== 'string'
-  ) throw new Error('Invalid storage upload authorization.');
-  const body = new Blob([data.prefix, await openAsBlob(file), data.suffix]);
-  const response = await client.fetcher(storageURL(data.url), {
-    method: 'POST',
-    headers: { 'Content-Type': data.contentType },
-    body,
-    redirect: 'error',
-    signal: AbortSignal.any([client.signal, AbortSignal.timeout(600000)]),
-  });
-  if (!response.ok) throw new Error('Zotero Storage upload failed (HTTP ' + response.status + ').');
-  await response.body?.cancel();
-  verify();
-  await client.request(path, {
-    method: 'POST',
-    headers,
-    body: new URLSearchParams({ upload: data.uploadKey }),
-  });
+  // Pin the file we hashed before releasing control to the network. Naming and
+  // imports can move it and can give its former path to a different document.
+  const handle = await openManaged(file);
+  try {
+    if (fileStamp(await handle.stat({ bigint: true })) !== stamp) {
+      throw new LocalSyncChange('The NAS file changed before upload.');
+    }
+    const data = await (await client.request(path, { method: 'POST', headers, body: auth })).json();
+    if (data.exists === 1) return;
+    if (
+      typeof data.prefix !== 'string' || typeof data.suffix !== 'string' ||
+      typeof data.uploadKey !== 'string' || typeof data.contentType !== 'string'
+    ) {
+      throw new Error('Invalid storage upload authorization.');
+    }
+    verify();
+    const prefix = Buffer.from(data.prefix), suffix = Buffer.from(data.suffix);
+    const signal = AbortSignal.any([client.signal, AbortSignal.timeout(600000)]);
+    const options: RequestInit & { duplex: 'half' } = {
+      method: 'POST',
+      duplex: 'half',
+      headers: {
+        'Content-Type': data.contentType,
+        'Content-Length': String(prefix.length + bytes + suffix.length),
+      },
+      body: Readable.toWeb(
+        Readable.from(uploadBody(handle, bytes, sha, prefix, suffix, signal)),
+      ) as ReadableStream<Uint8Array>,
+      redirect: 'error',
+      signal,
+    };
+    const response = await client.fetcher(storageURL(data.url), options).catch((error) => {
+      verify();
+      if (error.cause instanceof LocalSyncChange) throw error.cause;
+      throw error;
+    });
+    if (!response.ok) throw new Error('Zotero Storage upload failed (HTTP ' + response.status + ').');
+    await response.body?.cancel();
+    verify();
+    await client.request(path, {
+      method: 'POST',
+      headers,
+      body: new URLSearchParams({ upload: data.uploadKey }),
+    });
+  } finally {
+    await handle.close();
+  }
 }
 
 // Keep independent attachment paths. A filesystem that supports cloning can also
@@ -166,7 +241,7 @@ async function reuseFile(
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw error;
     }
-    if (fileIdentity(lstatSync(source, { bigint: true })) !== c.stamp) continue;
+    if (currentStamp(source) !== c.stamp) continue;
     await copyFile(source, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
     const copy = await digest(db, id, dest, signal);
     if (copy.sha === c.sha && copy.md5 === md5) return copy.sha;
@@ -183,6 +258,7 @@ async function download(
   filename: string,
   parent: string,
   verify: () => void,
+  published: () => void,
 ) {
   let response = await client.request('/items/' + row.key + '/file', {}, true);
   const reported = response.headers.get('Zotero-File-MD5');
@@ -241,7 +317,7 @@ async function download(
       }
       db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)').run(
         id,
-        fileIdentity(lstatSync(dest, { bigint: true })),
+        fileStamp(lstatSync(dest, { bigint: true })),
         hash,
         strong,
       );
@@ -269,9 +345,9 @@ async function download(
           String(row.data.contentType || 'text/html'),
         );
       } else db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
-      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='web_file_hashes'").get()) {
-        db.prepare('DELETE FROM web_file_hashes WHERE item=?').run(id);
-      }
+      if (!compressed && row.data.contentType === 'application/pdf') {
+        setWebFileHash(db, id, part, row.data.md5);
+      } else db.prepare('DELETE FROM web_file_hashes WHERE item=?').run(id);
       db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(part);
       db.prepare('INSERT OR REPLACE INTO zotero_sync_files VALUES(?,?,?,?)').run(
         row.key,
@@ -279,6 +355,7 @@ async function download(
         strong!,
         Number(row.data.mtime) || null,
       );
+      published();
     });
   } finally {
     cleanParts(db, dir);
@@ -292,8 +369,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     keys: SyncKeys,
     held: Set<string>,
     report: Progress,
+    revision: LocalRevision,
   ) => {
     if (!client.config.files) return;
+    revision.check();
     schema(db);
     cleanParts(db, dir);
     const files = [...remote.items.values()].filter((row) => {
@@ -312,15 +391,15 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     });
     const localItems = currentIndex(db).items;
     const problems: string[] = [];
-    let quota = false;
+    let quota = false, pendingUploads = 0;
     for (const [i, row] of files.entries()) {
-      client.signal.throwIfAborted();
+      revision.check();
       const id = keys.local('items', row.key);
       const entity = localItems.get(id);
       if (!entity || entity.data.deleted) continue;
       const version = entity.version;
       if (objectVersion(db, 'items', id) !== version) {
-        throw new CloudError(412, 'NAS attachment changed while preparing transfers.');
+        throw new LocalSyncChange('NAS attachment changed while preparing transfers.');
       }
       const stored = db.prepare('SELECT path,name FROM attachments WHERE id=?').get(id);
       let file: string | undefined;
@@ -355,20 +434,23 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           mtime,
         );
       const verify = () => {
-        client.signal.throwIfAborted();
-        checkMountedImport(dir);
+        revision.check();
+        if (hasPendingFileWrites(db, [id])) {
+          throw new PendingBrowserUpload('Waiting for a Web Library file replacement.');
+        }
         if (
           objectVersion(db, 'items', id) !== version ||
           (!file && stored && existsSync(join(dir, String(stored.path)))) ||
-          file && fileIdentity(lstatSync(file, { bigint: true })) !== info!.stamp
-        ) throw new CloudError(412, 'Attachment changed on the NAS.');
+          file && currentStamp(file) !== info!.stamp
+        ) throw new LocalSyncChange('Attachment changed on the NAS.');
       };
       try {
+        verify();
+        let downloaded = false;
         if (
           localHash && localHash === remoteHash &&
           (!pkg?.primaryPath || previous && !localChanged && !remoteChanged)
         ) {
-          verify();
           save(Number(row.data.mtime) || null);
         } else if (!file && !remoteHash) continue;
         else {
@@ -389,8 +471,19 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           }
           const pull = !file || choice === 'remote' || (!choice && remoteHash && previous?.sha === info?.sha);
           if (pull) {
+            downloaded = true;
             report('Downloading files', i, files.length);
-            await download(client, db, dir, id, row, filename, entity.data.parentItem || id, verify);
+            await download(
+              client,
+              db,
+              dir,
+              id,
+              row,
+              filename,
+              entity.data.parentItem || id,
+              verify,
+              revision.published,
+            );
           } else {
             if (quota) continue;
             report('Uploading files', i, files.length);
@@ -405,20 +498,44 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               Number(info!.info.size),
               mtime,
               pkg?.primaryPath ? info!.md5 : undefined,
+              info!.stamp,
+              info!.sha,
               verify,
             );
+            // The server accepted these exact bytes, even if a replacement or
+            // rename arrived while the registration response was in flight.
+            revision.recordReceipt(() => save(mtime));
             verify();
-            save(mtime);
           }
+        }
+        if (
+          !downloaded && stored && info && !pkg?.primaryPath && entity.data.contentType === 'application/pdf'
+        ) {
+          transaction(db, () => {
+            verify();
+            setWebFileHash(db, id, String(stored.path), info.md5);
+            revision.published();
+          });
         }
         db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
       } catch (err) {
-        if (client.signal.aborted || err instanceof CloudError && [401, 403, 412, 429].includes(err.status)) {
+        if (err instanceof PendingBrowserUpload) {
+          pendingUploads++;
+          continue;
+        }
+        if (
+          err instanceof LocalSyncChange || err instanceof RetryMergeError || client.signal.aborted ||
+          err instanceof CloudError && [401, 403, 412, 429].includes(err.status)
+        ) {
           throw err;
         }
         if (err instanceof CloudError && err.status === 413) quota = true;
         problems.push(err instanceof Error ? err.message : 'Attachment transfer failed.');
       }
+    }
+    revision.check();
+    if (!problems.length && pendingUploads) {
+      throw new RetryMergeError('Waiting for ' + pendingUploads + ' Web Library file replacement(s).');
     }
     if (problems.length) {
       throw new Error(problems[0] + (problems.length > 1 ? ' (' + problems.length + ' file issues)' : ''));
