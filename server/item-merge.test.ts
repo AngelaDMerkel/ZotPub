@@ -806,3 +806,24 @@ test('large title buckets and mixed book identifiers preserve wildcard compatibi
   assert.equal(result.size,12002);
   assert.ok(result.has('bookA') && result.has('bookB') && !result.has('bookC'));
 });
+
+test('late child creation and moves to a retired source fail without discarding existing edits', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  const { saveItem } = await import('./library.ts');
+  add('AAAA0001',article); add('BBBB0001',article);
+  add('NOTE0001',{ itemType:'note',parentItem:'BBBB0001',note:'earlier' });
+  await mergeItems(db, { items:selection('AAAA0001','BBBB0001') },dir,'strict');
+  for (const itemType of ['note','attachment']) {
+    const child = { key:'LATE0001',itemType,parentItem:'BBBB0001',title:'late',note:'text' };
+    const req = new Request('http://local/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([child])});
+    const result = await (await webWrite(req,db,dir))!.json();
+    assert.equal(result.failed['0'].code,409);
+    assert.throws(() => saveItem(db,{data:child}), {status:409});
+  }
+  const moved = new Request('http://local/users/1/items/NOTE0001', {method:'PATCH',
+    headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(item('NOTE0001').version)},
+    body:JSON.stringify({parentItem:'BBBB0001'})});
+  assert.equal((await webWrite(moved,db,dir))!.status,409);
+  assert.equal(item('NOTE0001').parentItem,'AAAA0001');
+  assert.equal(db.prepare("SELECT count(*) n FROM items WHERE data->>'$.parentItem'='BBBB0001'").get()!.n,0);
+});

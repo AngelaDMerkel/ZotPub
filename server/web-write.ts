@@ -149,6 +149,9 @@ function itemWrite(
     const parentKey = keyString(parent);
     const obj = webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
+    if (obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
+      reject(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
+    }
     const parentType = obj.data.itemType;
     const imageInNote = data.itemType === 'attachment' && data.linkMode === 'embedded_image';
     const ordinaryParent = !['note', 'annotation', 'attachment'].includes(String(parentType));

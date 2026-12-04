@@ -162,6 +162,10 @@ export function saveItem(db: DatabaseSync, input: JsonObject, id?: string) {
     }
     const patch = object(input.data);
     const data = { ...(current?.data || {}), ...patch };
+    if (typeof data.parentItem === 'string' && data.parentItem && current?.data.parentItem !== data.parentItem &&
+        db.prepare("SELECT 1 FROM items WHERE id=? AND data->>'$.deleted'").get(data.parentItem)) {
+      throw new RequestError(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
+    }
     data.title = requiredText(data.title, 'title', 10000);
     data.itemType = requiredText(data.itemType || 'document', 'item type', 100);
     if (
