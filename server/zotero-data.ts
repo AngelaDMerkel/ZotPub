@@ -3,7 +3,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { currentIndex, schema } from './web-read.ts';
 import { NoteLinks } from './note-links.ts';
-import { type Fields, validKey } from './zotero-client.ts';
+import { type Fields, type RemoteLibrary, validKey } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';
 
 export const kinds = ['collections', 'items'] as const;
@@ -140,7 +140,9 @@ export class SyncKeys {
   maps = { items: new Map<string, string>(), collections: new Map<string, string>() };
   reverse = { items: new Map<string, string>(), collections: new Map<string, string>() };
   notes: NoteLinks;
-  constructor(db: DatabaseSync, user: number) {
+  remote: RemoteLibrary;
+  constructor(db: DatabaseSync, user: number, remote: RemoteLibrary) {
+    this.remote = remote;
     this.db = db;
     this.user = user;
     this.notes = new NoteLinks(db);
@@ -176,7 +178,8 @@ export class SyncKeys {
     const reservation = this.db.prepare('SELECT source FROM zotero_desktop_keys WHERE kind=? AND desktop=?');
     const occupied = (candidate: string) => {
       const owner = reservation.get(kind, candidate)?.source;
-      return this.reverse[kind].has(candidate) || (owner !== undefined && owner !== key);
+      return this.reverse[kind].has(candidate) || (owner !== undefined && owner !== key) ||
+        (candidate !== key && this.remote[kind].has(candidate));
     };
     for (let salt = 0; !validKey(target) || occupied(target); salt++) {
       target = Array.from(

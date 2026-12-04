@@ -160,7 +160,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         db.prepare('INSERT OR REPLACE INTO zotero_sync_checkpoint VALUES(?,?)').run(client.userID, version);
         const initialVersion = webVersion(db);
         if (!s.approved) db.exec('SAVEPOINT review_only');
-        const keys = new SyncKeys(db, client.userID);
+        const keys = new SyncKeys(db, client.userID, remote);
         migrateRelationOwners(db, keys);
         prepareLegacyChildren(db, keys);
         const entries = plan(db, keys, remote);

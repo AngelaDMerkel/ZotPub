@@ -435,3 +435,25 @@ test('a native date identified from an old import remains comparable after an on
   assert.equal(res.phase, 'Up to date', res.detail);
   assert.equal(state(f, a).dateDecided, 'March 16, 2024');
 });
+
+test('fresh generated keys avoid the online manifest while earlier Desktop reservations still match', async (t) => {
+  const f = fixture(t), collision = 'DDPMG8DJ';
+  await f.write({ key: 'custom-paper', itemType: 'book', title: 'Local volume' });
+  await f.write({ key: 'exported-paper', itemType: 'book', title: 'Export', publisher: 'Library' });
+  f.db.exec(
+    "CREATE TABLE zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT NOT NULL,PRIMARY KEY(kind,source),UNIQUE(kind,desktop));INSERT INTO zotero_desktop_keys VALUES('items','exported-paper','AAAA2222')",
+  );
+  f.cloud.save(collision, { itemType: 'book', title: 'Other volume' });
+  f.cloud.save(a, { itemType: 'book', title: 'Export', place: 'Ottawa' });
+  assert.equal((await f.first()).phase, 'Up to date');
+  const key =
+    f.db.prepare("SELECT desktop FROM zotero_desktop_keys WHERE source='custom-paper'").get()!.desktop;
+  assert.notEqual(key, collision);
+  assert.equal(f.cloud.items.get(String(key))!.data.title, 'Local volume');
+  assert.equal(f.cloud.items.get(collision)!.data.title, 'Other volume');
+  assert.equal(f.cloud.items.get(a)!.data.publisher, 'Library');
+  assert.equal(state(f, 'exported-paper').place, 'Ottawa');
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.items.size, 3);
+});
