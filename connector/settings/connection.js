@@ -8,10 +8,11 @@ const NasConnection = (() => {
   function validate(address, token) {
     let url;
     try { url = new URL(address); } catch { /* Report an actionable message below. */ }
-    const local = url && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-    if (!url || (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))
-        || url.username || url.password || url.href !== url.origin + '/') {
-      throw new Error('Enter the HTTPS server address without a path. HTTP is supported on localhost.');
+    if (!url || !['http:', 'https:'].includes(url.protocol)) {
+      throw new Error('Enter an HTTP or HTTPS server address.');
+    }
+    if (url.href !== url.origin + '/') {
+      throw new Error('Use ' + url.origin + ' as the server address.');
     }
     if (typeof token !== 'string' || !/^[!-~]+$/.test(token)) {
       throw new Error('Enter the library token without spaces.');

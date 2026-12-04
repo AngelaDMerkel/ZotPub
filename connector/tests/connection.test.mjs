@@ -21,8 +21,15 @@ test('accepts only server origins and printable bearer tokens', () => {
   const { validate } = connection();
   assert.equal(validate('https://LIBRARY.example:443/', 'test-token').origin, 'https://library.example');
   assert.equal(validate('http://[::1]:8080', 'test-token').origin, 'http://[::1]:8080');
-  for (const value of ['http://nas.example', 'https://nas.example/library', 'https://a:b@nas.example', 'https://nas.example/?q=1']) {
-    assert.throws(() => validate(value, 'test-token'));
+  assert.equal(validate('http://NAS:80/', 'test-token').origin, 'http://nas');
+  for (const origin of ['http://nas.example.ts.net:8080', 'http://100.64.0.1', 'http://[fd7a:115c:a1e0::1]']) {
+    assert.equal(validate(origin, 'test-token').origin, origin);
+  }
+  for (const value of ['http://nas:8080/library', 'http://a:b@nas:8080', 'http://nas:8080/?q=1', 'http://nas:8080/#item']) {
+    assert.throws(() => validate(value, 'test-token'), { message: 'Use http://nas:8080 as the server address.' });
+  }
+  for (const value of ['nas', 'ftp://nas', 'file:///library']) {
+    assert.throws(() => validate(value, 'test-token'), { message: 'Enter an HTTP or HTTPS server address.' });
   }
   for (const token of ['', 'two words', 'a\rb']) {
     assert.throws(() => validate('https://nas.example', token));
@@ -30,9 +37,9 @@ test('accepts only server origins and printable bearer tokens', () => {
 });
 
 test('checks the private ping without cookies or redirects and requires a connector response', async () => {
-  const config = { origin: 'https://nas.example', token: 'test-token' };
+  const config = { origin: 'http://nas.example', token: 'test-token' };
   const ok = connection(async (url, options) => {
-    assert.equal(url, 'https://nas.example/connector/ping');
+    assert.equal(url, 'http://nas.example/connector/ping');
     assert.equal(options.headers.Authorization, 'Bearer test-token');
     assert.equal(options.credentials, 'omit');
     assert.equal(options.redirect, 'error');

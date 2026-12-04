@@ -4,7 +4,7 @@ The NAS runs Zotero's native Web Library and a single-user TypeScript service. A
 
 ## Start on the NAS
 
-Place the release’s `compose.yaml` and a `.env` file in the same directory. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234/library`.
+Place the release’s `compose.yaml` and a `.env` file in the same directory. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234`. The base address opens the Web Library directly.
 
 Docker stores the SQLite database and attachments in the `library-data` named volume. Stop the library or use a consistent filesystem snapshot before backing up the entire volume. To use a host directory instead, set `LIBRARY_DATA` to its absolute path. It must support SQLite locking and hard links and be writable by the container user (UID/GID 1000 by default).
 
@@ -24,9 +24,19 @@ tailscale serve --bg http://127.0.0.1:51234
 
 Use the HTTPS origin printed by Tailscale for `APP_ORIGIN`, then open it from an authorized tailnet device.
 
+## HTTP with Tailscale Serve
+
+On the NAS, expose the library on port 80 within your tailnet. This example uses the default Docker host port of `51234`.
+
+```sh
+tailscale serve --bg --http=80 http://127.0.0.1:51234
+```
+
+If the NAS has the Tailscale name `nas`, set `APP_ORIGIN=http://nas` in `.env` and run `docker compose up -d`. Use `http://nas` both to open the Web Library and to pair the Connector. If you choose another Serve port, include it in all three places. Tailscale encrypts the connection between tailnet devices. Use HTTPS for access across an untrusted network outside the tunnel. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve#use-https-and-http-servers)
+
 ## Pair Chrome
 
-Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
+Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same base address and your library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
 The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 

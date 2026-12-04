@@ -83,14 +83,14 @@ The [release Compose file](compose.yaml) supports these overrides in `.env`.
 | `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set `127.0.0.1` for host-only access. |
 | `LIBRARY_DATA` | `library-data` | Use an existing host directory for the database and attachments. |
 | `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match ownership when using a host directory. |
-| `APP_ORIGIN` | Empty | Public HTTPS address when using a reverse proxy. [HTTPS setup](DEPLOY.md#remote-access-over-https) |
+| `APP_ORIGIN` | Empty | Base address users open, including the scheme and any port. [Tailscale HTTP setup](DEPLOY.md#http-with-tailscale-serve) · [HTTPS setup](DEPLOY.md#remote-access-over-https) |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Maximum size in GiB and file count per library import. |
 | `LIBRARY_IMAGE`, `TRANSLATION_IMAGE` | Release images tagged `latest` | Pin a specific image or digest. |
 
 ## Install the ZotPub Connector
 
 1. Extract `zotero-connector.zip` from the latest GitHub Release. In `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**. Select the folder containing `manifest.json`.
-2. Right-click the Connector icon and open **Options → General → Server connection**. On the Docker host, enter `http://127.0.0.1:51234` (or your chosen port). From another computer, the Connector requires an HTTPS address such as `https://research.example.net`. [HTTPS setup](DEPLOY.md#remote-access-over-https)
+2. Right-click the Connector icon and open **Options → General → Server connection**. On the Docker host, enter `http://127.0.0.1:51234` (or your chosen port). From another computer, enter the same base address you use to open the Web Library, such as `http://nas` through Tailscale Serve or `https://research.example.net`. [Tailscale HTTP setup](DEPLOY.md#http-with-tailscale-serve)
 3. Paste the `LIBRARY_TOKEN` value from your `.env` and click **Connect**. [Connector installation and updates](connector/README.md#install-the-release)
 
 ![Pairing the Chrome Connector with a local ZotPub server and confirming the Connected status.](assets/connector-pairing.gif)
