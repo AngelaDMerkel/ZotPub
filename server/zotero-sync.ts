@@ -57,6 +57,10 @@ type FileSync = (
   manual: boolean,
 ) => Promise<void>;
 const encode = JSON.stringify;
+function databaseBusy(error: unknown) {
+  const code = Number((error as { errcode?: number })?.errcode) & 255;
+  return code === 5 || code === 6;
+}
 function tables(db: DatabaseSync) {
   db.exec(
     `CREATE TABLE IF NOT EXISTS zotero_sync_state(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER DEFAULT 0,account INTEGER,approved INTEGER DEFAULT 0,last TEXT DEFAULT '');
@@ -564,12 +568,29 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       nextRun = Math.max(nextRun, client.waitUntil);
     }
   }
+  function deferDatabase(error: unknown) {
+    const busy = databaseBusy(error);
+    retryPending = true;
+    status = {
+      ...status,
+      phase: busy ? 'Waiting to sync' : 'Sync paused',
+      detail: busy ? 'Waiting for the library database.' : String(error),
+      done: 0,
+      total: 0,
+    };
+    nextRun = Math.max(nextRun, Date.now() + (busy ? options.interval ?? 5000 : 60000));
+  }
   function start(confirm?: string, manual = false) {
     if (active || closed || !status.enabled || Date.now() < nextRun) return;
-    const lease = db.prepare(`INSERT INTO zotero_sync_lease VALUES(1,?,unixepoch()+60)
-      ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires WHERE expires<=unixepoch()`)
-      .run(worker);
-    if (!lease.changes) return;
+    try {
+      const lease = db.prepare(`INSERT INTO zotero_sync_lease VALUES(1,?,unixepoch()+60)
+        ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires WHERE owner=excluded.owner OR expires<=unixepoch()`)
+        .run(worker);
+      if (!lease.changes) return;
+    } catch (error) {
+      deferDatabase(error);
+      return;
+    }
     const ac = new AbortController();
     controller = ac;
     status.busy = true;
@@ -596,7 +617,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       throw err;
     }).catch((err) => {
       if (ac.signal.aborted) return;
-      const localBusy = err instanceof RetryMergeError || err instanceof LocalSyncChange;
+      const localBusy = err instanceof RetryMergeError || err instanceof LocalSyncChange || databaseBusy(err);
       retryPending = true;
       status = {
         ...status,
@@ -616,7 +637,11 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       );
     }).finally(() => {
       clearInterval(heartbeat);
-      db.prepare('DELETE FROM zotero_sync_lease WHERE owner=?').run(worker);
+      try {
+        db.prepare('DELETE FROM zotero_sync_lease WHERE owner=?').run(worker);
+      } catch (error) {
+        deferDatabase(error);
+      }
       status.busy = false;
       active = undefined;
       controller = undefined;
@@ -632,7 +657,13 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       start();
     }
   };
-  const ticker = setInterval(tick, options.interval ?? 5000);
+  const ticker = setInterval(() => {
+    try {
+      tick();
+    } catch (error) {
+      deferDatabase(error);
+    }
+  }, options.interval ?? 5000);
   ticker.unref();
   return {
     get status() {

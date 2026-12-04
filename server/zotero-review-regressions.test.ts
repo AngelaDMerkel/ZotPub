@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { constants as sqlite } from 'node:sqlite';
+import { constants as sqlite, DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -964,4 +964,23 @@ test('first sync holds a live NAS predecessor and its new note while the online 
   await f.write({ key: c, parentItem: b });
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.items.get(c)!.data.parentItem, b);
+});
+
+test('a locked database defers the background worker and polling recovers after the import commits', async (t) => {
+  const f = fixture(t, false, 15);
+  f.cloud.save(a, { itemType: 'book', title: 'Remote' });
+  f.db.exec('PRAGMA busy_timeout=1;UPDATE zotero_sync_state SET enabled=1');
+  const writer = new DatabaseSync(join(f.dir, 'library.sqlite'));
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assert.equal(f.svc.status.phase, 'Waiting to sync');
+    assert.equal(f.svc.status.busy, false);
+  } finally {
+    writer.close();
+  }
+  for (let i = 0; i < 100 && !f.svc.status.review; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert(f.svc.status.review);
 });
