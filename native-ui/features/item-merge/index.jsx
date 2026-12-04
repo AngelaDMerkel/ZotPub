@@ -40,7 +40,9 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
       sort: columnProperties[sortColumn?.field]?.sortKey || 'title',
       direction: sortColumn?.sort?.toLowerCase() || 'asc',
     };
-    dispatch(toggleModal(MERGE_ITEMS, true, { keys: queryOrder ? keys : listed, queryOrder }));
+    dispatch(toggleModal(MERGE_ITEMS, true, {
+      keys: queryOrder ? keys : listed, queryOrder, inDuplicates: state.current.isDuplicates,
+    }));
   }
 
   return (
@@ -61,10 +63,9 @@ function fieldOptions(records, field) {
   return values;
 }
 
-function MergeReview({ keys, queryOrder, close }) {
+function MergeReview({ keys, queryOrder, inDuplicates, close }) {
   const dispatch = useDispatch();
   const libraryKey = useSelector(state => state.current.libraryKey);
-  const inDuplicates = useSelector(state => state.current.isDuplicates);
   const compact = useSelector(state => state.device.isTouchOrSmall);
   const { itemTypeFields, mappings } = useSelector(state => state.meta);
   const [records, setRecords] = useState([]);
@@ -189,5 +190,5 @@ function MergeReview({ keys, queryOrder, close }) {
 export default function MergeDialog() {
   const dispatch = useDispatch();
   const modal = useSelector(state => state.modal);
-  return modal.id === MERGE_ITEMS && <MergeReview keys={modal.keys} queryOrder={modal.queryOrder} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
+  return modal.id === MERGE_ITEMS && <MergeReview keys={modal.keys} queryOrder={modal.queryOrder} inDuplicates={modal.inDuplicates} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
 }
