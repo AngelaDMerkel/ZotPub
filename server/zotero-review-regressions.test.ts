@@ -1029,3 +1029,35 @@ test('ambiguous citation links hold only their note and editing it resumes sync'
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.items.get(a)!.data.note, 'Corrected note');
 });
+
+test('a differing online primary still pins the ZIP when the NAS copy is plain', async (t) => {
+  const f = fixture(t, true);
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+    md5: checksum('plain'),
+    mtime: 100,
+  };
+  f.cloud.save(a, data);
+  f.cloud.files.set(a, Buffer.from('plain'));
+  await f.first();
+  const path = join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path));
+  writeFileSync(path, 'edited NAS');
+  const zip = join(f.dir, 'online.zip');
+  archive(zip, 'asset 1');
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  f.cloud.save(a, { ...data, md5: checksum('Primary') });
+  assert.match((await f.run()).detail, /Different attachment/);
+  choose(f, 'files', a, 'local');
+  archive(zip, 'asset 2');
+  const newest = readFileSync(zip);
+  f.cloud.files.set(a, newest);
+  await f.restart();
+  assert.match((await f.run()).detail, /Different attachment/);
+  assert.deepEqual(f.cloud.files.get(a), newest);
+  assert.equal(f.cloud.bodyUploads, 0);
+  assert.equal(readFileSync(path, 'utf8'), 'edited NAS');
+});

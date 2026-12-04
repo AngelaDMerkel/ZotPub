@@ -634,8 +634,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           previous.version === row.version && previous.md5 === remoteHash && !timeChanged && !localChanged;
         let storage: InspectedFile | undefined;
         if (
-          remoteHash && (archive ? manual || !cachedArchive : (equalHash || previous?.md5 === remoteHash) &&
-            (previous?.format !== 'plain' || timeChanged || previous.version !== row.version))
+          remoteHash &&
+          (archive ? manual || !cachedArchive : file && !equalHash && (!previous || localChanged) ||
+            (equalHash || previous?.md5 === remoteHash) &&
+              (previous?.format !== 'plain' || timeChanged || previous.version !== row.version))
         ) {
           report('Checking files', i, files.length);
           const legacySHA = !!pkg?.primaryPath && localChanged && !previous?.archiveMD5 &&
@@ -755,7 +757,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
                 stamp,
                 sha,
                 verify,
-                storage && (storage.compressed || sentArchiveMD5) ? storage : undefined,
+                storage,
               );
             } finally {
               if (temp) await rm(temp, { recursive: true, force: true });
