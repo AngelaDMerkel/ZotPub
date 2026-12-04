@@ -79,6 +79,12 @@ function fileName(value: unknown) {
     ? value
     : null;
 }
+export function hasVerifiedFileReceipts(db: DatabaseSync) {
+  return db.prepare(
+    "SELECT count(*) AS n FROM pragma_table_info('zotero_sync_files') WHERE name IN ('format','version')",
+  ).get()!.n === 2;
+}
+
 function schema(db: DatabaseSync) {
   db.exec(
     `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER,format TEXT,version INTEGER);
@@ -202,8 +208,9 @@ async function upload(
     if (fileStamp(await handle.stat({ bigint: true })) !== stamp) {
       throw new LocalSyncChange('The NAS file changed before upload.');
     }
-    const data = await (await client.request(path, { method: 'POST', headers, body: auth })).json();
-    if (data.exists === 1) return;
+    const authorization = await client.request(path, { method: 'POST', headers, body: auth });
+    const data = await authorization.json();
+    if (data.exists === 1) return authorization;
     if (
       typeof data.prefix !== 'string' || typeof data.suffix !== 'string' ||
       typeof data.uploadKey !== 'string' || typeof data.contentType !== 'string'
@@ -234,7 +241,7 @@ async function upload(
     if (!response.ok) throw new Error('Zotero Storage upload failed (HTTP ' + response.status + ').');
     await response.body?.cancel();
     verify();
-    await client.request(path, {
+    return await client.request(path, {
       method: 'POST',
       headers,
       body: new URLSearchParams({ upload: data.uploadKey }),
@@ -513,8 +520,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key);
         const localChanged = !!previous && previous.sha !== info?.sha;
         const time = Number(row.data.mtime) || null;
-        const remoteChanged = !!previous && (previous.md5 !== remoteHash || previous.mtime !== time);
-        const save = (mtime: number | null) =>
+        const timeChanged = !!previous && previous.mtime !== time;
+        const save = (mtime: number | null, version: number | null = row.version) =>
           db.prepare(
             'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version) VALUES(?,?,?,?,?,?)',
           ).run(
@@ -523,7 +530,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             info!.sha,
             mtime,
             pkg?.primaryPath ? 'archive' : 'plain',
-            row.version,
+            version,
           );
         const verify = () => {
           revision.check();
@@ -538,13 +545,11 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         };
         verify();
         const equalHash = !!localHash && localHash === remoteHash;
-        const snapshotType = row.data.linkMode === 'imported_url' ||
-          /html/i.test(String(row.data.contentType)) || /\.x?html?$/i.test(filename);
-        const snapshotRevision = snapshotType && previous?.version !== row.version;
         let resource;
         if (
-          equalHash && !pkg?.primaryPath && previous?.format !== 'archive' &&
-          (previous?.format !== 'plain' || remoteChanged || snapshotRevision)
+          remoteHash && (equalHash || previous?.md5 === remoteHash) &&
+          !pkg?.primaryPath && previous?.format !== 'archive' &&
+          (previous?.format !== 'plain' || timeChanged || previous.version !== row.version)
         ) {
           // Zotero's MD5 covers the primary file, even when Storage serves a ZIP.
           resource = await storageFile(client, row);
@@ -554,9 +559,13 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             await resource.response.body?.cancel();
             throw error;
           }
-          if (!resource.compressed) await resource.response.body?.cancel();
+          if (!equalHash || !resource.compressed) await resource.response.body?.cancel();
         }
-        const expand = resource?.compressed;
+        // A regular file's timestamp can change independently of its contents.
+        // A new archive, however, can contain changes outside the primary file.
+        const remoteChanged = !!previous && (previous.md5 !== remoteHash ||
+          (pkg?.primaryPath || previous.format === 'archive') && timeChanged || resource?.compressed);
+        const expand = equalHash && resource?.compressed;
         let downloaded = false;
         if (
           equalHash && !expand &&
@@ -601,14 +610,14 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               verify,
               revision.published,
               pkg?.primaryPath ? String(pkg.primaryPath) : undefined,
-              resource,
+              expand ? resource : undefined,
             );
           } else {
             if (quota) continue;
             report('Uploading files', i, files.length);
             if (Number(info!.info.size) > fileLimit) throw new Error('Attachment exceeds 1 GiB: ' + id);
             const mtime = Number(info!.info.mtimeMs);
-            let temp: string | undefined;
+            let temp: string | undefined, accepted: Response;
             try {
               let source = file!,
                 stat = info!.info,
@@ -636,7 +645,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
                 stamp = fileStamp(stat);
                 if (Number(stat.size) > fileLimit) throw new Error('Snapshot upload exceeds 1 GiB.');
               }
-              await upload(
+              accepted = await upload(
                 client,
                 row,
                 source,
@@ -654,7 +663,11 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             }
             // The server accepted these exact bytes, even if a replacement or
             // rename arrived while the registration response was in flight.
-            revision.recordReceipt(() => save(mtime));
+            const header = accepted.headers.get('Last-Modified-Version');
+            const acceptedVersion = header && /^\d+$/.test(header) && Number.isSafeInteger(Number(header))
+              ? Number(header)
+              : null;
+            revision.recordReceipt(() => save(mtime, acceptedVersion));
             verify();
           }
         }

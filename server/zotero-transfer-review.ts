@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, fileIdentity } from './managed-files.ts';
+import { hasVerifiedFileReceipts } from './zotero-files.ts';
 import { currentIndex } from './web-read.ts';
 import type { Data, SyncKeys } from './zotero-data.ts';
 import type { RemoteLibrary } from './zotero-client.ts';
@@ -39,12 +40,11 @@ export function estimateTransfers(
   const packaged = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()
     ? db.prepare('SELECT 1 FROM zotero_zip_formats WHERE id=? AND primaryPath IS NOT NULL')
     : null;
-  const verified =
-    db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='version'").get()
-      ? db.prepare(
-        "SELECT 1 FROM zotero_sync_files WHERE key=? AND format='plain' AND md5=? AND mtime IS ? AND version=?",
-      )
-      : null;
+  const verified = hasVerifiedFileReceipts(db)
+    ? db.prepare(
+      "SELECT 1 FROM zotero_sync_files WHERE key=? AND format='plain' AND md5=? AND mtime IS ? AND version=?",
+    )
+    : null;
   for (const key of [...metadata.keys()].sort()) {
     const item = metadata.get(key)!;
     if (

@@ -88,7 +88,7 @@ function mockZotero() {
           mtime: +params.get('mtime')!,
           filename: params.get('filename'),
         });
-        return new Response(null, { status: 204 });
+        return new Response(null, { status: 204, headers: { 'Last-Modified-Version': String(version) } });
       }
       params = p;
       const copy = [...files.values()].find((file) =>
@@ -102,7 +102,7 @@ function mockZotero() {
           mtime: Number(p.get('mtime')),
           filename: p.get('filename'),
         });
-        return Response.json({ exists: 1 });
+        return json({ exists: 1 });
       }
       if (files.has(key)) assert.equal(h.get('If-Match'), row.data.md5);
       else assert.equal(h.get('If-None-Match'), '*');

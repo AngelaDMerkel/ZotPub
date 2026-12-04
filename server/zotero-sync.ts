@@ -1,4 +1,4 @@
-import { pruneFileConflicts } from './zotero-files.ts';
+import { hasVerifiedFileReceipts, pruneFileConflicts } from './zotero-files.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
 import { type Entry, fingerprint, label, plan, recordConflicts } from './zotero-plan.ts';
@@ -279,6 +279,12 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         });
       const saveBase = db.prepare('INSERT OR REPLACE INTO zotero_sync_base VALUES(?,?,?,?)');
       const saveRemote = db.prepare('INSERT OR REPLACE INTO zotero_sync_cache VALUES(?,?,?,?)');
+      const advanceFileVersion = config!.files &&
+          hasVerifiedFileReceipts(db)
+        ? db.prepare(
+          "UPDATE zotero_sync_files SET version=? WHERE format='plain' AND key=? AND version=? AND md5=? AND mtime IS ?",
+        )
+        : undefined;
       // An online ACK belongs to the snapshot that was sent. Persist it for every accepted
       // batch member before testing whether an import/rename invalidated the remaining NAS work.
       // Remote-only fields still waiting to be applied must remain visible on the next pull.
@@ -292,6 +298,23 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           }
         }
         saveBase.run(entry.kind, entry.key, encode(seen), encode(online));
+        const before = entry.row;
+        // A version-guarded metadata write preserves the file we previously
+        // verified when its storage fields are identical on the accepted record.
+        if (
+          advanceFileVersion && row?.data.itemType === 'attachment' && before && row.data.md5 &&
+          ['md5', 'mtime', 'filename', 'linkMode', 'contentType'].every((field) =>
+            row.data[field] === before.data[field]
+          )
+        ) {
+          advanceFileVersion.run(
+            row.version,
+            row.key,
+            before.version,
+            row.data.md5,
+            Number(row.data.mtime) || null,
+          );
+        }
       }
       const held = new Set(issues.map((e) => label(e.kind, e.key)));
       function dependencies(e: Entry) {

@@ -698,3 +698,83 @@ test('a clean metadata-only 304 skips cache reads and planning and still picks u
   await f.run();
   assert.equal(state(f, a).title, 'Online change');
 });
+
+test('a changed remote timestamp does not prevent uploading a local edit to a regular PDF', async (t) => {
+  const f = fixture(t, true);
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_file',
+    filename: 'file.pdf',
+    contentType: 'application/pdf',
+    md5: checksum('Original'),
+    mtime: 100,
+  };
+  f.cloud.save(a, data);
+  f.cloud.files.set(a, Buffer.from('Original'));
+  await f.first();
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  writeFileSync(join(f.dir, path), 'New NAS content');
+  f.cloud.save(a, { ...data, mtime: 200 });
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.files.get(a)!.toString(), 'New NAS content');
+});
+
+test('a local HTML edit cannot overwrite newly packaged remote assets with the same primary hash and time', async (t) => {
+  const f = fixture(t, true);
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_url',
+    filename: 'index.html',
+    contentType: 'text/html',
+    md5: checksum('Primary'),
+    mtime: 100,
+  };
+  f.cloud.save(a, data);
+  f.cloud.files.set(a, Buffer.from('Primary'));
+  await f.first();
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  writeFileSync(join(f.dir, path), 'Edited local HTML');
+  const zip = join(f.dir, 'new.zip');
+  archive(zip, 'Added online');
+  f.cloud.save(a, data);
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  assert.match((await f.run()).detail, /Different attachment contents/);
+  assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'Edited local HTML');
+  assert.deepEqual(f.cloud.files.get(a), readFileSync(zip));
+  assert.equal(f.cloud.bodyUploads, 0);
+  choose(f, 'files', a, 'remote');
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.deepEqual(
+    readFileSync(join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path))),
+    readFileSync(zip),
+  );
+});
+
+test('a regular PDF discovers supplemental files on a new object revision even with the same mtime', async (t) => {
+  const f = fixture(t, true);
+  const data = {
+    itemType: 'attachment',
+    linkMode: 'imported_file',
+    filename: 'main.pdf',
+    contentType: 'application/pdf',
+    md5: checksum('Primary'),
+    mtime: 100,
+  };
+  f.cloud.save(a, data);
+  f.cloud.files.set(a, Buffer.from('Primary'));
+  await f.first();
+  const zip = join(f.dir, 'supplements.zip');
+  execFileSync('python3', [
+    '-c',
+    "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w');z.writestr('main.pdf','Primary');z.writestr('extra.txt','new');z.close()",
+    zip,
+  ]);
+  f.cloud.files.set(a, readFileSync(zip));
+  f.cloud.compressed.add(a);
+  f.cloud.save(a, data);
+  assert.equal((await f.run()).phase, 'Up to date');
+  const stored = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  assert.deepEqual(readFileSync(join(f.dir, stored)), readFileSync(zip));
+});
