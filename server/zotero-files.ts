@@ -41,7 +41,7 @@ class PendingBrowserUpload extends RetryMergeError {}
 function fileStamp(info: BigIntStats) {
   return fileIdentity(info) + ':' + info.ctimeNs;
 }
-function currentStamp(file: string) {
+export function currentStamp(file: string) {
   const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   return info && fileStamp(info);
 }

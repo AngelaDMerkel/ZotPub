@@ -2,6 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
+import { existingManagedFile } from './managed-files.ts';
+import { currentStamp } from './zotero-files.ts';
 import { currentIndex, schema } from './web-read.ts';
 import type { WebKind } from './web-versions.ts';
 import { type Baseline, type Data, kinds, project, reconcile, same, SyncKeys } from './zotero-data.ts';
@@ -63,7 +65,7 @@ function applyBindings(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) 
   return held;
 }
 
-export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
+export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, dir: string) {
   const importHolds = applyBindings(db, keys, remote);
   for (const kind of kinds) for (const k of remote[kind].keys()) keys.local(kind, k);
   const index = currentIndex(db);
@@ -190,16 +192,56 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       remote: JSON.parse(String(r.remote)),
     });
   }
-  const retiredWithLocalEdits = new Set<string>();
-  for (const [key, data] of local.items) {
-    if (!cloudRetired.size) break;
-    if (data.deleted || same(data, bases.get(label('items', key))?.local)) continue;
-    const seen = new Set<string>();
+  const retiredWithLocalEdits = new Map<string, string[]>();
+  const editedFiles = new Map<string, string>();
+  const acknowledged =
+    cloudRetired.size && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_files'").get()
+      ? db.prepare(
+        'SELECT f.sha,d.stamp,d.sha AS hashed FROM zotero_sync_files f LEFT JOIN zotero_sync_digests d ON d.key=? WHERE f.key=?',
+      )
+      : undefined;
+  function retiredAncestors(key: string, parent: (k: string) => string | undefined) {
+    const roots: string[] = [], seen = new Set<string>();
     let ancestor: string | undefined = key;
     while (ancestor && !seen.has(ancestor)) {
-      if (cloudRetired.has(ancestor)) retiredWithLocalEdits.add(ancestor);
+      if (cloudRetired.has(ancestor)) roots.push(ancestor);
       seen.add(ancestor);
-      ancestor = local.items.get(ancestor)?.parentItem;
+      ancestor = parent(ancestor);
+    }
+    return roots;
+  }
+  for (const [key, data] of local.items) {
+    if (!cloudRetired.size) break;
+    if (data.deleted) continue;
+    const modified = !same(data, bases.get(label('items', key))?.local);
+    if (!modified && data.itemType !== 'attachment') continue;
+    const roots = retiredAncestors(key, (k) => local.items.get(k)?.parentItem);
+    if (!roots.length) continue;
+    if (data.itemType === 'attachment') {
+      const id = keys.local('items', key), file = index.files.get(id), online = remote.items.get(key);
+      if (
+        file && (!online || online.data.deleted ||
+          retiredAncestors(key, (k) => remote.items.get(k)?.data.parentItem).some((k) =>
+            remote.items.get(k)?.data.deleted
+          ))
+      ) {
+        const receipt = acknowledged?.get(id, key);
+        try {
+          const stamp = currentStamp(existingManagedFile(dir, file.path));
+          if (stamp && (receipt?.stamp !== stamp || receipt?.hashed !== receipt?.sha)) {
+            editedFiles.set(key, stamp);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') editedFiles.set(key, 'unverified');
+        }
+      }
+    }
+    if (!modified && !editedFiles.has(key)) continue;
+    const evidence = fingerprint(key, data, editedFiles.get(key));
+    for (const root of roots) {
+      const edits = retiredWithLocalEdits.get(root) || [];
+      edits.push(evidence);
+      retiredWithLocalEdits.set(root, edits);
     }
   }
   const unpublishedTrash = new Set<string>();
@@ -250,7 +292,8 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       }
       const tag = label(kind, key), base = bases.get(tag);
       if (
-        base && !(kind === 'items' && ambiguousNotes.has(id)) && same(base.local, l) && same(base.remote, r)
+        base && !(kind === 'items' && (ambiguousNotes.has(id) || editedFiles.has(key))) &&
+        same(base.local, l) && same(base.remote, r)
       ) continue;
       if (!r && l?.deleted && (!base || !base.remote && base.local?.deleted)) continue; // Never publish previously unlinked trash.
       let localStorage: Fields | undefined, remoteStorage: Fields | undefined;
@@ -308,6 +351,9 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       ) {
         reason = 'This key was merged online: reconcile it with the surviving reference';
       }
+      if (kind === 'items' && l && !l.deleted && editedFiles.has(key) && (!r || r.deleted)) {
+        reason = 'Review the NAS file before applying its online removal after a merge';
+      }
       if (kind === 'items' && !l && r?.deleted && retired.has(key)) {
         decision.data = null;
         reason = undefined;
@@ -337,7 +383,9 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
         entry.conflict = 'Edit the note to identify ambiguous citation links before syncing';
         entry.signature = fingerprint(entry.conflict, entry.source?.note, l, r);
       } else if (reason) {
-        entry.signature = fingerprint(reason, l, r);
+        entry.signature = kind === 'items' && (retiredWithLocalEdits.has(key) || editedFiles.has(key))
+          ? fingerprint(reason, l, r, retiredWithLocalEdits.get(key)?.sort(), editedFiles.get(key))
+          : fingerprint(reason, l, r);
         const saved = db.prepare(
           'SELECT choice FROM zotero_sync_conflicts WHERE kind=? AND key=? AND signature=?',
         ).get(kind, key, entry.signature);
@@ -430,7 +478,10 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
     if (d?.parentCollection) deps.push(['collections', d.parentCollection]);
     for (const c of d?.collections || []) deps.push(['collections', c]);
     // Check unchanged intermediate attachments as well as direct children.
-    if (cloudRetired.size && e.local && d?.parentItem && !d.deleted && !same(d, e.remote)) {
+    if (
+      cloudRetired.size && e.local && d?.parentItem && !d.deleted &&
+      (!same(d, e.remote) || editedFiles.has(e.key))
+    ) {
       const seen = new Set<string>();
       let ancestor: string | undefined = d.parentItem;
       while (ancestor && !seen.has(ancestor)) {

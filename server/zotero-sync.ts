@@ -203,7 +203,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         const keys = new SyncKeys(db, client.userID, remote);
         for (const kind of kinds) migrateRelationOwners(db, keys, kind);
         prepareLegacyChildren(db, keys);
-        const entries = plan(db, keys, remote);
+        const entries = plan(db, keys, remote, dir);
         if (!s.approved) {
           const files = config!.files ? estimateTransfers(db, dir, keys, remote, entries) : null;
           const mergePrefix = 'http://zotero.org/users/' + client.userID + '/items/';

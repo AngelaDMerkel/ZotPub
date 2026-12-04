@@ -1128,3 +1128,39 @@ test('a confirmed library applies a clean online merge and protects edits below 
     }
   }
 });
+
+test('merge review protects a changed PDF and expires the parent decision when those bytes change again', async (t) => {
+  const f = fixture(t, true);
+  f.cloud.save(a, { itemType: 'book', title: 'Old' });
+  f.cloud.save(c, {
+    itemType: 'attachment',
+    parentItem: a,
+    linkMode: 'imported_file',
+    filename: 'p.pdf',
+    contentType: 'application/pdf',
+    md5: checksum('First'),
+  });
+  f.cloud.files.set(c, Buffer.from('First'));
+  await f.first();
+  await f.run();
+  const path = join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(c)!.path));
+  writeFileSync(path, 'Edited locally');
+  f.cloud.save(b, {
+    itemType: 'book',
+    title: 'Survivor',
+    relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + a },
+  });
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, deleted: 1 });
+  f.cloud.remove(c);
+  assert.equal((await f.run()).phase, 'Review needed');
+  assert(!state(f, a).deleted && !state(f, c).deleted);
+  choose(f, 'items', a, 'remote');
+  writeFileSync(path, 'Newer local bytes');
+  assert.equal((await f.run()).phase, 'Review needed');
+  assert(!state(f, a).deleted && !state(f, c).deleted);
+  assert.equal(readFileSync(path, 'utf8'), 'Newer local bytes');
+  const current = f.db.prepare("SELECT choice FROM zotero_sync_conflicts WHERE kind='items' AND key=?").get(
+    a,
+  );
+  assert.equal(current!.choice, null);
+});
