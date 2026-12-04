@@ -36,8 +36,11 @@ const token = process.env.LIBRARY_TOKEN ||
 if (!token || token.length < 32) {
   throw new Error('Configure a randomly generated LIBRARY_TOKEN or TOKEN_FILE of at least 32 characters.');
 }
-const digest = (text: string) => createHash('sha256').update(text).digest();
-const keyDigest = digest(token);
+const username = process.env.LIBRARY_USERNAME || 'library';
+if (username.includes(':')) throw new Error('LIBRARY_USERNAME cannot contain a colon.');
+const digest = (value: string | Buffer) => createHash('sha256').update(value).digest();
+const tokenDigest = digest(token);
+const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
 const db = openLibrary(dataDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
@@ -52,15 +55,12 @@ const desktopExports = await createDesktopExports(dataDir);
 const maxSize = 128 * 1024 * 1024;
 
 function isAuthorized(value: string | undefined, connectorOnly: boolean) {
-  if (!value) return false;
-  let candidate: string;
-  if (value.startsWith('Bearer ')) candidate = value.slice(7);
-  else if (!connectorOnly && value.startsWith('Basic ')) {
-    const login = Buffer.from(value.slice(6), 'base64').toString();
-    if (!login.startsWith('library:')) return false;
-    candidate = login.slice(8);
-  } else return false;
-  return timingSafeEqual(digest(candidate), keyDigest);
+  if (value?.startsWith('Bearer ')) return timingSafeEqual(digest(value.slice(7)), tokenDigest);
+  if (!connectorOnly && value?.startsWith('Basic ')) {
+    const login = Buffer.from(value.slice(6), 'base64');
+    return timingSafeEqual(digest(login), browserLoginDigest);
+  }
+  return false;
 }
 async function toWebRequest(req: IncomingMessage, url: URL, limit: number, signal?: AbortSignal) {
   const headers = new Headers();

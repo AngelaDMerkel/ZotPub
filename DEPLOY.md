@@ -1,34 +1,36 @@
 # Running the library
 
-The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the connector. The library service owns a SQLite database and attachment files on a bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. The initial image and extension builds download pinned upstream sources. Library operations use the NAS and the sites you choose to capture.
+The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the connector. The library service owns a SQLite database and attachment files in a Docker volume. Chrome saves directly to that service. No Zotero account or desktop process is required. Library operations use the NAS and the sites you choose to capture.
 
 ## Start on the NAS
 
-From the checkout, run these commands as the user who should own the library. The host needs Docker Compose and Python 3.
+Place the release’s `compose.yaml` and a `.env` file in the same directory. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234/library`.
+
+Docker stores the SQLite database and attachments in the `library-data` named volume. Stop the library or use a consistent filesystem snapshot before backing up the entire volume. To use a host directory instead, set `LIBRARY_DATA` to its absolute path. It must support SQLite locking and hard links and be writable by the container user (UID/GID 1000 by default).
+
+## Upgrading a bind-mounted library
+
+Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Keep your `LIBRARY_UID` and `LIBRARY_GID` values. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect. To retain the old host-only endpoint, set `LIBRARY_BIND_ADDRESS=127.0.0.1` and `LIBRARY_PORT=8080`, or keep your existing overrides.
+
+## Remote access over HTTPS
+
+Point your HTTPS reverse proxy at the library’s published host port. Set `APP_ORIGIN` in `.env` to the address users open, such as `https://research.example.net`, then run `docker compose up -d`. ZotPub expects a dedicated origin with no path prefix.
+
+If you use Tailscale Serve on the NAS, forward to the published port. The default is `51234`.
 
 ```sh
-python3 scripts/setup.py
-docker compose up -d --build
-docker compose ps
+tailscale serve --bg http://127.0.0.1:51234
 ```
 
-Open `http://127.0.0.1:8080/library` on the Docker host. The browser prompts for username `library` and the password stored in `secrets/library-token`. Setup preserves existing credentials and data when rerun. It records your UID and GID in `.env`; the container runs as that numeric user. The `data/` directory holds the database and managed attachment bytes. Use `LIBRARY_DATA` in `.env` for a different NAS-local directory. It must be writable by that UID/GID. SQLite needs local filesystem locking. Use a closed snapshot when moving or backing up the entire data directory, or stop the service while making the copy.
-
-Expose the loopback service through Tailscale Serve. With Tailscale on the NAS, a typical command is:
-
-```sh
-tailscale serve --bg http://127.0.0.1:8080
-```
-
-Set `APP_ORIGIN` in `.env` to the complete HTTPS origin printed by Tailscale, e.g. `https://research.example-tailnet.ts.net`. Run `docker compose up -d` to apply it. Open that HTTPS URL from an authorized tailnet device. If the NAS already has a Serve configuration at the root of that hostname, select a dedicated hostname or HTTPS port for this service. The app expects to run at the root of its origin.
+Use the HTTPS origin printed by Tailscale for `APP_ORIGIN`, then open it from an authorized tailnet device.
 
 ## Pair Chrome
 
-Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the separate library credential file when moving the installation or pairing another device. The unpaired extension build contains no credential.
+Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same NAS HTTPS origin and library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
-Compose starts a private translation service for citation-file imports. If running the library directly, set `TRANSLATION_SERVER_URL` to your Zotero translation server. The default is `http://127.0.0.1:1969`. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
+The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
-## PDF filenames on the bind mount
+## PDF filenames on disk
 
 **Settings → Rename Source Files** controls the physical filenames under the NAS data directory. Turning it on organizes existing managed PDFs and future PDF saves from web uploads, the Chrome Connector, and imports. For example, a paper can be stored as `files/2024/Chen - 2024 - Mapping the urban forest.pdf`. Turning it off keeps existing paths and uses the original basename for newly saved PDFs. New libraries start with renaming on. When upgrading a library that already contains PDFs, its first setting is off until you enable it.
 
@@ -51,11 +53,11 @@ In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to ide
 
 **Deduplicate Imports** is a library-wide setting, enabled by default. A matching Zotero key, a previously matched or merged reference, or a unique normalized DOI of the same item type identifies a shared record. The importer keeps its populated citation fields and adds new notes, missing citation fields, creators, tags, and collections. Previously imported notes keep their local edits. If several existing references share a DOI, the incoming record and its children are skipped and reported until a unique match can be made. The import review shows a duplicate count and the downloaded report identifies each match. For records imported before metadata receipts existed, the first reimport establishes a baseline and preserves local removals. Turning the setting off allows distinct keys with the same DOI to import separately; known Zotero keys and prior matches still retain their identities. A scan uses the same setting through transfer and retries.
 
-The service stages jobs under the library's `directory-imports/` bind mount, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata; multi-file webpage snapshots are stored as ZIPs.
+The service stages jobs in `directory-imports/` under the library data directory, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata; multi-file webpage snapshots are stored as ZIPs.
 
 ## Import from a NAS-mounted copy
 
-Quit Zotero and copy the complete personal data directory to a NAS-local import directory. Mount this copy read-only. Start the service once to initialize `data/library.sqlite`. The importer preserves original keys and copies available stored files into managed storage.
+Quit Zotero and copy the complete personal data directory to a NAS-local import directory. Mount this copy read-only. Start the service once to initialize `/data/library.sqlite`. The importer preserves original keys and copies available stored files into managed storage.
 
 ```sh
 docker compose run --rm --no-deps \
@@ -72,10 +74,11 @@ In the Web Library, click **Export for Zotero Desktop…** beside the import ico
 
 To open the copy, use a fresh Zotero Desktop profile or back up your current data directory first. In **Settings → Advanced → Files and Folders**, choose the extracted `Zotero/` folder as the data directory and restart Zotero. This opens a separate personal library. To add items to an existing library, open the copy separately first.
 
-The CLI writes the same library directly to a new directory. Supply the host path configured as `LIBRARY_DATA` if it differs from `./data`.
+The CLI can export directly from the library volume. Mount an existing output directory writable by the container user.
 
 ```sh
-python3 scripts/export_zotero.py --data ./data --output /path/to/new/Zotero
+docker compose run --rm --no-deps -v /absolute/nas/exports:/exports \
+  library python3 scripts/export_zotero.py --data /data --output /exports/Zotero
 ```
 
 Use `--zip --output /path/to/new-library.zip` for an archive. The source directory must allow SQLite locking and temporary hard links. The exporter holds the writer lock while it captures the records, reserves Desktop keys, and pins the attachment files. The NAS keeps those key reservations across exports so replacement history still identifies a deleted record. Editing can resume while the archive is built. Allow enough free space at the destination for the complete export and on the NAS for a web download. The server holds up to two prepared archives. Unclaimed downloads expire after 15 minutes or are removed at shutdown. CLI ZIP publication requires hard-link support or an atomic no-replace rename on the destination.
@@ -106,6 +109,6 @@ Set `TRANSLATION_SERVER_URL` when running the Node tests to include RIS, BibTeX,
 
 For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
 
-Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The bind mounts persist across container recreation.
+Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The library volume persists across container recreation.
 
 This release supports a personal local library. The NAS implements the Web API operations used for library browsing, editing, collections, tags, notes, PDF annotations, local bibliographies, and managed attachments. Some commands exposed by the upstream frontend require other Zotero services, including identifier translation, advanced export formats, and cloud sharing. Desktop word-processor integration and synchronization with zotero.org are outside this release.

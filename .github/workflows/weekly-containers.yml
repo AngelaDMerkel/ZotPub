@@ -54,7 +54,7 @@ jobs:
           echo "TRANSLATION_IMAGE=$translation" >> "$GITHUB_ENV"
           echo "CONNECTOR_IMAGE=$connector" >> "$GITHUB_ENV"
 
-      - name: Publish images and attach the connector to the latest release
+      - name: Publish images, Compose file, and Chrome connector
         if: steps.check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,6 +63,7 @@ jobs:
           docker push "$TRANSLATION_IMAGE"
           docker push "$LIBRARY_IMAGE"
           docker push "$CONNECTOR_IMAGE"
-          gh release create "weekly-$REVISION" "$RUNNER_TEMP/zotero-connector.zip" \
+          sed "s|ghcr.io/angeladmerkel/zotpub-|ghcr.io/${GITHUB_REPOSITORY,,}-|g" compose.yaml > "$RUNNER_TEMP/compose.yaml"
+          gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/zotero-connector.zip" \
             --target "$REVISION" --title "latest" --latest \
-            --notes "Download zotero-connector.zip, extract it, and follow the connection instructions in [the connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."
+            --notes "Download compose.yaml and follow the [Docker Compose instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/README.md#docker-compose). For Chrome, download zotero-connector.zip and follow the [Connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."
