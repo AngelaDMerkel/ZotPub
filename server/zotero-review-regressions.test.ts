@@ -984,3 +984,26 @@ test('a locked database defers the background worker and polling recovers after 
   }
   assert(f.svc.status.review);
 });
+
+test('an expired worker cannot rewind a new lease holder’s checkpoint, cache or conflict choice', async (t) => {
+  const f = fixture(t);
+  f.cloud.save(a, { itemType: 'book', title: 'Initial' });
+  await f.first();
+  f.cloud.save(a, { itemType: 'book', title: 'Old snapshot' });
+  f.onResponse((url) => url.searchParams.has('itemKey'), () => {
+    f.db.exec(
+      "UPDATE zotero_sync_lease SET owner='replacement',expires=unixepoch()+60;UPDATE zotero_sync_checkpoint SET version=99",
+    );
+    f.db.prepare('UPDATE zotero_sync_cache SET version=99,data=? WHERE key=?').run(
+      JSON.stringify({ itemType: 'book', title: 'New snapshot' }),
+      a,
+    );
+    f.db.prepare(
+      "INSERT OR REPLACE INTO zotero_sync_conflicts VALUES('items',?,'new','Different title','{}','{}','local')",
+    ).run(a);
+  });
+  await f.run();
+  assert.equal(f.db.prepare('SELECT version FROM zotero_sync_checkpoint').get()!.version, 99);
+  assert.equal(f.db.prepare('SELECT version FROM zotero_sync_cache WHERE key=?').get(a)!.version, 99);
+  assert.equal(f.db.prepare('SELECT choice FROM zotero_sync_conflicts WHERE key=?').get(a)!.choice, 'local');
+});

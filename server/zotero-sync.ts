@@ -136,6 +136,10 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
   };
   async function execute(confirm: string | undefined, signal: AbortSignal, manual: boolean) {
     const client = new ZoteroClient(config!, signal, options.fetcher);
+    const checkOwner = () => {
+      signal.throwIfAborted();
+      if (!ownsLease() || !state().enabled) throw new LocalSyncChange();
+    };
     try {
       report('Checking for changes', 0, 0);
       checkMountedImport(dir);
@@ -147,6 +151,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       const owner = db.prepare('SELECT user FROM zotero_sync_cache_owner WHERE id=1').get();
       if (owner?.user !== client.userID) {
         transaction(db, () => {
+          checkOwner();
           db.exec(
             'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings; DELETE FROM zotero_sync_checkpoint',
           );
@@ -189,6 +194,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       settled = undefined;
       const prior = readCache(), remote = snapshot.remote ?? prior;
       const planSnapshot = transaction(db, () => {
+        checkOwner();
         checkMountedImport(dir);
         saveCache(db, prior, remote);
         db.prepare('INSERT OR REPLACE INTO zotero_sync_checkpoint VALUES(?,?)').run(client.userID, version);
@@ -229,6 +235,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             ),
           );
           if (!confirm || confirm !== preview?.token || signature !== preview.signature) {
+            checkOwner();
             db.exec('ROLLBACK TO review_only; RELEASE review_only');
             if (preview?.signature !== signature) preview = { signature, token: randomUUID() };
             const comparison = {
@@ -256,13 +263,13 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             return null;
           }
           db.exec('RELEASE review_only');
-          signal.throwIfAborted();
-          if (!ownsLease() || !state().enabled) throw new LocalSyncChange();
+          checkOwner();
           db.prepare('UPDATE zotero_sync_state SET account=?,approved=1 WHERE id=1').run(client.userID);
           preview = undefined;
           status.review = false;
           delete status.comparison;
         }
+        checkOwner();
         recordConflicts(db, entries);
         return { keys, entries, version: webVersion(db), database: databaseVersion() };
       });
