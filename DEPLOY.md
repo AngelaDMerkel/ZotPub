@@ -53,7 +53,7 @@ ZOTERO_SYNC_ATTACHMENT_FILES=false
 The default above syncs bibliographic data, collections, membership, tags, notes, annotations, and attachment records. Set the variable to `true` to transfer stored PDFs, snapshots, embedded note images, and other managed files in both directions. Apply environment changes with `docker compose up -d library`. Previously uploaded files continue to occupy their Zotero Storage space. Linked-file paths and linked URLs travel as metadata. Each stored file transfer supports up to 1 GiB. [Zotero Storage file protocol](https://www.zotero.org/support/dev/web_api/v3/file_upload)
 
 1. Enable **Settings → Sync with zotero.org**. The first pass compares the two libraries and reports the account, download and upload counts, and records requiring review.
-2. Hover over or focus the sync icon beside Export to read the result. On narrow screens, open the navigation menu. Select the sync action to confirm. A change to either library before confirmation produces an updated comparison.
+2. The **Review first sync** dialog shows the verified account, record counts, matched records, previous merges, and possible duplicate references and files held for review. If file transfers are enabled, it also estimates upload size and transfer counts. Select **Confirm sync** to apply that comparison, or **Cancel** to leave it pending. Reopen it from the sync icon or the narrow navigation menu. If the plan changes, ZotPub presents the updated comparison for confirmation.
 3. After confirmation, the NAS checks for local changes and polls Zotero in the background. Select the sync action for an immediate check. The tooltip or menu reports progress, a completed sync time, conflicts, or a service error.
 
 ### Existing libraries, imports, and merges

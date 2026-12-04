@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon, Switcher } from 'web-common/components';
+import FirstSync, { requestFirstReview } from './first-sync';
 import { request } from '../nas-http';
 
 const available = JSON.parse(document.getElementById('zotero-web-library-config')?.textContent || '{}')
@@ -11,16 +12,16 @@ let status = { enabled: false, loaded: false, phase: 'Ready to sync', detail: ''
 let timer, epoch = 0, submitting = false;
 
 function publish(update) {
-  status = { ...status, ...update, loaded: true };
+  status = update;
   for (const listener of listeners) listener();
 }
 async function poll() {
   const generation = epoch;
   try {
     const data = await request(endpoint, 'GET');
-    if (generation === epoch) publish(data);
+    if (generation === epoch) publish({ ...data, loaded: true });
   } catch (error) {
-    if (generation === epoch) publish({ phase: 'Status unavailable', detail: error.message });
+    if (generation === epoch) publish({ ...status, phase: 'Status unavailable', detail: error.message });
   } finally {
     schedule();
   }
@@ -41,15 +42,25 @@ function subscribe(listener) {
   };
 }
 async function action(method, body) {
-  if (!available || submitting) return;
+  if (!available || submitting) return false;
   submitting = true;
   clearTimeout(timer);
   const generation = ++epoch;
   try {
     const data = await request(endpoint, method, undefined, body);
-    if (generation === epoch) publish(data);
+    if (generation === epoch) publish({ ...data, loaded: true });
+    return true;
   } catch (error) {
-    if (generation === epoch) publish({ phase: 'Sync paused', detail: error.message });
+    if (method === 'PUT') {
+      try {
+        const current = await request(endpoint, 'GET');
+        if (generation === epoch) publish({ ...current, loaded: true });
+        if (current.enabled === body.enabled) return true;
+      } catch {
+        // Keep the last confirmed switch value until polling reconnects.
+      }
+    } else if (generation === epoch) publish({ ...status, phase: 'Sync paused', detail: error.message });
+    return false;
   } finally {
     submitting = false;
     schedule();
@@ -76,11 +87,21 @@ function detail(state) {
 }
 function SyncSwitch() {
   const state = useStatus(), id = useId();
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState(false), [failure, setFailure] = useState(0);
+  const [showFailure, setShowFailure] = useState(false);
+  useEffect(() => {
+    if (!showFailure) return;
+    const timeout = setTimeout(() => setShowFailure(false), 3000);
+    return () => clearTimeout(timeout);
+  }, [failure, showFailure]);
   async function change(enabled) {
     setSaving(true);
     try {
-      await action('PUT', { enabled });
+      setShowFailure(false);
+      if (!await action('PUT', { enabled })) {
+        setFailure((n) => n + 1);
+        setShowFailure(true);
+      } else if (enabled) requestFirstReview();
     } finally {
       setSaving(false);
     }
@@ -88,8 +109,17 @@ function SyncSwitch() {
   return (
     <div className='form-group'>
       <label className='col-form-label' htmlFor={id}>Sync with zotero.org</label>
-      <div className='switcher-container'>
-        <Switcher id={id} checked={state.enabled} disabled={!state.loaded || saving} onToggle={change} />
+      <div className='switcher-container zotpub-sync-switch'>
+        {showFailure && (
+          <span key={'error-' + failure} className='zotpub-sync-failure' role='alert'>Failed</span>
+        )}
+        <Switcher
+          key={failure}
+          id={id}
+          checked={state.enabled}
+          disabled={!state.loaded || saving}
+          onToggle={change}
+        />
       </div>
     </div>
   );
@@ -157,7 +187,7 @@ function DesktopAction({ state, onKeyDown }) {
         }}
         onClick={() => {
           show();
-          if (!state.busy) action('POST');
+          if (!state.busy) activate(state);
         }}
       >
         <Icon type='16/refresh' width='16' height='16' />
@@ -189,10 +219,21 @@ function DesktopAction({ state, onKeyDown }) {
     </>
   );
 }
+function activate(state) {
+  if (state.review && state.comparison) requestFirstReview();
+  else action('POST');
+}
 function Action({ mobile, onKeyDown }) {
   const state = useStatus();
+  if (!mobile) {
+    return (
+      <>
+        {state.enabled && <DesktopAction state={state} onKeyDown={onKeyDown} />}
+        <FirstSync state={state} submit={action} />
+      </>
+    );
+  }
   if (!state.enabled) return null;
-  if (!mobile) return <DesktopAction state={state} onKeyDown={onKeyDown} />;
   let text = state.phase;
   if (state.phase === 'Ready to sync') text = 'Sync with zotero.org';
   else if (state.phase === 'Up to date' && state.last) {
@@ -211,7 +252,7 @@ function Action({ mobile, onKeyDown }) {
         onKeyDown={onKeyDown}
         onClick={(e) => {
           e.preventDefault();
-          if (!state.busy) action('POST');
+          if (!state.busy) activate(state);
         }}
       >
         {text}

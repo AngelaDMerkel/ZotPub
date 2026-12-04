@@ -39,3 +39,13 @@
   progress::-webkit-progress-value { background: var(--accent-blue); }
   progress::-moz-progress-bar { background: var(--accent-blue); }
 }
+
+.zotpub-sync-switch { display: flex; align-items: center; gap: 10px; }
+.zotpub-sync-failure {
+  color: var(--accent-red);
+  animation: zotpub-save-fade 2s ease-in-out 1s forwards;
+}
+@keyframes zotpub-save-fade { from { opacity: 1; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .zotpub-sync-failure { animation: none; }
+}
