@@ -207,3 +207,37 @@ test('browser credentials can be changed independently of the Connector token', 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the strict apply route rechecks a preview even when the two reviewed versions are current', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'nas-http-duplicates-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const token = randomBytes(32).toString('hex');
+  const live = await start(root, token);
+  const headers = { authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const db = new DatabaseSync(join(root, 'library.sqlite'));
+  try {
+    const add = db.prepare("INSERT INTO items(id,data,updated) VALUES(?,?,'2025-01-01')");
+    const article = { DOI: '10.1234/current', itemType: 'journalArticle', title: 'Rainfall', date: '2024',
+      creators: [{ creatorType: 'author', lastName: 'Lee' }] };
+    add.run('A', JSON.stringify(article));
+    add.run('B', JSON.stringify(article));
+    const path = live.origin + '/api/duplicates/preview';
+    assert.equal((await fetch(path)).status, 401);
+    const preview = async () => (await fetch(path, { headers })).json();
+    const pair = (await preview()).eligible[0];
+    const apply = () => fetch(live.origin + '/api/duplicates/apply', {
+      method: 'POST', headers, body: JSON.stringify({ items: pair.items }),
+    });
+    add.run('C', JSON.stringify({ ...article, itemType: 'preprint' }));
+    assert.equal((await apply()).status, 409);
+    assert.equal((await preview()).eligible.length, 0);
+    db.exec("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='C'");
+    const response = await apply();
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).key, 'A');
+    assert.equal((await apply()).status, 409);
+  } finally {
+    db.close();
+    await live.stop();
+  }
+});

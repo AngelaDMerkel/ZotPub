@@ -42,6 +42,14 @@ To merge sources, select two or more records of the same item type and click the
 
 When you merge source records, the NAS compares the attached files by content. Identical managed files become one attachment, preferring the copy on the record you keep. Its notes, tags, and annotations include those from the other copies. Different files are kept even when their names match. With **Rename Source Files** on, the merge organizes the surviving files under the merged year. The primary file of each media type uses the merged citation, and supplements and secondary files use their original names. A filename collision receives an attachment-key suffix. Files referenced only by a URL or an external path stay as separate attachment records.
 
+### Strict duplicate merging
+
+Open **Settings → Duplicate Articles → Preview merges…** to scan My Library. A pair qualifies when exactly two active, top-level references share a normalized DOI, both are journal articles, and their titles, ordered creators and publication year agree. Other populated citation fields must agree, including the full date when both records supply one. The scan ignores differences in DOI case and resolver prefixes. Records without a valid DOI are outside the scan.
+
+Expand **Eligible pairs** to see which record key will survive. The first key in sort order is kept. **Manual review** lists other repeated DOI groups and the reason each was skipped. Conflicting metadata on byte-identical attachments, such as titles or rights statements, also requires review.
+
+**Merge** rechecks each displayed pair before applying it. **Stop after this pair** leaves the remaining pairs for a later scan. A merge transfers child items and updates citation links. Restoring the retired source from Trash cannot undo the whole merge.
+
 ## Import from the Web Library
 
 In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to identify the source folder. Quit Zotero before selecting it. In the native Web Library, the **Import entire Zotero library…** button is the building-and-arrow icon beside Settings. On narrow screens, open the navigation menu and select **Import Library…**.

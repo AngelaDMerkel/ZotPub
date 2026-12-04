@@ -36,19 +36,21 @@
  										<Button icon onClick={handleTrash} disabled={selectedItemsCount === 0} >
 --- a/src/js/component/modal-manager.jsx
 +++ b/src/js/component/modal-manager.jsx
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,8 @@
  import NewCollectionModal from './modal/new-collection';
  import NewItemModal from './modal/new-item';
  import RenameCollectionModal from './modal/rename-collection';
++import DuplicateDialog, { REVIEW_DUPLICATES } from './nas-item-merge/duplicates';
 +import MergeDialog, { MERGE_ITEMS } from './nas-item-merge';
  import SettingsModal from './modal/settings';
  import StyleInstallerModal from './modal/style-installer';
  
-@@ -29,6 +30,7 @@
+@@ -29,6 +31,8 @@
  } from '../constants/modals';
  
  const lookup = {
 +	[MERGE_ITEMS]: MergeDialog,
++	[REVIEW_DUPLICATES]: DuplicateDialog,
  	[ADD_BY_IDENTIFIER]: AddByIdentifierModal,
  	[ADD_LINKED_URL_TOUCH]: AddLinkedUrlTouchModal,
  	[ADD_RELATED]: AddRelatedModal,

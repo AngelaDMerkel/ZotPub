@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { cleanDeletedFiles } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { connector } from './connector.ts';
+import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
 import { webEntity } from './web-read.ts';
@@ -538,4 +539,126 @@ test('oversized combined attachment notes roll back without removing either file
   assert.equal(item('B').deleted, undefined);
   assert.equal(item('BPDF').parentItem, 'B');
   assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+});
+
+const article = {
+  itemType: 'journalArticle', title: 'Ocean circulation', DOI: '10.1234/Ocean',
+  creators: [{ creatorType: 'author', firstName: 'A', lastName: 'Dupré' }], date: '2024-11-08',
+};
+
+test('strict preview is read-only and only reviewed article pairs can be applied once', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  add('B', { ...article, pages: '1–9', notes: [{ key: 'N', note: 'Field notes' }] });
+  add('A', { ...article, title: ' Ocean   circulation ', DOI: ' https://dx.doi.org/10.1234/ocean ',
+    creators: [{ lastName: 'Dupre\u0301', firstName: 'A', creatorType: 'author' }] });
+  add('Z', { ...article, deleted: 1 });
+  add('CHILD', { itemType: 'attachment', parentItem: 'A', DOI: article.DOI });
+  const before = webVersion(db);
+  const { eligible, skipped } = await previewDuplicates(db, dir);
+  assert.equal(webVersion(db), before);
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(eligible, [{ doi: '10.1234/ocean', title: 'Ocean circulation', items: selection('A', 'B') }]);
+  const items = eligible[0].items;
+  await assert.rejects(mergeItems(db, { items: [...items].reverse() }, dir, 'strict'), { status: 409 });
+  await assert.rejects(mergeItems(db, { items, fields: { title: 'B' } }, dir, 'strict'), { status: 400 });
+  const result = await mergeItems(db, { items }, dir, 'strict');
+  assert.equal(result.key, 'A');
+  assert.equal(item('A').pages, '1–9');
+  assert.equal(item('B').deleted, 1);
+  assert.equal(item('N').parentItem, 'A');
+  await assert.rejects(mergeItems(db, { items }, dir, 'strict'), { status: 409 });
+  assert.deepEqual(await previewDuplicates(db, dir), { eligible: [], skipped: [] });
+});
+
+test('strict preview explains ambiguous groups, incomplete identities and citation conflicts', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const author = article.creators[0];
+  const cases: [string, Record<string, unknown>, Record<string, unknown>, RegExp][] = [
+    ['type', {}, { itemType: 'book' }, /journal article/],
+    ['title', {}, { title: 'Ocean circulations' }, /Titles/],
+    ['missing', { title: '' }, { title: '' }, /Titles/],
+    ['role', {}, { creators: [{ ...author, creatorType: 'editor' }] }, /Creators/],
+    ['empty', { creators: [{ lastName: 'A' }] }, { creators: [{ lastName: 'A' }] }, /Creators/],
+    ['order', { creators: [author, { ...author, lastName: 'B' }] }, { creators: [{ ...author, lastName: 'B' }, author] }, /Creators/],
+    ['range', { date: '2023–24' }, { date: '2023–24' }, /years/],
+    ['date', {}, { date: '2024' }, /date/],
+    ['pages', { pages: '8' }, { pages: '9' }, /pages/],
+    ['access', {}, { accessDate: 'CURRENT_TIMESTAMP' }, /access date/],
+    ['legacy', {}, { legacyTitle: 'Original' }, /legacyTitle/],
+  ];
+  for (const [id, a, b] of cases) {
+    add(id + 'A', { ...article, DOI: '10.1234/' + id, ...a });
+    add(id + 'B', { ...article, DOI: 'doi: 10.1234/' + id, ...b });
+  }
+  for (const id of ['A','B','C']) add(id, { ...article, itemType: id === 'C' ? 'book' : 'journalArticle' });
+  for (const id of ['X','Y']) add(id, { ...article, DOI: 'invalid' });
+  const { eligible, skipped } = await previewDuplicates(db, dir);
+  assert.deepEqual(eligible, []);
+  assert.equal(skipped.length, cases.length + 1);
+  for (const [id, , , reason] of cases) {
+    assert.match(skipped.find(group => group.doi === '10.1234/' + id)!.reason, reason);
+    await assert.rejects(mergeItems(db, { items: selection(id + 'A', id + 'B') }, dir, 'strict'), RequestError);
+  }
+  assert.match(skipped.find(group => group.keys.length === 3)!.reason, /two records/);
+  await assert.rejects(mergeItems(db, { items: selection('X', 'Y') }, dir, 'strict'), { status: 409 });
+});
+
+test('strict apply rejects stale metadata and a third DOI owner created while comparing files', async t => {
+  const { db, dir, add, item } = fixture(t);
+  add('A', article);
+  add('B', article);
+  for (const key of ['A','B']) {
+    writeFileSync(join(dir, 'files', key), '%PDF same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'Full text','application/pdf',?)").run(key + 'F', key, 'files/' + key);
+  }
+  const { eligible } = await previewDuplicates(db, dir);
+  const applying = mergeItems(db, { items: eligible[0].items }, dir, 'strict');
+  add('C', { ...article, itemType: 'book' });
+  await assert.rejects(applying, { status: 409 });
+  assert.ok(!item('B').deleted);
+  db.exec("DELETE FROM items WHERE id='C'");
+  const revised = (await previewDuplicates(db, dir)).eligible[0];
+  db.exec("UPDATE items SET data=json_set(data,'$.pages','15') WHERE id='B'");
+  await assert.rejects(mergeItems(db, { items: revised.items }, dir, 'strict'), { status: 409 });
+  assert.deepEqual(readFileSync(join(dir, 'files', 'B'), 'utf8'), '%PDF same');
+});
+
+test('identical files with conflicting metadata stay intact, including concurrent attachment edits', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  for (const key of ['A','B']) {
+    add(key, article);
+    writeFileSync(join(dir, 'files', key), '%PDF same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'Article.pdf','application/pdf',?)").run(key + 'F', key, 'files/' + key);
+    db.prepare('INSERT INTO web_file_data VALUES(?,?)').run(key + 'F', JSON.stringify({ rights: 'CC0' }));
+  }
+  const { eligible } = await previewDuplicates(db, dir);
+  const merging = mergeItems(db, { items: eligible[0].items }, dir, 'strict');
+  db.exec("UPDATE web_file_data SET data=json_set(data,'$.rights','CC BY') WHERE key='BF'");
+  await assert.rejects(merging, /rights/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 2);
+  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /rights/);
+  db.exec("UPDATE web_file_data SET data=json_set(data,'$.rights','CC0','$.title','Annotated') WHERE key='BF'");
+  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /title/);
+  db.exec("UPDATE web_file_data SET data=json_remove(data,'$.title') WHERE key='BF'");
+  db.exec(`CREATE TABLE pdf_naming_originals(id TEXT PRIMARY KEY,name TEXT NOT NULL);
+    INSERT INTO pdf_naming_originals VALUES('AF','main.pdf'),('BF','supplement.pdf')`);
+  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /original filenames/);
+  db.exec("UPDATE pdf_naming_originals SET name='main.pdf' WHERE id='BF'");
+  add('MARK', { itemType: 'annotation', parentItem: 'BF', annotationText: 'important' });
+  await mergeItems(db, { items: selection('A','B') }, dir, 'strict');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
+  assert.equal(item('MARK').parentItem, 'AF');
+});
+
+test('different attachment bytes preserve both files despite different rights metadata', async t => {
+  const { db, dir, add } = fixture(t);
+  for (const key of ['A','B']) {
+    add(key, article);
+    writeFileSync(join(dir, 'files', key), '%PDF' + key);
+    db.prepare("INSERT INTO attachments VALUES(?,?,'paper.pdf','application/pdf',?)").run(key + 'F', key, 'files/' + key);
+    db.prepare('INSERT INTO web_file_data VALUES(?,?)').run(key + 'F', JSON.stringify({ rights: key }));
+  }
+  const { eligible } = await previewDuplicates(db, dir);
+  await mergeItems(db, { items: eligible[0].items }, dir, 'strict');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM attachments WHERE item_id='A'").get()!.n, 2);
 });

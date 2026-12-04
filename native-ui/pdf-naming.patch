@@ -1,20 +1,22 @@
 --- a/src/js/component/modal/settings.jsx
 +++ b/src/js/component/modal/settings.jsx
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,9 @@
  import { Button, ColorSchemeSwitcher, FocusTrap, Icon, Switcher } from 'web-common/components';
  
  import Modal from '../ui/modal';
++import { DuplicateLauncher } from '../nas-item-merge/duplicates';
 +import ImportSettings from '../nas-library-import/settings';
 +import { NamingSettings } from '../nas-pdf-naming';
  import { focusOnModalOpen } from '../../common/modal-focus';
  import { preferenceChange, toggleModal } from '../../actions';
  import { SETTINGS } from '../../constants/modals';
-@@ -143,6 +145,8 @@
+@@ -143,6 +146,9 @@
  							</div>
  						</div>
  					)}
 +					<NamingSettings/>
 +					<ImportSettings/>
++					<DuplicateLauncher/>
  				</div>
  			</div>
  			</FocusTrap>

@@ -44,3 +44,15 @@
   .merge-table tr > th:first-child { color: var(--color-shade-7); font-weight: normal; }
   .merge-empty { color: var(--color-shade-6); }
 }
+
+.modal.nas-duplicate-review {
+  &:not(.modal-touch) { width: min(500px, calc(100% - 24px)); }
+  .modal-body { overflow-y: auto; overflow-wrap: anywhere; }
+  .modal-body p { margin: 0 0 12px; }
+  details { margin: 8px 0; }
+  summary { cursor: pointer; }
+  ul { padding-inline-start: 20px; }
+  li { margin-block: 8px; }
+  small { display: block; color: var(--color-shade-7); }
+  .modal-footer { flex-wrap: wrap; gap: 6px; }
+}

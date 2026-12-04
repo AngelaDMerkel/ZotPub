@@ -26,6 +26,7 @@ import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
+import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
 
@@ -242,8 +243,15 @@ const server = createServer(async (req, res) => {
     }
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
     if (path === '/api/items' && method === 'GET') return json(res, 200, listItems(db, url.searchParams));
-    if (path === '/api/items/merge' && method === 'POST') {
-      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir);
+    if (path === '/api/duplicates/preview' && method === 'GET') {
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      res.setTimeout(0);
+      return json(res, 200, await previewDuplicates(db, dataDir, client.signal));
+    }
+    if (method === 'POST' && (path === '/api/items/merge' || path === '/api/duplicates/apply')) {
+      const mode = path === '/api/duplicates/apply' ? 'strict' : 'manual';
+      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir, mode);
       retryFileCleanup(db, dataDir);
       await naming.flush();
       return json(res, 200, { ...merged, version: webVersion(db) });

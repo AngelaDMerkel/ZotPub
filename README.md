@@ -18,6 +18,8 @@ Select two or more references of the same item type and click the **Merge Source
 
 ![Three copies of a book compared side by side, with the title and publication date selected from different records.](assets/merge-source-records-dark.png)
 
+**Settings → Duplicate Articles → Preview merges…** scans the existing library. Review the eligible journal-article pairs and the reason each other DOI group was skipped. Select **Merge** to apply the eligible pairs. [Strict matching rules](DEPLOY.md#strict-duplicate-merging)
+
 **Settings → Deduplicate Imports** is on by default. ZotPub matches incoming references by Zotero key, previous merges, or a unique DOI within the same item type. It fills missing fields, keeps local edits, and lists any ambiguous matches it skips in the import report.
 
 ### File Renaming
