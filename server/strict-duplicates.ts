@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { RequestError } from './library.ts';
 import { attachmentCopies, compareMergeFiles } from './merge-files.ts';
 import { schema } from './web-schema.ts';
-import { ensureWebVersions } from './web-versions.ts';
+import { refreshIdentifiers, uniqueIdentifierPair } from './duplicate-identifiers.ts';
 import { bookISBN, isSource, normalizedDOI, sourceDate, sourceTitle } from './duplicate-matching.ts';
 
 type Data = Record<string, any>;
@@ -134,35 +134,9 @@ export async function compareStrictFiles(db: DatabaseSync, dir: string, keys: st
   }
 }
 
-// Include all active owners of either identifier, even when the third record has another type.
-function identityGroups(db: DatabaseSync) {
-  const owners = new Map<string, string[]>(), identities = new Map<string, string[]>();
-  const rows = db.prepare(`SELECT id,data->>'$.itemType' AS itemType,data->>'$.DOI' AS DOI,data->>'$.ISBN' AS ISBN FROM items
-    WHERE NOT coalesce(data->>'$.deleted',0) AND coalesce(data->>'$.parentItem','') IN ('',0)
-    AND data->>'$.itemType' NOT IN ('note','attachment','annotation')
-    AND (data->>'$.DOI' IS NOT NULL OR data->>'$.ISBN' IS NOT NULL) ORDER BY id`).iterate();
-  for (const row of rows) {
-    const key = String(row.id);
-    const ids = [normalizedDOI(row.DOI), bookISBN(row)].filter(Boolean);
-    identities.set(key, ids);
-    for (const id of ids) {
-      const group = owners.get(id) || [];
-      group.push(key);
-      owners.set(id, group);
-    }
-  }
-  function uniquePair(keys: string[]) {
-    if (keys.length !== 2 || keys[0] >= keys[1]) return false;
-    const ids = new Set(keys.flatMap(k => identities.get(k) || []));
-    const members = [...ids].map(id => owners.get(id)!);
-    return members.some(group => isDeepStrictEqual(group, keys)) &&
-      members.every(group => group.every(k => keys.includes(k)));
-  }
-  return { owners, uniquePair };
-}
-
 export function assertStrictPair(db: DatabaseSync, sources: Source[], files: FileGroups) {
-  if (!identityGroups(db).uniquePair(sources.map(s => s.key))) {
+  refreshIdentifiers(db);
+  if (!uniqueIdentifierPair(db, sources.map(s => s.key))) {
     throw new RequestError(409, 'The identifier no longer uniquely identifies this pair.');
   }
   const reason = sourceConflict(sources) || attachmentConflict(db, files);
@@ -170,20 +144,21 @@ export function assertStrictPair(db: DatabaseSync, sources: Source[], files: Fil
 }
 
 export function strictCandidates(db: DatabaseSync) {
-  ensureWebVersions(db);
-  const { owners, uniquePair } = identityGroups(db);
+  refreshIdentifiers(db);
+  const groups = db.prepare(`SELECT identifier,json_group_array(item ORDER BY item) AS members FROM temp.duplicate_ids
+    GROUP BY identifier HAVING count(*)>1 ORDER BY min(item),identifier`).all();
   const get = db.prepare(`SELECT i.data,coalesce(v.version,1) AS version FROM items i
     LEFT JOIN web_versions v ON v.kind='items' AND v.key=i.id WHERE i.id=?`);
   const eligible: { doi: string; isbn?: string; title: string; items: Selection[] }[] = [];
   const skipped: Review[] = [], seen = new Set<string>();
-  for (const [id, keys] of owners) {
-    if (keys.length < 2) continue;
+  for (const row of groups) {
+    const id = String(row.identifier), keys: string[] = JSON.parse(String(row.members));
     const group = JSON.stringify(keys);
     if (seen.has(group)) continue;
     seen.add(group);
     const doi = id.startsWith('10.') ? id : '';
     const identifier = doi ? { doi } : { doi, isbn: id };
-    if (!uniquePair(keys)) {
+    if (!uniqueIdentifierPair(db, keys)) {
       skipped.push({ ...identifier, keys, title: '', reason: 'More than two records share or overlap these identifiers.' });
       continue;
     }

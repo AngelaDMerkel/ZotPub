@@ -5,6 +5,7 @@ import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './
 import { NoteLinks } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles } from './merge-files.ts';
 import { attachmentConflict, assertStrictPair, automaticMergeEnabled, compareStrictFiles } from './strict-duplicates.ts';
+import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
@@ -321,6 +322,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
       !Array.isArray(input.items) || input.items.length !== 2)) {
     throw new RequestError(400, 'Expected one pair of source records.');
   }
+  if (mode !== 'manual') refreshIdentifiers(db);
   const sources = readSources(db, input.items);
   // The first source is the record the user chose to keep.
   const [keep, ...others] = sources;

@@ -31,40 +31,53 @@ export function bookISBN(data: Fields) {
 const fold = (value: unknown) => typeof value === 'string' ? value.normalize('NFKD').toLowerCase()
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim() : '';
 
-type Match = { key: string; type: string; doi: string; isbn: string; edition: string; volume: string };
+type Match = { key: string; constraints: string[]; mask: number };
 const cache = new WeakMap<Map<string, { data: Fields }>, Set<string>>();
 
-// Cache on the same versioned index used for the item list. Search, sorting, tags and paging follow this filter.
+// Empty identifiers/edition fields are wildcards for review. Partition by which values
+// exist (at most 16 masks for a book); within two partitions, compatibility is equality
+// on their shared fields. Count signatures instead of enumerating every matching pair.
+function markMatches(group: Match[], found: Set<string>) {
+  if (group.length < 2 || group.every(record => found.has(record.key))) return;
+  const partitions = new Map<number, Match[]>();
+  for (const record of group) {
+    const partition = partitions.get(record.mask);
+    if (partition) partition.push(record); else partitions.set(record.mask, [record]);
+  }
+  for (const [leftMask, left] of partitions) {
+    for (const [rightMask, right] of partitions) {
+      const shared = leftMask & rightMask;
+      const signature = (r: Match) => JSON.stringify(r.constraints.filter((_, i) => shared & (1 << i)));
+      const counts = new Map<string, number>();
+      for (const record of right) {
+        const key = signature(record);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      for (const record of left) {
+        if ((counts.get(signature(record)) || 0) > (leftMask === rightMask ? 1 : 0)) found.add(record.key);
+      }
+    }
+  }
+}
+
 export function nearDuplicateKeys(records: Map<string, { data: Fields }>) {
   const cached = cache.get(records);
   if (cached) return cached;
   const found = new Set<string>(), groups = new Map<string, Match[]>();
-  function group(token: string[], record: Match, insert = true) {
-    const key = JSON.stringify([record.type, ...token]);
-    const others = groups.get(key) || [];
-    // A shared DOI proves review eligibility for same-type non-books. One representative
-    // suffices even if a broken catalog repeats a DOI on thousands of references.
-    if (token[0] === 'doi' && record.type !== 'book' && others.length) {
-      found.add(others[0].key);
-      found.add(record.key);
-      return;
-    }
-    for (const other of others) {
-      if ((record.doi && other.doi && record.doi !== other.doi) ||
-          (record.type === 'book' && (['isbn','edition','volume'] as const).some(field =>
-            record[field] && other[field] && record[field] !== other[field]))) continue;
-      found.add(other.key);
-      found.add(record.key);
-    }
-    if (insert) { others.push(record); groups.set(key, others); }
+  function group(token: string[], record: Match) {
+    const key = JSON.stringify(token);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(record); else groups.set(key, [record]);
   }
   for (const [key, { data }] of records) {
     if (!isSource(data)) continue;
     const doi = normalizedDOI(data.DOI), isbn = bookISBN(data);
-    const item = { key, type: data.itemType, doi: doi || fold(data.DOI), isbn: isbn || fold(data.ISBN),
-      edition: fold(data.edition), volume: fold(data.volume) };
-    if (doi) group(['doi', doi], item);
-    if (isbn) group(['isbn', isbn], item);
+    const constraints = [doi || fold(data.DOI)];
+    if (data.itemType === 'book') constraints.push(isbn || fold(data.ISBN), fold(data.edition), fold(data.volume));
+    const mask = constraints.reduce((bits, value, i) => value ? bits | (1 << i) : bits, 0);
+    const item = { key, constraints, mask };
+    if (doi) group([data.itemType, 'doi', doi], item);
+    if (isbn) group([data.itemType, 'isbn', isbn], item);
     const title = fold(sourceTitle(data));
     const years = new Set(String(sourceDate(data) || '').match(/(?<!\d)(?:1\d{3}|20\d{2})(?!\d)/g));
     if (!title || years.size !== 1 || !Array.isArray(data.creators)) continue;
@@ -77,9 +90,11 @@ export function nearDuplicateKeys(records: Map<string, { data: Fields }>) {
       else if (last && first) authors.add(last + ':' + [...first][0]);
     }
     for (const author of authors) {
-      for (const offset of [-1, 0, 1]) group(['title', title, author, String(year + offset)], item, offset === 0);
+      // Two years share a bucket exactly when they are at most one year apart.
+      for (const bucket of [year, year + 1]) group([data.itemType, 'title', title, author, String(bucket)], item);
     }
   }
+  for (const bucket of groups.values()) markMatches(bucket, found);
   cache.set(records, found);
   return found;
 }

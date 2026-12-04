@@ -771,3 +771,38 @@ test('strict merges keep legacy mapped titles and recognize unambiguous native D
   assert.equal(JSON.parse(String(db.prepare("SELECT data FROM items WHERE id='A'").get()!.data)).title,data.title);
   assert.equal(item('A').dateDecided,data.dateDecided);
 });
+
+test('identifier lookups track external writes, deletes and rolled-back edits', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const { refreshIdentifiers, uniqueIdentifierPair } = await import('./duplicate-identifiers.ts');
+  add('A', article);add('B', article);
+  const external=openLibrary(dir);
+  try {
+    refreshIdentifiers(db);
+    assert.ok(uniqueIdentifierPair(db,['A','B']));
+    external.prepare("INSERT INTO items(id,data,updated) VALUES('C',?,'2025')").run(JSON.stringify(article));
+    await assert.rejects(mergeItems(db,{items:selection('A','B')},dir,'strict'),{status:409});
+    external.exec("DELETE FROM items WHERE id='C'");
+    refreshIdentifiers(db);
+    assert.ok(uniqueIdentifierPair(db,['A','B']));
+    db.exec("BEGIN IMMEDIATE; UPDATE items SET data=json_set(data,'$.DOI','10.1234/else') WHERE id='B'");
+    refreshIdentifiers(db);
+    assert.ok(!uniqueIdentifierPair(db,['A','B']));
+    db.exec('ROLLBACK');
+    refreshIdentifiers(db);
+    assert.ok(uniqueIdentifierPair(db,['A','B']));
+  } finally { external.close(); }
+});
+
+test('large title buckets and mixed book identifiers preserve wildcard compatibility', async () => {
+  const { nearDuplicateKeys } = await import('./duplicate-matching.ts');
+  const records = new Map();
+  for (let i = 0; i < 12000; i++) records.set(String(i), { data:article });
+  const book = { ...article, itemType:'book', title:'Book', DOI:'', ISBN:'' };
+  records.set('bookA', {data:{...book, DOI:'10.1234/a',edition:'1'}});
+  records.set('bookB', {data:{...book, ISBN:'9780306406157',volume:'3'}});
+  records.set('bookC', {data:{...book, DOI:'10.1234/c',ISBN:'9783161484100',edition:'2',volume:'4'}});
+  const result=nearDuplicateKeys(records);
+  assert.equal(result.size,12002);
+  assert.ok(result.has('bookA') && result.has('bookB') && !result.has('bookC'));
+});
