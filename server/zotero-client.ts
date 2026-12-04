@@ -76,7 +76,10 @@ export class ZoteroClient {
       : Math.max(0, (Date.parse(retry) - Date.now()) / 1000);
     const backoff = Math.max(Number(res.headers.get('Backoff') || 0), seconds || 0);
     if (Number.isFinite(backoff) && backoff > 0) this.waitUntil = Date.now() + backoff * 1000;
-    if (res.ok || (allowRedirect && [301, 302, 303, 307, 308].includes(res.status))) return res;
+    if (
+      res.ok || (res.status === 304 && headers.has('If-Modified-Since-Version')) ||
+      (allowRedirect && [301, 302, 303, 307, 308].includes(res.status))
+    ) return res;
     await res.body?.cancel();
     const reasons: Record<number, string> = {
       401: 'The Zotero API key is invalid.',
@@ -111,7 +114,7 @@ export class ZoteroClient {
 
   // Read an internally consistent manifest, including Trash. A missing key in a
   // complete manifest denotes deletion only when we previously acknowledged it.
-  async snapshot(cached: RemoteLibrary, progress: Progress) {
+  async snapshot(cached: RemoteLibrary, progress: Progress, checkpoint?: number) {
     const remote: RemoteLibrary = { collections: new Map(), items: new Map() };
     let version: number | undefined;
     const check = (res: Response) => {
@@ -123,7 +126,12 @@ export class ZoteroClient {
     };
     for (const kind of ['collections', 'items'] as const) {
       const url = '/' + kind + '?includeTrashed=1&';
-      const res = await this.request(url + 'format=versions');
+      const headers: Record<string, string> = {};
+      if (kind === 'collections' && checkpoint !== undefined) {
+        headers['If-Modified-Since-Version'] = String(checkpoint);
+      }
+      const res = await this.request(url + 'format=versions', { headers });
+      if (res.status === 304) return { remote: cached, version: checkpoint! };
       check(res);
       const versions = await res.json();
       if (!versions || typeof versions !== 'object' || Array.isArray(versions)) {

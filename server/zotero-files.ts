@@ -1,5 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, lstatSync, openAsBlob, unlinkSync } from 'node:fs';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  openAsBlob,
+  realpathSync,
+  unlinkSync,
+} from 'node:fs';
 import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
@@ -9,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, fileIdentity, queueFileRemoval } from './managed-files.ts';
 import { transaction } from './library.ts';
+import { checkMountedImport } from './strict-duplicates.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion } from './web-versions.ts';
 import {
@@ -160,6 +169,9 @@ async function download(
   if (!response.ok || !response.body) throw new Error('Could not download attachment ' + id + '.');
   const part = 'files/' + randomUUID() + (compressed ? '.zip' : '.sync');
   db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(part);
+  if (realpathSync(join(realpathSync(dir), 'files')) !== join(realpathSync(dir), 'files')) {
+    throw new Error('Invalid attachment storage directory.');
+  }
   const dest = join(dir, part), md5 = createHash('md5'), sha = createHash('sha256');
   let bytes = 0;
   const check = new Transform({
@@ -235,10 +247,20 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     if (!client.config.files) return;
     schema(db);
     cleanParts(db, dir);
-    const files = [...remote.items.values()].filter((row) =>
-      row.data.itemType === 'attachment' && !row.data.deleted &&
-      ['imported_file', 'imported_url', 'embedded_image'].includes(row.data.linkMode) && !held.has(row.key)
-    );
+    const files = [...remote.items.values()].filter((row) => {
+      if (
+        row.data.itemType !== 'attachment' ||
+        !['imported_file', 'imported_url', 'embedded_image'].includes(row.data.linkMode)
+      ) return false;
+      const seen = new Set<string>();
+      let owner: RemoteObject | undefined = row;
+      while (owner) {
+        if (owner.data.deleted || held.has(owner.key) || seen.has(owner.key)) return false;
+        seen.add(owner.key);
+        owner = remote.items.get(owner.data.parentItem);
+      }
+      return true;
+    });
     const localItems = currentIndex(db).items;
     const problems: string[] = [];
     let quota = false;
@@ -285,6 +307,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         );
       const verify = () => {
         client.signal.throwIfAborted();
+        checkMountedImport(dir);
         if (
           objectVersion(db, 'items', id) !== version ||
           (!file && stored && existsSync(join(dir, String(stored.path)))) ||

@@ -71,6 +71,7 @@ function tables(db: DatabaseSync) {
     INSERT OR IGNORE INTO zotero_sync_state(id) VALUES(1);
     CREATE TABLE IF NOT EXISTS zotero_sync_cache_owner(id INTEGER PRIMARY KEY CHECK(id=1),user INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_lease(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_sync_checkpoint(user INTEGER PRIMARY KEY,version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_base(kind TEXT,key TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_cache(kind TEXT,key TEXT,version INTEGER,data TEXT NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_conflicts(kind TEXT,key TEXT,signature TEXT,reason TEXT,local TEXT,remote TEXT,choice TEXT,PRIMARY KEY(kind,key));
@@ -262,7 +263,8 @@ function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       let reason = decision.conflict;
       if (
         !base && !l && r &&
-        (retired.has(key) || db.prepare('SELECT 1 FROM web_deleted WHERE kind=? AND key=?').get(kind, id))
+        ((kind === 'items' && retired.has(key)) ||
+          db.prepare('SELECT 1 FROM web_deleted WHERE kind=? AND key=?').get(kind, id))
       ) reason = 'Previously removed or merged on the NAS';
       if (!base && l && !r && kind === 'items' && possible.has(key)) {
         reason = 'Possible duplicate: review in Duplicates before uploading';
@@ -283,7 +285,7 @@ function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
       if (!base && kind === 'items' && l && !r && cloudRetired.has(key)) {
         reason = 'This key was merged online: reconcile it with the surviving reference';
       }
-      if (!l && r?.deleted && retired.has(key)) {
+      if (kind === 'items' && !l && r?.deleted && retired.has(key)) {
         decision.data = null;
         reason = undefined;
       }
@@ -306,10 +308,35 @@ function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary) {
           'SELECT choice FROM zotero_sync_conflicts WHERE kind=? AND key=? AND signature=?',
         ).get(kind, key, entry.signature);
         if (saved?.choice === 'local' || saved?.choice === 'remote') {
-          entry.next = saved.choice === 'local' ? l : r;
+          entry.next = reason === decision.conflict
+            ? reconcile(l, r, base, saved.choice).data
+            : saved.choice === 'local'
+            ? l
+            : r;
         } else entry.conflict = reason;
       }
       entries.set(tag, entry);
+    }
+  }
+  // Removing a collection also removes memberships. A locally added membership
+  // or an unresolved child must survive a concurrent collection deletion.
+  const inspectReferences = (data: Data) => {
+    if (!data) return;
+    for (const parent of [...(data.collections || []), data.parentCollection].filter(Boolean)) {
+      const candidate = entries.get(label('collections', parent));
+      if (candidate && !candidate.next) {
+        candidate.conflict = 'A surviving record still references this collection';
+      }
+    }
+  };
+  for (const kind of kinds) {
+    for (const key of new Set([...local[kind].keys(), ...remote[kind].keys()])) {
+      const e = entries.get(label(kind, key));
+      if (e && !e.conflict) inspectReferences(e.next);
+      else {
+        inspectReferences(local[kind].get(key) || null);
+        inspectReferences(remote[kind].get(key)?.data || null);
+      }
     }
   }
   // A withheld parent also withholds new descendants and membership references.
@@ -411,19 +438,27 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       if (owner?.user !== client.userID) {
         transaction(db, () => {
           db.exec(
-            'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings',
+            'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings; DELETE FROM zotero_sync_checkpoint',
           );
           db.prepare('INSERT OR REPLACE INTO zotero_sync_cache_owner VALUES(1,?)').run(client.userID);
         });
       }
       const prior = cache(db);
-      const { remote, version } = await client.snapshot(prior, report);
+      const checkpoint = db.prepare('SELECT version FROM zotero_sync_checkpoint WHERE user=?').get(
+        client.userID,
+      );
+      const { remote, version } = await client.snapshot(
+        prior,
+        report,
+        checkpoint ? Number(checkpoint.version) : undefined,
+      );
       signal.throwIfAborted();
       checkMountedImport(dir);
       let localVersion = webVersion(db), cloudVersion = version;
       const keys = transaction(db, () => new SyncKeys(db, client.userID));
       const entries = transaction(db, () => {
         saveCache(db, prior, remote);
+        db.prepare('INSERT OR REPLACE INTO zotero_sync_checkpoint VALUES(?,?)').run(client.userID, version);
         return plan(db, keys, remote);
       });
       const issues = entries.filter((e) => e.conflict);
@@ -451,6 +486,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       }
       const checkLocal = () => {
         signal.throwIfAborted();
+        checkMountedImport(dir);
         if (!state().enabled) throw new Error('Sync was disabled.');
         if (webVersion(db) !== localVersion) {
           throw new CloudError(412, 'The NAS library changed. Refreshing before retry.');

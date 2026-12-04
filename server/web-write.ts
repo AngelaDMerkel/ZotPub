@@ -170,6 +170,7 @@ export function itemWrite(
   if (data.itemType === 'annotation' && !parent) reject(400, 'An annotation requires a parent attachment');
   if (fileOnly && (parent || null) !== (file!.item_id === key ? null : file!.item_id)) {
     if (!fromSync) reject(400, 'Changing a stored file’s parent requires an attachment move');
+    if (parent && !ensureAttachmentOwner(db, String(parent))) reject(409, 'The destination note could not be identified.');
     if (!parent) {
       db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(data), new Date().toISOString());
     }

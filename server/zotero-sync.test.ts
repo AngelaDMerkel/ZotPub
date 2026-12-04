@@ -18,7 +18,7 @@ function mockZotero() {
   const items = new Map<string, Fields>(),
     collections = new Map<string, Fields>(),
     files = new Map<string, Buffer>();
-  let version = 1, account = 42, storageCalls = 0, transfer: Buffer, params: URLSearchParams;
+  let version = 1, account = 42, storageCalls = 0, bodyUploads = 0, transfer: Buffer, params: URLSearchParams;
   function save(key: string, data: Fields, kind = items) {
     version++;
     kind.set(key, { key, version, data: { ...data, key, version } });
@@ -29,6 +29,7 @@ function mockZotero() {
     if (url.hostname === 'storage.example') {
       assert.equal(h.has('Zotero-API-Key'), false);
       if (opts.method === 'POST') {
+        bodyUploads++;
         transfer = Buffer.from(await (opts.body as Blob).arrayBuffer());
         return new Response(null, { status: 201 });
       }
@@ -62,6 +63,14 @@ function mockZotero() {
         return new Response(null, { status: 204 });
       }
       params = p;
+      const copy = [...files.values()].find((file) =>
+        createHash('md5').update(file).digest('hex') === p.get('md5')
+      );
+      if (copy) {
+        files.set(key, copy);
+        save(key, { ...row.data, md5: p.get('md5'), mtime: Number(p.get('mtime')) });
+        return Response.json({ exists: 1 });
+      }
       if (files.has(key)) assert.equal(h.get('If-Match'), row.data.md5);
       else assert.equal(h.get('If-None-Match'), '*');
       return Response.json({
@@ -94,6 +103,7 @@ function mockZotero() {
       return json({ successful, failed: {}, unchanged: {} });
     }
     if (url.searchParams.has('format')) {
+      if (h.get('If-Modified-Since-Version') === String(version)) return new Response(null, { status: 304 });
       return json(Object.fromEntries([...records].map(([k, v]) => [k, v.version])));
     }
     if (key) return json(records.get(key));
@@ -106,8 +116,15 @@ function mockZotero() {
     writes,
     save,
     fetcher: fetcher as typeof fetch,
+    remove(key: string) {
+      items.delete(key);
+      version++;
+    },
     setAccount: (id: number) => {
       account = id;
+    },
+    get bodyUploads() {
+      return bodyUploads;
     },
     get storageCalls() {
       return storageCalls;
@@ -406,7 +423,7 @@ test('emptying online trash retains the managed NAS file', async (t) => {
     'files/a.pdf',
   );
   await f.first();
-  f.cloud.items.delete(a);
+  f.cloud.remove(a);
   const state = await f.run();
   assert.equal(state.phase, 'Up to date', state.detail);
   assert.equal(webEntity(f.db, 'items', a)!.data.deleted, 1);
@@ -414,4 +431,85 @@ test('emptying online trash retains the managed NAS file', async (t) => {
   await f.run();
   assert(!f.cloud.items.has(a));
   assert.equal(f.cloud.storageCalls, 0);
+});
+
+test('resolving a same-field conflict retains the independent edits from both sides', async (t) => {
+  const f = fixture(t), key = 'AAAA2222';
+  await f.write({ key, itemType: 'book', title: 'Book' });
+  await f.first();
+  await f.write({ key, title: 'NAS title', publisher: 'NAS press' });
+  f.cloud.save(key, { ...f.cloud.items.get(key)!.data, title: 'Web title', place: 'Remote city' });
+  assert.equal((await f.run()).phase, 'Review needed');
+  const [report] = JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'show', 'items', key]));
+  python('zotero_sync_review.py', [
+    '--data',
+    f.dir,
+    'resolve',
+    'items',
+    key,
+    '--keep',
+    'local',
+    '--revision',
+    report.revision,
+  ]);
+  const result = await f.run();
+  assert.equal(result.phase, 'Up to date', result.detail);
+  assert.equal(f.cloud.items.get(key)!.data.title, 'NAS title');
+  assert.equal(f.cloud.items.get(key)!.data.publisher, 'NAS press');
+  assert.equal(webEntity(f.db, 'items', key)!.data.place, 'Remote city');
+});
+
+test('an online merge before first sync cannot resurrect a retired key with unrelated metadata', async (t) => {
+  const f = fixture(t), old = 'AAAA2222', keep = 'BBBB2222';
+  await f.write({ key: old, itemType: 'book', title: 'Former title' });
+  f.cloud.save(keep, {
+    itemType: 'book',
+    title: 'New title',
+    relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + old },
+  });
+  const result = await f.first();
+  assert.equal(result.phase, 'Review needed');
+  assert(!f.cloud.items.has(old));
+  assert.equal(webEntity(f.db, 'items', keep)!.data.title, 'New title');
+});
+
+test('changed first-sync plans require fresh confirmation before any online writes', async (t) => {
+  const f = fixture(t), key = 'AAAA2222';
+  await f.write({ key, itemType: 'book', title: 'Local' });
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert(f.svc.status.review);
+  f.cloud.save('BBBB2222', { itemType: 'book', title: 'Later remote addition' });
+  const pending = await f.run();
+  assert(pending.review);
+  assert.deepEqual(f.cloud.writes, []);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.items.get(key)!.data.title, 'Local');
+});
+
+test('storage authorization can reuse identical bytes for independent attachment records', async (t) => {
+  const f = fixture(t, true);
+  for (const [key, name] of [['AAAA2222', 'original.pdf'], ['BBBB2222', 'renamed.pdf']]) {
+    await f.write({
+      key,
+      itemType: 'attachment',
+      filename: name,
+      contentType: 'application/pdf',
+      linkMode: 'imported_file',
+    });
+    writeFileSync(join(f.dir, 'files', name), 'same PDF');
+    f.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(
+      key,
+      key,
+      name,
+      'application/pdf',
+      'files/' + name,
+    );
+  }
+  const result = await f.first();
+  assert.equal(result.phase, 'Up to date', result.detail);
+  assert.equal(f.cloud.files.size, 2);
+  assert.equal(f.cloud.bodyUploads, 1);
+  await f.run();
+  assert.equal(f.cloud.bodyUploads, 1);
 });

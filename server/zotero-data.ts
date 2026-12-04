@@ -85,12 +85,19 @@ export function changes(before: Fields, after: Fields) {
 
 export type Baseline = { local: Data; remote: Data };
 export type Decision = { data: Data; conflict?: string };
-export function reconcile(local: Data, remote: Data, base?: Baseline): Decision {
+export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: 'local' | 'remote'): Decision {
   if (same(local, remote)) return { data: local };
   if (!base && (!local || !remote)) return { data: local || remote };
   if (base && same(local, base.local)) return { data: remote };
   if (base && same(remote, base.remote)) return { data: local };
-  if (!local || !remote) return { data: null, conflict: 'Deletion conflicts with an edit' };
+  if (
+    !local || !remote || base && local.deleted !== remote.deleted &&
+      (local.deleted !== base.local?.deleted || remote.deleted !== base.remote?.deleted)
+  ) {
+    return prefer
+      ? { data: prefer === 'local' ? local : remote }
+      : { data: null, conflict: 'Deletion conflicts with an edit' };
+  }
   const data: Fields = {}, conflicts: string[] = [];
   for (
     const key of new Set([
@@ -112,7 +119,8 @@ export function reconcile(local: Data, remote: Data, base?: Baseline): Decision 
       value = [...new Set([...ls, ...rs])].filter((v) => !prior.has(v) || ls.has(v) && rs.has(v)).sort().map(
         (v) => JSON.parse(String(v)),
       );
-    } else conflicts.push(key);
+    } else if (prefer) value = prefer === 'local' ? l : r;
+    else conflicts.push(key);
     if (!empty(value)) data[key] = value;
   }
   return { data, conflict: conflicts.length ? 'Different ' + conflicts.join(', ') : undefined };
