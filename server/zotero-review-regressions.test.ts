@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { constants as sqlite } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -674,4 +675,26 @@ test('retiring a conflicted attachment clears its file review entry with transfe
   assert.equal((await f.run()).phase, 'Up to date');
   assert.deepEqual(JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'list', 'files'])), []);
   assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'local');
+});
+
+test('a clean metadata-only 304 skips cache reads and planning and still picks up either side changing', async (t) => {
+  const f = fixture(t);
+  f.cloud.save(a, { itemType: 'book', title: 'Online' });
+  await f.first();
+  await f.run();
+  const reads = new Set<string>();
+  f.db.setAuthorizer((op, table) => {
+    if (op === sqlite.SQLITE_READ && table) reads.add(table);
+    return sqlite.SQLITE_OK;
+  });
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert(!reads.has('zotero_sync_cache'));
+  assert(!reads.has('zotero_sync_base'));
+  f.db.setAuthorizer(null);
+  await f.write({ key: a, title: 'NAS change' });
+  await f.run();
+  assert.equal(f.cloud.items.get(a)!.data.title, 'NAS change');
+  f.cloud.save(a, { ...f.cloud.items.get(a)!.data, title: 'Online change' });
+  await f.run();
+  assert.equal(state(f, a).title, 'Online change');
 });

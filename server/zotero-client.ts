@@ -114,9 +114,9 @@ export class ZoteroClient {
 
   // Read an internally consistent manifest, including Trash. A missing key in a
   // complete manifest denotes deletion only when we previously acknowledged it.
-  async snapshot(cached: RemoteLibrary, progress: Progress, checkpoint?: number) {
+  async snapshot(cache: () => RemoteLibrary, progress: Progress, checkpoint?: number) {
     const remote: RemoteLibrary = { collections: new Map(), items: new Map() };
-    let version: number | undefined;
+    let version: number | undefined, cached: RemoteLibrary | undefined;
     const check = (res: Response) => {
       const next = revision(res);
       if (version !== undefined && version !== next) {
@@ -131,7 +131,8 @@ export class ZoteroClient {
         headers['If-Modified-Since-Version'] = String(checkpoint);
       }
       const res = await this.request(url + 'format=versions', { headers });
-      if (res.status === 304) return { remote: cached, version: checkpoint! };
+      if (res.status === 304) return { remote: undefined, version: checkpoint! };
+      cached ??= cache();
       check(res);
       const versions = await res.json();
       if (!versions || typeof versions !== 'object' || Array.isArray(versions)) {

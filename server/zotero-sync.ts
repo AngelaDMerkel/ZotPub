@@ -122,6 +122,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     nextRun = 0,
     retryPending = false,
     observed = -1;
+  let settled: { remote: number; database: number; phase: string; detail: string } | undefined;
+  const databaseVersion = () => Number(db.prepare('PRAGMA data_version').get()!.data_version);
   let preview: { token: string; signature: string } | undefined;
   const report = (phase: string, done: number, total: number) => {
     status = { ...status, phase, detail: '', done, total };
@@ -145,16 +147,41 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           db.prepare('INSERT OR REPLACE INTO zotero_sync_cache_owner VALUES(1,?)').run(client.userID);
         });
       }
-      const prior = cache(db);
+      let cached: RemoteLibrary | undefined;
+      const readCache = () => cached ??= cache(db);
       const checkpoint = db.prepare('SELECT version FROM zotero_sync_checkpoint WHERE user=?').get(
         client.userID,
       );
-      const { remote, version } = await client.snapshot(
-        prior,
+      const snapshot = await client.snapshot(
+        readCache,
         report,
         checkpoint ? Number(checkpoint.version) : undefined,
       );
       signal.throwIfAborted();
+      const { version } = snapshot;
+      const idle = () =>
+        !config!.files && s.approved && settled?.remote === version &&
+        settled.database === databaseVersion() && observed === webVersion(db) &&
+        !db.prepare('SELECT 1 FROM zotero_sync_conflicts WHERE choice IS NOT NULL LIMIT 1').get();
+      if (!snapshot.remote && idle()) {
+        retryFileCleanup(db, dir);
+        await options.afterWrite?.();
+        const last = new Date().toISOString();
+        const done = transaction(db, () => {
+          signal.throwIfAborted();
+          checkMountedImport(dir);
+          if (!ownsLease() || !state().enabled) throw new LocalSyncChange();
+          if (!idle()) return false;
+          db.prepare('UPDATE zotero_sync_state SET last=? WHERE id=1').run(last);
+          return true;
+        });
+        if (done) {
+          status = { ...status, phase: settled!.phase, detail: settled!.detail, done: 0, total: 0, last };
+          return;
+        }
+      }
+      settled = undefined;
+      const prior = readCache(), remote = snapshot.remote ?? prior;
       const planSnapshot = transaction(db, () => {
         checkMountedImport(dir);
         saveCache(db, prior, remote);
@@ -231,7 +258,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           delete status.comparison;
         }
         recordConflicts(db, entries);
-        return { keys, entries, version: webVersion(db) };
+        return { keys, entries, version: webVersion(db), database: databaseVersion() };
       });
       if (!planSnapshot) return;
       const { keys, entries } = planSnapshot;
@@ -498,6 +525,14 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         last,
       };
       observed = localVersion;
+      if (!config!.files && entries.every((entry) => entry.conflict)) {
+        settled = {
+          remote: version,
+          database: planSnapshot.database,
+          phase: status.phase,
+          detail: status.detail,
+        };
+      }
     } finally {
       nextRun = Math.max(nextRun, client.waitUntil);
     }
