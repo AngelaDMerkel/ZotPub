@@ -24,7 +24,10 @@ def inventory(root):
         for name in names:
             path = parent / name
             relative = path.relative_to(root)
-            if relative == Path('library.sqlite-shm'):
+            if relative == Path('library.sqlite-shm') or (
+                len(relative.parts) == 3 and relative.parts[0] == 'groups' and relative.parts[1].isdigit()
+                and relative.name == 'library.sqlite-shm'
+            ):
                 continue  # SQLite rebuilds its shared-memory index from the WAL.
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode):
@@ -45,7 +48,7 @@ def checksum(path):
     return digest.digest()
 
 
-def catalog_counts(root):
+def catalog_counts(root, expected_group=None):
     # immutable is safe only for a stopped database with no pending WAL.
     wal = root / 'library.sqlite-wal'
     immutable = '&immutable=1' if not wal.exists() or wal.stat().st_size == 0 else ''
@@ -53,6 +56,13 @@ def catalog_counts(root):
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',) or db.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('The SQLite catalog failed its integrity check.')
+        marked = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='zotpub_library_scope'").fetchone()
+        if marked:
+            identities = db.execute('SELECT groupID FROM zotpub_library_scope').fetchall()
+            if expected_group is None or identities != [(expected_group,)]:
+                raise ValueError('Group catalog identity differs from its library directory.')
+        elif expected_group is not None:
+            raise ValueError('Group database has no verified group identity.')
         return {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
                 for table in ('items', 'attachments', 'collections', 'memberships')}
 
@@ -67,7 +77,13 @@ def migrate(source, destination):
     if not (source / 'library.sqlite').is_file() or (source / 'library.sqlite').is_symlink():
         raise ValueError('The source must contain a regular ZotPub library.sqlite file.')
     files, directories = inventory(source)
-    expected = catalog_counts(source)
+    catalogs = {Path('.'): None}
+    for relative in files:
+        if len(relative.parts) == 3 and relative.parts[0] == 'groups' and relative.name == 'library.sqlite':
+            if not relative.parts[1].isdigit():
+                continue
+            catalogs[relative.parent] = int(relative.parts[1])
+    expected = {path: catalog_counts(source / path, group) for path, group in catalogs.items()}
     with tempfile.TemporaryDirectory(prefix='.zotpub-migration-', dir=parent) as temp:
         target = Path(temp) / 'verified'
         target.mkdir(mode=0o700)
@@ -86,7 +102,8 @@ def migrate(source, destination):
                 with dst.open('rb') as copied:
                     os.fsync(copied.fileno())
                 originals[stamp[:2]] = dst
-        if catalog_counts(target) != expected or inventory(source) != (files, directories):
+        copied_counts = {path: catalog_counts(target / path, group) for path, group in catalogs.items()}
+        if copied_counts != expected or inventory(source) != (files, directories):
             raise ValueError('The source changed or catalog counts differ. Stop the library before migrating.')
         for directory in [*(target / entry for entry in reversed(directories)), target]:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -100,7 +117,8 @@ def migrate(source, destination):
             os.fsync(fd)
         finally:
             os.close(fd)
-    return expected, len(files)
+    totals = {table: sum(rows[table] for rows in expected.values()) for table in expected[Path('.')]}
+    return totals, len(files)
 
 
 if __name__ == '__main__':

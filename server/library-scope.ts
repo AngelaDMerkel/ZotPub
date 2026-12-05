@@ -9,7 +9,22 @@ export function bindGroup(db: DatabaseSync, id: number, name: string) {
   if (rows.length !== 1 || rows[0].groupID !== id) throw new Error('Group directory identity mismatch.');
   scopes.set(db, { type: 'group', id, name });
 }
-export const localLibrary = (db: DatabaseSync) => scopes.get(db) ?? personal;
+export function localLibrary(db: DatabaseSync): LocalLibrary {
+  const cached = scopes.get(db);
+  if (cached) return cached;
+  const marked = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotpub_library_scope' AND type='table'").get();
+  if (marked) {
+    const rows = db.prepare('SELECT groupID,name FROM zotpub_library_scope').all();
+    if (rows.length !== 1 || !Number.isSafeInteger(rows[0].groupID) || Number(rows[0].groupID) < 1) {
+      throw new Error('Invalid local group identity.');
+    }
+    const scope: LocalLibrary = { type: 'group', id: Number(rows[0].groupID), name: String(rows[0].name) };
+    scopes.set(db, scope);
+    return scope;
+  }
+  scopes.set(db, personal);
+  return personal;
+}
 export const apiPrefix = (scope: LocalLibrary) => '/' + (scope.type === 'group' ? 'groups' : 'users') + '/' + scope.id;
 export const filePrefix = (scope: LocalLibrary) => scope.type === 'group' ? '/groups/' + scope.id + '/files/' : '/files/';
 export function libraryRoute(db: DatabaseSync, path: string) {
