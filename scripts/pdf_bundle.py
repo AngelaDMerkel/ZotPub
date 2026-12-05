@@ -103,6 +103,7 @@ def current_signature(db, root, key):
     if not row:
         return None
     primary, relative, expected = row
+    primary = unicodedata.normalize('NFC', primary)
     with managed_reader(root, relative) as handle:
         if storage.digest_stream(handle) != expected:
             raise ValueError(f'{key}: stored PDF bundle checksum changed.')

@@ -265,7 +265,10 @@ function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, n
   return [encodeMergedItem(data, previousBytes), updated];
 }
 
-function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string, links: NoteLinks) {
+function mergeAttachmentCopies(
+  db: DatabaseSync, root: string, files: { id: string; path: string; stamp: string; companion?: { stamp: string } }[],
+  now: string, links: NoteLinks,
+) {
   const copies = attachmentCopies(db, files, now);
   const [keep, ...others] = copies;
   for (const copy of copies) promoteChildren(db, copy, keep.key);
@@ -311,8 +314,8 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
     db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
   }
   for (const file of files.slice(1)) {
-    queueBundleRemoval(db, root, file.id);
-    queueFileRemoval(db, root, file.path, file.identity);
+    queueBundleRemoval(db, root, file.id, file.companion?.stamp);
+    queueFileRemoval(db, root, file.path, file.stamp);
     db.prepare('DELETE FROM attachments WHERE id=?').run(file.id);
     db.prepare('DELETE FROM items WHERE id=?').run(file.id);
   }

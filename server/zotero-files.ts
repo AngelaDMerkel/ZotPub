@@ -390,6 +390,7 @@ async function download(
   published: () => void,
   priorMember: string | undefined,
   libraryVersion: number,
+  replaced: { primary?: string; archive?: string },
   inspected?: InspectedFile,
 ) {
   const source = inspected?.redirect
@@ -481,8 +482,8 @@ async function download(
         throw new Error('Attachment owner changed.');
       }
       if (before) {
-        queueFileRemoval(db, dir, String(before.path));
-        queueBundleRemoval(db, dir, id);
+        if (replaced.primary) queueFileRemoval(db, dir, String(before.path), replaced.primary);
+        if (replaced.archive) queueBundleRemoval(db, dir, id, replaced.archive);
         db.prepare('DELETE FROM zotero_pdf_bundles WHERE id=?').run(id);
       }
       db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?) ON CONFLICT(id)
@@ -759,6 +760,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               revision.published,
               pkg?.primaryPath ? String(pkg.primaryPath) : undefined,
               libraryVersion,
+              { primary: prepared?.primaryStamp ?? info?.stamp, archive: prepared?.archiveStamp },
               storage ?? undefined,
             );
           } else {

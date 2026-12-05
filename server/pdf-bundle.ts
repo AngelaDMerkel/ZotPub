@@ -20,9 +20,10 @@ export function pdfBundle(db: DatabaseSync, id: string) {
     .get(id) as PdfBundle | undefined;
 }
 
-export function queueBundleRemoval(db: DatabaseSync, root: string, id: string) {
+export function queueBundleRemoval(db: DatabaseSync, root: string, id: string, expected?: string) {
   const bundle = pdfBundle(db, id);
-  if (bundle) queueFileRemoval(db, root, bundle.path);
+  if (bundle) queueFileRemoval(db, root, bundle.path, expected);
+  else if (expected) throw new RetryMergeError('The PDF companion archive changed. Retry the operation.');
 }
 
 export function splitBundle(archive: string, member: string, dest: string, signal: AbortSignal) {
@@ -80,7 +81,7 @@ export async function bundlePayload(root: string, primary: string, bundle: PdfBu
       await run('python3', [worker,'--render',archive,bundle.primary_path,primary,path], {signal});
     }
     verify();
-    return {path, primaryMd5:primaryInfo.md5, verify, close};
+    return { path, primaryMd5: primaryInfo.md5, primaryStamp: primaryInfo.stamp, archiveStamp: archiveInfo.stamp, verify, close };
   } catch (error) {
     await close();
     throw error;

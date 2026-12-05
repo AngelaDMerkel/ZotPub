@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { type BigIntStats, constants, statSync } from 'node:fs';
+import { constants, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { RetryMergeError } from './library.ts';
-import { existingManagedFile, fileIdentity } from './managed-files.ts';
+import { existingManagedFile, fileStamp } from './managed-files.ts';
 
 // Keep only files examined during the current/preceding worker pass. A hit saves
 // the byte read; ownership, metadata and stamps are still verified at commit.
@@ -12,7 +12,7 @@ export type FileDigests = { previous: DigestPass; current: DigestPass };
 
 type FileRow = { id: string; path: string; owner: string; archive: string | null; archiveHash: string | null; member: string | null };
 type PinnedFile = { absolute: string; stamp: string };
-type Candidate = FileRow & PinnedFile & { identity: string; companion?: PinnedFile };
+type Candidate = FileRow & PinnedFile & { companion?: PinnedFile };
 
 function filesFor(db: DatabaseSync, keys: string[]): FileRow[] {
   // Order by selected source (keeper first), then by original attachment order.
@@ -22,10 +22,6 @@ function filesFor(db: DatabaseSync, keys: string[]): FileRow[] {
     .all(JSON.stringify(keys)) as FileRow[];
 }
 
-function stamp(s: BigIntStats) {
-  return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].join(':');
-}
-
 function changed(): never {
   throw new RetryMergeError('An attachment changed during comparison. Review the merge again.');
 }
@@ -33,7 +29,7 @@ function changed(): never {
 async function digest(file: PinnedFile, buffer: Buffer, signal?: AbortSignal) {
   const handle = await open(file.absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    if (stamp(await handle.stat({ bigint: true })) !== file.stamp) changed();
+    if (fileStamp(await handle.stat({ bigint: true })) !== file.stamp) changed();
     const hash = createHash('sha256');
     let bytesRead;
     do {
@@ -41,7 +37,7 @@ async function digest(file: PinnedFile, buffer: Buffer, signal?: AbortSignal) {
       ({ bytesRead } = await handle.read(buffer));
       hash.update(buffer.subarray(0, bytesRead));
     } while (bytesRead);
-    if (stamp(await handle.stat({ bigint: true })) !== file.stamp) changed();
+    if (fileStamp(await handle.stat({ bigint: true })) !== file.stamp) changed();
     return hash.digest('hex');
   } finally {
     await handle.close();
@@ -61,9 +57,9 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
       let companion;
       if (row.archive) {
         const path = existingManagedFile(root, row.archive);
-        companion = { absolute: path, stamp: stamp(statSync(path, { bigint: true })) };
+        companion = { absolute: path, stamp: fileStamp(statSync(path, { bigint: true })) };
       }
-      group.push({ ...row, absolute, stamp: stamp(info), identity: fileIdentity(info), companion });
+      group.push({ ...row, absolute, stamp: fileStamp(info), companion });
       sizes.set(info.size, group);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
@@ -112,10 +108,10 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
         for (const file of group) {
           try {
             const absolute = existingManagedFile(root, file.path);
-            if (stamp(statSync(absolute, { bigint: true })) !== file.stamp) changed();
+            if (fileStamp(statSync(absolute, { bigint: true })) !== file.stamp) changed();
             if (file.archive && file.companion) {
               const archive = existingManagedFile(root, file.archive);
-              if (stamp(statSync(archive, { bigint: true })) !== file.companion.stamp) changed();
+              if (fileStamp(statSync(archive, { bigint: true })) !== file.companion.stamp) changed();
             }
           } catch (err) {
             if ((err as NodeJS.ErrnoException).code === 'ENOENT') changed();
