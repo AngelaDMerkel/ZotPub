@@ -34,7 +34,9 @@ Add a file to a reference, drop it into the library, or import it from a Desktop
 
 ### File Renaming
 
-With **Settings → Rename Source Files** enabled, ZotPub names primary source documents by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names. For a multi-file attachment, including a saved HTML snapshot, the primary document and its companions are ordinary editable files on the bind mount. ZotPub assembles a ZIP when you download the complete attachment or sync changed files.
+With **Settings → Rename Source Files** enabled, one source document of a given type uses the citation name, for example `2024/Chen - 2024 - Urban forests.pdf`. If the reference has distinct PDF attachments named `published.pdf` and `accepted.pdf`, their names become `Chen - 2024 - Urban forests [published].pdf` and `Chen - 2024 - Urban forests [accepted].pdf`. Matching original stems use the respective attachment keys. The same rule applies after a merge or citation edit. Resources inside one attachment, such as a saved webpage’s stylesheet, keep their own relative filenames.
+
+If an active attachment’s file disappears from the bind mount, file sync can restore the last verified Zotero Storage bytes to its recorded location. NAS backups cover files or edits that have not synced. [File recovery](DEPLOY.md#restoring-missing-working-files)
 
 ### ZotPub Connector
 
