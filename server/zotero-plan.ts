@@ -198,9 +198,9 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
   const retiredWithLocalEdits = new Map<string, string[]>();
   const editedFiles = new Map<string, string>();
   const acknowledged =
-    cloudRetired.size && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_files'").get()
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_files'").get()
       ? db.prepare(
-        'SELECT f.sha,d.stamp,d.sha AS hashed FROM zotero_sync_files f LEFT JOIN zotero_sync_digests d ON d.key=? WHERE f.key=?',
+        'SELECT f.*,d.stamp,d.sha AS hashed FROM zotero_sync_files f LEFT JOIN zotero_sync_digests d ON d.key=? WHERE f.key=?',
       )
       : undefined;
   function retiredAncestors(key: string, parent: (k: string) => string | undefined) {
@@ -214,12 +214,16 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     return roots;
   }
   for (const [key, data] of local.items) {
-    if (!cloudRetired.size) break;
     if (data.deleted) continue;
-    const modified = !same(data, bases.get(label('items', key))?.local);
+    const base = bases.get(label('items', key));
+    const online = remote.items.get(key);
+    const removedFile = data.itemType === 'attachment' && base?.remote && !base.remote.deleted &&
+      (!online || online.data.deleted) && acknowledged;
+    if (!cloudRetired.size && !removedFile) continue;
+    const modified = !same(data, base?.local);
     if (!modified && data.itemType !== 'attachment') continue;
     const roots = retiredAncestors(key, (k) => local.items.get(k)?.parentItem);
-    if (!roots.length) continue;
+    if (!roots.length && !removedFile) continue;
     if (data.itemType === 'attachment') {
       const id = keys.local('items', key), file = index.files.get(id), online = remote.items.get(key);
       if (
@@ -356,7 +360,14 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         reason = 'This key was merged online: reconcile it with the surviving reference';
       }
       if (kind === 'items' && l && !l.deleted && editedFiles.has(key) && (!r || r.deleted)) {
-        reason = 'Review the NAS file before applying its online removal after a merge';
+        reason = 'The NAS file changed during an online removal';
+      }
+      if (kind === 'items' && (!l || l.deleted) && r?.itemType === 'attachment' && !r.deleted && base?.remote && !base.remote.deleted) {
+        const prior = acknowledged?.get(id, key);
+        if (prior && row?.data.md5 && (row.data.md5 !== prior.md5 ||
+            (prior.format !== 'plain' && prior.version !== row.version))) {
+          reason = 'The online file changed during a NAS removal';
+        }
       }
       if (kind === 'items' && !l && r?.deleted && retired.has(key)) {
         decision.data = null;

@@ -54,6 +54,21 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
   // parent-first so that the attachment and annotation stay associated.
   for (const e of work.sort((a,b) => depth(a) - depth(b))) {
     const part = e.counterpart!, copy = copies.get(e.kind + '/' + e.id)!;
+    // An edited online payload can be the sole surviving set of bytes after a
+    // NAS deletion. Preserve its storage identity, downloading to the new NAS
+    // item. The retired NAS key keeps a separate reservation if restored later.
+    const remoteFile = part.side === 'remote' && part.data.itemType === 'attachment' &&
+      ['imported_file','imported_url','embedded_image'].includes(part.data.linkMode);
+    if (remoteFile) {
+      let retired: string;
+      do { retired = newKey(db); } while (keys.remote.items.has(retired) || keys.reverse.items.has(retired) || allocated.has(retired));
+      const bind = db.prepare(`INSERT INTO zotero_sync_bindings VALUES('items',?,?)
+        ON CONFLICT(kind,local) DO UPDATE SET remote=excluded.remote`);
+      bind.run(e.id, retired);
+      keys.bind('items', e.id, retired);
+      bind.run(copy, e.key);
+      keys.bind('items', copy, e.key);
+    }
     const data = keys.convert(part.data, e.id, false, e.kind);
     if (part.side === 'local') {
       if (data.parentItem) data.parentItem = copies.get('items/' + data.parentItem) || data.parentItem;
@@ -68,7 +83,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
       for (const field of ['key','version','notes','annotations','attachments','md5','mtime']) delete fields[field];
       // Related Items exposes the connection between the two independent records.
       const related = fields.relations?.['dc:relation'];
-      fields.relations = { ...fields.relations, 'dc:relation': [...new Set([
+      if (!remoteFile) fields.relations = { ...fields.relations, 'dc:relation': [...new Set([
         ...(Array.isArray(related) ? related : related ? [related] : []), keys.itemPrefix(false) + e.id,
       ])] };
       itemWrite(db, copy, fields, false, undefined, true);
@@ -79,6 +94,15 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
       protect.run(copy);
       if (part.side === 'local' && index.files.has(e.id)) {
         db.prepare('INSERT INTO zotero_sync_attachment_forks(source,sibling) VALUES(?,?)').run(e.id, copy);
+      }
+      if (remoteFile) {
+        for (const id of index.children.get(e.id) || []) {
+          const remote = keys.remote.items.get(keys.cloud('items', id));
+          const local = index.items.get(id)?.data;
+          if (local && !local.deleted && !remote?.data.deleted && remote?.data.parentItem === e.key) {
+            itemWrite(db, id, { parentItem: copy }, false, local, true);
+          }
+        }
       }
       if (part.side === 'local') {
         for (const child of index.children.get(e.id) || []) {

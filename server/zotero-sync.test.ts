@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { webWrite } from './web-write.ts';
 import { webEntity } from './web-read.ts';
 import { mergeItems } from './item-merge.ts';
 import { syncConfig } from './zotero-client.ts';
@@ -383,6 +384,55 @@ test('merging synchronized references deduplicates identical files and preserves
   await f.run();
   assert.equal(f.cloud.writes.length, before);
   assert.equal(f.cloud.storageCalls, 0);
+});
+
+test('an online file edit survives a concurrent permanent NAS deletion with its bytes and cloud annotations intact', async t => {
+  const f = fixture(t, true), pdf = 'SURVIVE2', note = 'SURVIVE3';
+  const bytes = Buffer.from('%PDF online content'), modified = Buffer.from('%PDF new cloud edition');
+  const digest = (value: Buffer) => createHash('md5').update(value).digest('hex');
+  f.cloud.save(pdf, { itemType: 'attachment', title: 'Original', linkMode: 'imported_file',
+    filename: 'keep.pdf', contentType: 'application/pdf', md5: digest(bytes), mtime: 1000 });
+  f.cloud.files.set(pdf, bytes);
+  await f.first();
+  const del = await webWrite(new Request('http://test/users/1/items/' + pdf, { method: 'DELETE',
+    headers: { 'If-Unmodified-Since-Version': String(webEntity(f.db, 'items', pdf)!.version) } }), f.db, f.dir);
+  assert.equal(del!.status, 204);
+  f.cloud.save(pdf, { ...f.cloud.items.get(pdf)!.data, md5: digest(modified), mtime: 2000 });
+  f.cloud.files.set(pdf, modified);
+  f.cloud.save(note, { itemType: 'annotation', parentItem: pdf, annotationType: 'highlight', annotationText: 'New mark' });
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(pdf)!.copy);
+  assert.equal(webEntity(f.db, 'items', pdf), null);
+  assert.equal(webEntity(f.db, 'items', copy)!.data.title, 'Original');
+  assert.equal(webEntity(f.db, 'items', note)!.data.parentItem, copy);
+  assert.equal(f.cloud.items.get(note)!.data.parentItem, pdf);
+  assert(!f.cloud.items.get(pdf)!.data.deleted);
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(copy)!.path);
+  assert.deepEqual(readFileSync(join(f.dir, path)), modified);
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.items.size, 2);
+  assert.deepEqual(f.cloud.files.get(pdf), modified);
+});
+
+test('a local file-only edit survives an ordinary online removal under a new attachment key', async t => {
+  const f = fixture(t, true), pdf = 'SURVIVE4';
+  const bytes = Buffer.from('%PDF initial'), replacement = Buffer.from('%PDF local changes');
+  f.cloud.save(pdf, { itemType: 'attachment', title: 'Source', linkMode: 'imported_file', filename: 'keep.pdf',
+    contentType: 'application/pdf', md5: createHash('md5').update(bytes).digest('hex'), mtime: 1000 });
+  f.cloud.files.set(pdf, bytes);
+  await f.first();
+  const local = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(pdf)!.path);
+  writeFileSync(join(f.dir, local), replacement);
+  f.cloud.remove(pdf);
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(pdf)!.copy);
+  assert.equal(webEntity(f.db, 'items', pdf)!.data.deleted, 1);
+  assert(!f.cloud.items.has(pdf));
+  assert.deepEqual(f.cloud.files.get(copy), replacement);
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.items.size, 1);
 });
 
 test('emptying online trash retains the managed NAS file', async (t) => {
