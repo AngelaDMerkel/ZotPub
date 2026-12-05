@@ -1154,7 +1154,7 @@ def execute(command, source, data, manifest, *, group_access=None, reviewed_grou
     return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups, scratch)
 
 
-def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None, scratch=None):
+def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None, scratch=None, private_group=False):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
     duplicate_mode = manifest.get('duplicateMode')
@@ -1211,12 +1211,12 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
-        with import_scratch.workspace(output, '.import-', scratch) as temp:
+        with (import_scratch.workspace(output, '.import-', scratch) as temp,
+              import_scratch.Publications(None if private_group else scratch, data, temp, group) as created):
             available = {key: spec for key, spec in attachments.items() if 'source' in spec and key not in held}
             prepare_files(source, available, records, report['needed'], Path(temp))
             data_by_key = dict(refs)
             data_by_key.update({k: item_metadata(src, row, attachments.get(k)) for k, row in records.items() if k not in refs})
-            created = []
             pdf_naming.initialize(dst)
             aliases = duplicates.attachment_redirects(dst)
             upgrade_warnings = []
@@ -1310,6 +1310,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                                 os.fsync(fd)
                 finally:
                     dst.rollback()
+                created.rolled_back = True
                 raise
             finally:
                 pdf_bundle.recover_stages(dst, data)

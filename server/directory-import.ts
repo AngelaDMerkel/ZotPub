@@ -378,9 +378,9 @@ export function createDirectoryImports(
   function clearWorkerScratch(id: string) {
     const scratch = join(paths(id).temp, 'worker'), records = join(scratch, 'external');
     try {
-      if (existsSync(records)) {
+      if (existsSync(records) || existsSync(join(scratch, 'publications'))) {
         const cleanup = fileURLToPath(new URL('../scripts/import_scratch.py', import.meta.url));
-        execFileSync(python, [cleanup, realpathSync(dataDir), records], {stdio:['ignore','ignore','inherit']});
+        execFileSync(python, [cleanup, realpathSync(dataDir), scratch], {stdio:['ignore','ignore','inherit']});
       }
       rmSync(scratch, {recursive:true, force:true});
       return true;

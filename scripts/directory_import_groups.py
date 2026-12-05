@@ -167,7 +167,7 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
                 with import_duplicates.group_scope(group):
                     group_result = single(command, source, stage, scoped_manifest(manifest, group), local, group=group,
                                           contested=contested, before_commit=verify if stage == target else None,
-                                          scratch=tmp if stage != target else scratch)
+                                          scratch=tmp if stage != target else scratch, private_group=stage != target)
                 if command == 'import':
                     if stage != target:
                         verify()

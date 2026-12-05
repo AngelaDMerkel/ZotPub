@@ -215,10 +215,15 @@ def publish_import_file(root, staged, key, digest, created):
     with staged.open('rb') as data, pdf_naming.parent_fd(root, 'files/' + stem) as (directory, _):
         os.fsync(data.fileno())
         while True:
+            if pdf_naming.entry(directory, name) is not None:
+                name = stem + '-' + uuid4().hex
+                continue
+            created.plan(key, digest, name, os.fstat(data.fileno()))
             try:
                 os.link(staged, name, dst_dir_fd=directory)
                 break
             except FileExistsError:
+                created.occupied(name)
                 name = stem + '-' + uuid4().hex
         relative = 'files/' + name
         # The hardlink changes ctime. Take the receipt from the pinned source

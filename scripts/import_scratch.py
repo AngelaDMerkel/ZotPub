@@ -11,6 +11,130 @@ import tempfile
 from uuid import uuid4
 
 
+def directory_sync(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def identity(path):
+    info = path.lstat()
+    return [info.st_dev, info.st_ino]
+
+
+def library_identity(root):
+    return [identity(root), identity(root / 'library.sqlite'), identity(root / 'files')]
+
+
+class Publications(list):
+    """In-memory receipts handle a normal rollback; a web job journals links before creating them."""
+    def __init__(self, scratch, root, stage, group):
+        super().__init__()
+        self.scratch, self.root, self.stage, self.group = scratch, root, stage, group
+        self.stream = None
+        self.rolled_back = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.stream:
+            self.stream.close()
+            if exc_type is None or self.rolled_back:
+                try:
+                    self.record.unlink()
+                except OSError as error:
+                    print(f'Import journal cleanup pending at {self.record}: {error}', file=sys.stderr)
+
+    def line(self, value):
+        self.stream.write(json.dumps(value) + '\n')
+        self.stream.flush()
+        os.fsync(self.stream.fileno())
+
+    def plan(self, key, checksum, name, source):
+        if self.scratch is None:
+            return
+        if self.stream is None:
+            folder = self.scratch / 'publications'
+            folder.mkdir(mode=0o700, exist_ok=True)
+            self.record = folder / uuid4().hex
+            self.stream = self.record.open('x')
+            self.line([self.group, library_identity(self.root), str(self.stage), identity(self.stage)])
+            directory_sync(folder)
+            directory_sync(self.scratch)
+        self.line([name, key, checksum, source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns])
+
+    def occupied(self, name):
+        if self.stream:
+            self.line([name])
+
+
+def recover_publications(record, root, scratch):
+    import pdf_bundle
+    import pdf_naming
+
+    with record.open('rb') as journal:
+        # Only a complete, flushed intent can precede a hardlink.
+        entries = [json.loads(line) for line in journal if line.endswith(b'\n')]
+    if not entries:
+        record.unlink()
+        return
+    group, catalog, raw_stage, stage_id = entries[0]
+    if group is not None:
+        if type(group) is not int or not 0 < group <= 2**53 - 1:
+            raise ValueError('Invalid import journal group identity.')
+        root = root / 'groups' / str(group)
+    if root.resolve() != root or library_identity(root) != catalog:
+        raise ValueError(f'Import catalog or mount changed at {root}; retaining the publication journal.')
+    stage = Path(raw_stage)
+    if stage.parent not in (scratch, root / 'files') or not re.fullmatch(r'\.import-[a-z0-9_]+', stage.name):
+        raise ValueError(f'Invalid import staging directory {stage}.')
+    planned = {}
+    for entry in entries[1:]:
+        name = entry[0]
+        if len(entry) == 1:
+            planned.pop(name, None)  # Exclusive link reported an existing occupant.
+            continue
+        _, key, checksum, dev, ino, size, mtime = entry
+        if not (re.fullmatch(r'[A-Z0-9]{8}', key) and re.fullmatch(r'[a-f0-9]{64}', checksum)
+                and re.fullmatch('import-' + key + '-' + checksum + '(?:-[a-f0-9]{32})?', name)):
+            raise ValueError(f'Invalid import publication in {record}.')
+        planned[name] = key, checksum, dev, ino, size, mtime
+    with pdf_bundle.database(root) as db, pdf_naming.locked(db), contextlib.ExitStack() as stack:
+        if library_identity(root) != catalog:
+            raise ValueError(f'Import library changed at {root}.')
+        marked = pdf_naming.has_table(db, 'zotpub_library_scope')
+        if marked != (group is not None) or marked and db.execute('SELECT groupID FROM zotpub_library_scope').fetchall() != [(group,)]:
+            raise ValueError(f'Import catalog scope changed at {root}.')
+        stage_fd = None
+        for name, (key, checksum, dev, ino, size, mtime) in planned.items():
+            relative = 'files/' + name
+            if pdf_bundle.referenced(db, relative):
+                continue
+            with pdf_naming.parent_fd(root, relative) as (parent, basename):
+                current = pdf_naming.entry(parent, basename)
+            if current is None:
+                continue
+            if (not stat.S_ISREG(current.st_mode) or
+                    (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (dev, ino, size, mtime)):
+                print(f'Preserving changed import publication at {root / relative}.', file=sys.stderr)
+                continue
+            if stage_fd is None:
+                stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, stage_fd)
+                info = os.fstat(stage_fd)
+                if stage.resolve() != stage or [info.st_dev, info.st_ino] != stage_id:
+                    raise ValueError(f'Import scratch changed at {stage}.')
+            slot = pdf_naming.entry(stage_fd, key)
+            if slot is None or not os.path.samestat(slot, current):
+                raise ValueError(f'The staged source for {root / relative} changed; retaining its receipt.')
+            if not pdf_bundle.pinned_publication(root, stage_fd, key, relative, unlink=True, checksum=checksum):
+                print(f'Preserving unverifiable import publication at {root / relative}.', file=sys.stderr)
+    record.unlink()
+
+
 def retire(record, root=None, expected=None):
     name, dev, ino, parent_dev, parent_ino = json.loads(record.read_text())
     path = Path(name)
@@ -99,11 +223,7 @@ def workspace(destination, prefix, scratch):
         os.fsync(handle.fileno())
     pending.replace(record)
     for folder in (path, path.parent, records, scratch):
-        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        directory_sync(folder)
     try:
         yield path
     finally:
@@ -114,13 +234,21 @@ def workspace(destination, prefix, scratch):
 
 
 if __name__ == '__main__':
-    root, records = map(Path, sys.argv[1:])
-    failed = False
-    for record in records.iterdir():
-        if re.fullmatch(r'[0-9a-f]{32}', record.name):
-            try:
-                retire(record, root)
-            except (OSError, ValueError) as exc:
-                print(f'Import scratch receipt {record}: {exc}', file=sys.stderr)
-                failed = True
-    sys.exit(int(failed))
+    import sqlite3
+
+    root, scratch = map(Path, sys.argv[1:])
+    for folder, recover in [('publications', lambda r: recover_publications(r, root, scratch)),
+                            ('external', lambda r: retire(r, root))]:
+        records = scratch / folder
+        if not records.exists():
+            continue
+        failed = False
+        for record in records.iterdir():
+            if re.fullmatch(r'[0-9a-f]{32}', record.name):
+                try:
+                    recover(record)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    print(f'Import scratch receipt {record}: {exc}', file=sys.stderr)
+                    failed = True
+        if failed:
+            sys.exit(1)  # Keep staging witnesses for the next cleanup attempt.
