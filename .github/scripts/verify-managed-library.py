@@ -73,6 +73,14 @@ with tempfile.TemporaryDirectory() as tmp:
         db.execute("""INSERT INTO itemAnnotations(itemID,parentItemID,type,text,color,sortIndex,position,isExternal)
             VALUES(3,2,1,'Verified highlight','#ffff00','00000','{"pageIndex":0}',0)""")
     db.close()
+    with sqlite3.connect(source) as db:
+        db.execute("INSERT INTO settings VALUES('account','userID',42)")
+        db.execute("INSERT INTO publicationsItems VALUES(1)")
+        db.execute("INSERT INTO relationPredicates(predicate) VALUES('dc:relation')")
+        db.execute("""INSERT INTO itemRelations SELECT 1,predicateID,'http://zotero.org/users/42/items/FILEA234'
+                      FROM relationPredicates WHERE predicate='dc:relation'""")
+        db.execute("UPDATE itemAttachments SET charsetID=(SELECT charsetID FROM charsets WHERE charset='utf-8') WHERE itemID=2")
+    db.close()
     pdf = b'%PDF-1.4 release fixture'
     companion = b'publisher companion bytes'
     inputs = {'zotero.sqlite': source.read_bytes(), 'storage/FILEA234/article/paper.pdf': pdf,
@@ -112,6 +120,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert archive.read('Zotero/storage/FILEA234/article/' + primary.name) == updated
         assert archive.read('Zotero/storage/FILEA234/data/results.csv') == updated_companion
         assert archive.read('Zotero/storage/FILEA234/data/notes.txt') == added.read_bytes()
+        desktop = Path(tmp) / 'roundtrip.sqlite'
+        desktop.write_bytes(archive.read('Zotero/zotero.sqlite'))
+        with sqlite3.connect(desktop) as db:
+            assert db.execute("SELECT key FROM publicationsItems JOIN items USING(itemID) WHERE key='PAPRA234'").fetchone()
+            assert db.execute("""SELECT charset FROM charsets JOIN itemAttachments USING(charsetID)
+                JOIN items USING(itemID) WHERE key='FILEA234'""").fetchone() == ('utf-8',)
+            assert db.execute("""SELECT object FROM itemRelations JOIN items USING(itemID)
+                WHERE key='PAPRA234' AND object LIKE 'http://zotero.org/users/local/%/items/FILEA234'""").fetchone()
+        db.close()
+
     assert {p for p in files_dir.rglob('*') if p.is_file()} == working
     added.unlink()
     partial = request('POST', '/api/desktop-exports', {})

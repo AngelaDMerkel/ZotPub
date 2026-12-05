@@ -509,6 +509,87 @@ def restore_trash(src, dst, records, collections, owned, inserted, held, aliases
         apply('collection',key,incoming,bool(current.get('deleted')),('collection',key) not in owned,write_collection)
 
 
+def import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, aliases, enrich):
+    """Preserve Desktop-only table values in the corresponding Web API fields."""
+    incoming = defaultdict(list)
+    scope = duplicates.uri_scope()
+    for kind, table, relation, column in (
+        ('items', 'items', 'itemRelations', 'itemID'),
+        ('collections', 'collections', 'collectionRelations', 'collectionID'),
+    ):
+        if not pdf_naming.has_table(src, relation):
+            continue
+        for key, predicate, uri in src.execute(f"""SELECT o.key,p.predicate,r.object
+            FROM {relation} r JOIN {table} o USING({column})
+            JOIN relationPredicates p USING(predicateID) WHERE o.libraryID=?""", (library,)):
+            target = re.fullmatch(r'https?://zotero\.org/(groups/\d+|users/(?:local/[\w-]+|\d+))/(items|collections)/([\w-]+)', uri)
+            if target:
+                owner, resource, remote_key = target.groups()
+                own = owner == scope if scope.startswith('groups/') else owner.startswith('users/') and owner[6:] in owners
+                if own:
+                    # The merge-history importer validates local retired keys independently.
+                    if kind == 'items' and predicate == 'dc:replaces':
+                        continue
+                    mapped = redirects.get(remote_key, remote_key) if resource == 'items' else remote_key
+                    uri = f'http://zotero.org/{scope}/{resource}/{mapped}'
+                elif scope == 'users/1' and owner == 'users/1':
+                    uri = uri.replace('://zotero.org/', '://www.zotero.org/')
+            incoming[kind, key].append(('relations', [predicate, uri]))
+    if scope == 'users/1' and pdf_naming.has_table(src, 'publicationsItems'):
+        for key, in src.execute("""SELECT key FROM publicationsItems JOIN items USING(itemID) WHERE libraryID=?""", (library,)):
+            incoming['items', key].append(('inPublications', 1))
+    if pdf_naming.has_table(src, 'charsets') and 'charsetID' in {r[1] for r in src.execute('PRAGMA table_info(itemAttachments)')}:
+        for key, charset in src.execute("""SELECT key,charset FROM itemAttachments JOIN items USING(itemID)
+                JOIN charsets USING(charsetID) WHERE libraryID=?""", (library,)):
+            incoming['items', key].append(('charset', charset))
+    for (kind, key), fields in incoming.items():
+        if kind == 'items':
+            if key in held or key not in records:
+                continue
+            dest = aliases.get(key) or matches.get(key, {}).get('target', key)
+            if not dest or dest != key and not enrich:
+                continue
+            row = dst.execute('SELECT data FROM items WHERE id=?', (dest,)).fetchone()
+        else:
+            if key not in collections or not dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
+                continue
+            dest = key
+            row = dst.execute("SELECT coalesce((SELECT data FROM web_collection_data WHERE key=?),'{}')", (key,)).fetchone()
+        if not row:
+            continue
+        data = json.loads(row[0])
+        if kind == 'items' and data.get('itemType') != records[key]['itemType']:
+            continue
+        receipt = 'desktop-native-' + kind
+        previous = duplicates.previous(dst, key, receipt)
+        seen = set()
+        changed = False
+        for field, value in fields:
+            entry = json.dumps([dest, field, value])
+            if entry in previous:
+                continue
+            seen.add(entry)
+            if field == 'relations':
+                predicate, uri = value
+                relations = data.setdefault('relations', {})
+                values = relations.get(predicate, [])
+                values = [values] if isinstance(values, str) else list(values)
+                if uri not in values and uri != f'http://zotero.org/{scope}/{kind}/{dest}':
+                    relations[predicate] = [*values, uri]
+                    changed = True
+            elif not data.get(field):
+                data[field] = value
+                changed = True
+        if changed:
+            encoded = json.dumps(data, ensure_ascii=False)
+            if kind == 'items':
+                dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (dest, encoded))
+            else:
+                dst.execute("""INSERT INTO web_collection_data VALUES(?,?) ON CONFLICT(key)
+                    DO UPDATE SET data=excluded.data""", (dest, encoded))
+        duplicates.remember(dst, key, receipt, seen)
+
+
 def check_review(matches, reviewed):
     if reviewed is None:
         return
@@ -1287,6 +1368,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
                 restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
+                import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, file_aliases, enrich)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
                 complete_inventory(dst, report, records, collections, attachments, owned, inserted, held, preserved_deletes, file_aliases)
                 for spec in available.values():
