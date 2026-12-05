@@ -3,7 +3,7 @@ import { NoteLinks } from './note-links.ts';
 import { randomBytes } from 'node:crypto';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { syncMappedTitle, webEntity } from './web-read.ts';
+import { currentIndex, syncMappedTitle, webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
 
 type Data = Record<string, unknown>;
@@ -125,6 +125,12 @@ export function itemWrite(
     ? { ...previous, ...jsonRow(db, 'web_file_data', key) }
     : previous || {};
   const data: Data = { ...(replace ? {} : original), ...change };
+  // The Web API exposes children as independent entities, even when an older
+  // import physically stored them on the parent. Only a child write may edit them.
+  for (const field of ['notes', 'annotations']) {
+    if (field in change) reject(400, 'Edit child notes and annotations through their item keys');
+    if (field in original) data[field] = original[field];
+  }
   const memberships = data.collections;
   delete data.collections;
   delete data.version;
@@ -256,23 +262,59 @@ export function removeObject(db: DatabaseSync, kind: WebKind, key: string, dataD
     db.prepare('DELETE FROM collections WHERE id=?').run(key);
     return;
   }
-  const pending = [key], visited = new Set<string>(), children: string[] = [];
+  removeItems(db, [key], dataDir);
+}
+
+function removeItems(db: DatabaseSync, keys: Iterable<string>, dataDir: string) {
+  const index = currentIndex(db);
+  const pending = [...keys], removed = new Set<string>();
   while (pending.length) {
     const id = pending.pop()!;
-    if (visited.has(id)) continue;
-    visited.add(id);
-    children.push(id);
-    for (
-      const x of db.prepare(
-        `SELECT id FROM items WHERE json_extract(data,'$.parentItem')=? UNION SELECT id FROM attachments WHERE item_id=? AND id!=?`,
-      ).all(id, id, id)
-    ) pending.push(String(x.id));
+    if (removed.has(id)) continue;
+    removed.add(id);
+    for (const child of index.children.get(id) || []) pending.push(child);
   }
-  for (const id of children.reverse()) {
-    removeEmbedded(db, id);
+
+  // The attachment foreign key may still point to an old owner after a legacy
+  // metadata edit. Move surviving files before SQLite can cascade that delete.
+  for (const file of index.files.values()) {
+    if (!removed.has(file.item_id) || removed.has(file.id)) continue;
+    const parent = String(index.items.get(file.id)!.data.parentItem || file.id);
+    if (!ensureAttachmentOwner(db, parent)) reject(409, 'Cannot identify the owner of a surviving attachment');
+    db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(parent, file.id);
+  }
+  // A mounted import can keep a highlight on the source row while the API
+  // parents it to the PDF. Remove unkeyed highlights too, and leave siblings alone.
+  const hosts = db.prepare(`SELECT id,data FROM items WHERE json_type(data,'$.notes')='array'
+    OR json_type(data,'$.annotations')='array'`).all();
+  const update = db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?');
+  for (const row of hosts) {
+    const host = String(row.id), data = JSON.parse(String(row.data));
+    let changed = false;
+    for (const field of ['notes', 'annotations']) {
+      if (!Array.isArray(data[field])) continue;
+      data[field] = data[field].filter((child: { key?: string; parentItem?: string } | null) => {
+        const parent = child?.parentItem || host;
+        const discarded = removed.has(parent) || (child?.key && removed.has(child.key));
+        if (!discarded && removed.has(host)) {
+          if (index.items.has(parent)) reject(409, 'A surviving item has a child stored on this source');
+          // Legacy missing-file placeholders only exist in Desktop exports.
+          if (child?.key && index.items.get(child.key)?.data.parentItem === parent &&
+              !db.prepare('SELECT 1 FROM items WHERE id=?').get(child.key)) removed.add(child.key);
+        }
+        changed ||= Boolean(discarded);
+        return !discarded;
+      });
+    }
+    if (changed && !removed.has(host)) update.run(JSON.stringify(data), new Date().toISOString(), host);
+  }
+  // All files need an unlink receipt before any item deletion can cascade.
+  for (const id of removed) {
     const file = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
     if (file) queueFileRemoval(db, dataDir, String(file.path));
     db.prepare('DELETE FROM attachments WHERE id=?').run(id);
+  }
+  for (const id of removed) {
     db.prepare('DELETE FROM items WHERE id=?').run(id);
     db.prepare(
       "INSERT INTO web_deleted VALUES('items',?,(SELECT batch FROM web_clock)) ON CONFLICT(kind,key) DO UPDATE SET version=excluded.version",
@@ -378,12 +420,14 @@ export async function webWrite(
             );
           if (!keys.length || keys.length > 50) reject(400, 'Specify 1–50 object keys');
           if (!key) condition(expected, base);
-          for (const id of new Set(keys)) {
+          const selected = new Set(keys);
+          for (const id of selected) {
             const entity = webEntity(db, kind, keyString(id));
             if (!entity) reject(404, 'Object not found');
             if (key) condition(expected, Number(entity.version), true);
-            removeObject(db, kind, id, dataDir);
           }
+          if (kind === 'items') removeItems(db, selected, dataDir);
+          else for (const id of selected) removeObject(db, kind, id, dataDir);
           result = response(db, 204);
         } else {
           if (!key) reject(405, 'A single-object URL is required');

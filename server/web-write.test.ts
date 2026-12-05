@@ -162,3 +162,41 @@ test('child attachments retain uploaded bytes on edit and trash, and remove mana
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('replacing source metadata preserves independent children and deleting a PDF retires its embedded highlights', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'library-legacy-children-'));
+  const db = openLibrary(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  const source = {
+    itemType: 'book', title: 'Before', publisher: 'Old publisher',
+    notes: ['Unkeyed note', { key: 'NOTEA234', note: 'Keyed note' }],
+    annotations: [
+      { key: 'MARKA234', parentItem: 'FILEA234', annotationText: 'A' },
+      { parentItem: 'FILEA234', annotationText: 'Unkeyed' },
+      { key: 'MARKB234', parentItem: 'FILEB234', annotationText: 'B' },
+    ],
+  };
+  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run('BOOKA234', JSON.stringify(source), '2025-01-01');
+  for (const key of ['FILEA234', 'FILEB234']) {
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(key, 'BOOKA234', key, 'application/pdf', 'files/' + key);
+  }
+  const send = (key: string, method: string, data?: unknown) => webWrite(new Request('http://local/users/1/items/' + key, {
+    method, headers: { 'Content-Type': 'application/json', 'If-Unmodified-Since-Version': String(objectVersion(db, 'items', key)) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  }), db, dir);
+  const stored = () => JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get('BOOKA234')!.data));
+  assert.equal((await send('BOOKA234', 'PUT', { itemType: 'book', title: 'After' }))?.status, 204);
+  assert.deepEqual(stored().notes, source.notes);
+  assert.deepEqual(stored().annotations, source.annotations);
+  assert.equal(stored().publisher, undefined);
+  assert.equal((await send('FILEA234', 'DELETE'))?.status, 204);
+  assert.deepEqual(stored().notes, source.notes);
+  assert.deepEqual(stored().annotations, [source.annotations[2]]);
+  const batch = await webWrite(new Request('http://local/users/1/items?itemKey=BOOKA234,NOTEA234,FILEB234', {
+    method: 'DELETE', headers: { 'If-Unmodified-Since-Version': String(webVersion(db)) },
+  }), db, dir);
+  assert.equal(batch?.status, 204);
+  const deleted = db.prepare("SELECT key FROM web_deleted WHERE kind='items' ORDER BY key").all().map(r => r.key);
+  assert.deepEqual(deleted, ['BOOKA234', 'FILEA234', 'FILEB234', 'MARKA234', 'MARKB234', 'NOTEA234']);
+});
