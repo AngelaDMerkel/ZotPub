@@ -1,3 +1,4 @@
+import { localLibrary } from './library-scope.ts';
 import { createHash } from 'node:crypto';
 import { RequestError } from './library.ts';
 import type { DatabaseSync } from 'node:sqlite';
@@ -135,6 +136,14 @@ export class NoteLinks {
 
   redirect(data: Record<string, any>, redirects: Map<string, string>, source: string) {
     if (typeof data.note !== 'string') return false;
+    const scope = localLibrary(this.db);
+    if (scope.type === 'group') {
+      const original: string = data.note;
+      const links = /(\b(?:https?:\/\/(?:www\.)?zotero\.org|zotero:\/\/(?:select|open-pdf))\/groups\/(\d+)\/items\/|\b(?:https?%3a%2f%2f(?:www\.)?zotero\.org|zotero%3a%2f%2f(?:select|open-pdf))%2fgroups%2f(\d+)%2fitems%2f)([A-Za-z0-9_-]+)/gi;
+      data.note = original.replace(links, (whole, prefix, plain, encoded, item) =>
+        Number(plain ?? encoded) === scope.id && redirects.has(item) ? prefix + redirects.get(item) : whole);
+      return data.note !== original;
+    }
     const original = data.note, flags = this.flags(source, original);
     let index = 0;
     data.note = original.replace(itemURI, (uri: string, prefix: string, user: string, encoded: string, key: string) => {

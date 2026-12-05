@@ -40,6 +40,7 @@ function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
     JOIN attachments stored ON stored.id=a.id
     LEFT JOIN zotero_pdf_working w ON w.id=a.id LEFT JOIN zotero_pdf_members m ON m.id=w.id
     LEFT JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.deleted=0
+      AND NOT EXISTS(SELECT 1 FROM zotero_sync_preserved_items p WHERE p.key=a.id)
     ORDER BY s.key,stored.rowid,m.member`).iterate(JSON.stringify(keys));
   const files = new Map<string, FileRow>();
   for (const r of rows) {

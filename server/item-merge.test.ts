@@ -1,3 +1,4 @@
+import { bindGroup } from './library-scope.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, rmSync, writeFileSync } from 'node:fs';
@@ -934,4 +935,31 @@ test('transient file comparison failures retry when the filesystem recovers with
     while (!item('B').deleted && Date.now()<deadline) await delay(10);
     assert.equal(item('B').deleted,1);
   } finally { await worker.close(); }
+});
+
+test('automatic selection keeps the oldest record and skips intentionally distinct sync versions', async t => {
+  const { db, dir, add } = fixture(t);
+  add('A', { ...article, dateAdded: '2024-04-01T00:00:00Z' });
+  add('Z', { ...article, dateAdded: '2019-05-01T00:00:00Z' });
+  const first = await previewDuplicates(db, dir);
+  assert.deepEqual(first.eligible[0].items.map(i => i.key), ['Z', 'A']);
+  db.prepare('INSERT INTO zotero_sync_preserved_items VALUES(?)').run('Z');
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  await assert.rejects(mergeItems(db, { items: first.eligible[0].items }, dir, 'strict'), /distinct sync versions/);
+});
+
+test('group merge rewrites only same-group relations and note links', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  db.exec("CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY,name TEXT); INSERT INTO zotpub_library_scope VALUES(42,'Group')");
+  bindGroup(db,42,'Group');
+  const group = 'http://zotero.org/groups/42/items/';
+  const personal = 'http://zotero.org/users/1/items/DONOR';
+  add('KEEP', { itemType: 'book', title: 'Group source' });
+  add('DONOR', { itemType: 'book', title: 'Alternate' });
+  add('NOTE', { itemType: 'note', parentItem: 'DONOR', note: group+'DONOR '+personal+' zotero://select/groups/42/items/DONOR' });
+  await mergeItems(db, { items: selection('KEEP','DONOR') }, dir);
+  assert.equal(item('KEEP').relations['dc:replaces'], group+'DONOR');
+  assert.equal(item('NOTE').note, group+'KEEP '+personal+' zotero://select/groups/42/items/KEEP');
+  assert.equal(webEntity(db,'items','KEEP')!.library.type,'group');
+  assert.match(webEntity(db,'items','KEEP')!.links.self.href,/groups\/42\/items\/KEEP$/);
 });

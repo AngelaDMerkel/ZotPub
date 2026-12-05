@@ -167,11 +167,22 @@ export async function compareStrictFiles(db: DatabaseSync, dir: string, keys: st
   }
 }
 
+function oldestFirst(left: Source, right: Source) {
+  const a = Date.parse(left.data.dateAdded), b = Date.parse(right.data.dateAdded);
+  return (Number.isFinite(a) ? a : Infinity) - (Number.isFinite(b) ? b : Infinity) || left.key.localeCompare(right.key);
+}
+
+function deliberatelySeparate(db: DatabaseSync, sources: Source[]) {
+  const preserved = db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?');
+  return sources.some(source => preserved.get(source.key));
+}
+
 export function assertStrictPair(db: DatabaseSync, sources: Source[], files: FileGroups) {
   refreshIdentifiers(db);
-  if (!uniqueIdentifierPair(db, sources.map(s => s.key))) {
+  if (sources.length !== 2 || oldestFirst(sources[0], sources[1]) > 0 || !uniqueIdentifierPair(db, sources.map(s => s.key).sort())) {
     throw new RequestError(409, 'The identifier no longer uniquely identifies this pair.');
   }
+  if (deliberatelySeparate(db, sources)) throw new RequestError(409, 'These records preserve distinct sync versions.');
   const reason = sourceConflict(sources) || attachmentConflict(db, files);
   if (reason) throw new RequestError(409, reason);
 }
@@ -195,16 +206,18 @@ export function strictCandidates(db: DatabaseSync) {
       skipped.push({ ...identifier, keys, title: '', reason: 'More than two records share or overlap these identifiers.' });
       continue;
     }
-    const sources = keys.map(key => {
+    const records = keys.map(key => {
       const row = get.get(key);
       return row && { key, data: JSON.parse(String(row.data)), version: Number(row.version) };
     });
-    const [a, b] = sources;
+    const [a, b] = records;
     if (!a || !b) continue;
     const title = text(sourceTitle(a.data));
-    const reason = sourceConflict([a, b]);
+    const sources = [a, b];
+    sources.sort(oldestFirst);
+    const reason = deliberatelySeparate(db, sources) ? 'These records preserve distinct sync versions.' : sourceConflict(sources);
     if (reason) skipped.push({ ...identifier, keys, title, reason });
-    else eligible.push({ ...identifier, title, items: [a, b].map(({ key, version }) => ({ key, version })) });
+    else eligible.push({ ...identifier, title, items: sources.map(({ key, version }) => ({ key, version })) });
   }
   return { eligible, skipped };
 }

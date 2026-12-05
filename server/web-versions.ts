@@ -10,6 +10,7 @@ const initialized = new WeakSet<DatabaseSync>();
 export function ensureWebVersions(db: DatabaseSync) {
   if (initialized.has(db)) return;
   db.exec(`
+    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS web_clock(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, batch INTEGER);
     INSERT OR IGNORE INTO web_clock VALUES(1,1,NULL);
     CREATE TABLE IF NOT EXISTS web_versions(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
