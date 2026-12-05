@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { WebKind } from './web-versions.ts';
 
 export type Fields = Record<string, any>;
-export type RemoteObject = { key: string; version: number; data: Fields };
+export type RemoteObject = { key: string; version: number; data: Fields; links?: { attachment?: { href?: string } } };
 export type RemoteLibrary = Record<WebKind, Map<string, RemoteObject>>;
 export type Progress = (phase: string, done: number, total: number) => void;
 export type SyncConfig = { apiKey: string; files: boolean };

@@ -104,11 +104,11 @@ class PDFNaming(unittest.TestCase):
         override = self.add('PDF00002', owner='PARENT02', name='publisher.pdf', override=False)
         supp = self.add('PDF00003', name='Supplementary data.pdf')
         image = self.add('IMAGE001', name='map.jpg', mime='image/jpeg')
-        self.assertEqual(self.drain()['renamed'], 3)
-        self.assertEqual(self.path('PDF00001'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
+        self.assertEqual(self.drain()['renamed'], 4)
+        self.assertEqual(self.path('PDF00001'), 'files/2024/article-0193.pdf')
         self.assertEqual(self.path('PDF00002'), 'files/2024/publisher.pdf')
         self.assertEqual(self.path('PDF00003'), 'files/2024/Supplementary data.pdf')
-        self.assertEqual(self.path('IMAGE001'), image)
+        self.assertEqual(self.path('IMAGE001'), 'files/2024/map.jpg')
         for key, rel in [('PDF00001', old), ('PDF00002', override), ('PDF00003', supp)]:
             self.assertFalse((self.root / rel).exists())
             self.assertEqual((self.root / self.path(key)).read_bytes(), ('Bytes ' + key).encode())
@@ -160,8 +160,8 @@ class PDFNaming(unittest.TestCase):
         self.add('PAPER001')
         self.assertEqual(self.drain()['renamed'], 5)
         for key, stage, destination in (
-            ('SNAP0001', snapshot, 'Chen - 2024 - Mapping the urban forest.html'),
-            ('EPUB0001', epub, 'Chen - 2024 - Mapping the urban forest.epub'),
+            ('SNAP0001', snapshot, 'Snapshot.html'),
+            ('EPUB0001', epub, 'Full Text.epub'),
             ('EPUB0002', second, 'Publisher.epub'),
             ('SNAP0002', supplement, 'data.html'),
         ):
@@ -190,16 +190,18 @@ class PDFNaming(unittest.TestCase):
             self.add(key, name=name, mime=mime, path=path)
         with self.db:
             self.db.execute("UPDATE items SET data=json_set(data,'$.linkMode','embedded_image') WHERE id='ASSET001'")
-        self.assertEqual(self.drain()['renamed'], 4)
-        for key, suffix in [('WORD0001','.docx'), ('BIB00001','.bib'), ('TABLE001','.csv')]:
+        self.assertEqual(self.drain()['renamed'], 6)
+        self.assertEqual(self.path('WORD0001'), 'files/2024/draft.docx')
+        for key, suffix in [ ('BIB00001','.bib'), ('TABLE001','.csv')]:
             self.assertEqual(self.path(key), 'files/2024/Chen - 2024 - Mapping the urban forest' + suffix)
         self.assertEqual(self.path('WORD0002'), 'files/2024/Supplement B.docx')
-        for key in ('ASSET001','OPAQUE01','BINARY01'):
-            self.assertEqual(self.path(key), names[key][2])
+        self.assertEqual(self.path('ASSET001'), names['ASSET001'][2])
+        for key in ('OPAQUE01','BINARY01'):
+            self.assertEqual(self.path(key), 'files/2024/' + names[key][0])
         naming.set_setting(self.db, False)
         original = self.add('TABLE002', name='Table 2.csv', mime='text/csv', path='files/id5')
         self.drain()
-        self.assertEqual(self.path('TABLE002'), original)
+        self.assertEqual(self.path('TABLE002'), 'files/2024/Table 2.csv')
 
     def test_source_files_replace_in_place_and_use_current_policy(self):
         naming.initialize(self.db)
@@ -222,9 +224,9 @@ class PDFNaming(unittest.TestCase):
         (self.root / organized).unlink()
         self.db.execute('UPDATE attachments SET path=?,name=? WHERE id=?', (disabled, 'revised-site.html', 'SNAP0001'))
         self.db.commit()
-        self.assertEqual(self.drain()['renamed'], 0)
-        self.assertEqual(self.path('SNAP0001'), disabled)
-        self.assertEqual((self.root / disabled).read_bytes(), b'Updated again')
+        self.assertEqual(self.drain()['renamed'], 1)
+        self.assertEqual(self.path('SNAP0001'), 'files/2024/revised-site.html')
+        self.assertEqual((self.root / self.path('SNAP0001')).read_bytes(), b'Updated again')
         self.assertEqual(self.db.execute("SELECT name FROM pdf_naming_originals WHERE id='SNAP0001'").fetchone(),
                          ('revised-site.html',))
 
@@ -234,10 +236,10 @@ class PDFNaming(unittest.TestCase):
         self.add('EPUB0001', name='Named.epub', mime='application/epub+zip', path='files/first.epub', override=True)
         unchanged = self.add('SNAP0001', name='Original.html', mime='text/html', path='files/second.html', override=False)
         naming.set_setting(self.db, True)
-        self.assertEqual(self.drain()['renamed'], 1)
+        self.assertEqual(self.drain()['renamed'], 2)
         self.assertEqual(self.path('EPUB0001'), 'files/2024/Chen - 2024 - Mapping the urban forest.epub')
-        self.assertEqual(self.path('SNAP0001'), unchanged)
-        self.assertEqual((self.root / unchanged).read_bytes(), b'Bytes SNAP0001')
+        self.assertEqual(self.path('SNAP0001'), 'files/2024/Original.html')
+        self.assertEqual((self.root / self.path('SNAP0001')).read_bytes(), b'Bytes SNAP0001')
 
     def test_document_migration_backfills_flat_files_once_and_handles_collisions(self):
         naming.initialize(self.db)
@@ -285,17 +287,26 @@ class PDFNaming(unittest.TestCase):
         self.drain()
         self.assertEqual(self.path('PDF00001'), 'files/2024/batch-original.pdf')
 
-    def test_connector_supplement_title_is_respected_before_the_primary_pdf_arrives(self):
+    def test_capture_inventory_names_only_a_source_designated_primary(self):
         naming.initialize(self.db)
-        self.add('SUPP0001', name='sj-00801.pdf', item=False)
+        self.db.executescript("""
+            CREATE TABLE connector_file_candidates(session TEXT,owner TEXT,source TEXT,name TEXT,mime TEXT,designated INT);
+            CREATE TABLE connector_uploads(session_id TEXT,source TEXT,attachment_id TEXT);
+            INSERT INTO connector_file_candidates VALUES('one','parent','a','datos.pdf','application/pdf',0),
+                ('one','parent','b','supplement.pdf','application/pdf',1);
+            INSERT INTO connector_uploads VALUES('one','a','FIRST'),('one','b','SECOND');
+        """)
+        self.add('FIRST', name='datos.pdf', item=False)
+        self.drain()
+        self.assertEqual(self.path('FIRST'), 'files/2024/datos.pdf')
+        self.add('SECOND', name='supplement.pdf', item=False)
+        self.drain()
+        self.assertEqual(self.path('SECOND'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
         with self.db:
-            self.db.execute("INSERT INTO web_file_data VALUES(?,?)",
-                            ('SUPP0001', json.dumps({'title': 'Supporting Information'})))
+            self.db.execute("UPDATE items SET data=json_set(data,'$.title','Edited citation') WHERE id='PARENT01'")
         self.drain()
-        self.assertEqual(self.path('SUPP0001'), 'files/2024/sj-00801.pdf')
-        self.add('PAPER001', name='journal-00801.pdf', item=False)
-        self.drain()
-        self.assertEqual(self.path('PAPER001'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
+        self.assertEqual(self.path('SECOND'), 'files/2024/Chen - 2024 - Edited citation.pdf')
+        self.assertEqual(self.path('FIRST'), 'files/2024/datos.pdf')
 
     def test_legacy_init_receipts_and_inflight_upload(self):
         key = 'PDF00001'

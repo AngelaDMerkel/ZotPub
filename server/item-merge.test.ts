@@ -245,7 +245,7 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   const files = db.prepare('SELECT id,path,name FROM attachments ORDER BY id').all();
   assert.equal(files.length, 4);
   const storage = Object.fromEntries(files.map((row) => [String(row.id), String(row.path)]));
-  assert.equal(storage.KEEP, 'files/2024/Chen - 2024 - Field guide.pdf');
+  assert.equal(storage.KEEP, 'files/2024/mine.pdf');
   assert.equal(storage.EPUB, 'files/2024/Chen - 2024 - Field guide.epub');
   assert.notEqual(storage.SUP1, storage.SUP2);
   assert.deepEqual([storage.SUP1, storage.SUP2].sort().map((p) => p.replace(/SUP[12]/, 'key')), [
@@ -281,10 +281,10 @@ test('with naming disabled, identical copies still combine and missing files are
   await mergeItems(db, { items: selection('A', 'B') }, dir);
   cleanDeletedFiles(db, dir);
   await naming.flush();
-  assert.equal(db.prepare("SELECT path FROM attachments WHERE id='KEEP'").get()?.path, 'files/KEEP');
+  assert.equal(db.prepare("SELECT path FROM attachments WHERE id='KEEP'").get()?.path, 'files/Undated/KEEP.epub');
   assert.equal(item('MISSING').parentItem, 'A');
   assert.equal(webEntity(db, 'items', 'COPY'), null);
-  assert.equal(readFileSync(join(dir, 'files', 'KEEP'), 'utf8'), 'identical');
+  assert.equal(readFileSync(join(dir, 'files', 'Undated', 'KEEP.epub'), 'utf8'), 'identical');
 });
 
 test('an attachment modified during hashing cancels the merge before deleting any copy', async (t) => {

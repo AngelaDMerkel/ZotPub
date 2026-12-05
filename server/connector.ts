@@ -200,6 +200,10 @@ export function initializeConnector(db: DatabaseSync) {
       digest TEXT NOT NULL, attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
       PRIMARY KEY(session_id, source)
     );
+    CREATE TABLE IF NOT EXISTS connector_file_candidates(
+      session TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE,owner TEXT NOT NULL,
+      source TEXT NOT NULL,name TEXT NOT NULL,mime TEXT NOT NULL,designated INTEGER NOT NULL,
+      PRIMARY KEY(session,source));
     CREATE TABLE IF NOT EXISTS connector_link_captures(
       session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
       PRIMARY KEY(session_id,source)
@@ -413,6 +417,12 @@ function saveItem(db: DatabaseSync, session: Session, source: string | null, dat
     for (const attachment of attachments) {
       const link = linkedAttachment(attachment);
       if (link) saveLinkedAttachment(db, link, key, captured, entries);
+      else if (source && isObject(attachment) && attachment.id && attachment.snapshot !== false) {
+        const identity = attachmentIdentity(source, String(attachment.id));
+        const name = sourceFilename({url:String(attachment.url || ''), title:String(attachment.title || '')});
+        db.prepare('INSERT OR IGNORE INTO connector_file_candidates VALUES(?,?,?,?,?,?)').run(
+          session.id, key, identity, name, String(attachment.mimeType || ''), Number(attachment.isPrimary === true));
+      }
     }
   }
   // Child records inherit their parent’s collection and are not separate session targets.
@@ -625,7 +635,7 @@ type Upload = {
   mime: string;
   bytes: Uint8Array;
 };
-function sourceFilename(file: Upload, extension = '') {
+function sourceFilename(file: Pick<Upload, 'url' | 'title'>, extension = '') {
   try {
     const original = decodeURIComponent(new URL(file.url).pathname.split('/').pop() || '');
     const basename = decodedTitle(original);

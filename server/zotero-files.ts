@@ -831,6 +831,16 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
+        const attachmentLink = remote.items.get(row.data.parentItem)?.links?.attachment?.href;
+        const designated = typeof attachmentLink === 'string' &&
+          attachmentLink.split('?')[0].endsWith('/items/' + row.key);
+        const recordRole = () => {
+          if (designated && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pdf_naming_roles'").get()) {
+            db.prepare(`INSERT INTO pdf_naming_roles(id,declared) VALUES(?,1)
+              ON CONFLICT(id) DO UPDATE SET declared=1 WHERE declared IS NOT 1`).run(id);
+          }
+        };
+        if (stored) recordRole();
         const bundle = pdfBundle(db, id, dir);
         if (bundle && !file) throw new Error('The primary PDF is missing for ' + id);
         const cached = bundle && db.prepare('SELECT stamp,md5,sha FROM zotero_sync_digests WHERE key=?').get(id) as BundleDigest | undefined;
@@ -1022,6 +1032,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               { primary: info?.stamp, members: prepared && new Map(prepared.members.map(m => [m.path, m.stamp])) },
               storage ?? undefined,
             );
+            recordRole();
           } else {
             if (quota) continue;
             report('Uploading files', i, files.length);
