@@ -77,21 +77,35 @@ with tempfile.TemporaryDirectory() as tmp:
     companion = b'publisher companion bytes'
     inputs = {'zotero.sqlite': source.read_bytes(), 'storage/FILEA234/article/paper.pdf': pdf,
               'storage/FILEA234/data/results.csv': companion}
+    files_dir = Path('/data/files')
+    before = {p for p in files_dir.rglob('*') if p.is_file()}
     for _ in range(2):
         checks = import_folder(inputs)
         assert checks['missing'] == 0 and checks['annotations'] == 1 and checks['files'] == 1, checks
-    primary = Path('/data/files/2024/Chen - 2024 - Release bundle.pdf')
+    primary = files_dir / '2024/Chen - 2024 - Release bundle.pdf'
+    with sqlite3.connect('file:/data/library.sqlite?mode=ro', uri=True) as catalog:
+        row = catalog.execute("SELECT member,path FROM zotero_pdf_members WHERE id='FILEA234'").fetchone()
+        assert row and row[0] == 'data/results.csv' and row[1].startswith('files/companions/')
+        companion_path = Path('/data') / row[1]
+        assert not catalog.execute("SELECT 1 FROM zotero_pdf_bundles WHERE id='FILEA234'").fetchone()
+    catalog.close()
+    assert companion_path.read_bytes() == companion
+    working = before | {primary, companion_path}
+    assert {p for p in files_dir.rglob('*') if p.is_file()} == working
     assert primary.read_bytes() == pdf
     assert request('GET', '/zapi/users/1/items/MARKA234')['data']['parentItem'] == 'FILEA234'
     assert request('GET', '/files/FILEA234') == pdf
     # An ordinary filesystem edit must also reach downloads and Desktop exports.
     updated = pdf + b' (NAS edit)'
     primary.write_bytes(updated)
+    updated_companion = b'updated companion on the NAS'
+    companion_path.write_bytes(updated_companion)
     with zipfile.ZipFile(io.BytesIO(request('GET', '/files/FILEA234/archive'))) as archive:
         assert archive.read('article/paper.pdf') == updated
-        assert archive.read('data/results.csv') == companion
+        assert archive.read('data/results.csv') == updated_companion
     download = request('POST', '/api/desktop-exports', {})
     with zipfile.ZipFile(io.BytesIO(request('GET', download['url']))) as archive:
         assert archive.read('Zotero/storage/FILEA234/article/' + primary.name) == updated
-        assert archive.read('Zotero/storage/FILEA234/data/results.csv') == companion
-print('Verified readable PDF on bind mount, companion, annotation, replay and export after a NAS edit.')
+        assert archive.read('Zotero/storage/FILEA234/data/results.csv') == updated_companion
+    assert {p for p in files_dir.rglob('*') if p.is_file()} == working
+print('Verified one working copy per attachment file, stable annotation, replay and export after edits to PDF and companion.')
