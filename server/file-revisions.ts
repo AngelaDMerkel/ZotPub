@@ -1,3 +1,4 @@
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { transaction, verifyLibraryMount } from './library.ts';
 import { currentStamp, existingManagedFile } from './managed-files.ts';
@@ -7,22 +8,28 @@ import { objectVersion, setWebFileHash } from './web-versions.ts';
 
 /** Observe edits to the working files independently of the last cloud or Desktop agreement. */
 export function fileRevisions(db: DatabaseSync, root: string) {
-  const query = `SELECT a.id,a.path,h.md5,o.stamp,o.contents FROM attachments a
+  const query = `SELECT a.id,a.path,a.mime,h.md5,o.stamp,o.contents,coalesce(v.version,1) AS version,
+    coalesce(w.id,b.id) AS bundle FROM attachments a
+    LEFT JOIN web_versions v ON v.kind='items' AND v.key=a.id
+    LEFT JOIN zotero_pdf_working w ON w.id=a.id LEFT JOIN zotero_pdf_bundles b ON b.id=a.id
     LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path
     LEFT JOIN web_file_observations o ON o.item=a.id AND o.path=a.path`;
   const all = db.prepare(query), one = db.prepare(query + ' WHERE a.id=?');
   const save = db.prepare(`INSERT INTO web_file_observations VALUES(?,?,?,?)
     ON CONFLICT(item) DO UPDATE SET path=excluded.path,stamp=excluded.stamp,contents=excluded.contents`);
+  const registered = db.prepare('SELECT path FROM attachments WHERE id=?');
   const cancel = new AbortController();
   let sweep: Promise<void> | undefined;
   async function scan(key?: string) {
     verifyLibraryMount(db, root);
-    for (const row of key ? one.all(key) : all.all()) {
+    const rows = key ? one.all(key) : all.all();
+    for (const [index, row] of rows.entries()) {
+      if (index && index % 128 === 0) await yieldToRequests();
       cancel.signal.throwIfAborted();
-      const id = String(row.id), path = String(row.path), version = objectVersion(db, 'items', id);
+      const id = String(row.id), path = String(row.path);
       try {
         const absolute = existingManagedFile(root, path);
-        const bundle = pdfBundle(db, id, root);
+        const bundle = row.bundle ? pdfBundle(db, id, root) : undefined;
         const stamp = bundle ? bundleFiles(root, absolute, bundle).stamp : currentStamp(absolute);
         if (!stamp || stamp === row.stamp && row.md5) continue;
         let md5: string, contents: string;
@@ -32,7 +39,7 @@ export function fileRevisions(db: DatabaseSync, root: string) {
           md5 = info.primaryMd5;
           contents = info.tree;
         } else {
-          const archived = storedArchive(db, id);
+          const archived = row.mime === 'application/zip' && storedArchive(db, id);
           if (archived) {
             const info = await measureArchivedFile(root, id, path, archived, cancel.signal);
             md5 = info.md5;
@@ -43,10 +50,12 @@ export function fileRevisions(db: DatabaseSync, root: string) {
             contents = info.sha;
           }
         }
+        cancel.signal.throwIfAborted();
         verifyLibraryMount(db, root);
         transaction(db, () => {
-          if (objectVersion(db, 'items', id) !== version || existingManagedFile(root, path) !== absolute) return;
-          const current = bundle ? bundleFiles(root, absolute, pdfBundle(db,id,root)!).stamp : currentStamp(absolute);
+          if (objectVersion(db, 'items', id) !== row.version || registered.get(id)?.path !== path) return;
+          const active = bundle && pdfBundle(db, id, root);
+          const current = active ? bundleFiles(root, absolute, active).stamp : currentStamp(absolute);
           if (current !== stamp) return;
           const priorContents = row.contents ?? (bundle?.kind === 'working' ? bundle.source_tree : null);
           if (row.md5 === md5 && priorContents && priorContents !== contents) {
@@ -67,11 +76,9 @@ export function fileRevisions(db: DatabaseSync, root: string) {
   }
   return {
     refresh(key?: string) {
-      if (sweep || key === undefined) {
-        sweep ??= scan().finally(() => { sweep = undefined; });
-        return sweep;
-      }
-      return scan(key);
+      if (key !== undefined) return scan(key);
+      sweep ??= scan().finally(() => { sweep = undefined; });
+      return sweep;
     },
     async close() { cancel.abort(); await sweep?.catch(() => {}); },
   };
