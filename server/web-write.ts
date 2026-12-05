@@ -40,12 +40,12 @@ function response(db: DatabaseSync, status: number, body?: unknown, version = we
   headers.set('Content-Type', 'application/json');
   return new Response(JSON.stringify(body), { status, headers });
 }
-function makeKey(db: DatabaseSync, kind: WebKind): string {
+function makeKey(db: DatabaseSync, kind: WebKind, knownKeys = new Set(currentIndex(db)[kind].keys())): string {
   const chars = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
   for (;;) {
     const key = Array.from(randomBytes(8), (n) => chars[n % chars.length]).join('');
     if (
-      !webEntity(db, kind, key) &&
+      !knownKeys.has(key) &&
       !db.prepare('SELECT 1 FROM web_deleted WHERE kind=? AND key=?').get(kind, key)
     ) return key;
   }
@@ -154,7 +154,7 @@ export function itemWrite(
   const parent = data.parentItem || null;
   if (parent) {
     const parentKey = keyString(parent);
-    const storedParent = fromSync ? storedItemData(db, parentKey) : undefined;
+    const storedParent = storedItemData(db, parentKey);
     const obj = storedParent ? { data: storedParent } : webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
     if (!fromSync && obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
@@ -224,11 +224,18 @@ function writeObject(
   singleVersion?: number,
   libraryChecked = false,
   replace = false,
+  batchKeys?: Set<string>,
 ) {
   const change = { ...record(input) };
-  const key = keyString(urlKey ?? change.key ?? makeKey(db, kind));
+  const key = keyString(urlKey ?? change.key ?? makeKey(db, kind, batchKeys));
   if (change.key && key !== change.key) reject(400, 'Object key does not match the URL');
-  const existing = webEntity(db, kind, key);
+  // Real rows have indexed identity and version lookups. Embedded and file-only
+  // records still use the canonical projection, including their inherited versions.
+  let existing;
+  if (!batchKeys || batchKeys.has(key)) {
+    const row = kind === 'items' ? storedItemData(db, key) : db.prepare('SELECT id FROM collections WHERE id=?').get(key);
+    existing = row ? { version: objectVersion(db, kind, key), data: row } : webEntity(db, kind, key);
+  }
   const expected = checkedVersion(change.version);
   if (existing) {
     const current = Number(existing.version);
@@ -394,12 +401,15 @@ export async function webWrite(
           const success: Record<string, string> = {},
             successful: Record<string, unknown> = {},
             failed: Record<string, unknown> = {};
+          // BEGIN IMMEDIATE keeps this key inventory valid for the entire batch.
+          const batchKeys = new Set(currentIndex(db)[kind].keys());
           for (const [index, value] of data.entries()) {
             db.exec('SAVEPOINT web_object');
             try {
-              const id = writeObject(db, kind, value, undefined, undefined, expected !== undefined);
-              success[index] = id;
+              const id = writeObject(db, kind, value, undefined, undefined, expected !== undefined, false, batchKeys);
               db.exec('RELEASE web_object');
+              batchKeys.add(id);
+              success[index] = id;
             } catch (err) {
               db.exec('ROLLBACK TO web_object; RELEASE web_object');
               if (!(err instanceof WriteError)) throw err;

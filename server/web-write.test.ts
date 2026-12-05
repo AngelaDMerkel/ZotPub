@@ -28,6 +28,17 @@ test('Web Library writes, stale edits, batch memberships, trash and out-of-band 
   };
   try {
     ensureWebVersions(db);
+    const repeated = await (await send('POST', 'items', [
+      { key: 'BATCHA23', itemType: 'book', title: 'First' },
+      { key: 'BATCHA23', itemType: 'book', title: 'Stale', version: 0 },
+      { key: 'BATCHB23', itemType: 'annotation', parentItem: 'MISSING' },
+      { key: 'BATCHB23', itemType: 'note', parentItem: 'BATCHA23', note: 'Second' },
+    ])).json();
+    assert.equal(repeated.failed[1].code, 412);
+    assert.equal(repeated.failed[2].code, 400);
+    assert.equal(repeated.successful[0].data.title, 'First');
+    assert.equal(repeated.successful[3].data.parentItem, 'BATCHA23');
+    assert.equal((await send('DELETE', 'items?itemKey=BATCHA23,BATCHB23', undefined, webVersion(db))).status, 204);
     const beforeEmpty = webVersion(db);
     assert.equal((await send('DELETE', 'items?itemKey=')).status, 204);
     assert.equal((await send('DELETE', 'items')).status, 400);
