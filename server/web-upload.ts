@@ -188,7 +188,7 @@ async function archiveInfo<T>(dir: string, key: string, path: string, filename: 
   }
 }
 
-type Archived = { primary: string; size: number; md5: string; archive_sha256: string };
+type Archived = { primary: string; size: number; md5: string; archive_sha256: string; companions: string[] };
 
 async function verifyReplacement(db: DatabaseSync, dir: string, key: string, signal: AbortSignal, incomingArchive: boolean) {
   const previous = stored(db, key);
@@ -292,9 +292,21 @@ async function preparePackage(dir: string, upload: Upload, stage: string, signal
     { ...data, directory: undefined, kind: 'working', id: upload.item }, signal);
   if (info.tree !== data.source_tree || info.primaryMd5 !== data.md5) fail(409, 'The staged attachment package changed.');
 
-  // Desktop only sends a precondition for its primary. Do not let it overwrite a NAS companion edit.
+  // An attachment update is not a deletion of its existing members. Desktop
+  // sends a precondition for the primary; independently edited members also
+  // need a content comparison before any replacement can commit.
+  const changes = new Map(data.members.map(m => [m.member.normalize(), m.sha256]));
+  const oldBundle = prior?.bundle;
+  let required = prior?.archive?.companions ?? [];
+  if (oldBundle?.kind === 'working') required = oldBundle.members.map(m => m.member);
+  else if (oldBundle?.kind === 'legacy') {
+    const priorArchive = await archiveInfo<Archived>(dir, upload.item, oldBundle.path, oldBundle.primary_path, signal);
+    if (priorArchive.archive_sha256 !== oldBundle.sha256) fail(412, 'The original companion archive has changed.');
+    required = priorArchive.companions;
+  }
+  const omitted = required.find(name => !changes.has(name.normalize()));
+  if (omitted) fail(412, 'The replacement omits the existing companion ' + omitted + '.');
   if (prior?.bundle?.kind === 'working') {
-    const changes = new Map(data.members.map(m => [m.member.normalize(), m.sha256]));
     const previous = new Map(prior.members!.members.map(m => [m.member, m]));
     for (const member of prior.bundle.members) {
       const current = previous.get(member.member)!;

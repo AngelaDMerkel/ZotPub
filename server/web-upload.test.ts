@@ -369,6 +369,25 @@ test('Desktop snapshot registrations keep primary and asset edits across retries
   assert.deepEqual(readFileSync(file()),primary);
 });
 
+test('a replacement package cannot silently remove an unedited supporting file', async t => {
+  const f = fixture(t), key = 'PAGE2222';
+  await createPdfNaming(f.db, f.dir);
+  const filename = 'index.html', primary = Buffer.from('<p>Paper</p>');
+  await f.write({key,itemType:'attachment',linkMode:'imported_url',title:'Saved page',filename,contentType:'text/html'});
+  const client = attachmentClient(f, key);
+  const first = await client.register(filename, zipBytes({[filename]:primary.toString(),'assets/style.css':'p{}'}), primary);
+  assert.equal((await first()).status,204);
+  const before = pdfBundle(f.db,key,f.dir)!;
+  assert.equal(before.kind,'working');
+  const path = join(f.dir, before.members[0].path);
+  const replace = await client.register(filename, zipBytes({[filename]:primary.toString(),'assets/photo.txt':'new'}), primary, md5(primary));
+  const result = await replace();
+  assert.equal(result.status,412);
+  assert.match((await result.json()).error,/omits the existing companion assets\/style[.]css/);
+  assert.equal(readFileSync(path,'utf8'),'p{}');
+  assert.deepEqual(pdfBundle(f.db,key,f.dir),before);
+});
+
 test('a raw replacement of a legacy snapshot materializes its primary and keeps its resources', async t => {
   const f = fixture(t), key = 'LEGACY22', filename = 'page.html';
   const naming = await createPdfNaming(f.db, f.dir);
@@ -380,6 +399,12 @@ test('a raw replacement of a legacy snapshot materializes its primary and keeps 
   f.db.prepare('INSERT INTO zotero_zip_formats VALUES(?,?,?)').run(key,'folder/page.html','text/html');
   const client = attachmentClient(f, key, naming.flush);
   const bytes = Buffer.from('new page');
+  const missingAsset = await client.register(filename, zipBytes({'folder/page.html':'new page'}), bytes, md5('old page'));
+  const refused = await missingAsset();
+  assert.equal(refused.status,412);
+  assert.match((await refused.json()).error,/omits the existing companion folder\/image[.]png/);
+  const retained = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)!;
+  assert.deepEqual(readFileSync(join(f.dir,String(retained.path))),archive);
   const finish = await client.register(filename,bytes,bytes,md5('old page'));
   assert.equal((await finish()).status,204);
   const {path} = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)!;
