@@ -165,6 +165,8 @@ python3 scripts/test-desktop-compat.py
 
 The release gate exercises native Web API reads and writes, a bundled PDF folder import, its actual filename on a host bind mount, and export after a local edit. To run the same Web API cases against a disposable local upstream Data Server, set `WEB_API_LIBRARY_URL` to its personal-library URL and supply its test `ZOTERO_API_KEY` to `node .github/scripts/verify-web-api.mjs`. The script creates and deletes fixture records. The opt-in packaged Connector browser check is documented in `.github/scripts/verify-connector-browser.cjs`.
 
+To exercise merges at scale, run `node .github/scripts/verify-bulk-merge.mjs 1000`. An optional second argument selects a closed copy of a NAS library database as the starting point. The check creates a disposable working copy and verifies merge decisions, retry behavior, child keys and file hashes after restart.
+
 Set `TRANSLATION_SERVER_URL` when running the Node tests to include RIS, BibTeX, and Refer imports against a running translation server.
 
 For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
