@@ -103,17 +103,23 @@
      const citeprocJSPath = join(ROOT, 'src', 'static', 'js', 'citeproc.js');
 --- a/src/js/component/reader.jsx
 +++ b/src/js/component/reader.jsx
-@@ -319,6 +319,9 @@
+@@ -37,6 +37,7 @@
+ 	'text/html': 'scrollYPercent'
+ };
+ 
++import { snapshotReaderData } from '../common/nas-snapshot-reader';
+ import DiffWorker from 'web-worker:../diff.worker';
+ 
+ const cloneData = (data) => typeof structuredClone === 'function' ? structuredClone(data) : data.slice(0);
+@@ -319,6 +320,7 @@
  			type: READER_CONTENT_TYPES[attachmentItem.contentType],
  			data: {
  				buf: new Uint8Array(cloneData(state.data)),
-+				// The snapshot reader uses its document URL to resolve bundled resources.
-+				...(attachmentItem.contentType === 'text/html' && url?.includes('/snapshot/') ?
-+					{ url: new URL(url, window.location.origin).href } : {}),
++				...snapshotReaderData(attachmentItem.contentType, url, iframeRef.current.contentDocument),
  				baseURI: new URL('/', window.location).toString()
  			},
  			annotations: [...processedAnnotations, ...state.importedAnnotations],
-@@ -384,7 +387,7 @@
+@@ -384,7 +386,7 @@
  		annotations, attachmentItem, attachmentKey, colorScheme, currentUserSlug, darkTheme, dispatch,
  		getProcessedAnnotations, handleChangeViewState, handleResizeSidebar, handleToggleSidebar, isGroup,
  		isReadOnly, isReaderSidebarOpen, lightTheme, location, locationValue, readerSidebarWidth, state.data,

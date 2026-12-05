@@ -24,6 +24,7 @@ git apply "$tools_dir/nas-web-library.patch" "$tools_dir/directory-import.patch"
 git apply "$tools_dir/cloud-sync.patch"
 cp -R "$tools_dir/icons/." src/static/icons/
 cp "$tools_dir/features/nas-http.js" src/js/component/nas-http.js
+cp "$tools_dir/features/snapshot-reader.js" src/js/common/nas-snapshot-reader.js
 for feature in library-import pdf-naming item-merge cloud-sync; do
     cp -R "$tools_dir/features/$feature" "src/js/component/nas-$feature"
 done
