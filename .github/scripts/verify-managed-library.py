@@ -142,4 +142,32 @@ with tempfile.TemporaryDirectory() as tmp:
     assert import_folder(inputs)['missing'] == 0
     assert request('GET', '/files/PLAIN234') == b'%PDF-1.4 local edit'
 
+    # Two document editions and a separately attached spreadsheet have three
+    # independent Zotero keys even though they belong to one citation.
+    versions = [('ACPT2234', 'accepted.pdf', b'%PDF-1.4 accepted'),
+                ('PUBL2234', 'published.pdf', b'%PDF-1.4 published'),
+                ('SHEET234', 'results.csv', b'plot,canopy_cover\nnorth,64\n')]
+    with sqlite3.connect(source) as db:
+        db.execute("UPDATE items SET key='PAPRB234' WHERE itemID=1")
+        db.execute("UPDATE items SET key='ACPT2234' WHERE itemID=2")
+        db.execute("UPDATE items SET key='MARKB234' WHERE itemID=3")
+        db.execute("UPDATE itemDataValues SET value='Urban forests' WHERE value='Release bundle'")
+        db.execute("UPDATE itemAttachments SET path='storage:accepted.pdf' WHERE itemID=2")
+        for number,(key,name,_) in enumerate(versions[1:],4):
+            db.execute("""INSERT INTO items(itemID,itemTypeID,libraryID,key)
+                SELECT ?,itemTypeID,1,? FROM itemTypes WHERE typeName='attachment'""", (number,key))
+            db.execute("INSERT INTO itemAttachments(itemID,parentItemID,linkMode,contentType,path) VALUES(?,1,0,?,?)",
+                       (number,'text/csv' if name.endswith('.csv') else 'application/pdf','storage:'+name))
+    db.close()
+    inputs = {'zotero.sqlite':source.read_bytes(), **{'storage/'+key+'/'+name: data for key,name,data in versions}}
+    assert import_folder(inputs)['missing'] == 0
+    children = request('GET', '/zapi/users/1/items/PAPRB234/children')
+    assert {row['key'] for row in children} == {key for key,_,_ in versions}
+    assert request('GET','/zapi/users/1/items/MARKB234')['data']['parentItem'] == 'ACPT2234'
+    for key,name,contents in versions:
+        suffix = ' ['+Path(name).stem+']' if name.endswith('.pdf') else ''
+        target = files_dir/'2024'/('Chen - 2024 - Urban forests'+suffix+Path(name).suffix)
+        assert target.read_bytes() == contents
+        assert request('GET','/files/'+key) == contents
+
 print('Verified one working copy per attachment file, stable annotation, replay and export after edits to PDF and companion.')

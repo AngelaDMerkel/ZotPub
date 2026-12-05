@@ -229,11 +229,10 @@ const server = createServer(async (req, res) => {
       const limit = path === '/connector/import' ? citationFileLimit : maxSize;
       const client = new AbortController();
       res.once('close', () => client.abort());
-      const result = await connector(await toWebRequest(req, url, limit, client.signal), db, dataDir);
-      if (
-        result.ok && method === 'POST' &&
-        (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment' || path === '/connector/saveSingleFile')
-      ) await naming.flush();
+      const request = await toWebRequest(req, url, limit, client.signal);
+      const before = webVersion(db);
+      const result = await connector(request, db, dataDir);
+      if (result.ok && method === 'POST' && webVersion(db) !== before) await naming.flush();
       return await sendWebResponse(res, result, method);
     }
     const origin = new URL(configuredOrigin || 'http://' + (req.headers.host || 'localhost'));
@@ -254,6 +253,9 @@ const server = createServer(async (req, res) => {
           await naming.flush();
         });
         result = registration ?? await webWrite(apiReq, db, dataDir);
+        // Return the write transaction's receipt. The filename worker commits
+        // its own revisions, which clients can read starting at that receipt.
+        if (!registration && result?.ok) await naming.flush();
       }
       if (!result) throw new RequestError(501, 'This Web API operation is unavailable in this release.');
       return await sendWebResponse(res, result, method);
@@ -301,7 +303,9 @@ const server = createServer(async (req, res) => {
     ) {
       const input = await readJsonObject(req, 1048576);
       if (path === '/api/collections') return json(res, 201, createCollection(db, input));
-      return json(res, item ? 200 : 201, saveItem(db, input, item?.[1]));
+      const saved = saveItem(db, input, item?.[1]);
+      await naming.flush();
+      return json(res, item ? 200 : 201, saved);
     }
     throw new RequestError(404, 'Route not found.');
   } catch (err) {

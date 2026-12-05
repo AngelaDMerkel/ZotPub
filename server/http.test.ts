@@ -37,6 +37,64 @@ async function start(root: string, token: string, username = '', password = '', 
   };
 }
 
+test('Web Library writes republish sibling filenames and leave their later versions discoverable', async () => {
+  const root = mkdtempSync(join(tmpdir(),'nas-editions-'));
+  const token = randomBytes(32).toString('hex');
+  const live = await start(root, token);
+  const headers = { authorization:'Bearer '+token };
+  const base = live.origin+'/zapi/users/1/items';
+  const parent = 'PAPER234', accepted = 'ACPTA234', published = 'PUBLA234';
+  const record = async (key: string) => (await fetch(base+'/'+key,{headers})).json();
+  const jsonWrite = (url: string, method: string, data: unknown, extra: Record<string,string> = {}) =>
+    fetch(url,{method,headers:{...headers,...extra,'Content-Type':'application/json'},body:JSON.stringify(data)});
+  async function upload(key: string, filename: string) {
+    const bytes = Buffer.from('%PDF-1.4 '+key);
+    const md5 = createHash('md5').update(bytes).digest('hex');
+    const opts = {method:'POST',headers:{...headers,'If-None-Match':'*'}};
+    const registered = await fetch(base+'/'+key+'/file',{...opts,body:new URLSearchParams({
+      filename,md5,mtime:'1700000000000',filesize:String(bytes.length)})});
+    assert.equal(registered.status,200);
+    const descriptor = await registered.json();
+    const sent = await fetch(new URL(descriptor.url,live.origin),{method:'POST',headers,body:bytes});
+    assert.equal(sent.status,201);
+    const finished = await fetch(base+'/'+key+'/file',{...opts,body:new URLSearchParams({upload:descriptor.uploadKey})});
+    assert.equal(finished.status,204);
+  }
+  const meta = (key: string, filename: string) => ({key,itemType:'attachment',parentItem:parent,linkMode:'imported_file',
+    title:filename,filename,contentType:'application/pdf'});
+  const named = (title: string, edition = '') => 'Chen - 2024 - '+title+(edition ? ' ['+edition+']' : '')+'.pdf';
+  function verify(title: string) {
+    assert.equal(readFileSync(join(root,'files/2024',named(title,'accepted')),'utf8'),'%PDF-1.4 '+accepted);
+    assert.equal(readFileSync(join(root,'files/2024',named(title,'published')),'utf8'),'%PDF-1.4 '+published);
+  }
+  try {
+    const created = await jsonWrite(base,'POST',[{key:parent,itemType:'book',title:'Forest',date:'2024',
+      creators:[{creatorType:'author',firstName:'Dana',lastName:'Chen'}]},meta(accepted,'accepted.pdf')]);
+    assert.deepEqual((await created.json()).failed,{});
+    await upload(accepted,'accepted.pdf');
+    assert.ok(existsSync(join(root,'files/2024',named('Forest'))));
+    const second = await jsonWrite(base,'POST',[meta(published,'published.pdf')]);
+    assert.deepEqual((await second.json()).failed,{});
+    assert.ok(existsSync(join(root,'files/2024',named('Forest','accepted'))));
+    await upload(published,'published.pdf');
+    verify('Forest');
+    const edited = await jsonWrite(base+'/'+parent,'PATCH',{title:'Wetlands'},
+      {'If-Unmodified-Since-Version':String((await record(parent)).version)});
+    assert.equal(edited.status,204);
+    verify('Wetlands');
+    const since = edited.headers.get('Last-Modified-Version');
+    const changed = await (await fetch(base+'?format=versions&since='+since,{headers})).json();
+    assert.ok(changed[accepted] && changed[published]);
+    const custom = live.origin+'/api/items/'+parent;
+    const current = await (await fetch(custom,{headers})).json();
+    assert.equal((await jsonWrite(custom,'PATCH',{data:{title:'Marsh'},version:current.version})).status,200);
+    verify('Marsh');
+  } finally {
+    await live.stop();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test('HTTP authenticates Connector saves and protects browser writes across container-style restarts', async () => {
   const root = mkdtempSync(join(tmpdir(), 'nas-http-'));
   const token = randomBytes(32).toString('hex');
