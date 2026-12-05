@@ -13,6 +13,7 @@ import re
 import sqlite3
 import stat
 import unicodedata
+import zipfile
 
 
 class NamingError(ValueError):
@@ -37,19 +38,49 @@ def has_table(db, name):
     )
 
 
-# Other managed types can still be placed by a merge. Automatic placement
-# applies to these source documents and to PDFs, which have legacy off behavior.
-DOCUMENT_TYPES = "'application/epub+zip','text/html','application/xhtml+xml'"
+# Generic transport types are common for bibliographies, office files and research data.
+# Recover their document format from the supplied filename, never from a private staging suffix.
+DOCUMENT_SUFFIXES = {
+    'bib', 'bibtex', 'ris', 'enw', 'nbib', 'rdf', 'csl', 'tex', 'latex', 'md', 'rst', 'txt', 'log',
+    'csv', 'tsv', 'json', 'jsonl', 'ipynb', 'xml', 'yaml', 'yml', 'html', 'htm', 'xhtml', 'pdf', 'epub',
+    'doc', 'docx', 'docm', 'rtf', 'odt', 'ods', 'odp', 'odg', 'xls', 'xlsx', 'xlsm', 'ppt', 'pptx',
+    'pptm', 'pages', 'numbers', 'key', 'wpd', 'djvu', 'djv', 'mobi', 'azw', 'azw3', 'fb2',
+}
+GENERIC_TYPES = {'', 'application/octet-stream', 'binary/octet-stream', 'text/plain'}
+OPAQUE_TYPES = {'application/zip', 'application/x-zip-compressed', 'application/gzip',
+                'application/x-tar', 'application/x-7z-compressed', 'application/vnd.rar'}
+OFFICE_TYPES = ('application/vnd.openxmlformats-', 'application/vnd.oasis.opendocument.',
+                'application/vnd.ms-word', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint',
+                'application/vnd.apple.pages', 'application/vnd.apple.numbers', 'application/vnd.apple.keynote', 'application/x-iwork-')
+
+
+def source_kind(name, mime):
+    media = (mime or '').partition(';')[0].strip().lower()
+    suffix = Path(name or '').suffix.lower().lstrip('.')
+    if suffix in ('zip', 'gz', 'tar', 'bz2', 'xz', '7z', 'rar') or media.startswith(('image/', 'audio/', 'video/', 'font/')):
+        return None
+    if media in GENERIC_TYPES or media in OPAQUE_TYPES:
+        guessed = mimetypes.guess_type('file.' + suffix)[0] if suffix else None
+        if media in OPAQUE_TYPES and not (guessed == 'application/epub+zip' or (guessed or '').startswith(OFFICE_TYPES)):
+            return None
+        if suffix in DOCUMENT_SUFFIXES or (guessed or '').startswith('text/'):
+            if guessed == 'text/plain' and suffix == 'txt':
+                return guessed
+            return guessed if guessed and guessed not in GENERIC_TYPES and guessed not in OPAQUE_TYPES else suffix
+    if media.startswith(('text/', *OFFICE_TYPES)) or media.endswith(('+xml', '+json')):
+        return media
+    if media in ('application/pdf', 'application/epub+zip', 'application/json', 'application/xml',
+                 'application/msword', 'application/rtf', 'application/postscript'):
+        return media
+    return suffix if suffix in DOCUMENT_SUFFIXES else None
+
+
 ENQUEUE = """
     INSERT INTO pdf_naming_originals(id,name) VALUES(NEW.id,NEW.name)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name;
     INSERT INTO pdf_naming_queue(id,enabled) SELECT NEW.id,enabled FROM pdf_naming_settings WHERE id=1
         ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,existing=0;
 """
-
-
-def media_type(column):
-    return f"lower(trim(substr({column},1,instr({column}||';',';')-1)))"
 
 
 def initialize(db):
@@ -101,20 +132,26 @@ def initialize_pdf_schema(db):
 
 
 def initialize_document_formats(db):
-    # The trigger and the initial backfill are installed in the same transaction.
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='source_naming_new'").fetchone():
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='source_document_new'").fetchone():
         return
-    document = f"{media_type('NEW.mime')} IN ({DOCUMENT_TYPES})"
-    db.execute(f"CREATE TRIGGER source_naming_new AFTER INSERT ON attachments WHEN {document} BEGIN {ENQUEUE} END")
-    db.execute(f"""CREATE TRIGGER source_naming_replaced AFTER UPDATE OF path ON attachments
+    db.execute('DROP TRIGGER IF EXISTS source_naming_new')
+    db.execute('DROP TRIGGER IF EXISTS source_naming_replaced')
+    # Inspect the recorded name, format, and link mode in plan(), after the ingester has
+    # finished writing its metadata. Older PDF triggers retain their pinned off behavior.
+    document = """lower(NEW.mime) != 'application/pdf' AND lower(NEW.mime) NOT GLOB 'image/*'
+        AND lower(NEW.mime) NOT GLOB 'audio/*' AND lower(NEW.mime) NOT GLOB 'video/*'
+        AND lower(NEW.mime) NOT GLOB 'font/*' AND lower(NEW.name) NOT GLOB '*.zip'"""
+    db.execute(f"CREATE TRIGGER source_document_new AFTER INSERT ON attachments WHEN {document} BEGIN {ENQUEUE} END")
+    db.execute(f"""CREATE TRIGGER source_document_replaced AFTER UPDATE OF path ON attachments
         WHEN OLD.path!=NEW.path AND {document} AND instr(substr(NEW.path,7),'/')=0
         BEGIN {ENQUEUE} END""")
-    db.execute(f"""INSERT OR IGNORE INTO pdf_naming_originals(id,name)
-        SELECT id,name FROM attachments WHERE {media_type('mime')} IN ({DOCUMENT_TYPES})""")
-    if db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]:
-        db.execute(f"""INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing)
-            SELECT id,1,1 FROM attachments
-            WHERE {media_type('mime')} IN ({DOCUMENT_TYPES}) AND instr(substr(path,7),'/')=0""")
+    enabled = db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]
+    for key, name, mime, path in db.execute("""SELECT a.id,a.name,a.mime,a.path FROM attachments a
+            LEFT JOIN pdf_naming_originals o USING(id) WHERE o.id IS NULL"""):
+        if source_kind(name, mime):
+            db.execute('INSERT OR IGNORE INTO pdf_naming_originals VALUES(?,?)', (key, name))
+            if enabled and path.count('/') == 1:
+                db.execute('INSERT OR IGNORE INTO pdf_naming_queue VALUES(?,1,1)', (key,))
 
 
 def queue_import(db, key, enabled):
@@ -146,9 +183,7 @@ def set_setting(db, enabled):
         db.execute('UPDATE pdf_naming_settings SET enabled=? WHERE id=1', (int(enabled),))
         if enabled:
             # Files already awaiting placement retain the policy pinned for their capture or batch.
-            db.execute(f"""INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing)
-                SELECT id,1,1 FROM attachments WHERE lower(mime)='application/pdf' OR
-                {media_type('mime')} IN ({DOCUMENT_TYPES})""")
+            db.execute('INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing) SELECT id,1,1 FROM pdf_naming_originals')
         else:
             # Previously confirmed per-import choices remain in force for newly installed files.
             db.execute('DELETE FROM pdf_naming_queue WHERE existing=1')
@@ -183,10 +218,12 @@ def file_extension(source, original, mime):
     sync_staging = re.fullmatch(r'files/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.sync', source)
     if sync_staging:
         stored = ''
-    generic = mime in ('text/plain', 'application/octet-stream')
+    generic = mime in GENERIC_TYPES
+    if (generic or mime in OPAQUE_TYPES) and label.lower().lstrip('.') in DOCUMENT_SUFFIXES:
+        return label
     if stored and (stored.lower() == label.lower() or generic):
         return stored
-    if generic and label and (sync_staging or source.startswith('files/import-')) and not stored:
+    if generic and label and not stored:
         # Imported bytes are addressed by their digest; the original filename carries the suffix.
         return label
     valid = mimetypes.guess_all_extensions(mime, strict=False)
@@ -214,18 +251,19 @@ def name_parts(db, key, owner, original, enabled, mime):
     if enabled and title and parent.get('itemType') not in ('attachment', 'note', 'annotation'):
         # Preserve explicitly labelled supplements and secondary files even when the primary arrived later.
         candidates = db.execute(
-            f"""SELECT a.id,coalesce(o.name,a.name),coalesce(json_extract(f.data,'$.title'), json_extract(i.data,'$.title'))
+            """SELECT a.id,coalesce(o.name,a.name),coalesce(json_extract(f.data,'$.title'), json_extract(i.data,'$.title')),a.mime
             FROM attachments a LEFT JOIN pdf_naming_originals o ON o.id=a.id
             LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
-            WHERE a.item_id=? AND {media_type('a.mime')}=?
+            WHERE a.item_id=? AND coalesce(json_extract(f.data,'$.linkMode'),json_extract(i.data,'$.linkMode'),'')!='embedded_image'
             AND coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)=0 ORDER BY a.rowid""",
-            (owner, mime.partition(';')[0].strip().lower()),
+            (owner,),
         )
+        kind = source_kind(original, mime)
         primary = next(
             (
                 k
-                for k, label, attachment_title in candidates
-                if not re.search(
+                for k, label, attachment_title, candidate_mime in candidates
+                if source_kind(label, candidate_mime) == kind and not re.search(
                     r'\b(?:suppl(?:ement(?:al|ary)?|\.)?|appendi(?:x|ces)|supporting(?: information| material)?|ancillary)\b',
                     (str(label or '') + ' ' + str(attachment_title or '')).replace('_', ' '),
                     re.I,
@@ -290,8 +328,10 @@ def identity(info):
 
 def keyed(db, key):
     return db.execute(
-        """SELECT a.item_id,a.path,a.name,o.name,q.enabled,a.mime FROM pdf_naming_queue q
-        JOIN attachments a ON a.id=q.id JOIN pdf_naming_originals o ON o.id=q.id WHERE q.id=?""",
+        """SELECT a.item_id,a.path,a.name,o.name,q.enabled,a.mime,
+        coalesce(json_extract(f.data,'$.linkMode'),json_extract(i.data,'$.linkMode')) FROM pdf_naming_queue q
+        JOIN attachments a ON a.id=q.id JOIN pdf_naming_originals o ON o.id=q.id
+        LEFT JOIN items i ON i.id=q.id LEFT JOIN web_file_data f ON f.key=q.id WHERE q.id=?""",
         (key,),
     ).fetchone()
 
@@ -351,7 +391,7 @@ class NameIndex:
             self.disk[folder] = self.signature(fd), old[1]
 
 
-def choose_path(db, root, key, source, year, stem, index, extension):
+def choose_path(db, root, key, source, year, stem, index, extension, siblings=()):
     folder = 'files/' + year
     claimed = index.database(db, folder)
     with parent_fd(root, folder + '/placeholder', create=True) as (fd, _):
@@ -363,7 +403,7 @@ def choose_path(db, root, key, source, year, stem, index, extension):
         suffix = '' if i == 0 else ' [' + identifier + ('' if i == 1 else '-' + str(i)) + ']'
         name = managed_name(stem, suffix, extension)
         taken = disk.get(fold(name), set())
-        if not (taken - {current}) and not (claimed.get(fold(name), set()) - {key}):
+        if fold(name) not in siblings and not (taken - {current}) and not (claimed.get(fold(name), set()) - {key}):
             dest = folder + '/' + name
             if fold(source) == fold(dest):
                 return source
@@ -382,8 +422,9 @@ def plan(db, root, key, index=None):
             return previous
         if not row:
             return None
-        owner, source, _label, original, enabled, mime = row
-        if not enabled and mime.partition(';')[0].strip().lower() != 'application/pdf':
+        owner, source, _label, original, enabled, mime, mode = row
+        kind = source_kind(original, mime)
+        if mode == 'embedded_image' or not kind or (not enabled and kind != 'application/pdf'):
             db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
             return None
         with parent_fd(root, source) as (fd, name):
@@ -392,7 +433,17 @@ def plan(db, root, key, index=None):
         extension = file_extension(source, original, mime)
         if len(extension.encode()) > 80:
             extension = ''
-        target = choose_path(db, root, key, source, year, stem, index, extension)
+        siblings = ()
+        if kind == 'application/pdf' and has_table(db, 'zotero_pdf_bundles'):
+            bundle = db.execute('SELECT primary_path,path FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
+            if bundle:
+                from pdf_bundle import managed_reader, members, sibling_names
+                try:
+                    with managed_reader(root, bundle[1]) as reader, zipfile.ZipFile(reader) as archive:
+                        siblings = sibling_names(members(archive, bundle[0]), bundle[0])
+                except (ValueError, zipfile.BadZipFile) as exc:
+                    raise NamingError('Invalid PDF companion archive.') from exc
+        target = choose_path(db, root, key, source, year, stem, index, extension, siblings)
         if target == source:
             update_names(db, key, owner, source, target)
             db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))

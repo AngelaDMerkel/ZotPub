@@ -1,4 +1,5 @@
 """Inspect the primary document in a Zotero Storage snapshot without extracting it."""
+import base64
 import copy
 import hashlib
 import shutil
@@ -6,9 +7,11 @@ import json
 import os
 import sys
 import zipfile
-from pathlib import PurePosixPath
+import unicodedata
+from pathlib import Path, PurePosixPath
 
 from desktop_data import safe_name, zip_members
+from pdf_bundle import new_output, sibling_names
 
 
 def primary_digest(path, filename):
@@ -32,12 +35,14 @@ def renamed_archive(source, primary, filename, destination):
     with zipfile.ZipFile(source) as archive:
         entries = zip_members(archive)
         renamed = str(PurePosixPath(primary).with_name(filename))
-        if primary not in entries or renamed in entries or sum(i.file_size for i in entries.values()) > 1024**3:
+        if (primary not in entries or unicodedata.normalize('NFC', filename).casefold() in sibling_names(entries, primary)
+                or sum(i.file_size for i in entries.values()) > 1024**3):
             raise ValueError('The snapshot cannot be packaged with this filename.')
-        with zipfile.ZipFile(destination, 'x', compression=zipfile.ZIP_DEFLATED) as out:
+        with new_output(Path(destination)) as writer, zipfile.ZipFile(writer, 'w', compression=zipfile.ZIP_DEFLATED) as out:
             for name, info in entries.items():
                 entry = copy.copy(info)
-                entry.filename = renamed if name == primary else name
+                if name == primary:
+                    entry.filename = base64.b64encode(renamed.encode()).decode() + '%ZB64' if renamed.endswith('%ZB64') else renamed
                 with archive.open(info) as reader, out.open(entry, 'w') as writer:
                     shutil.copyfileobj(reader, writer, length=256 * 1024)
     def digest(algorithm):

@@ -1192,6 +1192,7 @@ class DirectoryImport(DesktopLibraryFixture):
         (root / 'article').mkdir()
         (root / 'paper.pdf').rename(root / 'article/paper.pdf')
         companions = {'article/' + primary.name: b'different PDF using the assigned name',
+                      'article/' + primary.stem.upper() + ' [ATTACH01].PDF/note.txt': b'directory collision',
                       'data/tables/results.csv': b'1,2,3\n', '.assets/graph.png': b'figure', 'literal%ZB64': b'bytes'}
         for name, contents in companions.items():
             member = root / name
@@ -1210,7 +1211,17 @@ class DirectoryImport(DesktopLibraryFixture):
         row = self.dst.execute('SELECT primary_path,path,sha256 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
         self.assertEqual(row[0], 'article/paper.pdf')
         self.assertEqual(engine.digest_file(self.data / row[1]), row[2])
+        primary = self.data / self.dst.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
+        self.assertTrue(primary.name.endswith(' [ATTACH01-2].pdf'), primary.name)
         self.assertEqual(primary.read_bytes(), b'%PDF-local')
+        # Cloud transfer can use exactly this basename in the original relative folder.
+        from sync_snapshot import renamed_archive
+        transport = self.data.parent / 'transfer.zip'
+        renamed_archive(self.data / row[1], row[0], primary.name, transport)
+        with zipfile.ZipFile(transport) as packed:
+            self.assertEqual(packed.read('article/' + primary.name), b'%PDF-local')
+            self.assertEqual(packed.read('article/' + (self.data / current).name), b'different PDF using the assigned name')
+            self.assertEqual(packed.read(engine.shared.zip_members(packed)['literal%ZB64']), b'bytes')
         self.assertEqual(self.run_job('import')['verified'], imported['verified'])
         self.assertEqual(self.dst.execute('SELECT path FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone(), (row[1],))
         # Export takes the current main document while leaving the archived supplements intact.
@@ -1220,8 +1231,8 @@ class DirectoryImport(DesktopLibraryFixture):
         with contextlib.closing(sqlite3.connect(export / 'zotero.sqlite')) as db:
             external, path = db.execute("""SELECT p.key,a.path FROM itemAnnotations n
                 JOIN itemAttachments a ON a.itemID=n.parentItemID JOIN items p ON p.itemID=a.itemID""").fetchone()
-        self.assertEqual(path, 'storage:article/paper.pdf')
-        expected = {**companions, 'article/paper.pdf': b'%PDF-edited'}
+        self.assertEqual(path, 'storage:article/' + primary.name)
+        expected = {**companions, 'article/' + primary.name: b'%PDF-edited'}
         files = export / 'storage' / external
         self.assertEqual({f.relative_to(files).as_posix(): f.read_bytes() for f in files.rglob('*') if f.is_file()}, expected)
         fresh = self.data.parent / 'restored'

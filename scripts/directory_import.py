@@ -784,6 +784,15 @@ def retain_bundle(dst, root, key, spec, created):
         raise Problem('verification', 'PDF bundle checksum verification failed for ' + key + '.')
     dst.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
                 (key, spec['relative'], archive, spec['bundleSHA'], spec['primaryMD5']))
+    # A plain PDF imported by an earlier version may already occupy a name used
+    # by a recovered companion. Let the naming worker reserve a safe primary basename.
+    name, = dst.execute('SELECT name FROM attachments WHERE id=?', (key,)).fetchone()
+    companions = (member for member, _ in spec['bundleSignature'][1])
+    # A move planned before the companions arrived must also choose a new collision-safe target.
+    dst.execute('UPDATE pdf_naming_moves SET enabled=-1 WHERE id=?', (key,))
+    if pdf_naming.fold(name) in pdf_bundle.sibling_names(companions, spec['relative']):
+        dst.execute('INSERT OR IGNORE INTO pdf_naming_originals VALUES(?,?)', (key, spec['name']))
+        dst.execute('INSERT OR IGNORE INTO pdf_naming_queue(id,enabled) SELECT ?,enabled FROM pdf_naming_settings', (key,))
     # An upgrade of an existing plain PDF changes what sync and export can transfer.
     dst.execute('UPDATE attachments SET path=path WHERE id=?', (key,))
 

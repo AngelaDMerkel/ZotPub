@@ -88,6 +88,16 @@ def archive_signature(primary, checks):
     return str(PurePosixPath(primary).parent), tuple(sorted((k, v) for k, v in checks.items() if k != primary))
 
 
+def sibling_names(names, primary):
+    parent = PurePosixPath(unicodedata.normalize('NFC', primary)).parent
+    siblings = set()
+    for name in names:
+        path = PurePosixPath(unicodedata.normalize('NFC', name))
+        if name != primary and path != parent and path.is_relative_to(parent):
+            siblings.add(path.relative_to(parent).parts[0].casefold())
+    return siblings
+
+
 def current_signature(db, root, key):
     row = db.execute('SELECT primary_path,path,sha256 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
     if not row:

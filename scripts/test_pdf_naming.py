@@ -149,6 +149,32 @@ class PDFNaming(unittest.TestCase):
                 self.assertEqual(data['parentItem'], 'PARENT01')
         self.assertEqual(self.path('IMAGE001'), image)
 
+    def test_generic_source_documents_keep_extensions_and_exclude_embedded_assets_and_archives(self):
+        naming.initialize(self.db)
+        names = {
+            'WORD0001': ('draft.docx', 'application/octet-stream', 'files/id1'),
+            'WORD0002': ('Supplement B.docx', 'application/zip', 'files/id2'),
+            'BIB00001': ('citations.bib', 'text/plain', 'files/id3'),
+            'TABLE001': ('table.csv', 'text/csv', 'files/id4'),
+            'ASSET001': ('note.txt', 'text/plain', 'files/embedded'),
+            'OPAQUE01': ('report.html.zip', 'application/zip', 'files/packed'),
+            'BINARY01': ('file.bin', 'application/octet-stream', 'files/blob'),
+        }
+        for key, (name, mime, path) in names.items():
+            self.add(key, name=name, mime=mime, path=path)
+        with self.db:
+            self.db.execute("UPDATE items SET data=json_set(data,'$.linkMode','embedded_image') WHERE id='ASSET001'")
+        self.assertEqual(self.drain()['renamed'], 4)
+        for key, suffix in [('WORD0001','.docx'), ('BIB00001','.bib'), ('TABLE001','.csv')]:
+            self.assertEqual(self.path(key), 'files/2024/Chen - 2024 - Mapping the urban forest' + suffix)
+        self.assertEqual(self.path('WORD0002'), 'files/2024/Supplement B.docx')
+        for key in ('ASSET001','OPAQUE01','BINARY01'):
+            self.assertEqual(self.path(key), names[key][2])
+        naming.set_setting(self.db, False)
+        original = self.add('TABLE002', name='Table 2.csv', mime='text/csv', path='files/id5')
+        self.drain()
+        self.assertEqual(self.path('TABLE002'), original)
+
     def test_source_files_replace_in_place_and_use_current_policy(self):
         naming.initialize(self.db)
         self.add('SNAP0001', name='Snapshot.html', mime='text/html', path='files/site.html')
@@ -190,7 +216,7 @@ class PDFNaming(unittest.TestCase):
     def test_document_migration_backfills_flat_files_once_and_handles_collisions(self):
         naming.initialize(self.db)
         # Recreate an installation with the previous PDF-only triggers.
-        self.db.executescript('DROP TRIGGER source_naming_new; DROP TRIGGER source_naming_replaced;')
+        self.db.executescript('DROP TRIGGER source_document_new; DROP TRIGGER source_document_replaced;')
         self.parent('PARENT02')
         self.add('EPUB0001', name='journal.epub', mime='application/epub+zip', path='files/book1.epub')
         self.add('EPUB0002', owner='PARENT02', name='journal.epub', mime='application/epub+zip', path='files/book2.epub')
