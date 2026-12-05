@@ -1252,6 +1252,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
     target = shared.confined(data, 'library.sqlite')
     if not target.is_file() or target.samefile(shared.confined(source, 'zotero.sqlite')):
         raise Problem('invalid', 'Choose a separate, initialized NAS library.')
+    expected = import_scratch.library_identity(data) if group else import_scratch.service_mount(manifest)
+    import_scratch.check_mount(data, expected)
     mode = 'ro' if command == 'scan' else 'rw'
     with (
         contextlib.closing(open_source(source, source_bytes)) as src,
@@ -1291,7 +1293,9 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
         report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
         output = shared.confined(data, 'files')
-        output.mkdir(exist_ok=True)
+        if expected is None:
+            output.mkdir(exist_ok=True)
+        import_scratch.check_mount(data, expected)
         with (import_scratch.workspace(output, '.import-', scratch) as temp,
               import_scratch.Publications(None if private_group else scratch, data, temp, group) as created):
             available = {key: spec for key, spec in attachments.items() if 'source' in spec and key not in held}
@@ -1380,10 +1384,12 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     dst.execute('UPDATE web_clock SET batch=NULL WHERE id=1')
                 if before_commit:
                     before_commit()
+                import_scratch.check_mount(data, expected or created.mount)
                 dst.commit()
             except BaseException:
                 # A NAS editor can replace or edit a published file before the transaction commits.
                 try:
+                    import_scratch.check_mount(data, expected or created.mount)
                     for relative, published in created:
                         with pdf_naming.parent_fd(data, relative) as (fd, name):
                             current = pdf_naming.entry(fd, name)
@@ -1395,6 +1401,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 created.rolled_back = True
                 raise
             finally:
+                import_scratch.check_mount(data, expected or created.mount)
                 pdf_bundle.recover_stages(dst, data)
         pdf_bundle.clean_archives(dst, data)
         for key, spec in available.items():
@@ -1435,7 +1442,7 @@ def main():
         # Filesystem errors can contain internal absolute staging paths.
         detail = (
             str(exc)
-            if isinstance(exc, shared.ImportProblem)
+            if isinstance(exc, (shared.ImportProblem, import_scratch.MountChanged))
             else 'Invalid or unreadable Zotero database or attachment.'
         )
         output_json(args.report, dict(error=detail, code='invalid'))

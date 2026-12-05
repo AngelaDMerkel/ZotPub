@@ -52,6 +52,18 @@ class DirectoryImport(DesktopLibraryFixture):
             'resolutions': {},
         }
 
+    def test_worker_rejects_replacement_of_the_service_files_directory(self):
+        files = self.data / 'files'
+        files.mkdir(exist_ok=True)
+        self.manifest['libraryMount'] = [
+            f'{p.stat().st_dev}:{p.stat().st_ino}' for p in (self.data, files, self.data / 'library.sqlite')]
+        files.rename(self.data / 'offline')
+        files.mkdir()
+        with self.assertRaisesRegex(engine.import_scratch.MountChanged, 'storage changed'):
+            self.run_job('import')
+        self.assertEqual(list(files.iterdir()), [])
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
+
     def test_epub_with_nested_data_is_one_editable_attachment_on_replay(self):
         folder = self.source / 'storage' / 'BOOKFILE'
         (folder / 'dataset').mkdir(parents=True)

@@ -9,6 +9,7 @@ import {
   collections,
   createCollection,
   listItems,
+  libraryMount,
   openLibrary,
   readItem,
   RequestError,
@@ -56,6 +57,7 @@ const directoryImports = createDirectoryImports(personalDir, {
   getRenameSourceFiles: personal.naming.enabled,
   getDeduplicateImports: () => dedupSetting.get()?.data !== 'false',
   getVerifiedGroups: groups.verifiedImport,
+  libraryMount: libraryMount(catalog),
 });
 let stopping = false;
 const maxSize = 128 * 1024 * 1024;

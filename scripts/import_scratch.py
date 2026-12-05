@@ -28,11 +28,33 @@ def library_identity(root):
     return [identity(root), identity(root / 'library.sqlite'), identity(root / 'files')]
 
 
+class MountChanged(ValueError):
+    pass
+
+
+def service_mount(manifest):
+    # The HTTP service records root, files, catalog. The import journal uses root, catalog, files.
+    mount = manifest.get('libraryMount')
+    return [[int(n) for n in mount[i].split(':')] for i in (0, 2, 1)] if mount else None
+
+
+def check_mount(root, expected):
+    if expected is None:
+        return
+    try:
+        if library_identity(root) == expected:
+            return
+    except OSError:
+        pass
+    raise MountChanged('The library storage changed during import. Restore the configured mount and retry.')
+
+
 class Publications(list):
     """In-memory receipts handle a normal rollback; a web job journals links before creating them."""
     def __init__(self, scratch, root, stage, group):
         super().__init__()
         self.scratch, self.root, self.stage, self.group = scratch, root, stage, group
+        self.mount = library_identity(root)
         self.stream = None
         self.rolled_back = False
 
@@ -54,6 +76,7 @@ class Publications(list):
         os.fsync(self.stream.fileno())
 
     def plan(self, key, checksum, name, source):
+        check_mount(self.root, self.mount)
         if self.scratch is None:
             return
         if self.stream is None:
@@ -61,7 +84,7 @@ class Publications(list):
             folder.mkdir(mode=0o700, exist_ok=True)
             self.record = folder / uuid4().hex
             self.stream = self.record.open('x')
-            self.line([self.group, library_identity(self.root), str(self.stage), identity(self.stage)])
+            self.line([self.group, self.mount, str(self.stage), identity(self.stage)])
             directory_sync(folder)
             directory_sync(self.scratch)
         self.line([name, key, checksum, source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns])

@@ -280,7 +280,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: () => Promise<GroupAccess | undefined> } = {},
+  options: { script?: string; python?: string; libraryMount?: string[]; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: () => Promise<GroupAccess | undefined> } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -848,6 +848,7 @@ export function createDirectoryImports(
     const scratch = join(p.temp, 'worker');
     privateDir(scratch);
     atomicJson(p.manifest, {
+      libraryMount: options.libraryMount,
       files,
       resolutions,
       ...(requested.allowMissing ? { allowMissing: true } : {}),
