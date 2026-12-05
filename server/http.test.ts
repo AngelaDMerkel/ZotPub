@@ -511,6 +511,13 @@ test('native file redirects describe the transport and authorize that revision f
     assert.equal((await fetch(location.origin + location.pathname)).status, 401);
     writeFileSync(join(root, 'files', key), Buffer.from('revised'));
     assert.equal((await fetch(location)).status, 412);
+    const changed = await (await fetch(live.origin + '/zapi/users/1/items?format=versions&since=' + meta.version, {headers})).json();
+    assert(changed[key] > meta.version);
+    const updated = await (await fetch(api, {headers})).json();
+    assert.equal(updated.version, changed[key]);
+    const bytesNow = await fetch(api + '/file', {headers, redirect:'manual'});
+    assert.equal(updated.data.md5, createHash('md5').update('revised').digest('hex'));
+    assert.equal(bytesNow.headers.get('zotero-file-md5'), updated.data.md5);
   }
 });
 

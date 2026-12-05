@@ -168,7 +168,7 @@ async function inspectFile(path: string, signal: AbortSignal, requireSignature: 
   }
 }
 
-function storedArchive(db: DatabaseSync, key: string) {
+export function storedArchive(db: DatabaseSync, key: string) {
   if (!hasTable(db, 'zotero_zip_formats')) return;
   return db.prepare(
     `SELECT z.primaryPath FROM zotero_zip_formats z JOIN attachments a USING(id)
@@ -190,6 +190,10 @@ async function archiveInfo<T>(dir: string, key: string, path: string, filename: 
 
 type Archived = { primary: string; size: number; md5: string; archive_sha256: string; companions: string[] };
 
+export function measureArchivedFile(dir: string, key: string, path: string, member: string, signal: AbortSignal) {
+  return archiveInfo<Archived>(dir, key, path, member, signal);
+}
+
 async function verifyReplacement(db: DatabaseSync, dir: string, key: string, signal: AbortSignal, incomingArchive: boolean) {
   const previous = stored(db, key);
   if (!previous) return;
@@ -199,7 +203,7 @@ async function verifyReplacement(db: DatabaseSync, dir: string, key: string, sig
     const path = existingManagedFile(dir, relative);
     const stamp = currentStamp(path);
     const member = storedArchive(db, key);
-    const archive = member ? await archiveInfo<Archived>(dir, key, relative, member, signal) : undefined;
+    const archive = member ? await measureArchivedFile(dir, key, relative, member, signal) : undefined;
     const file = archive || await inspectFile(path, signal, false);
     const md5 = file.md5;
     const bundle = incomingArchive ? pdfBundle(db, key, dir) : undefined;

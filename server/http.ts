@@ -243,6 +243,13 @@ const server = createServer(async (req, res) => {
     if (path.startsWith('/zapi/')) {
       const normalized = new URL(path.slice(5) + url.search, origin);
       const download = /^\/(?:users\/1|groups\/[0-9]+)\/items\/([\w-]+)\/file\/?$/.exec(normalized.pathname);
+      if (read) {
+        const items = /^\/(?:users\/1|groups\/\d+)\/items\/([^/]+)(?:\/file(?:\/|$)|\/?$)/.exec(normalized.pathname);
+        const single = items && !['top','trash'].includes(items[1]) ? items[1] : undefined;
+        if (single || /^\/(?:users\/1|groups\/\d+)\/(?:items|collections|deleted)(?:\/|$)/.test(normalized.pathname)) {
+          await library.revisions.refresh(single);
+        }
+      }
       if (read && download) {
         await downloads.serve(req, res, library, download[1], {redirect: origin});
         return;
