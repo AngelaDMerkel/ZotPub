@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { connector } from './connector.ts';
+import { ensureWebVersions } from './web-versions.ts';
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'nas-connector-test-'));
@@ -268,4 +269,30 @@ test('upstream translation server imports bibliography files through the connect
       assert.equal(link.url, 'https://example.org/article.pdf');
     }
   }
+});
+
+test('the Connector drops trashed destinations, including nested collections and in-flight imports', async t => {
+  const f = fixture();
+  t.after(f.close);
+  ensureWebVersions(f.db);
+  await f.post('saveItems', { sessionID: 'one', items: [{ id: '1', itemType: 'book', title: 'First' }] });
+  await f.post('updateSession', { sessionID: 'one', target: 'CBBBBBBBB' });
+  const translate = t.mock.method(globalThis, 'fetch', async () => {
+    f.db.exec(`INSERT INTO web_collection_data VALUES('AAAAAAAA','{"deleted":1}')`);
+    return Response.json([{ key: 'BOOK', itemType: 'book', title: 'Deferred' }]);
+  });
+  const response = await connector(new Request('http://local/connector/import?session=deferred', {
+    method: 'POST', body: 'sample',
+  }), f.db, f.dir);
+  translate.mock.restore();
+  assert.equal(response.status, 409);
+  assert.equal(f.db.prepare("SELECT 1 FROM connector_sessions WHERE id='deferred'").get(), undefined);
+  const selected = await (await f.post('getSelectedCollection', {})).json();
+  assert.equal(selected.id, null);
+  assert.deepEqual(selected.targets.map((v: { id: string }) => v.id), ['L1', 'CZZZZZZZZ']);
+  assert.equal((await f.post('updateSession', { sessionID: 'one', target: 'CBBBBBBBB' })).status, 400);
+  await f.post('saveItems', { sessionID: 'two', items: [{ id: '2', itemType: 'book', title: 'Second' }] });
+  assert.equal(f.db.prepare("SELECT target FROM connector_sessions WHERE id='two'").get()?.target, 'L1');
+  f.db.exec("DELETE FROM web_collection_data WHERE key='AAAAAAAA'");
+  assert.equal((await (await f.post('getSelectedCollection', {})).json()).id, 'CBBBBBBBB');
 });

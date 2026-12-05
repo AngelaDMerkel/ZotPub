@@ -158,6 +158,7 @@ function updatePromotedNote(db: DatabaseSync, session: string, row: SavedItem, n
 
 function init(db: DatabaseSync) {
   if (initialized.has(db)) return;
+  ensureWebVersions(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS connector_sessions (
       id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, target TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
@@ -175,6 +176,14 @@ function init(db: DatabaseSync) {
     );
     CREATE TABLE IF NOT EXISTS connector_settings (id INTEGER PRIMARY KEY CHECK(id = 1), target TEXT NOT NULL);
     INSERT OR IGNORE INTO connector_settings VALUES (1, 'L1');
+    CREATE VIEW IF NOT EXISTS connector_destinations AS
+      WITH RECURSIVE visible AS (
+        SELECT c.id,c.name,c.parent_id FROM collections c LEFT JOIN web_collection_data d ON d.key=c.id
+        WHERE NOT coalesce(json_extract(d.data,'$.deleted'),0)
+      ), active AS (
+        SELECT * FROM visible WHERE parent_id IS NULL
+        UNION ALL SELECT c.* FROM visible c JOIN active p ON c.parent_id=p.id
+      ) SELECT * FROM active;
   `);
   ensureMembershipOwnership(db);
   ensurePromotedNotes(db);
@@ -183,14 +192,14 @@ function init(db: DatabaseSync) {
 
 function target(db: DatabaseSync) {
   const value = db.prepare('SELECT target FROM connector_settings WHERE id=1').get()!.target as string;
-  return value !== rootTarget && !db.prepare('SELECT 1 FROM collections WHERE id=?').get(value.slice(1))
+  return value !== rootTarget && !db.prepare('SELECT 1 FROM connector_destinations WHERE id=?').get(value.slice(1))
     ? rootTarget
     : value;
 }
 
 function selected(db: DatabaseSync) {
   const selectedId = target(db);
-  const rows = db.prepare('SELECT id,name,parent_id FROM collections ORDER BY name COLLATE NOCASE, id')
+  const rows = db.prepare('SELECT id,name,parent_id FROM connector_destinations ORDER BY name COLLATE NOCASE, id')
     .all() as Collection[];
   const children = new Map<string | null, Collection[]>();
   for (const row of rows) {
@@ -350,7 +359,7 @@ async function importCitations(req: Request, db: DatabaseSync) {
   const items = records;
   return transaction(db, () => {
     if (beginSession(db, sessionID, fingerprint, destination)) {
-      if (destination !== rootTarget && !db.prepare('SELECT 1 FROM collections WHERE id=?').get(destination.slice(1))) {
+      if (destination !== rootTarget && !db.prepare('SELECT 1 FROM connector_destinations WHERE id=?').get(destination.slice(1))) {
         throw new BadRequest('COLLECTION_NOT_FOUND', 409);
       }
       const session = readSession(db, sessionID);
@@ -393,7 +402,7 @@ function updateSession(db: DatabaseSync, data: Fields) {
     const s = readSession(db, id);
     if (
       dest !== rootTarget &&
-      (!dest.startsWith('C') || !db.prepare('SELECT 1 FROM collections WHERE id=?').get(dest.slice(1)))
+      (!dest.startsWith('C') || !db.prepare('SELECT 1 FROM connector_destinations WHERE id=?').get(dest.slice(1)))
     ) {
       throw new BadRequest('COLLECTION_NOT_FOUND');
     }
@@ -563,7 +572,6 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         path,
       );
       if (filename !== name) {
-        ensureWebVersions(db);
         db.prepare('INSERT INTO web_file_data(key,data) VALUES(?,?)').run(
           id,
           JSON.stringify({ title: name }),
