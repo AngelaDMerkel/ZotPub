@@ -43,6 +43,59 @@ const imported = await fetch(base + '/connector/import?session=release-check', {
 assert.equal(imported.status, 201);
 const rows = await (await fetch(base + '/zapi/users/1/items/top', {headers})).json();
 assert.equal(rows[0].data.title, 'Release check');
+// Follow the pinned Web Library's file import request and subsequent Web API write.
+const browserHeaders = {
+  Authorization: 'Basic ' + Buffer.from('library:' + process.env.LIBRARY_TOKEN).toString('base64'),
+  Origin: base,
+};
+const citationText = 'TY  - JOUR\nTI  - Web Library release check\nAU  - Lee, Dana\n' +
+  'N1  - Release note\nL1  - https://example.org/article.pdf\nER  -\n';
+const converted = await fetch(base + '/import', {
+  method: 'POST', headers: {...browserHeaders, 'Content-Type': 'text/plain'},
+  body: new TextEncoder().encode(citationText),
+});
+assert.equal(converted.status, 200);
+const citations = await converted.json();
+assert.deepEqual(citations.map(item => item.itemType).sort(), ['attachment', 'journalArticle', 'note']);
+const savedBeforeWrite = await fetch(base + '/zapi/users/1/items', {headers: browserHeaders});
+assert.equal(savedBeforeWrite.status, 200);
+assert.equal((await savedBeforeWrite.json()).length, 1);
+
+const collection = await fetch(base + '/zapi/users/1/collections', {
+  method: 'POST', headers: {...browserHeaders, 'Content-Type': 'application/json'},
+  body: JSON.stringify([{name: 'Web Library imports'}]),
+});
+assert.equal(collection.status, 200);
+const collectionKey = (await collection.json()).success[0];
+assert.ok(collectionKey);
+citations.find(item => !item.parentItem).collections = [collectionKey];
+citations.sort((a, b) => Number(Boolean(a.parentItem)) - Number(Boolean(b.parentItem)));
+const saved = await fetch(base + '/zapi/users/1/items', {
+  method: 'POST', headers: {...browserHeaders, 'Content-Type': 'application/json'},
+  body: JSON.stringify(citations),
+});
+assert.equal(saved.status, 200);
+const receipt = await saved.json();
+assert.deepEqual(receipt.failed, {});
+const parentKey = receipt.success[0];
+assert.equal(citations[0].key, parentKey);
+const parent = await fetch(base + '/zapi/users/1/items/' + parentKey, {headers: browserHeaders});
+assert.equal(parent.status, 200);
+const {data} = await parent.json();
+assert.equal(data.title, 'Web Library release check');
+assert.deepEqual(data.collections, [collectionKey]);
+assert.equal(data.creators[0].lastName, 'Lee');
+const children = await fetch(base + '/zapi/users/1/items/' + parentKey + '/children', {headers: browserHeaders});
+assert.equal(children.status, 200);
+const childItems = await children.json();
+assert.deepEqual(childItems.map(item => item.key).sort(), [receipt.success[1], receipt.success[2]].sort());
+assert.ok(childItems.every(item => item.data.parentItem === parentKey));
+const note = childItems.find(item => item.data.itemType === 'note');
+const attachment = childItems.find(item => item.data.itemType === 'attachment');
+assert.match(note.data.note, /Release note/);
+assert.equal(attachment.data.linkMode, 'linked_url');
+assert.equal(attachment.data.url, 'https://example.org/article.pdf');
+
 const prepared = await fetch(base + '/api/desktop-exports', {method: 'POST', headers});
 assert.equal(prepared.status, 201);
 const archive = await fetch(new URL((await prepared.json()).url, base), {headers});

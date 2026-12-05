@@ -15,6 +15,7 @@ import {
   saveItem,
 } from './library.ts';
 import { connector, connectorHeaders, serverName } from './connector.ts';
+import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
@@ -92,6 +93,28 @@ async function sendWebResponse(res: ServerResponse, response: Response, method: 
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
+}
+async function translateCitationFile(req: IncomingMessage, res: ServerResponse) {
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'text/plain') {
+    throw new RequestError(415, 'Send the citation file as plain text.');
+  }
+  const client = new AbortController();
+  res.once('close', () => client.abort());
+  const body = await readBody(req, citationFileLimit);
+  try {
+    const records = await translateCitationText(new TextDecoder().decode(body), client.signal);
+    return json(res, 200, records);
+  } catch (error) {
+    if (!(error instanceof CitationTranslationError)) throw error;
+    // The native Web Library recognizes an empty array and this exact plain-text error.
+    if (error.code === 'NO_CITATIONS_FOUND') return json(res, 200, []);
+    if (error.code === 'UNRECOGNIZED_CITATION_FILE') {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('No suitable translators found');
+      return;
+    }
+    throw new RequestError(error.code === 'OBJECT_REQUIRED' ? 502 : error.status, error.code);
+  }
 }
 const pdfReader = archivedPdfReader();
 function openAttachment(id: string) {
@@ -214,6 +237,7 @@ const server = createServer(async (req, res) => {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
+    if (path === '/import' && method === 'POST') return await translateCitationFile(req, res);
     if (zoteroSync && path === '/api/zotero-sync') {
       if (method === 'PUT') {
         const body = await readJsonObject(req, 4096);
@@ -242,7 +266,7 @@ const server = createServer(async (req, res) => {
     }
     if (path.startsWith('/api/directory-imports') && await directoryImports.handle(req, res, path)) return;
     if (isConnector) {
-      const limit = path === '/connector/import' ? 5 * 1024 * 1024 : maxSize;
+      const limit = path === '/connector/import' ? citationFileLimit : maxSize;
       const client = new AbortController();
       res.once('close', () => client.abort());
       const result = await connector(await toWebRequest(req, url, limit, client.signal), db, dataDir);

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,12 +11,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
-async function start(root: string, token: string, username = '', password = '') {
+async function start(root: string, token: string, username = '', password = '', extraEnv: NodeJS.ProcessEnv = {}) {
   const entry = fileURLToPath(new URL('./http.ts', import.meta.url));
   const child = spawn(process.execPath, [entry], {
     env: {
       ...process.env, APP_DATA: root, LIBRARY_TOKEN: token, APP_ORIGIN: '', PORT: '0',
-      LIBRARY_USERNAME: username, LIBRARY_PASSWORD: password,
+      LIBRARY_USERNAME: username, LIBRARY_PASSWORD: password, ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -183,6 +183,100 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
   } finally {
     await live.stop();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Web Library file conversion uses the private translator and leaves writes to the client', { timeout: 10000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'nas-citation-import-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const token = randomBytes(32).toString('hex');
+  const translated = [
+    { key: 'TEMPKEY1', itemType: 'journalArticle', title: 'Forêt' },
+    { itemType: 'note', parentItem: 'TEMPKEY1', note: '<p>Field notes</p>' },
+  ];
+  const citation = 'TY  - JOUR\nTI  - Forêt\nER  -\n';
+  const seen: { path?: string; authorization?: string; origin?: string; type?: string; text: string }[] = [];
+  const began = Promise.withResolvers<void>();
+  const disconnected = Promise.withResolvers<void>();
+  const translator = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const text = Buffer.concat(chunks).toString();
+    seen.push({
+      path: req.url, authorization: req.headers.authorization, origin: req.headers.origin,
+      type: req.headers['content-type'], text,
+    });
+    if (text === 'abort') {
+      res.once('close', disconnected.resolve);
+      began.resolve();
+      return;
+    }
+    if (text === 'unsupported') {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end('No suitable translators found');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(text === 'no results' ? [] : translated));
+  });
+  translator.listen(0, '127.0.0.1');
+  await once(translator, 'listening');
+  t.after(() => {
+    translator.close();
+    translator.closeAllConnections();
+  });
+  const address = translator.address();
+  assert.ok(address && typeof address === 'object');
+  const live = await start(root, token, '', '', {
+    TRANSLATION_SERVER_URL: 'http://127.0.0.1:' + address.port,
+  });
+  const authorization = 'Basic ' + Buffer.from('library:' + token).toString('base64');
+  const post = (body: string, options: RequestInit = {}) =>
+    fetch(live.origin + '/import?url=https%3A%2F%2Felsewhere.example', {
+      method: 'POST', body,
+      headers: { 'Content-Type': 'text/plain', origin: live.origin, authorization },
+      ...options,
+    });
+
+  try {
+    assert.equal((await post(citation, { headers: { 'Content-Type': 'text/plain' } })).status, 401);
+    assert.equal((await post(citation, {
+      headers: { 'Content-Type': 'text/plain', origin: 'https://elsewhere.example', authorization },
+    })).status, 403);
+    assert.equal((await post(' ')).status, 400);
+    const oversized = await fetch(live.origin + '/import', {
+      method: 'POST',
+      headers: { authorization, origin: live.origin, 'Content-Type': 'text/plain' },
+      body: 'X'.repeat(5 * 1024 * 1024 + 1),
+    });
+    assert.equal(oversized.status, 413);
+    assert.deepEqual(seen, []);
+
+    const result = await post(citation);
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), translated);
+    assert.deepEqual(seen, [{
+      path: '/import', authorization: undefined, origin: undefined, type: 'text/plain', text: citation,
+    }]);
+    const items = await fetch(live.origin + '/zapi/users/1/items', { headers: { authorization } });
+    assert.equal(items.status, 200);
+    assert.deepEqual(await items.json(), []);
+
+    const unsupported = await post('unsupported');
+    assert.equal(unsupported.status, 500);
+    assert.match(unsupported.headers.get('content-type') || '', /^text\/plain/);
+    assert.equal(await unsupported.text(), 'No suitable translators found');
+    const empty = await post('no results');
+    assert.equal(empty.status, 200);
+    assert.deepEqual(await empty.json(), []);
+
+    const controller = new AbortController();
+    const aborted = assert.rejects(post('abort', { signal: controller.signal }), { name: 'AbortError' });
+    await began.promise;
+    controller.abort();
+    await Promise.all([aborted, disconnected.promise]);
+  } finally {
+    await live.stop();
   }
 });
 
