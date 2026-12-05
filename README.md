@@ -96,3 +96,7 @@ Set these options in `.env` for the release Compose deployment.
 3. Paste the `LIBRARY_TOKEN` value from your `.env` and click **Connect**. [Connector installation and updates](connector/README.md#install-the-release)
 
 ![Pairing the Chrome Connector with a local ZotPub server and confirming the Connected status.](assets/connector-pairing.gif)
+
+## License
+
+ZotPub’s source code is licensed under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0-only). Zotero components and other third-party materials retain their respective copyright notices and license terms. [Zotero licensing](https://www.zotero.org/support/licensing)
