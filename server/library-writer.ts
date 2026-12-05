@@ -195,8 +195,8 @@ export function itemWrite(
   data.dateModified = change.dateModified || now;
   if (Buffer.byteLength(JSON.stringify(data)) > 1048576) reject(413, 'Item metadata is too large');
   new NoteLinks(db).prepareEdit(key, original.note, data.note);
-  if (!fromSync && file && typeof change.filename === 'string' && change.filename &&
-      change.filename !== previous?.filename && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pdf_naming_settings'").get()) {
+  if (!fromSync && file && previous && typeof change.filename === 'string' && change.filename &&
+      change.filename !== previous.filename && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pdf_naming_settings'").get()) {
     db.prepare('INSERT INTO pdf_naming_originals VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name')
       .run(key, change.filename);
     db.prepare('INSERT INTO pdf_naming_queue(id,enabled) VALUES(?,0) ON CONFLICT(id) DO UPDATE SET enabled=0,existing=0').run(key);
