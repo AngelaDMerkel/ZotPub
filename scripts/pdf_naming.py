@@ -224,9 +224,9 @@ def managed_name(stem, extra='', extension='.pdf'):
 
 def file_extension(source, original, mime):
     mime = mime.partition(';')[0].strip().lower()
-    if mime == 'application/pdf':
-        return '.pdf'
     stored, label = Path(source).suffix, Path(clean_component(original)).suffix
+    if mime == 'application/pdf':
+        return label if label.lower() == '.pdf' else '.pdf'
     # Synced downloads use a private UUID staging name. Its suffix describes
     # the transfer, not the document (e.g. a .bib served as text/plain).
     sync_staging = re.fullmatch(r'files/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.sync', source)
@@ -235,13 +235,15 @@ def file_extension(source, original, mime):
     generic = mime in GENERIC_TYPES
     if label and (generic or mime in OPAQUE_TYPES and label.lower().lstrip('.') in DOCUMENT_SUFFIXES):
         return label
-    if stored and (stored.lower() == label.lower() or generic and not label):
+    if label and stored.lower() == label.lower():
+        return label
+    if stored and generic and not label:
         return stored
     if generic and label and not stored:
         # Imported bytes are addressed by their digest; the original filename carries the suffix.
         return label
     valid = mimetypes.guess_all_extensions(mime, strict=False)
-    for suffix in (stored, label):
+    for suffix in (label, stored):
         if suffix.lower() in valid:
             return suffix
     if valid and mime != 'application/octet-stream':

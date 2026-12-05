@@ -264,6 +264,15 @@ class PDFNaming(unittest.TestCase):
         self.assertEqual(naming.file_extension(staged, 'document.sync', 'application/octet-stream'), '.sync')
         self.assertEqual(naming.file_extension('files/document.sync', 'Full text', 'text/plain'), '.sync')
 
+    def test_fallback_preserves_the_original_extension_spelling_from_each_transport(self):
+        naming.initialize(self.db)
+        self.add('PHOTO001', name='Photo.JPEG', mime='image/jpeg', path='files/upload.jpg')
+        self.add('PDF00001', name='Original.PDF', override=False)
+        self.add('DATA0001', name='Experiment.TAR.GZ', mime='application/gzip', path='files/archive.gz')
+        self.drain()
+        for key, expected in [('PHOTO001','Photo.JPEG'), ('PDF00001','Original.PDF'), ('DATA0001','Experiment.TAR.GZ')]:
+            self.assertEqual(self.path(key), 'files/2024/' + expected)
+
     def test_plain_text_bibliography_keeps_its_filename_extension(self):
         naming.initialize(self.db)
         self.add('BIB00001', name='references.bib', mime='text/plain', path='files/source.bib', item=False)
