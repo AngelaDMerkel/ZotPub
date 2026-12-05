@@ -16,12 +16,25 @@ import tempfile
 import unicodedata
 import zipfile
 
+import pdf_bundle
+
 from desktop_export_data import DesktopLibrary, read_records, reserve_desktop_keys
 from directory_import import MAX_BYTES
-from desktop_data import TYPE_DATES, bounded_copy, safe_name, source_date_values
+from desktop_data import TYPE_DATES, bounded_copy, digest_stream, safe_name, source_date_values
 from pdf_naming import clean_component, has_table, parent_fd
 
 TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
+
+
+def pin(data, relative, target):
+    with parent_fd(data, relative) as (fd, name):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('Invalid managed file: ' + relative)
+        os.link(name, target, src_dir_fd=fd, follow_symlinks=False)
+        if not os.path.samestat(st, target.lstat()):
+            raise ValueError('Attachment changed during export: ' + relative)
+    return target
 
 
 def pin_files(data, work):
@@ -54,19 +67,20 @@ def pin_files(data, work):
                     source_dates[key] = source_date_values(item)
         formats = ({key: (primary, mime) for key, primary, mime in src.execute('SELECT * FROM zotero_zip_formats')}
                    if has_table(src, 'zotero_zip_formats') else {})
+        bundles = ({key: (primary, path, sha) for key, primary, path, sha in
+                    src.execute('SELECT id,primary_path,path,sha256 FROM zotero_pdf_bundles')}
+                   if has_table(src, 'zotero_pdf_bundles') else {})
         for i, (key, file) in enumerate(files.items()):
-            target = work / f'file-{i}'
             try:
-                with parent_fd(data, file['path']) as (fd, name):
-                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise ValueError(f'{key}: invalid managed file')
-                    os.link(name, target, src_dir_fd=fd, follow_symlinks=False)
-                    if not os.path.samestat(st, target.lstat()):
-                        raise ValueError(f'{key}: attachment changed during export')
+                target = pin(data, file['path'], work / f'file-{i}')
             except FileNotFoundError:
+                if key in bundles:
+                    raise ValueError(f'{key}: primary PDF unavailable')
                 target = None
             file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
+            if key in bundles:
+                primary, path, sha = bundles[key]
+                file['bundle'] = (primary, pin(data, path, work / f'bundle-{i}'), sha)
         key_maps = reserve_desktop_keys(src, records[0], records[2])
         src.commit()
         return (*records, key_maps, source_dates, note_accounts)
@@ -133,6 +147,24 @@ def needs_original_layout(archive, entries):
                 # Keep enough raw URL bytes for a complete HTML5 named reference across a read boundary.
                 tail, path_tail = block[-64:], paths[-128:]
     return False
+
+
+def restore_pdf(output, prefix, package, primary, current, filename):
+    primary = unicodedata.normalize('NFC', primary)
+    with zipfile.ZipFile(package) as archive:
+        entries = pdf_bundle.members(archive, primary)
+        logical = PurePosixPath(primary).with_name(portable_name(filename, PurePosixPath(primary).name))
+        # A user rename can match a companion file or directory, even only by case.
+        occupied = {str(p).casefold() for name in entries if name != primary
+                    for p in (PurePosixPath(name), *PurePosixPath(name).parents)}
+        if str(logical).casefold() in occupied:
+            logical = PurePosixPath(primary)
+        for name, info in entries.items():
+            relative = str(logical) if name == primary else name
+            source = current.open('rb') if current and name == primary else archive.open(info)
+            with source as reader, output.member(prefix + relative) as dest:
+                bounded_copy(reader, dest, MAX_BYTES)
+        return str(logical), 'application/pdf'
 
 
 def restore_snapshot(output, prefix, file, primary, mime, warnings):
@@ -249,8 +281,18 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
                     name = file['name']
                     snapshot = None
                     retained = False
+                    if file.get('bundle'):
+                        primary, package, expected = file['bundle']
+                        with package.open('rb') as handle:
+                            if digest_stream(handle) != expected:
+                                raise ValueError(f'{key}: stored PDF bundle checksum changed.')
+                        stored[key] = restore_pdf(output, prefix, package, primary, file['pinned'], name)
+                        continue
                     if file['zip_format']:
                         primary, mime = file['zip_format']
+                        if primary and mime == 'application/pdf':
+                            stored[key] = restore_pdf(output, prefix, file['pinned'], primary, None, PurePosixPath(primary).name)
+                            continue
                         if primary:
                             snapshot = restore_snapshot(output, prefix, file, primary, mime, warnings)
                             retained = snapshot is None

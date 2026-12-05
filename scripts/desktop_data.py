@@ -107,13 +107,15 @@ def file_matches(path, actual, spec, limit):
                 and member_digests(members, archive.open) == expected)
 
 
-def snapshot_zip(entries, open_file, writer, limit):
+def snapshot_zip(entries, open_file, writer, limit, *, escape_marker=False):
     hashes = {}
     size = 0
     with zipfile.ZipFile(writer, 'w', zipfile.ZIP_DEFLATED) as out:
         for name, source in entries.items():
             digest = hashlib.sha256()
-            with open_file(source) as reader, out.open(name, 'w') as dest:
+            # A literal filename ending in Zotero's WebDAV escape marker needs escaping itself.
+            member = base64.b64encode(name.encode()).decode() + '%ZB64' if escape_marker and name.endswith('%ZB64') else name
+            with open_file(source) as reader, out.open(member, 'w') as dest:
                 size += bounded_copy(reader, dest, limit - size, digest=digest)
             hashes[name] = digest.hexdigest()
     return hashes
@@ -184,12 +186,24 @@ def publish_import_file(files, staged, key, digest):
     """Install a private staging inode without overwriting an unmanaged file."""
     stem = f'import-{key}-{digest}'
     name = stem
-    while True:
+    with staged.open('rb') as data:
+        os.fsync(data.fileno())
+    directory = os.open(files, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while True:
+            try:
+                os.link(staged, name, dst_dir_fd=directory)
+                break
+            except FileExistsError:
+                name = stem + '-' + uuid4().hex
         try:
-            os.link(staged, files / name)
-            return 'files/' + name
-        except FileExistsError:
-            name = stem + '-' + uuid4().hex
+            os.fsync(directory)
+        except BaseException:
+            os.unlink(name, dir_fd=directory)
+            raise
+        return 'files/' + name
+    finally:
+        os.close(directory)
 
 
 def finish_pdf_naming(dst, root, keys, owners):

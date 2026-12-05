@@ -20,8 +20,9 @@ import zipfile
 import desktop_data as shared
 import import_duplicates as duplicates
 import pdf_naming
+import pdf_bundle
 
-MAX_BYTES = 1024**3
+MAX_BYTES = pdf_bundle.MAX_BYTES
 MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
 ANNOTATION_TYPES = {1: 'highlight', 2: 'note', 3: 'image', 4: 'ink', 5: 'underline', 6: 'text'}
 
@@ -219,11 +220,14 @@ def plan(src, files, resolutions):
         relative = unicodedata.normalize('NFC', relative)
         name = PurePosixPath(relative).name
         mime = row['contentType'] or mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        media = mime.partition(';')[0].strip().lower()
+        if media == 'application/pdf' or (media == 'application/octet-stream' and name.lower().endswith('.pdf')):
+            mime = 'application/pdf'
         expected = 'storage/' + key + '/' + relative
         kind = 'linked' if mode == 2 else 'webdav'
         spec = dict(name=name, relative=relative, mime=mime, key=key)
         if mode != 2 and expected in files:
-            paths = sorted(contents[key]) if is_snapshot(name, mime) else [expected]
+            paths = sorted(contents[key]) if is_snapshot(name, mime) or mime.lower() == 'application/pdf' else [expected]
             needed.update({p: files[p] for p in paths})
             spec.update(source='stored', path=expected, parts=paths)
         elif key in resolutions:
@@ -326,34 +330,49 @@ def pack_snapshot(entries, opener, writer):
     return shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES)
 
 
-def write_payload(root, spec, handle):
+def write_payload(root, spec, path):
     key, name, mime = spec['key'], spec['name'], spec['mime']
     main = shared.confined(root, spec['path'])
-    if spec['source'] == 'stored' and is_snapshot(name, mime) and len(spec['parts']) > 1:
-        entries = {p[len('storage/' + key + '/') :]: shared.confined(root, p) for p in spec['parts']}
-        if sum(p.stat().st_size for p in entries.values()) > MAX_BYTES:
-            raise Problem('invalid', 'Snapshot exceeds the 1 GiB import limit.')
-        hashes = pack_snapshot(entries, lambda p: p.open('rb'), handle)
-        return name + '.zip', 'application/zip', hashes
-    if spec['source'] == 'webdav':
-        with zipfile.ZipFile(main) as archive:
-            raw_members = shared.zip_members(archive)
-            members = {unicodedata.normalize('NFC', n): info for n, info in raw_members.items()}
-            if len(members) != len(raw_members):
+    with contextlib.ExitStack() as stack:
+        entries = {}
+        if spec['source'] == 'stored':
+            entries = {p[len('storage/' + key + '/') :]: shared.confined(root, p) for p in spec['parts']}
+            opener = lambda p: p.open('rb')
+            total = sum(p.stat().st_size for p in entries.values())
+        elif spec['source'] == 'webdav':
+            archive = stack.enter_context(zipfile.ZipFile(main))
+            raw = shared.zip_members(archive)
+            entries = {unicodedata.normalize('NFC', n): info for n, info in raw.items()}
+            if len(entries) != len(raw):
                 raise Problem('invalid', 'Archive contains duplicate normalized names.')
-            if spec['relative'] not in members:
+            if spec['relative'] not in entries:
                 raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
-            if is_snapshot(name, mime) and len(members) > 1:
-                if sum(info.file_size for info in members.values()) > MAX_BYTES:
-                    raise Problem('invalid', 'Snapshot exceeds the 1 GiB import limit.')
-                hashes = pack_snapshot(members, archive.open, handle)
-                return name + '.zip', 'application/zip', hashes
-            with archive.open(members[spec['relative']]) as reader:
-                digest = copy_and_hash(reader, handle)
-    else:
-        with main.open('rb') as reader:
-            digest = copy_and_hash(reader, handle)
-    return name, mime, digest
+            opener = archive.open
+            total = sum(info.file_size for info in entries.values())
+
+        if len(entries) > 1 and (is_snapshot(name, mime) or mime.lower() == 'application/pdf'):
+            if total > MAX_BYTES or len(entries) > 100000:
+                raise Problem('invalid', 'Attachment bundle exceeds the import limit.')
+            if mime.lower() == 'application/pdf':
+                package = path.with_suffix('.zip')
+                if spec['source'] == 'webdav':
+                    with main.open('rb') as reader, package.open('xb') as dest:
+                        shared.bounded_copy(reader, dest, MAX_BYTES)
+                    checks = pdf_bundle.split(package, spec['relative'], path)
+                else:
+                    with package.open('xb') as dest:
+                        expected = shared.snapshot_zip(dict(sorted(entries.items())), opener, dest, MAX_BYTES, escape_marker=True)
+                    checks = pdf_bundle.split(package, spec['relative'], path)
+                    if checks != expected:
+                        raise Problem('verification', 'PDF bundle contents differ for ' + key + '.')
+                spec.update(bundleTemp=package, bundleSHA=digest_file(package), primaryMD5=digest_file(path, 'md5'),
+                            bundleSignature=pdf_bundle.archive_signature(spec['relative'], checks))
+                return name, 'application/pdf', checks[spec['relative']]
+            with path.open('xb') as dest:
+                return name + '.zip', 'application/zip', pack_snapshot(entries, opener, dest)
+        source = opener(entries[spec['relative']]) if entries else main.open('rb')
+        with source as reader, path.open('xb') as dest:
+            return name, mime, copy_and_hash(reader, dest)
 
 
 def prepare_files(root, attachments, records, needed, temp):
@@ -363,8 +382,7 @@ def prepare_files(root, attachments, records, needed, temp):
             raise Problem('unresolved', 'Transfer incomplete: ' + part['path'])
     for key, spec in attachments.items():
         path = temp / key
-        with path.open('xb') as handle:
-            name, mime, original = write_payload(root, spec, handle)
+        name, mime, original = write_payload(root, spec, path)
         # A Zotero sync hash, when available for a recovered individual file, authenticates the choice.
         expected = records[key]['storageHash']
         if (
@@ -407,6 +425,7 @@ def check_data(kind, data):
 
 
 def ensure_tracking(db):
+    pdf_bundle.initialize(db)
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_imported(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))'
     )
@@ -720,8 +739,7 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
         'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
         (key, parent, spec['name'], spec['mime'], relative),
     )
-    if spec['mime'].lower() == 'application/pdf':
-        pdf_naming.queue_import(dst, key, rename_pdfs)
+    pdf_naming.queue_import(dst, key, rename_pdfs)
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')
@@ -742,6 +760,34 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     return relative, actual
 
 
+def compatible_bundle(dst, root, key, spec):
+    if 'bundleTemp' not in spec:
+        return True
+    file = dst.execute('SELECT mime FROM attachments WHERE id=?', (key,)).fetchone()
+    if file and file[0].lower() != 'application/pdf':
+        return False
+    current = pdf_bundle.current_signature(dst, root, key)
+    # A verified plain PDF can acquire the companions missing from older imports.
+    return current is None or current == spec['bundleSignature']
+
+
+def retain_bundle(dst, root, key, spec, created):
+    if 'bundleTemp' not in spec:
+        return
+    if dst.execute('SELECT 1 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone():
+        if not compatible_bundle(dst, root, key, spec):
+            raise Problem('verification', 'Merged sources contain different PDF companions for ' + key + '.')
+        return
+    archive = shared.publish_import_file(root / 'files', spec['bundleTemp'], key, spec['bundleSHA'])
+    created.append(root / archive)
+    if digest_file(root / archive) != spec['bundleSHA']:
+        raise Problem('verification', 'PDF bundle checksum verification failed for ' + key + '.')
+    dst.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
+                (key, spec['relative'], archive, spec['bundleSHA'], spec['primaryMD5']))
+    # An upgrade of an existing plain PDF changes what sync and export can transfer.
+    dst.execute('UPDATE attachments SET path=path WHERE id=?', (key,))
+
+
 def match_import_files(dst, root, available, records, matches, aliases):
     owners = {m['target'] for m in matches.values() if m['target']}
     if not owners:
@@ -751,6 +797,8 @@ def match_import_files(dst, root, available, records, matches, aliases):
     if pdf_naming.has_table(dst, 'web_deleted'):
         reserved.update(r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
     staged = {}
+    claimed = {aliases.get(k, k): spec['bundleSignature'] for k, spec in available.items()
+               if spec.get('verifiedFile') and spec.get('bundleTemp')}
     copies = duplicates.FileCopies(dst, owners, lambda relative: shared.confined(root, relative))
     for key in sorted(available, key=lambda k: records[k]['parent'] in matches):
         original = records[key]['parent']
@@ -765,14 +813,17 @@ def match_import_files(dst, root, available, records, matches, aliases):
         elif dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone():
             continue
         spec = available[key]
-        identity = (parent, spec['sha256'])
+        identity = (parent, spec['sha256'], spec.get('bundleSignature'))
         target = staged.get(identity)
         if not target and (existing := copies.find(parent, spec['temp'].stat().st_size, spec['sha256'])):
-            target = existing[0]
+            signature = spec.get('bundleSignature')
+            if (not signature or claimed.get(existing[0], signature) == signature) and compatible_bundle(dst, root, existing[0], spec):
+                target = existing[0]
+                if signature:
+                    claimed[target] = signature
         if target:
             aliases[key] = target
-        else:
-            staged[identity] = key
+        staged[identity] = target or key
 
 
 def remember_verified_format(dst, key, spec):
@@ -830,6 +881,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects, owners=owners)
+            retain_bundle(dst, root, target, spec, created)
             remember_verified_format(dst, target, spec)
             retired[key] = target
             if row:
@@ -875,6 +927,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             and data.get('parentItem') == source_parent
         )
         if same:
+            retain_bundle(dst, root, key, spec, created)
             remember_verified_format(dst, key, spec)
         if same and enrich:
             duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects, owners=owners)
@@ -954,6 +1007,9 @@ def execute(command, source, data, manifest):
             data_by_key.update({k: item_metadata(src, row, attachments.get(k)) for k, row in records.items() if k not in refs})
             created = []
             pdf_naming.initialize(dst)
+            if pdf_bundle.has_legacy(dst):
+                aliases = duplicates.attachment_redirects(dst)
+                pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available})
             dst.execute('BEGIN IMMEDIATE')
             try:
                 index = duplicates.MatchIndex(dst, enabled)
@@ -971,7 +1027,8 @@ def execute(command, source, data, manifest):
                     if path and spec:
                         stamp = shared.managed_stamp(data, path)
                         actual = managed_digest(dst, data, target, path, missing_ok=True)
-                        if shared.file_matches(shared.confined(data, path), actual, spec, MAX_BYTES):
+                        if (shared.file_matches(shared.confined(data, path), actual, spec, MAX_BYTES)
+                                and compatible_bundle(dst, data, target, spec)):
                             spec['verifiedFile'] = (path, stamp, actual)
                             continue
                     held[key] = reason
