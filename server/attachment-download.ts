@@ -169,7 +169,7 @@ export function attachmentDownloads() {
       fd = undefined;
       await pipeline(stream, res);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new RequestError(404, 'Attachment file is missing.');
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new RequestError(404, 'Attachment file is missing. File sync can restore a verified online copy. If none is available, restore the file from your NAS backup.');
       throw err;
     } finally {
       if (fd !== undefined) closeSync(fd);

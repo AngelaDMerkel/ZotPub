@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
-import { bundleFiles, pdfBundle } from './pdf-bundle.ts';
+import { MissingCompanionError, bundleFiles, pdfBundle } from './pdf-bundle.ts';
 import { existingManagedFile } from './managed-files.ts';
 import { currentStamp } from './zotero-files.ts';
 import { currentIndex, schema } from './web-read.ts';
@@ -203,6 +203,8 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         'SELECT f.*,d.stamp,d.sha AS hashed FROM zotero_sync_files f LEFT JOIN zotero_sync_digests d ON d.key=? WHERE f.key=?',
       )
       : undefined;
+  const recordedTitle = db.prepare(`SELECT coalesce(f.data->>'$.title',i.data->>'$.title') AS title
+    FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
   function retiredAncestors(key: string, parent: (k: string) => string | undefined) {
     const roots: string[] = [], seen = new Set<string>();
     let ancestor: string | undefined = key;
@@ -220,6 +222,15 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     const removedFile = data.itemType === 'attachment' && base?.remote && !base.remote.deleted &&
       (!online || online.data.deleted) && acknowledged;
     if (!cloudRetired.size && !removedFile) continue;
+    // Materializing downloaded bytes gives an untitled attachment a filename
+    // as its display title. That display fallback is not a local edit that
+    // should fork an attachment immediately after Zotero deleted it.
+    if (removedFile && !base?.local?.title && !base?.remote?.title) {
+      const id = keys.local('items', key);
+      if (data.title && data.title === index.files.get(id)?.name && recordedTitle.get(id)?.title == null) {
+        delete data.title;
+      }
+    }
     const modified = !same(data, base?.local);
     if (!modified && data.itemType !== 'attachment') continue;
     const roots = retiredAncestors(key, (k) => local.items.get(k)?.parentItem);
@@ -240,7 +251,11 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
             editedFiles.set(key, stamp);
           }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || pdfBundle(db, id, dir)) editedFiles.set(key, 'unverified');
+          // Loss of a local directory entry provides no evidence of an edit
+          // that could supersede an explicit deletion from Zotero.
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof MissingCompanionError)) {
+            editedFiles.set(key, 'unverified');
+          }
         }
       }
     }

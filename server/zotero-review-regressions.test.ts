@@ -120,6 +120,7 @@ test('a retrieved standalone Connector PDF retains its payload, annotations and 
   const f = fixture(t);
   await f.write({ key: a, itemType: 'attachment', title: 'Standalone', linkMode: 'imported_file' });
   f.db.prepare("INSERT INTO attachments VALUES(?,?,'paper.pdf','application/pdf','files/p.pdf')").run(b, a);
+  writeFileSync(join(f.dir,'files/p.pdf'),'%PDF-1.4 metadata-only fixture');
   await f.write({
     key: c,
     itemType: 'annotation',

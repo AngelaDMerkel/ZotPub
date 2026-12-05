@@ -200,7 +200,7 @@ test('a replacement during cloud publication leaves the managed pair and replace
   assert.equal(readFileSync(join(f.dir, companionPath), 'utf8'), 'external replacement');
 });
 
-test('sync includes a new NAS companion, holds a missing member and resumes after restoration', async t => {
+test('sync restores a missing companion and includes independently added NAS files', async t => {
   const f = fixture(t, true), id = 'ATTACH22', zip = join(f.dir, 'original.zip'), primary = '%PDF-working';
   execFileSync('python3', ['-c',
     'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("paper.pdf",sys.argv[2]); z.writestr("notes.txt","source")',
@@ -224,9 +224,14 @@ test('sync includes a new NAS companion, holds a missing member and resumes afte
   unlinkSync(member);
   writeFileSync(join(folder, 'another.csv'), 'newer');
   await f.restart();
-  assert.match((await f.run()).detail, /Missing companion.*ATTACH22.*notes.txt/);
-  assert.deepEqual(f.cloud.files.get(id), online);
-  writeFileSync(member, 'restored');
+  const repaired = await f.run();
+  assert.equal(repaired.phase, 'Up to date', repaired.detail);
+  assert.equal(readFileSync(member,'utf8'), 'source');
+  assert.equal(readFileSync(join(folder,'another.csv'),'utf8'), 'newer');
+  writeFileSync(local, f.cloud.files.get(id)!);
+  const recovered = execFileSync('python3', ['-c',
+    "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode() for n in z.namelist()}))", local], {encoding:'utf8'});
+  assert.deepEqual(JSON.parse(recovered), {'paper.pdf':primary, 'notes.txt':'source','new/results.csv':'added','another.csv':'newer'});
   await f.restart();
   assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
   assert.notDeepEqual(f.cloud.files.get(id), online);

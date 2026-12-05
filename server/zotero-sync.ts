@@ -1,4 +1,4 @@
-import { hasVerifiedFileReceipts, pruneFileConflicts, PreservedFileCopies } from './zotero-files.ts';
+import { activeAttachment, hasVerifiedFileReceipts, pruneFileConflicts, PreservedFileCopies } from './zotero-files.ts';
 import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
@@ -10,7 +10,9 @@ import { checkMountedImport } from './strict-duplicates.ts';
 import { collectionWrite, itemWrite } from './library-writer.ts';
 import { removeObject } from './web-write.ts';
 import { type WebKind, webVersion } from './web-versions.ts';
-import { retryFileCleanup } from './managed-files.ts';
+import { existingManagedFile, retryFileCleanup } from './managed-files.ts';
+import { currentIndex } from './web-read.ts';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { changes, type Data, kinds, LocalSyncChange, project, same, SyncKeys } from './zotero-data.ts';
 import {
   CloudError,
@@ -61,6 +63,27 @@ type FileSync = (
   libraryVersion: number,
   manual: boolean,
 ) => Promise<void>;
+/** A metadata-only library can still report an unavailable file on a requested check. */
+async function missingFileNotice(db: DatabaseSync, root: string, signal: AbortSignal) {
+  const items = currentIndex(db).items;
+  const paths = db.prepare(`SELECT id,path FROM attachments
+    UNION ALL SELECT id,path FROM zotero_pdf_members
+    UNION ALL SELECT id,path FROM zotero_pdf_bundles`).all();
+  for (const [index, row] of paths.entries()) {
+    if (index && index % 128 === 0) await yieldToRequests(undefined, { signal });
+    if (!activeAttachment(items, String(row.id))) continue;
+    try {
+      existingManagedFile(root, String(row.path));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return `File missing for ${row.id} at ${row.path}. File sync is unavailable. Check the bind mount and restore the missing file from your NAS backup.`;
+      }
+      return `Cannot read ${row.path} for ${row.id}. Check the NAS mount and its permissions.`;
+    }
+  }
+  return '';
+}
+
 const encode = JSON.stringify;
 function databaseBusy(error: unknown) {
   const code = Number((error as { errcode?: number })?.errcode) & 255;
@@ -162,6 +185,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     retryPending = false,
     observed = -1;
   let settled: { remote: number; readOnly: boolean; database: number; phase: string; detail: string } | undefined;
+  let unavailableFile = '';
   const databaseVersion = () => Number(db.prepare('PRAGMA data_version').get()!.data_version);
   let preview: { token: string; signature: string } | undefined;
   const report = (phase: string, done: number, total: number) => {
@@ -219,6 +243,11 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       );
       signal.throwIfAborted();
       const { version } = snapshot;
+      async function fileNotice(phase: string, detail: string) {
+        if (client.filesEnabled) unavailableFile = '';
+        else if (manual || unavailableFile) unavailableFile = await missingFileNotice(db, dir, signal);
+        return unavailableFile ? { phase:'Review needed', detail:[unavailableFile, detail].filter(Boolean).join(' ') } : {phase, detail};
+      }
       const idle = () =>
         !client.filesEnabled && s.approved && settled?.remote === version &&
         settled.readOnly === readOnly && settled.database === databaseVersion() && observed === webVersion(db) &&
@@ -236,7 +265,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           return true;
         });
         if (done) {
-          status = { ...status, phase: settled!.phase, detail: settled!.detail, done: 0, total: 0, last };
+          status = { ...status, ...await fileNotice(settled!.phase, settled!.detail), done: 0, total: 0, last };
           return;
         }
       }
@@ -359,11 +388,14 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         });
       const saveBase = db.prepare('INSERT OR REPLACE INTO zotero_sync_base VALUES(?,?,?,?)');
       const saveRemote = db.prepare('INSERT OR REPLACE INTO zotero_sync_cache VALUES(?,?,?,?)');
-      const advanceFileVersion = client.filesEnabled &&
-          hasVerifiedFileReceipts(db)
-        ? db.prepare(
-          "UPDATE zotero_sync_files SET version=? WHERE format='plain' AND key=? AND version=? AND md5=? AND mtime IS ?",
-        )
+      const receiptsWithArchiveHash = client.filesEnabled && db.prepare(
+        "SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='archiveMD5'",
+      ).get();
+      const verifiedFormat = receiptsWithArchiveHash
+        ? "(format='plain' OR (format IN ('archive','working','wrapped') AND length(archiveMD5)=32 AND archiveMD5 NOT GLOB '*[^0-9a-f]*'))"
+        : "format='plain'";
+      const advanceFileVersion = client.filesEnabled && hasVerifiedFileReceipts(db)
+        ? db.prepare(`UPDATE zotero_sync_files SET version=? WHERE key=? AND version=? AND md5=? AND mtime IS ? AND ${verifiedFormat}`)
         : undefined;
       // An online ACK belongs to the snapshot that was sent. Persist it for every accepted
       // batch member before testing whether an import/rename invalidated the remaining NAS work.
@@ -647,6 +679,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           detail: status.detail,
         };
       }
+      Object.assign(status, await fileNotice(status.phase, status.detail));
     } catch (error) {
       if (config!.groupID && (!client.groupPermissions.read || error instanceof CloudError && [401,403].includes(error.status))) {
         await options.onGroupAccess?.(noGroupAccess());
