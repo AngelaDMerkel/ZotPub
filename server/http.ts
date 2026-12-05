@@ -32,7 +32,7 @@ import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
 import { syncConfig } from './zotero-client.ts';
 import { createZoteroSync } from './zotero-sync.ts';
-import { attachmentSync } from './zotero-files.ts';
+import { attachmentSync, recoverSyncParts } from './zotero-files.ts';
 import { automaticMerges } from './automatic-merge.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { mergeItems } from './item-merge.ts';
@@ -55,6 +55,21 @@ initializeConnector(db);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
 retryFileCleanup(db, dataDir);
+let stopping = false;
+let recoveryTimer: NodeJS.Timeout | undefined;
+let recoveryActive: Promise<void> | undefined;
+async function recoverInterruptedTransfers() {
+  try {
+    if (await recoverSyncParts(db, dataDir)) return;
+  } catch (error) {
+    console.warn('Staged transfer recovery pending:', (error as Error).message.slice(0, 400));
+  }
+  if (!stopping) {
+    recoveryTimer = setTimeout(() => { recoveryActive = recoverInterruptedTransfers(); }, 60_000);
+    recoveryTimer.unref();
+  }
+}
+await recoverInterruptedTransfers();
 const naming = await createPdfNaming(db, dataDir);
 // Also recover any interrupted staging or pending unlinks from the previous start.
 try { await migratePdfBundles(dataDir); }
@@ -392,10 +407,10 @@ server.listen(
   process.env.BIND_HOST || '127.0.0.1',
   () => console.log(serverName + ' ready on port ' + (server.address() as { port: number }).port),
 );
-let stopping = false;
 function stop() {
   if (stopping) return;
   stopping = true;
+  clearTimeout(recoveryTimer);
   desktopExports.close().catch(error => {
     console.error('Desktop export cleanup failed', error);
     process.exitCode = 1;
@@ -403,7 +418,7 @@ function stop() {
   directoryImports.close();
   events.close();
   // Allow archive and worker cleanup to drain after the last HTTP connection closes.
-  const drained = Promise.all([autoMerge.close(), zoteroSync?.close()]);
+  const drained = Promise.all([autoMerge.close(), zoteroSync?.close(), recoveryActive]);
   server.close(() => Promise.all([drained, pdfReader.close()]).then(() => db.close()));
 }
 process.once('SIGTERM', stop);
