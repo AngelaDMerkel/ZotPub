@@ -640,7 +640,7 @@ def finish_stage(db, root, token):
             os.fsync(parent)
 
 
-def recover_stages(db, root, *, errors=None):
+def recover_stages(db, root, *, errors=None, repairs_only=False, verify_mount=None):
     # Local writers always hold the same SQLite write lock while creating a stage.
     # Cloud operations journal their individual tokens in zotero_sync_bundle_stages.
     if not (root / 'files').exists():
@@ -649,8 +649,10 @@ def recover_stages(db, root, *, errors=None):
         with pdf_naming.parent_fd(root, 'files/probe') as (fd, _):
             for name in os.listdir(fd):
                 repair = re.fullmatch(r'\.pdf-stage-repair-[0-9a-f]{32}', name)
-                if repair or re.fullmatch(r'\.pdf-stage-local-[a-zA-Z0-9_-]*-[0-9a-f]{32}', name):
+                if repair or (not repairs_only and re.fullmatch(r'\.pdf-stage-local-[a-zA-Z0-9_-]*-[0-9a-f]{32}', name)):
                     try:
+                        if verify_mount:
+                            verify_mount()
                         token = name[len(STAGE_PREFIX):]
                         with contextlib.ExitStack() as active:
                             if repair:

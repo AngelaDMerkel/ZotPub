@@ -190,6 +190,8 @@ def recheck_state(db, mount, plan):
 
 
 def restore(db, mount, plan, source, guard):
+    mount.check()
+    bundle.recover_stages(db, mount.root, repairs_only=True, verify_mount=mount.check)
     token = 'repair-' + uuid.uuid4().hex
     stage = bundle.STAGE_PREFIX + token
     with contextlib.ExitStack() as active:

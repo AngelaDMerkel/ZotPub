@@ -130,3 +130,29 @@ test('refuses changed staged bytes and restores both parts of an original legacy
   assert.equal(readFileSync(join(root,primary),'utf8'),'pdf');
   assert.deepEqual(readFileSync(join(root,relative)),raw);
 });
+
+test('a retry retires abandoned scratch and preserves a concurrent restorer’s active stage', async t => {
+  const {db,root,key,primary,source} = setup(t);
+  const scripts = fileURLToPath(new URL('../scripts/',import.meta.url));
+  execFileSync('python3',['-B','-c',`import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import pdf_bundle
+token='repair-'+'a'*32
+with pdf_bundle.stage_folder(Path(sys.argv[2]),token,create=True) as fd:
+    pdf_bundle.mark_stage(fd,token)
+    with pdf_bundle.open_new(fd,'0') as f: f.write(b'incomplete')
+`,scripts,root]);
+  const orphan = join(root,'files','.pdf-stage-repair-'+'a'.repeat(32));
+  const plan = (await inspectMissingFiles(db,root,key))!;
+  let activeStage: string | undefined;
+  await restoreMissingFiles(db,root,plan,source,undefined,undefined,async () => {
+    assert.equal(existsSync(orphan),false);
+    activeStage = readdirSync(join(root,'files')).find(name=>name.startsWith('.pdf-stage-repair-'));
+    assert.ok(activeStage);
+    await restoreMissingFiles(db,root,plan,source);
+    assert.ok(existsSync(join(root,'files',activeStage)));
+  });
+  assert.equal(readFileSync(join(root,primary),'utf8'),'verified PDF bytes');
+  assert.equal(existsSync(join(root,'files',activeStage!)),false);
+});
