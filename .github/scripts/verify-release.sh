@@ -110,6 +110,7 @@ JS
 docker exec -i "$library" node --input-type=module < .github/scripts/verify-web-api.mjs
 docker exec -i "$library" python3 -B - < .github/scripts/verify-managed-library.py
 test -s "$data/files/2024/Chen - 2024 - Release bundle.pdf"
+docker exec -i "$library" python3 -B - < .github/scripts/verify-stored-formats.py
 
 docker run --rm --network "container:$translator" -e TRANSLATION_SERVER_URL \
   -v "$PWD:/src:ro" -w /src "$LIBRARY_IMAGE" \
