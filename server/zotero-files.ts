@@ -515,7 +515,8 @@ async function inspectRemoteBundle(
   }
   if (pkg.md5 !== row.data.md5) throw new Error('Primary checksum mismatch for ' + row.key + '.');
   const logical = dirname(pkg.primary) === dirname(primary) && basename(pkg.primary) === filename ? primary : pkg.primary;
-  return { ...await remoteBundleTree(path, pkg.primary, logical, client.signal), primary: pkg.primary };
+  const contents = await remoteBundleTree(path, pkg.primary, logical, client.signal);
+  return { ...contents, primary: pkg.primary, primarySHA: contents.hashes[logical] };
 }
 
 type WorkingBundle = Extract<PdfBundle, {kind:'working'}>;
@@ -571,68 +572,74 @@ async function verifyRecoveryAccess(client: ZoteroClient, row: RemoteObject, sto
 async function recoverMissingFiles(db: DatabaseSync, dir: string, client: ZoteroClient, row: RemoteObject,
   plan: MissingFiles, bundle: PdfBundle | undefined, knownHash: unknown, previous: FileReceipt | undefined,
   verify: () => void) {
-  const paths = plan.missing.map(m => m.path).join(', ');
-  const primaryMissing = plan.missing.some(m => m.member === null);
+  let paths = plan.missing.map(m => m.path);
   const cached = db.prepare('SELECT md5,sha FROM zotero_sync_digests WHERE key=?').get(plan.key);
   const mismatch = () => new Error('The last verified checksums do not match.');
   let scratch: string | undefined;
   try {
     verify();
     if (!previous || !(previous.format === 'plain' || isArchive(previous.format)) ||
-        previous.version !== row.version || previous.md5 !== row.data.md5 ||
-        previous.mtime !== (Number(row.data.mtime) || null) || !/^[a-f0-9]{32}$/.test(previous.md5) ||
-        primaryMissing && knownHash && knownHash !== previous.md5) throw mismatch();
+        !/^[a-f0-9]{64}$/.test(previous.sha) || !/^[a-f0-9]{32}$/.test(row.data.md5)) throw mismatch();
     const storage = await inspectIfStored(client,row);
     if (!storage) throw new Error('The paired Zotero library has no stored file.');
-    if (storage.compressed !== isArchive(previous.format) ||
-        storage.md5 !== (storage.compressed ? previous.archiveMD5 : previous.md5)) throw mismatch();
     scratch = await mkdtemp(join(tmpdir(), 'zotpub-repair-'));
     const path = await cacheRemoteFile(client,row,storage,scratch);
-    let source = {path, md5:storage.md5, archivePrimary:undefined as string | undefined};
-    if (bundle) {
-      if (!storage.compressed || !plan.primaryMember) throw mismatch();
-      const archive = await inspectRemoteBundle(client,row,storage,fileName(row.data.filename) || basename(plan.primaryMember),
-        plan.primaryMember,scratch);
-      source.archivePrimary = archive.primary;
-      if (bundle.kind === 'working') {
-        const baseline = previous.sha === bundle.source_sha256 ? bundle.source_tree : previous.sha;
-        if (archive.tree !== baseline) throw mismatch();
-        const observed = memberHashes(db,bundle);
-        const intake = new Map(bundle.members.map(m => [m.member.normalize(),m.sha256]));
-        const candidate = new Map(Object.entries(archive.hashes).map(([name,sha]) => [name.normalize(),sha]));
-        for (const {member} of plan.missing) {
-          const name = (member ?? bundle.primary_path).normalize();
-          const observation = observed.get(name);
-          const sha = observation?.observed ?? intake.get(name);
-          if (!candidate.has(name) || sha !== undefined && sha !== candidate.get(name)) throw mismatch();
-          // Earlier releases only saved the whole-tree digest. With a divergent
-          // tree we can attribute the primary by MD5, but cannot locate a companion edit.
-          if (!observation && cached && cached.sha !== baseline && (member !== null || cached.md5 !== previous.md5)) {
-            throw mismatch();
-          }
-          if (member === null && !observation && !knownHash && bundle.source_tree !== baseline) throw mismatch();
-        }
-      } else if (plan.missing.some(m => m.member === '') && storage.sha !== bundle.sha256 ||
-          primaryMissing && cached && cached.md5 !== previous.md5) throw mismatch();
-    } else {
-      let sha = storage.sha;
-      if (previous.format === 'wrapped') {
-        const output = join(scratch,'document'), name = fileName(row.data.filename);
-        if (!name) throw mismatch();
-        const single = JSON.parse((await execute('python3',[snapshotScript,'--single',path,name,output],
-          {signal:client.signal,env:{PATH:process.env.PATH,PYTHONDONTWRITEBYTECODE:'1'}})).stdout);
-        if (!single.single || single.md5 !== previous.md5) throw mismatch();
-        source = {path:output, md5:single.md5, archivePrimary:undefined};
-        sha = (await digest(db,plan.key,output,client.signal,false)).sha;
-      }
-      if (sha !== previous.sha || cached && cached.sha !== sha) throw mismatch();
+    const logical = plan.primaryMember || fileName(row.data.filename);
+    const opaqueArchive = !bundle && previous.format === 'archive';
+    let archive: Awaited<ReturnType<typeof inspectRemoteBundle>> | undefined;
+    if (storage.compressed && !opaqueArchive) {
+      if (!logical) throw mismatch();
+      archive = await inspectRemoteBundle(client,row,storage,fileName(row.data.filename) || basename(logical),logical,scratch);
     }
-    verify();
-    await restoreMissingFiles(db,dir,plan,source,client.signal,verify,() => verifyRecoveryAccess(client,row,storage));
+    const primarySHA = archive ? archive.primarySHA : storage.sha!;
+    const companionHashes = new Map(archive?.companions.map(name => [name.normalize(), archive.hashes[name]]));
+    const working = bundle?.kind === 'working' ? bundle : undefined;
+    const baseline = working && previous.sha === working.source_sha256 ? working.source_tree : previous.sha;
+    const candidateTree = archive?.tree ?? (working && createHash('sha256')
+      .update(working.primary_path + '\0' + primarySHA + '\n').digest('hex'));
+    const observed = working && memberHashes(db,working);
+    const intake = new Map(working?.members.map(m => [m.member.normalize(),m.sha256]));
+    const verified = plan.missing.filter(({member}) => {
+      if (member === null && knownHash && knownHash !== previous.md5) return false;
+      if (working) {
+        const name = (member ?? working.primary_path).normalize();
+        const sha = member === null ? primarySHA : companionHashes.get(name);
+        if (!sha) return false;
+        const observation = observed!.get(name);
+        const seen = observation?.observed ?? intake.get(name);
+        if (seen !== undefined && seen !== sha) return false;
+        // Older receipts only measured the whole tree. An observed divergence
+        // cannot be assigned to a lost companion without a per-member receipt.
+        if (!observation && cached && cached.sha !== baseline && (member !== null || cached.md5 !== previous.md5)) return false;
+        if (member === null && !observation && !knownHash && working.source_tree !== baseline) return false;
+        const agreed = observation?.agreed ?? (working.source_tree === baseline ? intake.get(name) : undefined);
+        return candidateTree === baseline || agreed === sha;
+      }
+      if (bundle?.kind === 'legacy') {
+        if (member === '') return storage.compressed && storage.sha === bundle.sha256;
+        // Earlier PDF receipts hashed the primary and its original raw ZIP as
+        // two named entries. Rebuild that proof using the proposed primary.
+        const tree = createHash('sha256').update('\0' + bundle.sha256 + '\n')
+          .update(bundle.primary_path + '\0' + primarySHA + '\n').digest('hex');
+        return (!cached || cached.md5 === previous.md5) && (tree === previous.sha ||
+          !!archive && storage.sha === bundle.sha256 && storage.sha === previous.sha);
+      }
+      return previous.format !== 'working' && primarySHA === previous.sha && (!cached || cached.sha === primarySHA);
+    }).map(m => m.path);
+    if (verified.length) {
+      verify();
+      await restoreMissingFiles(db,dir,plan,{path,md5:storage.md5,sha256:storage.sha,archivePrimary:archive?.primary,paths:verified},
+        client.signal,verify,() => verifyRecoveryAccess(client,row,storage));
+    }
+    if (verified.length !== paths.length) {
+      const restored = new Set(verified);
+      paths = paths.filter(path => !restored.has(path));
+      throw mismatch();
+    }
   } catch (error) {
     if (client.signal.aborted || error instanceof RetryMergeError || error instanceof LocalSyncChange ||
         error instanceof CloudError && [412,429].includes(error.status)) throw error;
-    throw new RecoveryNeedsBackup('Restore ' + paths + ' from a NAS backup. ' +
+    throw new RecoveryNeedsBackup('Restore ' + paths.join(', ') + ' from a NAS backup. ' +
       (error instanceof Error ? error.message : 'No verified Zotero Storage copy is accessible.'));
   } finally {
     if (scratch) await rm(scratch,{recursive:true,force:true});

@@ -139,7 +139,7 @@ def stage_missing(fd, plan, source):
         if not stat.S_ISREG(info.st_mode) or info.st_size > bundle.MAX_BYTES:
             raise ValueError('Invalid attachment recovery source.')
         hashes = bundle.digest_pair(handle)
-        if hashes['md5'] != source['md5']:
+        if hashes['md5'] != source['md5'] or ('sha256' in source and hashes['sha256'] != source['sha256']):
             raise ValueError('Attachment recovery source checksum mismatch.')
         primary = source.get('archivePrimary')
         if primary is not None:
@@ -147,7 +147,10 @@ def stage_missing(fd, plan, source):
             entries = bundle.members(archive, primary, preserve_names=True, transfer_only=plan['kind'] == 'legacy')
             primary = bundle.primary_name(entries, primary)
             names = {bundle.nfc(name): entry for name, entry in entries.items()}
+        allowed = set(source['paths']) if 'paths' in source else None
         for i, target in enumerate(plan['missing']):
+            if allowed is not None and target['path'] not in allowed:
+                continue
             member = target['member']
             if member == '':
                 if hashes['sha256'] != plan['archiveSHA']:

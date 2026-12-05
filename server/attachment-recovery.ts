@@ -10,7 +10,7 @@ export type MissingFiles = {
   missing: { member: string | null; path: string }[];
   revision: string; directories: Record<string, string | null>; archiveSHA: string | null;
 };
-type Source = { path: string; md5: string; archivePrimary?: string };
+type Source = { path: string; md5: string; sha256?: string; archivePrimary?: string; paths?: string[] };
 
 async function recovery<T>(db: DatabaseSync, root: string, request: object, signal?: AbortSignal, verify?: () => void, recheck?: () => Promise<void>) {
   signal?.throwIfAborted();

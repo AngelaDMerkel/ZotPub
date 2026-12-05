@@ -775,6 +775,7 @@ test('missing plain, wrapped, and HTML bundle files recover in place and upload 
   const path = (key: string) => join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)?.path));
   const member = (name: string) => join(f.dir,String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=? AND member=?').get(snapshot,name)?.path));
   const files = [path(regular),path(wrapped),path(snapshot),member('figure.svg')];
+  f.cloud.files.set(wrapped,transportZip({'new-folder/binary':blob}));
   writeFileSync(member('notes.txt'),'edited locally');
   for (const file of files) unlinkSync(file);
   await f.restart();
@@ -789,7 +790,7 @@ test('missing plain, wrapped, and HTML bundle files recover in place and upload 
   assert.equal(f.cloud.bodyDownloads,downloads);
 });
 
-test('missing bytes hold their receipt when remote storage, its version, or known local bytes disagree', async t => {
+test('missing bytes retain their receipt on a checksum mismatch and recover across metadata edits', async t => {
   const f = fixture(t,true), id = 'AAAA2222', name = 'dataset.dat', original = Buffer.from('verified');
   const data = {itemType:'attachment',linkMode:'imported_file',filename:name,contentType:'application/octet-stream',
     md5:createHash('md5').update(original).digest('hex'),mtime:1};
@@ -812,12 +813,16 @@ test('missing bytes hold their receipt when remote storage, its version, or know
   f.db.prepare('UPDATE zotero_sync_digests SET sha=? WHERE key=?').run(createHash('sha256').update('unpublished edit').digest('hex'),id);
   await f.restart();
   assert.match((await f.run()).detail,/NAS backup/);
-  f.db.prepare('DELETE FROM zotero_sync_digests WHERE key=?').run(id);
-  f.cloud.save(id,{...data,title:'changed record'});
-  await f.restart();
-  assert.match((await f.run()).detail,/NAS backup/);
   assert.deepEqual(receipt(),agreed);
   assert.equal(existsSync(path),false);
+  f.db.prepare('DELETE FROM zotero_sync_digests WHERE key=?').run(id);
+  f.cloud.save(id,{...data,title:'changed record',mtime:2});
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  assert.deepEqual(readFileSync(path),original);
+  assert.equal(webEntity(f.db,'items',id)?.data.title,'changed record');
+  assert.equal(receipt()?.version,f.cloud.items.get(id)?.version);
+  assert.equal(receipt()?.sha,agreed?.sha);
   assert.equal(f.cloud.bodyUploads,0);
 });
 
@@ -846,6 +851,76 @@ test('missing companion requires a NAS backup after an observed edit or a change
   assert.match((await f.run()).detail,/NAS backup/);
   assert.equal(readFileSync(survivor,'utf8'),'keep');
   assert.equal(f.cloud.bodyUploads,0);
+});
+
+test('verified missing working files survive recompression and independent cloud edits', async t => {
+  const f = fixture(t,true), id = 'AAAA2222', html = Buffer.from('page');
+  const old = {'page.html':html,'keep.txt':Buffer.from('same'),'figure.png':Buffer.from('figure')};
+  const data = {itemType:'attachment',linkMode:'imported_url',filename:'page.html',contentType:'text/html',
+    md5:createHash('md5').update(html).digest('hex')};
+  f.cloud.save(id,data);
+  f.cloud.compressed.add(id);
+  f.cloud.files.set(id,transportZip(old));
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  const member = (name: string) => join(f.dir,String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=? AND member=?').get(id,name)?.path));
+  const keep = member('keep.txt'), figure = member('figure.png');
+  const wire = transportZip({'figure.png':old['figure.png'],'keep.txt':old['keep.txt'],'page.html':html});
+  assert.notDeepEqual(wire,f.cloud.files.get(id));
+  f.cloud.files.set(id,wire);
+  unlinkSync(keep);
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  assert.equal(readFileSync(keep,'utf8'),'same');
+
+  unlinkSync(keep);
+  unlinkSync(figure);
+  const next = {...old,'page.html':Buffer.from('new page'),'figure.png':Buffer.from('new online picture')};
+  f.cloud.files.set(id,transportZip(next));
+  f.cloud.save(id,{...data,md5:createHash('md5').update(next['page.html']).digest('hex'),mtime:1234});
+  const receipt = () => f.db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(id);
+  const agreed = receipt();
+  await f.restart();
+  const hold = (await f.run()).detail;
+  assert.match(hold,/NAS backup/);
+  assert.ok(hold.includes('figure.png'));
+  assert.ok(!hold.includes('keep.txt'));
+  assert.equal(readFileSync(keep,'utf8'),'same');
+  assert.equal(existsSync(figure),false);
+  assert.deepEqual(receipt(),agreed);
+  assert.equal(f.cloud.bodyUploads,0);
+  // A matching copy returns for the last missing member. The independent
+  // online primary edit can now sync normally with the complete attachment.
+  f.cloud.files.set(id,transportZip({...next,'figure.png':old['figure.png']}));
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  assert.deepEqual(readFileSync(member('figure.png')),old['figure.png']);
+  const primary = join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)?.path));
+  assert.deepEqual(readFileSync(primary),next['page.html']);
+  assert.equal(readFileSync(member('keep.txt'),'utf8'),'same');
+  assert.equal(f.cloud.bodyUploads,0);
+});
+
+test('a primary MD5 alone cannot restore a lost working primary when the common tree diverges', async t => {
+  const f = fixture(t,true), key = 'AAAA2222', primary = Buffer.from('same primary');
+  const online = (style: string) => f.cloud.files.set(key,transportZip({'index.html':primary,'style.css':Buffer.from(style)}));
+  f.cloud.save(key,{itemType:'attachment',linkMode:'imported_url',filename:'index.html',contentType:'text/html',
+    md5:createHash('md5').update(primary).digest('hex')});
+  f.cloud.compressed.add(key);
+  online('initial');
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  // A pre-upgrade catalog records the aggregate tree and the primary's MD5.
+  f.db.prepare('DELETE FROM zotero_sync_member_hashes WHERE id=?').run(key);
+  const path = join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)?.path));
+  unlinkSync(path);
+  online('different');
+  await f.restart();
+  assert.match((await f.run()).detail,/NAS backup/);
+  assert.equal(existsSync(path),false);
+  assert.equal(f.cloud.bodyUploads,0);
+  online('initial');
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  assert.deepEqual(readFileSync(path),primary);
 });
 
 test('a concurrent NAS occupant, revoked file access, or online Trash takes precedence over missing-file recovery', async t => {
