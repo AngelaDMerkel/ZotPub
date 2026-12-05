@@ -110,7 +110,6 @@ function schema(db: DatabaseSync) {
       id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,source TEXT NOT NULL,member TEXT NOT NULL,
       observed TEXT NOT NULL,agreed TEXT,PRIMARY KEY(id,member));
     CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);
-    CREATE TABLE IF NOT EXISTS zotero_sync_file_conflicts(key TEXT PRIMARY KEY,local TEXT,remote TEXT,choice TEXT);
     CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primaryPath TEXT,contentType TEXT);`,
   );
   if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='format'").get()) {
@@ -883,21 +882,6 @@ export function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, k
   return true;
 }
 
-export function pruneFileConflicts(db: DatabaseSync, remote: RemoteLibrary, keys: SyncKeys) {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_file_conflicts'").get()) return;
-  const conflicts = db.prepare('SELECT key FROM zotero_sync_file_conflicts').all();
-  if (!conflicts.length) return;
-  const localItems = currentIndex(db).items;
-  // A metadata hold can temporarily postpone a real file conflict. Retire
-  // the choice only when one copy is gone, trashed or no longer a stored file.
-  for (const conflict of conflicts) {
-    const key = String(conflict.key);
-    if (!activeAttachment(remote.items, key) || !activeAttachment(localItems, keys.local('items', key))) {
-      db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(key);
-    }
-  }
-}
-
 async function cleanSyncStages(db: DatabaseSync, dir: string, guarded: (action: () => void) => void) {
   const warnings: string[] = [];
   let stages: string[] = [];
@@ -1223,7 +1207,6 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             save(time, row.version, remoteArchiveMD5);
           }
         } else if (!file && !remoteHash) {
-          db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
           continue;
         } else {
           // Replacing a file cannot silently remove registered companions, including
@@ -1353,7 +1336,6 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             revision.published();
           });
         }
-        db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
         db.prepare('DELETE FROM zotero_sync_local_annotations WHERE source=?').run(id);
       } catch (err) {
         if (err instanceof PendingBrowserUpload) {

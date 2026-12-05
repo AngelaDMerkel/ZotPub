@@ -1,4 +1,4 @@
-import { activeAttachment, hasVerifiedFileReceipts, pruneFileConflicts, PreservedFileCopies } from './zotero-files.ts';
+import { activeAttachment, hasVerifiedFileReceipts, PreservedFileCopies } from './zotero-files.ts';
 import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
@@ -624,7 +624,6 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       transaction(db, () => {
         checkLocal();
         recordConflicts(db, entries);
-        pruneFileConflicts(db, remote, keys);
       });
       retryFileCleanup(db, dir);
       await options.afterWrite?.();

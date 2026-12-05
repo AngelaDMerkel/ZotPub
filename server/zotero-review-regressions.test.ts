@@ -26,6 +26,24 @@ function choose(f: Fixture, kind: string, key: string, side: string) {
     side,
   ]);
 }
+test('the review CLI accepts metadata choices and leaves historical file conflict rows untouched', async (t) => {
+  const f = fixture(t, true);
+  await f.first();
+  assert.equal(f.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_file_conflicts'").get(), undefined);
+  f.db.exec('CREATE TABLE zotero_sync_file_conflicts(key TEXT PRIMARY KEY, local TEXT, remote TEXT, choice TEXT)');
+  f.db.prepare('INSERT INTO zotero_sync_file_conflicts VALUES(?,?,?,?)').run(a, 'old-local', 'old-remote', 'local');
+  for (const kind of ['items', 'collections']) {
+    f.db.prepare('INSERT INTO zotero_sync_conflicts VALUES(?,?,?,?,?,?,NULL)').run(kind, a, 'rev', 'Conflict', '{}', '{}');
+    choose(f, kind, a, 'remote');
+  }
+  const review = (args: string[]) => python('zotero_sync_review.py', ['--data', f.dir, ...args]);
+  const listed: { kind: string; choice: string }[] = JSON.parse(review(['list']));
+  assert.deepEqual(listed.map(row => [row.kind, row.choice]), [['items', 'remote'], ['collections', 'remote']]);
+  assert.throws(() => review(['resolve', 'files', a, '--keep', 'remote', '--revision', 'old-local/old-remote']), /invalid choice/);
+  f.cloud.save(b, { itemType: 'book', title: 'Independent record' });
+  await f.run();
+  assert.equal(f.db.prepare('SELECT choice FROM zotero_sync_file_conflicts WHERE key=?').get(a)?.choice, 'local');
+});
 test('an incoming key whose NAS spelling is bound to another online book gets its own durable identity', async (t) => {
   const f = fixture(t);
   await f.write({ key: a, itemType: 'book', title: 'First' });
