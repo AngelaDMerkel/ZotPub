@@ -115,6 +115,94 @@ class PDFNaming(unittest.TestCase):
         self.assertTrue(self.path('EPUB0002').endswith('Full Text v2.0.epub'))
         self.assertEqual(naming.file_extension('files/import-by-hash', 'Full Text v2.0', 'application/epub+zip'), '.epub')
 
+    def test_source_files_keep_their_kind_and_supplement_names(self):
+        naming.initialize(self.db)
+        snapshot = self.add('SNAP0001', name='Snapshot', mime='text/html', path='files/site.html')
+        epub = self.add('EPUB0001', name='Full Text', mime='application/epub+zip', path='files/book.epub')
+        second = self.add('EPUB0002', name='Publisher.epub', mime='application/epub+zip', path='files/extra.epub')
+        supplement = self.add('SNAP0002', name='data.html', mime='Text/HTML; charset=utf-8', path='files/other.html')
+        self.db.execute(
+            "UPDATE items SET data=json_set(data,'$.title','Supporting Information') WHERE id='SNAP0002'"
+        )
+        self.db.execute("INSERT INTO items(id,data) VALUES('NOTE0001',?)", (
+            json.dumps(dict(itemType='note', parentItem='PARENT01', note='<p>Note</p>')),
+        ))
+        self.db.commit()
+        image = self.add('IMAGE001', owner='NOTE0001', name='photo.jpg', mime='image/jpeg')
+        self.db.execute("UPDATE items SET data=json_set(data,'$.linkMode','embedded_image') WHERE id='IMAGE001'")
+        self.db.commit()
+        self.add('PAPER001')
+        self.assertEqual(self.drain()['renamed'], 5)
+        for key, stage, destination in (
+            ('SNAP0001', snapshot, 'Chen - 2024 - Mapping the urban forest.html'),
+            ('EPUB0001', epub, 'Chen - 2024 - Mapping the urban forest.epub'),
+            ('EPUB0002', second, 'Publisher.epub'),
+            ('SNAP0002', supplement, 'data.html'),
+        ):
+            with self.subTest(key=key):
+                relative = 'files/2024/' + destination
+                self.assertEqual(self.path(key), relative)
+                self.assertEqual((self.root / relative).read_bytes(), ('Bytes ' + key).encode())
+                self.assertFalse((self.root / stage).exists())
+                data = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()[0])
+                self.assertEqual(data['filename'], destination)
+                self.assertEqual(data['parentItem'], 'PARENT01')
+        self.assertEqual(self.path('IMAGE001'), image)
+
+    def test_source_files_replace_in_place_and_use_current_policy(self):
+        naming.initialize(self.db)
+        self.add('SNAP0001', name='Snapshot.html', mime='text/html', path='files/site.html')
+        self.drain()
+        organized = self.path('SNAP0001')
+        staged = 'files/new-site.html'
+        (self.root / staged).write_bytes(b'Updated page')
+        # The uploader retires the original file before the worker publishes the replacement.
+        (self.root / organized).unlink()
+        self.db.execute('UPDATE attachments SET path=?,name=? WHERE id=?', (staged, 'new-site.html', 'SNAP0001'))
+        self.db.commit()
+        self.assertEqual(self.drain()['renamed'], 1)
+        self.assertEqual(self.path('SNAP0001'), organized)
+        self.assertEqual((self.root / organized).read_bytes(), b'Updated page')
+
+        naming.set_setting(self.db, False)
+        disabled = 'files/revised-site.html'
+        (self.root / disabled).write_bytes(b'Updated again')
+        (self.root / organized).unlink()
+        self.db.execute('UPDATE attachments SET path=?,name=? WHERE id=?', (disabled, 'revised-site.html', 'SNAP0001'))
+        self.db.commit()
+        self.assertEqual(self.drain()['renamed'], 0)
+        self.assertEqual(self.path('SNAP0001'), disabled)
+        self.assertEqual((self.root / disabled).read_bytes(), b'Updated again')
+        self.assertEqual(self.db.execute("SELECT name FROM pdf_naming_originals WHERE id='SNAP0001'").fetchone(),
+                         ('revised-site.html',))
+
+    def test_source_file_import_overrides_survive_setting_changes(self):
+        naming.initialize(self.db)
+        naming.set_setting(self.db, False)
+        self.add('EPUB0001', name='Named.epub', mime='application/epub+zip', path='files/first.epub', override=True)
+        unchanged = self.add('SNAP0001', name='Original.html', mime='text/html', path='files/second.html', override=False)
+        naming.set_setting(self.db, True)
+        self.assertEqual(self.drain()['renamed'], 1)
+        self.assertEqual(self.path('EPUB0001'), 'files/2024/Chen - 2024 - Mapping the urban forest.epub')
+        self.assertEqual(self.path('SNAP0001'), unchanged)
+        self.assertEqual((self.root / unchanged).read_bytes(), b'Bytes SNAP0001')
+
+    def test_document_migration_backfills_flat_files_once_and_handles_collisions(self):
+        naming.initialize(self.db)
+        # Recreate an installation with the previous PDF-only triggers.
+        self.db.executescript('DROP TRIGGER source_naming_new; DROP TRIGGER source_naming_replaced;')
+        self.parent('PARENT02')
+        self.add('EPUB0001', name='journal.epub', mime='application/epub+zip', path='files/book1.epub')
+        self.add('EPUB0002', owner='PARENT02', name='journal.epub', mime='application/epub+zip', path='files/book2.epub')
+        (self.root / 'files/2024').mkdir()
+        old = self.add('SNAP0001', name='Preserve.html', mime='text/html', path='files/2024/Preserve.html')
+        naming.initialize(self.db)
+        naming.initialize(self.db)
+        self.assertEqual(self.drain()['renamed'], 2)
+        self.assertEqual(self.path('EPUB0001'), 'files/2024/Chen - 2024 - Mapping the urban forest.epub')
+        self.assertEqual(self.path('EPUB0002'), 'files/2024/Chen - 2024 - Mapping the urban forest [EPUB0002].epub')
+        self.assertEqual(self.path('SNAP0001'), old)
+
     def test_private_sync_staging_suffix_is_not_used_as_a_document_extension(self):
         staged = 'files/12345678-1234-1234-1234-123456789abc.sync'
         self.assertEqual(naming.file_extension(staged, 'refs.bib', 'text/plain'), '.bib')

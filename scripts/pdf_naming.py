@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Organize managed PDFs on the local bind mount. SQLite remains authoritative for attachment identity."""
+"""Organize managed source files on the local bind mount. SQLite remains authoritative for attachment identity."""
 
 import argparse
 from contextlib import contextmanager
@@ -37,6 +37,21 @@ def has_table(db, name):
     )
 
 
+# Other managed types can still be placed by a merge. Automatic placement
+# applies to these source documents and to PDFs, which have legacy off behavior.
+DOCUMENT_TYPES = "'application/epub+zip','text/html','application/xhtml+xml'"
+ENQUEUE = """
+    INSERT INTO pdf_naming_originals(id,name) VALUES(NEW.id,NEW.name)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name;
+    INSERT INTO pdf_naming_queue(id,enabled) SELECT NEW.id,enabled FROM pdf_naming_settings WHERE id=1
+        ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,existing=0;
+"""
+
+
+def media_type(column):
+    return f"lower(trim(substr({column},1,instr({column}||';',';')-1)))"
+
+
 def initialize(db):
     """Install enqueue triggers before accepting library writes. No nested/implicit commit."""
     with locked(db):
@@ -44,55 +59,71 @@ def initialize(db):
         db.execute(
             'CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))'
         )
-        if has_table(db, 'pdf_naming_settings'):
-            return
-        db.execute(
-            'CREATE TABLE pdf_naming_settings(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN(0,1)))'
-        )
-        db.execute(
-            "INSERT INTO pdf_naming_settings SELECT 1, NOT EXISTS(SELECT 1 FROM attachments WHERE lower(mime)='application/pdf')"
-        )
-        db.execute(
-            'CREATE TABLE pdf_naming_originals(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,name TEXT NOT NULL)'
-        )
-        db.execute(
-            'CREATE TABLE pdf_naming_queue(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,enabled INTEGER NOT NULL,existing INTEGER NOT NULL DEFAULT 0)'
-        )
-        db.execute(
-            'CREATE TABLE pdf_naming_moves(id TEXT PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL)'
-        )
-        db.execute(
-            'CREATE TABLE pdf_naming_cleanup(path TEXT PRIMARY KEY,id TEXT NOT NULL,target TEXT NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL)'
-        )
-        db.execute(
-            "INSERT INTO pdf_naming_originals SELECT id,name FROM attachments WHERE lower(mime)='application/pdf'"
-        )
-        enqueue = """
-            INSERT INTO pdf_naming_originals(id,name) VALUES(NEW.id,NEW.name)
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name;
-            INSERT INTO pdf_naming_queue(id,enabled) SELECT NEW.id,enabled FROM pdf_naming_settings WHERE id=1
-                ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,existing=0;
-        """
-        db.execute(
-            "CREATE TRIGGER pdf_naming_new AFTER INSERT ON attachments WHEN lower(NEW.mime)='application/pdf' BEGIN "
-            + enqueue
-            + ' END'
-        )
-        # Ingesters atomically install verified bytes at flat staging names. Worker moves only target year subfolders.
-        db.execute(
-            """CREATE TRIGGER pdf_naming_replaced AFTER UPDATE OF path ON attachments
-            WHEN OLD.path!=NEW.path AND lower(NEW.mime)='application/pdf' AND instr(substr(NEW.path,7),'/')=0 BEGIN """
-            + enqueue
-            + ' END'
-        )
+        if not has_table(db, 'pdf_naming_settings'):
+            initialize_pdf_schema(db)
+        initialize_document_formats(db)
+
+
+def initialize_pdf_schema(db):
+    db.execute(
+        'CREATE TABLE pdf_naming_settings(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN(0,1)))'
+    )
+    db.execute(
+        "INSERT INTO pdf_naming_settings SELECT 1, NOT EXISTS(SELECT 1 FROM attachments WHERE lower(mime)='application/pdf')"
+    )
+    db.execute(
+        'CREATE TABLE pdf_naming_originals(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,name TEXT NOT NULL)'
+    )
+    db.execute(
+        'CREATE TABLE pdf_naming_queue(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,enabled INTEGER NOT NULL,existing INTEGER NOT NULL DEFAULT 0)'
+    )
+    db.execute(
+        'CREATE TABLE pdf_naming_moves(id TEXT PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL)'
+    )
+    db.execute(
+        'CREATE TABLE pdf_naming_cleanup(path TEXT PRIMARY KEY,id TEXT NOT NULL,target TEXT NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL)'
+    )
+    db.execute(
+        "INSERT INTO pdf_naming_originals SELECT id,name FROM attachments WHERE lower(mime)='application/pdf'"
+    )
+    db.execute(
+        "CREATE TRIGGER pdf_naming_new AFTER INSERT ON attachments WHEN lower(NEW.mime)='application/pdf' BEGIN "
+        + ENQUEUE
+        + ' END'
+    )
+    # Ingesters install new bytes at flat staging paths. Worker publications in year folders must not requeue.
+    db.execute(
+        """CREATE TRIGGER pdf_naming_replaced AFTER UPDATE OF path ON attachments
+        WHEN OLD.path!=NEW.path AND lower(NEW.mime)='application/pdf' AND instr(substr(NEW.path,7),'/')=0 BEGIN """
+        + ENQUEUE
+        + ' END'
+    )
+
+
+def initialize_document_formats(db):
+    # The trigger and the initial backfill are installed in the same transaction.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='source_naming_new'").fetchone():
+        return
+    document = f"{media_type('NEW.mime')} IN ({DOCUMENT_TYPES})"
+    db.execute(f"CREATE TRIGGER source_naming_new AFTER INSERT ON attachments WHEN {document} BEGIN {ENQUEUE} END")
+    db.execute(f"""CREATE TRIGGER source_naming_replaced AFTER UPDATE OF path ON attachments
+        WHEN OLD.path!=NEW.path AND {document} AND instr(substr(NEW.path,7),'/')=0
+        BEGIN {ENQUEUE} END""")
+    db.execute(f"""INSERT OR IGNORE INTO pdf_naming_originals(id,name)
+        SELECT id,name FROM attachments WHERE {media_type('mime')} IN ({DOCUMENT_TYPES})""")
+    if db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]:
+        db.execute(f"""INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing)
+            SELECT id,1,1 FROM attachments
+            WHERE {media_type('mime')} IN ({DOCUMENT_TYPES}) AND instr(substr(path,7),'/')=0""")
 
 
 def queue_import(db, key, enabled):
-    """Override the insert trigger for this newly imported PDF in the importer's transaction."""
-    if enabled is not None:
-        if type(enabled) is not bool:
-            raise NamingError('Invalid import naming choice.')
-        db.execute('UPDATE pdf_naming_queue SET enabled=? WHERE id=?', (int(enabled), key))
+    """Pin the import's naming choice for the newly installed attachment."""
+    if enabled is None:
+        return
+    if type(enabled) is not bool:
+        raise NamingError('Invalid import naming choice.')
+    db.execute('UPDATE pdf_naming_queue SET enabled=? WHERE id=?', (int(enabled), key))
 
 
 def queue_owner_files(db, owner):
@@ -115,8 +146,9 @@ def set_setting(db, enabled):
         db.execute('UPDATE pdf_naming_settings SET enabled=? WHERE id=1', (int(enabled),))
         if enabled:
             # Files already awaiting placement retain the policy pinned for their capture or batch.
-            db.execute("""INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing)
-                SELECT id,1,1 FROM attachments WHERE lower(mime)='application/pdf'""")
+            db.execute(f"""INSERT OR IGNORE INTO pdf_naming_queue(id,enabled,existing)
+                SELECT id,1,1 FROM attachments WHERE lower(mime)='application/pdf' OR
+                {media_type('mime')} IN ({DOCUMENT_TYPES})""")
         else:
             # Previously confirmed per-import choices remain in force for newly installed files.
             db.execute('DELETE FROM pdf_naming_queue WHERE existing=1')
@@ -180,14 +212,14 @@ def name_parts(db, key, owner, original, enabled, mime):
     title = clean_component(parent.get('title'))
     stem = original
     if enabled and title and parent.get('itemType') not in ('attachment', 'note', 'annotation'):
-        # Preserve explicitly labelled supplements and secondary PDFs even when the primary arrived later.
+        # Preserve explicitly labelled supplements and secondary files even when the primary arrived later.
         candidates = db.execute(
-            """SELECT a.id,o.name,coalesce(json_extract(f.data,'$.title'), json_extract(i.data,'$.title'))
+            f"""SELECT a.id,coalesce(o.name,a.name),coalesce(json_extract(f.data,'$.title'), json_extract(i.data,'$.title'))
             FROM attachments a LEFT JOIN pdf_naming_originals o ON o.id=a.id
             LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
-            WHERE a.item_id=? AND lower(a.mime)=lower(?)
+            WHERE a.item_id=? AND {media_type('a.mime')}=?
             AND coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)=0 ORDER BY a.rowid""",
-            (owner, mime),
+            (owner, mime.partition(';')[0].strip().lower()),
         )
         primary = next(
             (
@@ -252,7 +284,7 @@ def entry(fd, name):
 
 def identity(info):
     if info is None or not stat.S_ISREG(info.st_mode):
-        raise NamingError('The managed PDF is missing or is not a regular file.')
+        raise NamingError('The managed file is missing or is not a regular file.')
     return info.st_dev, info.st_ino
 
 
@@ -351,6 +383,9 @@ def plan(db, root, key, index=None):
         if not row:
             return None
         owner, source, _label, original, enabled, mime = row
+        if not enabled and mime.partition(';')[0].strip().lower() != 'application/pdf':
+            db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
+            return None
         with parent_fd(root, source) as (fd, name):
             dev, ino = identity(entry(fd, name))
         year, stem = name_parts(db, key, owner, original, enabled, mime)
@@ -385,12 +420,12 @@ def legacy_receipt(db, root, key, source, dev, ino):
     with parent_fd(root, source) as (fd, name):
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), 'rb') as data:
             if identity(os.fstat(data.fileno())) != (dev, ino):
-                raise NamingError('The managed PDF was replaced during naming.')
+                raise NamingError('The managed file was replaced during naming.')
             h = hashlib.sha256()
             while block := data.read(1024 * 1024):
                 h.update(block)
     if h.hexdigest() != match[1]:
-        raise NamingError('The legacy managed PDF checksum has changed.')
+        raise NamingError('The legacy managed file checksum has changed.')
     return match[1]
 
 
@@ -481,7 +516,7 @@ def apply_plan(db, root, key, planned, index=None):
             return False
         with parent_fd(root, source) as (src, old), parent_fd(root, target, create=True) as (dst, new):
             if identity(entry(src, old)) != (dev, ino):
-                raise NamingError('The managed PDF changed during naming.')
+                raise NamingError('The managed file changed during naming.')
             occupied = entry(dst, new)
             if occupied is None:
                 folder = target.rsplit('/', 1)[0]
@@ -495,7 +530,7 @@ def apply_plan(db, root, key, planned, index=None):
                 except OSError as exc:
                     if exc.errno in (errno.EOPNOTSUPP, errno.EXDEV, errno.EPERM):
                         raise NamingError(
-                            'PDF naming requires hard links within the NAS data volume. Original retained.'
+                            'Attachment naming requires hard links within the NAS data volume. Original retained.'
                         ) from exc
                     raise
                 index.added(target.rsplit('/', 1)[0], dst, new, before)
@@ -506,7 +541,7 @@ def apply_plan(db, root, key, planned, index=None):
                 db.execute('DELETE FROM pdf_naming_moves WHERE id=?', (key,))
                 return False
             if identity(entry(dst, new)) != (dev, ino):
-                raise NamingError('The destination is not the managed PDF.')
+                raise NamingError('The destination is not the managed file.')
             if digest:
                 db.execute(
                     'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
