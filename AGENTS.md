@@ -5,3 +5,11 @@
 - Make a semantic commit for each completed change. Use Conventional Commit subjects such as `feat: add a collection filter` or `fix: preserve attachment keys`.
 - Keep discussions, plans, and design previews outside the repository.
 - Before implementing each UI change, show a visual preview in the chat and get explicit approval for that design. Show the implemented result in a screenshot. If the design changes, present the revised preview for approval.
+
+# Upstream architecture
+
+- ZotPub ships modified builds of the official Zotero Connector and Zotero Web Library. Use the pinned upstream revisions in `connector/Dockerfile` and `native-ui/build.sh` as the baselines when evaluating either client.
+- Preserve the shipped ZotPub features and upstream behavior that each feature relies on. Reuse upstream interfaces and extension points. Keep patches focused on the integration each client needs, and put ZotPub-specific logic in local modules where practical.
+- Keep capture and connection handling in the Connector, user interaction in the Web Library, and persistent library rules in the ZotPub server and its workers. Follow Zotero Web API v3 semantics for item keys, parentage, versions, and attachment transfers across these boundaries.
+- Use the Web Library folder-import workflow for full Zotero Desktop libraries. Its server-side worker handles the staged files. Preserve the ability to read and safely update records created by earlier releases.
+- Verify changes through the affected client-to-server workflow. For storage changes, check the result after reading it back, including child keys and attachment bytes when applicable.
