@@ -1,3 +1,4 @@
+import { apiPrefix, libraryRoute, localLibrary } from './library-scope.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants, lstatSync, realpathSync, statSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
@@ -30,7 +31,7 @@ type Upload = {
 };
 export const uploadContentPath =
   /^\/zapi\/users\/1\/items\/([A-Za-z0-9_-]{1,128})\/file\/content\/([a-f0-9]{64})$/;
-const fileRoute = /^\/users\/1\/items\/([A-Za-z0-9_-]{1,128})\/file$/;
+const fileRoute = /^\/items\/([A-Za-z0-9_-]{1,128})\/file$/;
 function fail(status: number, message: string): never {
   throw new RequestError(status, message);
 }
@@ -253,7 +254,7 @@ export async function webUpload(
   dataDir: string,
   afterWrite?: () => Promise<void>,
 ) {
-  const match = fileRoute.exec(new URL(req.url).pathname);
+  const match = fileRoute.exec(libraryRoute(db, new URL(req.url).pathname) ?? '');
   if (!match || req.method !== 'POST') return;
   if (!req.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) {
     fail(415, 'Send an upload form.');
@@ -328,7 +329,7 @@ export async function webUpload(
         existing?.md5 ?? null,
       );
     }
-    const path = '/zapi/users/1/items/' + key + '/file/content/' + token;
+    const path = '/zapi' + apiPrefix(localLibrary(db)) + '/items/' + key + '/file/content/' + token;
     const url = req.headers.has('origin') ? path : new URL(path, req.url).href;
     return reply(db, 200, { url, contentType: 'application/pdf', prefix: '', suffix: '', uploadKey: token });
   });

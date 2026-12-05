@@ -17,7 +17,11 @@ test('a fresh bind directory requires explicit initialization, then reopens as t
   assert.ok(!readdirSync(root).includes('.zotpub-new-library'));
   const reopened = openBoundLibrary(root);
   assert.equal(reopened.prepare('SELECT name FROM collections').get()?.name, 'Existing collection');
+  reopened.exec("CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY,name TEXT); INSERT INTO zotpub_library_scope VALUES(13,'Group')");
   reopened.close();
+  assert.throws(() => openBoundLibrary(root), /for this library/);
+  assert.throws(() => openBoundLibrary(root, 14), /for this library/);
+  openBoundLibrary(root, 13).close();
   const wrong = join(root, 'wrong');
   mkdirSync(wrong);
   writeFileSync(join(wrong, 'library.sqlite'), '');

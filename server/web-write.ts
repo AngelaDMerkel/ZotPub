@@ -1,3 +1,4 @@
+import { libraryRoute } from './library-scope.ts';
 import { queueBundleRemoval } from './pdf-bundle.ts';
 import { ensureAttachmentOwner, key as newItemKey, storedItemData } from './library.ts';
 import { collectionWrite, itemWrite, keyString, record, reject, WriteError } from './library-writer.ts';
@@ -191,7 +192,7 @@ export async function webWrite(
   dataDir: string,
 ): Promise<Response | undefined> {
   const url = new URL(req.url);
-  const match = /^\/users\/1\/(items|collections|settings)(?:\/([\w.-]+))?\/?$/.exec(url.pathname);
+  const match = /^\/(items|collections|settings)(?:\/([\w.-]+))?\/?$/.exec(libraryRoute(db, url.pathname) ?? '');
   if (!match || !['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) return;
   const [, resource, key] = match;
   ensureWebVersions(db);
