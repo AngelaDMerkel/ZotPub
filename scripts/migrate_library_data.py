@@ -95,6 +95,45 @@ def catalog_counts(root, expected_group=None):
         return counts
 
 
+def catalog_scopes(files):
+    catalogs = {Path('.'): None}
+    for path in files:
+        if (len(path.parts) == 3 and path.parts[0] == 'groups' and path.parts[1].isdigit()
+                and path.name == 'library.sqlite'):
+            catalogs[path.parent] = int(path.parts[1])
+    return catalogs
+
+
+def check_backup(source):
+    """Check a stopped library before making a file-copy backup on another filesystem."""
+    root = Path(source).resolve(strict=True)
+    files, directories = inventory(root)
+    pending = []
+    for scope, group in catalog_scopes(files).items():
+        catalog_counts(root / scope, group)
+        with contextlib.closing(read_catalog(root / scope)) as db:
+            for table, column, condition in (
+                ('pdf_naming_moves', 'source', '1'), ('pdf_naming_cleanup', 'path', '1'),
+                ('web_pending_unlinks', 'path', '1'), ('web_upload_parts', 'path', '1'),
+                ('web_upload_bundle_stages', 'path', '1'), ('web_uploads', 'path', "phase='ready'"),
+                ('zotero_sync_parts', 'path', '1'), ('zotero_sync_bundle_stages', 'path', '1'),
+            ):
+                if has_table(db, table):
+                    row = db.execute(f'SELECT {column} FROM {table} WHERE {condition} LIMIT 1').fetchone()
+                    if row:
+                        pending.append(f'{table}: {scope / row[0]}')
+    for path in files:
+        if '.connector-staging' in path.parts or ('worker' in path.parts and 'directory-imports' in path.parts
+                and ('publications' in path.parts or 'external' in path.parts)):
+            pending.append(str(path))
+    for path in directories:
+        if path.name.startswith(('.pdf-stage-', '.group-import-')):
+            pending.append(str(path))
+    if pending:
+        raise ValueError('Pending file work prevents a portable backup: ' + ', '.join(pending[:8]) +
+                         '. Resume or resolve these operations on the original library, stop it, and check again.')
+
+
 def migrate(source, destination):
     source = Path(source).resolve(strict=True)
     destination = Path(destination).absolute()
@@ -105,12 +144,7 @@ def migrate(source, destination):
     if not (source / 'library.sqlite').is_file() or (source / 'library.sqlite').is_symlink():
         raise ValueError('The source must contain a regular ZotPub library.sqlite file.')
     files, directories = inventory(source)
-    catalogs = {Path('.'): None}
-    for relative in files:
-        if len(relative.parts) == 3 and relative.parts[0] == 'groups' and relative.name == 'library.sqlite':
-            if not relative.parts[1].isdigit():
-                continue
-            catalogs[relative.parent] = int(relative.parts[1])
+    catalogs = catalog_scopes(files)
     expected = {path: catalog_counts(source / path, group) for path, group in catalogs.items()}
     with tempfile.TemporaryDirectory(prefix='.zotpub-migration-', dir=parent) as temp:
         target = Path(temp) / 'verified'
@@ -228,11 +262,20 @@ def rebase_file_receipts(staged, scope, source, files):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source')
-    parser.add_argument('destination')
+    parser.add_argument('destination', nargs='?')
+    parser.add_argument('--check-backup', action='store_true', help='inspect a stopped library before a portable file-copy backup')
     args = parser.parse_args()
     try:
+        if args.check_backup:
+            if args.destination:
+                parser.error('--check-backup takes only the stopped source directory')
+            check_backup(args.source)
+            print('Stopped library is ready for a file-copy backup.')
+            raise SystemExit(0)
+        if not args.destination:
+            parser.error('a new destination directory is required for migration')
         counts, total = migrate(args.source, args.destination)
     except (OSError, ValueError, sqlite3.Error) as exc:
-        parser.exit(1, f'Migration failed: {exc}\n')
+        parser.exit(1, f'{exc}\n')
     print(f"Verified {total} files, {counts['items']} items, {counts['attachments']} attachments, "
           f"{counts['collections']} collections and {counts['memberships']} memberships. Ready at {args.destination}.")
