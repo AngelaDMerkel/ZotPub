@@ -8,7 +8,7 @@ export type RemoteLibrary = Record<WebKind, Map<string, RemoteObject>>;
 export type Progress = (phase: string, done: number, total: number) => void;
 export type SyncConfig = { apiKey: string; files: boolean; groupID?: number; groupMode?: 'read-only' | 'two-way' };
 export type GroupPermissions = { read: boolean; write: boolean; filesRead: boolean; filesWrite: boolean };
-export type VerifiedGroup = { id: number; name: string; version: number; permissions: GroupPermissions };
+export type VerifiedGroup = { id: number; name: string; version: number; permissions: GroupPermissions; importRestriction?: string };
 export const noGroupAccess = (): GroupPermissions => ({ read: false, write: false, filesRead: false, filesWrite: false });
 
 /** Group key grants and the user's live group role independently restrict access. */
@@ -196,7 +196,16 @@ export class ZoteroClient {
     if (row?.id !== id || row.data?.id !== id || typeof row.data.name !== 'string' || !Number.isSafeInteger(row.version)) {
       throw new Error('Zotero returned invalid group metadata.');
     }
-    return { id, name: row.data.name, version: row.version, permissions: groupPermissions(this.access, row.data, this.userID) };
+    const permissions = groupPermissions(this.access, row.data, this.userID);
+    const grant = this.access?.groups?.[id] ?? this.access?.groups?.all;
+    let importRestriction: string | undefined;
+    if (!permissions.write && grant?.write !== true) importRestriction = 'The configured API key does not grant write access to this group.';
+    else if (!permissions.write) importRestriction = 'Your account cannot edit records in this group.';
+    else if (!permissions.filesRead) importRestriction = 'File access is unavailable for this group with the connected account and API key.';
+    else if (!permissions.filesWrite && row.data.fileEditing === 'admins') {
+      importRestriction = 'Your account is a group member. Only group admins can edit files in this group.';
+    }
+    return { id, name: row.data.name, version: row.version, permissions, importRestriction };
   }
 
   async verifiedGroups(): Promise<VerifiedGroup[]> {

@@ -31,6 +31,26 @@ export function ReviewCounts({ values, label = 'Import counts' }) {
   );
 }
 
+function LibraryReview({ library, first }) {
+  const { name, groupID, reason, counts: inventory, missing, duplicates } = library;
+  return (
+    <section style={{ marginTop: first ? 0 : 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5, lineHeight: '20px' }}>
+        <Icon type={first ? '16/library' : '16/groups'} width='16' height='16'
+          style={{ color: first ? 'var(--accent-blue)' : 'var(--accent-teal, #59adc4)' }} />
+        <strong>{name}</strong>{groupID != null && <span>(group {groupID})</span>}
+      </div>
+      <div style={{ marginLeft: 22 }}>
+        {reason ? <>Skipped. {reason}</> : <ReviewCounts label={name + ' import counts'} values={[
+          ...counts.map(([key, label]) => [label, inventory[key]]),
+          ['Missing documents', missing],
+          ...(duplicates ? [['Duplicate references', duplicates]] : []),
+        ]} />}
+      </div>
+    </section>
+  );
+}
+
 export default function DirectoryImport() {
   const dispatch = useDispatch();
   const small = useSelector((s) => s.device.isTouchOrSmall);
@@ -264,16 +284,10 @@ export default function DirectoryImport() {
           {page === 'scan' && view.label}
           {page === 'review' && inv && (
             <>
-              <p>
-                <Icon type='16/folder' width='16' height='16' /> {job.folder} · My Library
-              </p>
-              <ReviewCounts
-                values={[
-                  ...counts.map(([k, name]) => [name, inv[k]]),
-                  ['Missing documents', missing.length],
-                  ...(job.duplicateCount ? [['Duplicate references', job.duplicateCount]] : []),
-                ]}
-              />
+              {(job.libraries || [{name: 'My Library', counts: inv, missing: missing.length,
+                duplicates: job.duplicateCount}]).map((library, i) => (
+                <LibraryReview key={library.groupID ?? i + ':' + library.name} library={library} first={i === 0} />
+              ))}
               {small && locateFiles}
             </>
           )}
