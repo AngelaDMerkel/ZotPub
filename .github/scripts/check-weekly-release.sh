@@ -14,19 +14,37 @@ save_scan() {
   git push --force-with-lease="$scan_ref:$previous" origin "$scan_ref"
 }
 
+# Only the weekly tag naming its exact target marks a published release.
+weekly_revisions() {
+  local tags tag object peeled commit
+  tags=$(git for-each-ref "$1" HEAD --format='%(refname:strip=2) %(objectname) %(*objectname)' 'refs/tags/weekly-*') || return
+  while read -r tag object peeled; do
+    commit=${peeled:-$object}
+    if [[ "$tag" == "weekly-$commit" ]]; then
+      echo "$commit"
+    fi
+  done <<< "$tags"
+}
+
+if [[ "${1:-}" == confirm ]]; then
+  # A failed publish job may be retried after a newer workflow has finished.
+  git merge-base --is-ancestor HEAD refs/remotes/origin/main
+  released=$(weekly_revisions --contains)
+  if [[ -z "$released" ]]; then
+    echo "publish=true" >> "$GITHUB_OUTPUT"
+  fi
+  exit 0
+fi
+
 history=("$revision")
 scanned=$(git for-each-ref --format='%(contents:subject)' "$scan_ref")
 if [[ -n "$scanned" ]]; then
   history+=("^$scanned")
 fi
-# A release tag names its exact commit. Other weekly tags may be used by maintainers.
-release_tags=$(git for-each-ref --merged HEAD --format='%(refname:strip=2) %(objectname) %(*objectname)' 'refs/tags/weekly-*')
-while read -r tag object peeled; do
-  commit=${peeled:-$object}
-  if [[ "$tag" == "weekly-$commit" ]]; then
-    history+=("^$commit")
-  fi
-done <<< "$release_tags"
+released=$(weekly_revisions --merged)
+for commit in $released; do
+  history+=("^$commit")
+done
 
 if (( ${#history[@]} == 1 )); then
   base=$(git rev-list --first-parent -1 --before='7 days ago' HEAD)
@@ -52,7 +70,7 @@ fi
 
 if [[ -n "$merge" ]]; then
   echo "publish=true" >> "$GITHUB_OUTPUT"
-  echo "REVISION=$revision" >> "$GITHUB_ENV"
+  echo "revision=$revision" >> "$GITHUB_OUTPUT"
 elif [[ -n "$commits" ]]; then
   save_scan "$revision"
 fi

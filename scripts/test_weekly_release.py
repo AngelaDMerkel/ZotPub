@@ -21,7 +21,7 @@ class WeeklyRelease(unittest.TestCase):
                         GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
                         GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid',
                         GIT_TEST_DATE_NOW=str(FIRST_RUN), GITHUB_REPOSITORY='test/repo',
-                        GITHUB_OUTPUT=str(self.root / 'output'), GITHUB_ENV=str(self.root / 'env'),
+                        GITHUB_OUTPUT=str(self.root / 'output'),
                         PATH=str(self.root) + os.pathsep + os.environ['PATH'])
         self.git('init', '-q', '-b', 'main')
         self.git('init', '--bare', '-q', str(self.root / 'origin'))
@@ -49,7 +49,7 @@ if [ "$3" = "repos/test/repo/commits/${MERGED_COMMIT:-none}/pulls" ]; then echo 
         self.git('commit', '-q', '--allow-empty', '-m', message, timestamp=timestamp)
         return self.git('rev-parse', 'HEAD')
 
-    def check(self, **env):
+    def check(self, *, candidate=None, **env):
         # Each hosted attempt checks out current main and fetches tags from the remote.
         self.git('push', '-q', 'origin', 'main')
         checkout = tempfile.TemporaryDirectory(dir=self.root)
@@ -57,15 +57,20 @@ if [ "$3" = "repos/test/repo/commits/${MERGED_COMMIT:-none}/pulls" ]; then echo 
         self.git('clone', '-q', '--branch', 'main', str(self.root / 'origin'), checkout.name)
         self.calls.write_text('')
         output = Path(self.env['GITHUB_OUTPUT'])
-        revision = Path(self.env['GITHUB_ENV'])
         output.write_text('')
-        revision.write_text('')
-        subprocess.run(['bash', str(CHECK)], cwd=checkout.name, env=self.env | env,
+        command = ['bash', str(CHECK)]
+        if candidate:
+            subprocess.run(['git', 'checkout', '-q', '--detach', candidate], cwd=checkout.name, check=True)
+            command.append('confirm')
+        subprocess.run(command, cwd=checkout.name, env=self.env | env,
                        text=True, capture_output=True, check=True)
-        if output.read_text().strip() == 'publish=true':
-            self.assertEqual(revision.read_text().strip(), 'REVISION=' + self.git('rev-parse', 'HEAD'))
+        lines = output.read_text().splitlines()
+        if lines:
+            expected = ['publish=true']
+            if not candidate:
+                expected.append('revision=' + self.git('rev-parse', 'HEAD'))
+            self.assertEqual(lines, expected)
             return True
-        self.assertEqual(revision.read_text(), '')
         return False
 
     def test_failed_first_build_and_superseded_retry(self):
@@ -82,6 +87,18 @@ if [ "$3" = "repos/test/repo/commits/${MERGED_COMMIT:-none}/pulls" ]; then echo 
         self.assertTrue(self.check())
         self.git('push', '-q', 'origin', f'{newer}:refs/tags/weekly-{newer}')
         self.assertFalse(self.check(GITHUB_SHA=old_event_sha))
+        self.assertEqual(self.calls.read_text(), '')
+
+    def test_publish_rechecks_the_tested_revision_on_retry(self):
+        tested = self.commit('tested revision')
+        newer = self.commit('main advanced during the build')
+        self.git('push', '-q', 'origin', f'{newer}:refs/tags/weekly-manual-backup')
+        self.assertTrue(self.check(candidate=tested))
+        self.git('tag', '-a', f'weekly-{newer}', newer, '-m', 'newer release')
+        self.git('push', '-q', 'origin', f'refs/tags/weekly-{newer}')
+        self.assertFalse(self.check(candidate=tested))
+        self.assertFalse(self.check(candidate=newer))
+        self.assertTrue(self.check(candidate=self.commit('after the release')))
         self.assertEqual(self.calls.read_text(), '')
 
     def test_idle_runs_only_check_new_commits(self):
