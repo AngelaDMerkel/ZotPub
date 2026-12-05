@@ -28,6 +28,10 @@ Enable **Sync with zotero.org** in Settings after configuring a dedicated key. T
 
 A Desktop group library imports only when its Zotero group ID matches a current membership and the configured key can read and write both its records and files. Each accepted group has its own local catalog, files and sync history. Its records go to that same group on zotero.org. The existing import report identifies skipped groups. [Sync and group permissions](DEPLOY.md#sync-with-zoteroorg)
 
+### Stored attachments
+
+Add a file to a reference, drop it into the library, or import it from a Desktop data folder. ZotPub preserves stored files of arbitrary formats, including DOCX, spreadsheets, presentations, HTML, images, audio, video, archives, and custom binary data. PDF, EPUB and HTML snapshots can use Zotero’s reader. Other formats download for their associated applications. [Attachment limits and storage](DEPLOY.md#stored-attachment-formats)
+
 ### File Renaming
 
 With **Settings → Rename Source Files** enabled, ZotPub names primary source documents by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names. For a multi-file PDF, the named PDF and its companions are ordinary editable files on the bind mount. ZotPub assembles a ZIP when you download the complete attachment or sync changed files.

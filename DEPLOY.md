@@ -55,7 +55,7 @@ Copy the NAS’s full MagicDNS name from the Machines page in the Tailscale admi
 
 ## Pair Chrome
 
-Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same base address and your library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The web toolbar also accepts local PDF uploads up to 128 MiB per file. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
+Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same base address and your library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The Web Library’s attachment action accepts ordinary local files up to 128 MiB per upload, including Office documents, HTML, media, archives and files without a recognized extension. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
 
 The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
@@ -83,7 +83,13 @@ ZotPub compares stable object keys and the last acknowledged versions. Independe
 
 Similar references with distinct identities can sync as separate items. Use **Duplicates** or **Merge Source Records** in the Web Library to combine them. The strict automatic merge setting remains optional. A NAS merge syncs the surviving reference, children, replacement history and retired reference’s Trash state. An intentional conflict copy is protected from automatic consolidation. A missing registered companion prevents an incomplete upload from replacing a complete online attachment. Restore the missing file at the path listed in the existing status or report to resume that transfer.
 
-## PDF filenames on disk
+## Stored attachment formats
+
+A Zotero attachment has an item key, filename, media type, and file contents. Stored-file import and sync use the same path for recognized and unrecognized formats. Word, Excel, PowerPoint, ODF and other ZIP-based documents retain their original bytes, just like an ordinary ZIP attachment. A transport ZIP represents a multi-file attachment only when Zotero identifies it as such. A saved HTML page can carry its stylesheets and images in that package.
+
+PDF, EPUB and HTML snapshots use Zotero’s readers where supported by the Web Library. Other formats download with their filenames for use in their associated applications. The original filename and extension are retained when the library’s citation-renaming policy does not apply. A Desktop folder import supports files up to 1 GiB each; the direct attachment upload limit is 128 MiB for both transferred bytes and the total expanded contents of a transport package. Zotero citation translators handle bibliographic import formats such as RIS and BibTeX through **Import from a File**. [Zotero’s attachment model](https://www.zotero.org/support/attaching_files)
+
+## Attachment filenames on disk
 
 **Settings → Rename Source Files** controls physical placement in the NAS data directory. With a host bind mount configured through `LIBRARY_DATA`, the primary PDF is an ordinary file such as `files/2024/Chen - 2024 - Mapping the urban forest.pdf`. The same naming worker handles EPUB, HTML, and recognized document and bibliographic formats. Images, media and archives keep readable original filenames where supplied. New libraries start with renaming on. A library upgraded with existing PDFs starts with renaming off until you enable it.
 
