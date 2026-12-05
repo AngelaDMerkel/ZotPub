@@ -22,7 +22,7 @@ import pdf_bundle
 from desktop_export_data import DesktopLibrary, group_identity, read_records, reserve_desktop_keys
 from directory_import import MAX_BYTES
 from desktop_data import TYPE_DATES, bounded_copy, digest_stream, portable_path_error, safe_name, source_date_values
-from pdf_naming import clean_component, has_table, parent_fd
+from pdf_naming import clean_filename, has_table, parent_fd
 
 TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
 
@@ -139,7 +139,7 @@ def capture_library(src, data):
 
 
 def portable_name(name, fallback):
-    name = clean_component(name) or fallback
+    name = clean_filename(name) or fallback
     if len(name.encode()) > 240:
         suffix = Path(name).suffix
         if len(suffix.encode()) > 32:

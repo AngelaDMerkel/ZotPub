@@ -213,6 +213,16 @@ def clean_component(value):
     return value
 
 
+def clean_filename(value):
+    # A leading dot can be part of the supplied filename (e.g. .editorconfig).
+    # Sanitizing a metadata component and sanitizing a basename serve different purposes.
+    text = str(value or '')
+    body = clean_component(text)
+    if not body:
+        return ''
+    return text[:len(text) - len(text.lstrip('.'))] + body
+
+
 def managed_name(stem, extra='', extension='.pdf'):
     if extension and stem.lower().endswith(extension.lower()):
         stem = stem[:-len(extension)]
@@ -222,9 +232,11 @@ def managed_name(stem, extra='', extension='.pdf'):
     return stem + extra + extension
 
 
-def file_extension(source, original, mime):
+def file_extension(source, original, mime, *, supplied=False):
     mime = mime.partition(';')[0].strip().lower()
-    stored, label = Path(source).suffix, Path(clean_component(original)).suffix
+    stored, label = Path(source).suffix, Path(clean_filename(original)).suffix
+    if supplied and (not stored or re.fullmatch(r'files/[a-f0-9-]{36}\.sync', source) or stored.lower() == label.lower()):
+        return label
     if mime == 'application/pdf':
         return label if label.lower() == '.pdf' else '.pdf'
     # Synced downloads use a private UUID staging name. Its suffix describes
@@ -292,7 +304,7 @@ def capture_role(db, key, kind):
 def name_parts(db, key, owner, original, enabled, mime):
     row = db.execute('SELECT data FROM items WHERE id=?', (owner,)).fetchone()
     year, citation = citation_parts(json_object(row[0]) if row else {})
-    original = clean_component(original) or clean_component(key)
+    original = clean_filename(original) or clean_component(key)
     kind = source_kind(original, mime)
     if kind:
         capture_role(db, key, kind)
@@ -365,7 +377,8 @@ def identity(info):
 def keyed(db, key):
     return db.execute(
         """SELECT a.item_id,a.path,a.name,o.name,q.enabled,a.mime,
-        coalesce(json_extract(f.data,'$.linkMode'),json_extract(i.data,'$.linkMode')) FROM pdf_naming_queue q
+        coalesce(json_extract(f.data,'$.linkMode'),json_extract(i.data,'$.linkMode')),
+        coalesce(json_extract(f.data,'$.filename'),json_extract(i.data,'$.filename')) FROM pdf_naming_queue q
         JOIN attachments a ON a.id=q.id JOIN pdf_naming_originals o ON o.id=q.id
         LEFT JOIN items i ON i.id=q.id LEFT JOIN web_file_data f ON f.key=q.id WHERE q.id=?""",
         (key,),
@@ -478,7 +491,7 @@ def plan(db, root, key, index=None):
             return previous
         if not row:
             return None
-        owner, source, _label, original, enabled, mime, mode = row
+        owner, source, _label, original, enabled, mime, mode, recorded_filename = row
         kind = source_kind(original, mime)
         if mode in ('embedded_image', 'linked_url'):
             db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
@@ -486,7 +499,7 @@ def plan(db, root, key, index=None):
         with parent_fd(root, source) as (fd, name):
             dev, ino = identity(entry(fd, name))
         year, stem = name_parts(db, key, owner, original, enabled, mime)
-        extension = file_extension(source, original, mime)
+        extension = file_extension(source, original, mime, supplied=bool(recorded_filename))
         if len(extension.encode()) > 80:
             extension = ''
         siblings = companion_names(db, root, key)

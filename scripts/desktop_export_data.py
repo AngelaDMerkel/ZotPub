@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote
 
 from directory_import import ANNOTATION_TYPES
 from import_duplicates import qualified_links, link_id, ownership_flags
-from pdf_naming import clean_component
+from pdf_naming import clean_filename
 
 ALPHABET = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ'
 ANNOTATIONS = {value: key for key, value in ANNOTATION_TYPES.items()}
@@ -480,7 +480,7 @@ class DesktopLibrary:
                 path = data.get('path')
                 self.warnings.append(f'{key}: externally linked file, {path or "path unavailable"}')
             elif mode != 'linked_url':
-                filename = clean_component(data.get('filename')) or self.item_keys[key]
+                filename = clean_filename(data.get('filename')) or self.item_keys[key]
                 path = 'storage:' + filename
                 self.warnings.append(f'{key}: file unavailable on the NAS, {filename}')
             charset = self.db.execute('SELECT charsetID FROM charsets WHERE charset=? COLLATE NOCASE', (data.get('charset'),)).fetchone()
