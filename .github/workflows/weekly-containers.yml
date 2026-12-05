@@ -1,11 +1,13 @@
 name: Weekly containers and Chrome connector
 
 on:
+  pull_request:
+  workflow_dispatch:
   schedule:
     - cron: '17 5 * * 1' # Mondays at 05:17 UTC
 
 concurrency:
-  group: weekly-containers
+  group: ${{ github.event_name }}-${{ github.ref }}-containers
   cancel-in-progress: false
 
 defaults:
@@ -14,6 +16,7 @@ defaults:
 
 jobs:
   check:
+    if: github.event_name == 'schedule' && vars.ZOTPUB_PUBLISH_RELEASES == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -34,7 +37,9 @@ jobs:
 
   verify:
     needs: check
-    if: needs.check.outputs.publish == 'true'
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'schedule' || (needs.check.result == 'success' && needs.check.outputs.publish == 'true'))
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +54,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
-      REVISION: ${{ needs.check.outputs.revision }}
+      REVISION: ${{ needs.check.outputs.revision || github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,18 +78,39 @@ jobs:
           echo "TRANSLATION_IMAGE=$translation" >> "$GITHUB_ENV"
       - name: Verify release images and run regression suites
         run: bash .github/scripts/verify-release.sh
+      - name: Package the shared Chrome Connector
+        if: matrix.arch == 'amd64'
+        run: |
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          connector="$prefix-connector:$REVISION"
+          docker buildx build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" --tag "$connector" --output type=docker \
+            --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
+          cd "$RUNNER_TEMP/connector"
+          jq -e '.manifest_version == 3' manifest.json
+          test -s nas-translators/index.json
+          test ! -e nas-endpoint.json
+          zip -qr "$RUNNER_TEMP/zotero-connector.zip" .
       - name: Save the tested images
-        run: docker image save "$LIBRARY_IMAGE" "$TRANSLATION_IMAGE" | gzip -1 > "$RUNNER_TEMP/images.tar.gz"
+        if: github.event_name == 'schedule'
+        run: |
+          images=("$LIBRARY_IMAGE" "$TRANSLATION_IMAGE")
+          if [[ "$ARCH" == amd64 ]]; then images+=("ghcr.io/${GITHUB_REPOSITORY,,}-connector:$REVISION"); fi
+          docker image save "${images[@]}" | gzip -1 > "$RUNNER_TEMP/images.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'schedule'
         with:
           name: service-images-${{ matrix.arch }}
-          path: ${{ runner.temp }}/images.tar.gz
+          path: |
+            ${{ runner.temp }}/images.tar.gz
+            ${{ runner.temp }}/zotero-connector.zip
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
           overwrite: true
 
   publish:
+    if: github.event_name == 'schedule' && vars.ZOTPUB_PUBLISH_RELEASES == 'true'
     needs: [check, verify]
     runs-on: ubuntu-24.04
     permissions:
@@ -108,23 +134,13 @@ jobs:
           pattern: service-images-*
           path: ${{ runner.temp }}/service-images
 
-      - name: Load verified images and package the Chrome connector
+      - name: Load the tested service and Connector images
         if: steps.confirm.outputs.publish == 'true'
         run: |
           for arch in amd64 arm64; do
             docker load --input "$RUNNER_TEMP/service-images/service-images-$arch/images.tar.gz"
           done
-          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
-          connector="$prefix-connector:$REVISION"
-          docker buildx create --driver docker-container --use
-          docker buildx build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$REVISION" --tag "$connector" --output type=docker \
-            --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
-          cd "$RUNNER_TEMP/connector"
-          jq -e '.manifest_version == 3' manifest.json
-          test -s nas-translators/index.json
-          test ! -e nas-endpoint.json
-          zip -qr "$RUNNER_TEMP/zotero-connector.zip" .
+
 
       - name: Publish images, Compose file, and Chrome connector
         if: steps.confirm.outputs.publish == 'true'
@@ -135,9 +151,10 @@ jobs:
           connector="$prefix-connector:$REVISION"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$connector"
+          docker buildx create --driver docker-container --use
           bash .github/scripts/publish-service-images.sh "$prefix" "$REVISION" "$RUNNER_TEMP/compose.yaml"
           docker tag "$connector" "$prefix-connector:latest"
           docker push "$prefix-connector:latest"
-          gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/zotero-connector.zip" \
+          gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/service-images/service-images-amd64/zotero-connector.zip" \
             --target "$REVISION" --title "latest" --latest \
             --notes "Download compose.yaml and follow the [Docker Compose instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/README.md#docker-compose). For Chrome, download zotero-connector.zip and follow the [Connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."
