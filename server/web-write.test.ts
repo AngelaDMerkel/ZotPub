@@ -241,3 +241,30 @@ test('editing an attachment with imported metadata updates the values the librar
   assert.equal(replaced.parentItem, undefined);
   assert.equal(db.prepare('SELECT item_id FROM attachments').get()?.item_id, 'FILEA234');
 });
+
+test('deleting a former owner preserves a highlight and managed bytes that now belong to another source', async t => {
+  const { webEntity } = await import('./web-read.ts');
+  const { writeFileSync, readFileSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'library-moved-children-'));
+  const db = openLibrary(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  db.exec(`INSERT INTO items(id,data,updated) VALUES
+    ('OLD','{"itemType":"book","annotations":[{"annotationText":"Keep","parentItem":"PDF"}]}','2025-01-01'),
+    ('LIVE','{"itemType":"book"}','2025-01-01');
+    INSERT INTO attachments VALUES('PDF','OLD','file.pdf','application/pdf','files/paper');
+    INSERT INTO web_file_data VALUES('PDF','{"parentItem":"LIVE"}');
+    CREATE TABLE zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT,PRIMARY KEY(kind,source));
+    INSERT INTO zotero_desktop_keys VALUES('items','OLD/annotation/0','MARKA234');`);
+  writeFileSync(join(dir, 'files/paper'), '%PDF-test');
+  const res = await webWrite(new Request('http://local/users/1/items/OLD', {
+    method: 'DELETE', headers: { 'If-Unmodified-Since-Version': String(objectVersion(db, 'items', 'OLD')) },
+  }), db, dir);
+  assert.equal(res?.status, 204);
+  assert.equal(db.prepare("SELECT item_id FROM attachments WHERE id='PDF'").get()?.item_id, 'LIVE');
+  assert.equal(readFileSync(join(dir, 'files/paper'), 'utf8'), '%PDF-test');
+  const annotation = db.prepare("SELECT source FROM zotero_desktop_keys WHERE desktop='MARKA234'").get()!;
+  const item = webEntity(db, 'items', String(annotation.source))!.data;
+  assert.equal(item.annotationText, 'Keep');
+  assert.equal(item.parentItem, 'PDF');
+});

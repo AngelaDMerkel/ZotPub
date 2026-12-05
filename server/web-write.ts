@@ -1,4 +1,4 @@
-import { ensureAttachmentOwner, storedItemData } from './library.ts';
+import { ensureAttachmentOwner, key as newItemKey, storedItemData } from './library.ts';
 import { NoteLinks } from './note-links.ts';
 import { randomBytes } from 'node:crypto';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
@@ -286,31 +286,7 @@ function removeItems(db: DatabaseSync, keys: Iterable<string>, dataDir: string) 
     if (!ensureAttachmentOwner(db, parent)) reject(409, 'Cannot identify the owner of a surviving attachment');
     db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(parent, file.id);
   }
-  // A mounted import can keep a highlight on the source row while the API
-  // parents it to the PDF. Remove unkeyed highlights too, and leave siblings alone.
-  const hosts = db.prepare(`SELECT id,data FROM items WHERE json_type(data,'$.notes')='array'
-    OR json_type(data,'$.annotations')='array'`).all();
-  const update = db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?');
-  for (const row of hosts) {
-    const host = String(row.id), data = JSON.parse(String(row.data));
-    let changed = false;
-    for (const field of ['notes', 'annotations']) {
-      if (!Array.isArray(data[field])) continue;
-      data[field] = data[field].filter((child: { key?: string; parentItem?: string } | null) => {
-        const parent = child?.parentItem || host;
-        const discarded = removed.has(parent) || (child?.key && removed.has(child.key));
-        if (!discarded && removed.has(host)) {
-          if (index.items.has(parent)) reject(409, 'A surviving item has a child stored on this source');
-          // Legacy missing-file placeholders only exist in Desktop exports.
-          if (child?.key && index.items.get(child.key)?.data.parentItem === parent &&
-              !db.prepare('SELECT 1 FROM items WHERE id=?').get(child.key)) removed.add(child.key);
-        }
-        changed ||= Boolean(discarded);
-        return !discarded;
-      });
-    }
-    if (changed && !removed.has(host)) update.run(JSON.stringify(data), new Date().toISOString(), host);
-  }
+  removeEmbeddedChildren(db, index, removed);
   // All files need an unlink receipt before any item deletion can cascade.
   for (const id of removed) {
     const file = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
@@ -322,6 +298,56 @@ function removeItems(db: DatabaseSync, keys: Iterable<string>, dataDir: string) 
     db.prepare(
       "INSERT INTO web_deleted VALUES('items',?,(SELECT batch FROM web_clock)) ON CONFLICT(kind,key) DO UPDATE SET version=excluded.version",
     ).run(id);
+  }
+}
+
+function removeEmbeddedChildren(db: DatabaseSync, index: ReturnType<typeof currentIndex>, removed: Set<string>) {
+  // A mounted import can keep a highlight on the source row while the API
+  // parents it to the PDF. Remove unkeyed highlights too, and leave siblings alone.
+  const hosts = db.prepare(`SELECT id,data,updated FROM items WHERE json_type(data,'$.notes')='array'
+    OR json_type(data,'$.annotations')='array'`).all();
+  const update = db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?');
+  const insert = db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)');
+  const hasExportKeys = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_desktop_keys'").get();
+  function allocateKey(host: string, type: string, position: number) {
+    const key = newItemKey(db);
+    // Older Desktop exports reserved unkeyed children's identities by ordinal.
+    if (hasExportKeys) db.prepare("UPDATE zotero_desktop_keys SET source=? WHERE kind='items' AND source=?")
+      .run(key, host + '/' + type + '/' + position);
+    return key;
+  }
+  for (const row of hosts) {
+    const host = String(row.id), data = JSON.parse(String(row.data));
+    let changed = false;
+    for (const [field, type] of [['notes', 'note'], ['annotations', 'annotation']]) {
+      if (!Array.isArray(data[field])) continue;
+      const kept = [];
+      for (const [position, value] of data[field].entries()) {
+        const child = typeof value === 'string' && type === 'note' ? { note: value } : value;
+        const parent = child?.parentItem || host;
+        if (removed.has(parent) || removed.has(child?.key)) {
+          changed = true;
+        } else if (removed.has(host)) {
+          if (index.items.has(parent)) {
+            // An import can deduplicate a PDF onto another source while keeping
+            // its highlight here. Materialize the highlight under its live PDF.
+            const key = child.key || allocateKey(host, type, position);
+            if (db.prepare('SELECT 1 FROM items WHERE id=? UNION ALL SELECT 1 FROM attachments WHERE id=?').get(key, key)) {
+              reject(409, 'An embedded child and another item share a key. Both records were preserved.');
+            }
+            insert.run(key, JSON.stringify({ ...child, itemType: type, parentItem: parent }), child.dateModified || row.updated);
+          } else if (child?.key && index.items.get(child.key)?.data.parentItem === parent &&
+              !db.prepare('SELECT 1 FROM items WHERE id=?').get(child.key)) {
+            // Legacy missing-file placeholders only exist in Desktop exports.
+            removed.add(child.key);
+          }
+        } else if (kept.length !== position && child && typeof child === 'object' && !child.key) {
+          kept.push({ ...child, key: allocateKey(host, type, position) });
+        } else kept.push(value);
+      }
+      data[field] = kept;
+    }
+    if (changed && !removed.has(host)) update.run(JSON.stringify(data), new Date().toISOString(), host);
   }
 }
 
