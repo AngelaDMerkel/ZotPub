@@ -105,9 +105,9 @@ class PDFNaming(unittest.TestCase):
         supp = self.add('PDF00003', name='Supplementary data.pdf')
         image = self.add('IMAGE001', name='map.jpg', mime='image/jpeg')
         self.assertEqual(self.drain()['renamed'], 4)
-        self.assertEqual(self.path('PDF00001'), 'files/2024/article-0193.pdf')
+        self.assertEqual(self.path('PDF00001'), 'files/2024/Chen - 2024 - Mapping the urban forest [article-0193].pdf')
         self.assertEqual(self.path('PDF00002'), 'files/2024/publisher.pdf')
-        self.assertEqual(self.path('PDF00003'), 'files/2024/Supplementary data.pdf')
+        self.assertEqual(self.path('PDF00003'), 'files/2024/Chen - 2024 - Mapping the urban forest [Supplementary data].pdf')
         self.assertEqual(self.path('IMAGE001'), 'files/2024/map.jpg')
         for key, rel in [('PDF00001', old), ('PDF00002', override), ('PDF00003', supp)]:
             self.assertFalse((self.root / rel).exists())
@@ -138,10 +138,10 @@ class PDFNaming(unittest.TestCase):
         with self.db:
             naming.queue_owner_files(self.db, 'PARENT01')
         self.drain()
-        self.assertTrue(self.path('EPUB0002').endswith('Full Text v2.0.epub'))
+        self.assertTrue(self.path('EPUB0002').endswith(' [Full Text v2.0].epub'))
         self.assertEqual(naming.file_extension('files/import-by-hash', 'Full Text v2.0', 'application/epub+zip'), '.epub')
 
-    def test_source_files_keep_their_kind_and_supplement_names(self):
+    def test_multiple_sources_receive_citation_names_within_each_document_kind(self):
         naming.initialize(self.db)
         snapshot = self.add('SNAP0001', name='Snapshot', mime='text/html', path='files/site.html')
         epub = self.add('EPUB0001', name='Full Text', mime='application/epub+zip', path='files/book.epub')
@@ -160,10 +160,10 @@ class PDFNaming(unittest.TestCase):
         self.add('PAPER001')
         self.assertEqual(self.drain()['renamed'], 5)
         for key, stage, destination in (
-            ('SNAP0001', snapshot, 'Snapshot.html'),
-            ('EPUB0001', epub, 'Full Text.epub'),
-            ('EPUB0002', second, 'Publisher.epub'),
-            ('SNAP0002', supplement, 'data.html'),
+            ('SNAP0001', snapshot, 'Chen - 2024 - Mapping the urban forest [Snapshot].html'),
+            ('EPUB0001', epub, 'Chen - 2024 - Mapping the urban forest [Full Text].epub'),
+            ('EPUB0002', second, 'Chen - 2024 - Mapping the urban forest [Publisher].epub'),
+            ('SNAP0002', supplement, 'Chen - 2024 - Mapping the urban forest [data].html'),
         ):
             with self.subTest(key=key):
                 relative = 'files/2024/' + destination
@@ -191,10 +191,10 @@ class PDFNaming(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE items SET data=json_set(data,'$.linkMode','embedded_image') WHERE id='ASSET001'")
         self.assertEqual(self.drain()['renamed'], 6)
-        self.assertEqual(self.path('WORD0001'), 'files/2024/draft.docx')
+        self.assertEqual(self.path('WORD0001'), 'files/2024/Chen - 2024 - Mapping the urban forest [draft].docx')
         for key, suffix in [ ('BIB00001','.bib'), ('TABLE001','.csv')]:
             self.assertEqual(self.path(key), 'files/2024/Chen - 2024 - Mapping the urban forest' + suffix)
-        self.assertEqual(self.path('WORD0002'), 'files/2024/Supplement B.docx')
+        self.assertEqual(self.path('WORD0002'), 'files/2024/Chen - 2024 - Mapping the urban forest [Supplement B].docx')
         self.assertEqual(self.path('ASSET001'), names['ASSET001'][2])
         for key in ('OPAQUE01','BINARY01'):
             self.assertEqual(self.path(key), 'files/2024/' + names[key][0])
@@ -242,20 +242,21 @@ class PDFNaming(unittest.TestCase):
         self.assertEqual((self.root / self.path('SNAP0001')).read_bytes(), b'Bytes SNAP0001')
 
     def test_document_migration_backfills_flat_files_once_and_handles_collisions(self):
-        naming.initialize(self.db)
-        # Recreate an installation with the previous PDF-only triggers.
-        self.db.executescript('DROP TRIGGER source_document_new; DROP TRIGGER source_document_replaced;')
+        # A PDF-only release indexed originals and left other formats in staging.
+        with self.db:
+            naming.initialize_pdf_schema(self.db)
         self.parent('PARENT02')
         self.add('EPUB0001', name='journal.epub', mime='application/epub+zip', path='files/book1.epub')
         self.add('EPUB0002', owner='PARENT02', name='journal.epub', mime='application/epub+zip', path='files/book2.epub')
         (self.root / 'files/2024').mkdir()
-        old = self.add('SNAP0001', name='Preserve.html', mime='text/html', path='files/2024/Preserve.html')
+        self.add('SNAP0001', name='Preserve.html', mime='text/html', path='files/2024/Preserve.html')
         naming.initialize(self.db)
-        naming.initialize(self.db)
-        self.assertEqual(self.drain()['renamed'], 2)
+        self.assertEqual(self.drain()['renamed'], 3)
         self.assertEqual(self.path('EPUB0001'), 'files/2024/Chen - 2024 - Mapping the urban forest.epub')
         self.assertEqual(self.path('EPUB0002'), 'files/2024/Chen - 2024 - Mapping the urban forest [EPUB0002].epub')
-        self.assertEqual(self.path('SNAP0001'), old)
+        self.assertEqual(self.path('SNAP0001'), 'files/2024/Chen - 2024 - Mapping the urban forest.html')
+        naming.initialize(self.db)
+        self.assertEqual(self.drain()['renamed'], 0)
 
     def test_private_sync_staging_suffix_is_not_used_as_a_document_extension(self):
         staged = 'files/12345678-1234-1234-1234-123456789abc.sync'
@@ -296,26 +297,122 @@ class PDFNaming(unittest.TestCase):
         self.drain()
         self.assertEqual(self.path('PDF00001'), 'files/2024/batch-original.pdf')
 
-    def test_capture_inventory_names_only_a_source_designated_primary(self):
+    def test_separate_captures_and_citation_edits_rename_all_editions(self):
         naming.initialize(self.db)
-        self.db.executescript("""
-            CREATE TABLE connector_file_candidates(session TEXT,owner TEXT,source TEXT,name TEXT,mime TEXT,designated INT);
-            CREATE TABLE connector_uploads(session_id TEXT,source TEXT,attachment_id TEXT);
-            INSERT INTO connector_file_candidates VALUES('one','parent','a','datos.pdf','application/pdf',0),
-                ('one','parent','b','supplement.pdf','application/pdf',1);
-            INSERT INTO connector_uploads VALUES('one','a','FIRST'),('one','b','SECOND');
-        """)
-        self.add('FIRST', name='datos.pdf', item=False)
+        self.add('FIRST', name='published.pdf', item=False)
         self.drain()
-        self.assertEqual(self.path('FIRST'), 'files/2024/datos.pdf')
-        self.add('SECOND', name='supplement.pdf', item=False)
+        self.assertEqual(self.path('FIRST'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
+        self.add('SECOND', name='accepted.pdf', item=False)
         self.drain()
-        self.assertEqual(self.path('SECOND'), 'files/2024/Chen - 2024 - Mapping the urban forest.pdf')
+        for key, label in [('FIRST', 'published'), ('SECOND', 'accepted')]:
+            self.assertEqual(self.path(key), 'files/2024/Chen - 2024 - Mapping the urban forest [' + label + '].pdf')
+            self.assertEqual((self.root / self.path(key)).read_bytes(), ('Bytes ' + key).encode())
         with self.db:
             self.db.execute("UPDATE items SET data=json_set(data,'$.title','Edited citation') WHERE id='PARENT01'")
         self.drain()
-        self.assertEqual(self.path('SECOND'), 'files/2024/Chen - 2024 - Edited citation.pdf')
-        self.assertEqual(self.path('FIRST'), 'files/2024/datos.pdf')
+        self.assertEqual(self.path('FIRST'), 'files/2024/Chen - 2024 - Edited citation [published].pdf')
+        self.assertEqual(self.path('SECOND'), 'files/2024/Chen - 2024 - Edited citation [accepted].pdf')
+
+    def test_keys_disambiguate_every_colliding_stem_and_survive_content_replacement(self):
+        naming.initialize(self.db)
+        self.add('KEYONE', name='résumé.pdf')
+        self.drain()
+        self.add('KEYTWO', name='RÉSUMÉ.PDF')
+        self.add('KEYTHREE', name='keyone.pdf')
+        self.drain()
+        citation = 'files/2024/Chen - 2024 - Mapping the urban forest'
+        for key in ('KEYONE', 'KEYTWO', 'KEYTHREE'):
+            ext = '.PDF' if key == 'KEYTWO' else '.pdf'
+            self.assertEqual(self.path(key), citation + ' [' + key + ']' + ext)
+        old = self.path('KEYONE')
+        (self.root / old).unlink()
+        (self.root / 'files/new.pdf').write_bytes(b'updated manuscript')
+        with self.db:
+            self.db.execute("UPDATE attachments SET path='files/new.pdf' WHERE id='KEYONE'")
+        self.drain()
+        self.assertEqual(self.path('KEYONE'), old)
+        self.assertEqual((self.root / old).read_bytes(), b'updated manuscript')
+        self.assertEqual(self.db.execute("SELECT name FROM pdf_naming_originals WHERE id='KEYONE'").fetchone(), ('résumé.pdf',))
+
+    def test_metadata_only_trash_and_move_recompute_both_parents(self):
+        naming.initialize(self.db)
+        self.add('FIRST', name='published.pdf')
+        self.parent('PARENT02', title='Second')
+        self.add('SECOND', owner='PARENT02', name='draft.pdf')
+        self.drain()
+        placeholder = dict(itemType='attachment', parentItem='PARENT01', filename='other.pdf',
+                           contentType='application/pdf', linkMode='imported_file')
+        first = 'files/2024/Chen - 2024 - Mapping the urban forest'
+        with self.db:
+            self.db.execute("INSERT INTO items(id,data) VALUES('PENDING',?)", (json.dumps(placeholder),))
+        self.drain()
+        self.assertEqual(self.path('FIRST'), first + ' [published].pdf')
+        for changes, suffix in [({'deleted': 1}, ''), ({'deleted': 0}, ' [published]'),
+                                ({'linkMode': 'linked_file'}, ''), ({'linkMode': 'imported_url'}, ' [published]')]:
+            placeholder.update(changes)
+            with self.db:
+                self.db.execute("UPDATE items SET data=? WHERE id='PENDING'", (json.dumps(placeholder),))
+            self.drain()
+            self.assertEqual(self.path('FIRST'), first + suffix + '.pdf')
+        placeholder['parentItem'] = 'PARENT02'
+        with self.db:
+            self.db.execute("UPDATE items SET data=? WHERE id='PENDING'", (json.dumps(placeholder),))
+        self.drain()
+        self.assertEqual(self.path('FIRST'), first + '.pdf')
+        second = 'files/2024/Chen - 2024 - Second'
+        self.assertEqual(self.path('SECOND'), second + ' [draft].pdf')
+        with self.db:
+            self.db.execute("DELETE FROM items WHERE id='PENDING'")
+        self.drain()
+        self.assertEqual(self.path('SECOND'), second + '.pdf')
+
+    def test_collision_with_vacating_sibling_retries_after_cleanup(self):
+        naming.initialize(self.db)
+        first = self.add('A', name='accepted.pdf')
+        self.add('B', name='published.pdf')
+        self.drain()
+        # A rename swaps the original stems while the previous names still
+        # occupy each other's desired destination.
+        with self.db:
+            self.db.execute("UPDATE pdf_naming_originals SET name=CASE id WHEN 'A' THEN 'published.pdf' ELSE 'accepted.pdf' END")
+        self.drain()
+        citation = 'files/2024/Chen - 2024 - Mapping the urban forest'
+        for key, label in [('A', 'published'), ('B', 'accepted')]:
+            self.assertEqual(self.path(key), citation + ' [' + label + '].pdf')
+            self.assertEqual((self.root / self.path(key)).read_bytes(), ('Bytes ' + key).encode())
+        self.assertFalse((self.root / first).exists())
+        self.assertFalse(self.db.execute('SELECT 1 FROM pdf_naming_waiters').fetchone())
+
+    def test_exported_filenames_and_equal_bytes_keep_separate_editable_files(self):
+        naming.initialize(self.db)
+        citation = 'Chen - 2024 - Mapping the urban forest'
+        for key, label in [('A', 'published'), ('B', 'accepted')]:
+            staged = self.add(key, name=citation + ' [' + label + '].pdf')
+            (self.root / staged).write_bytes(b'identical at import')
+        self.drain()
+        for key, label in [('A', 'published'), ('B', 'accepted')]:
+            self.assertEqual(self.path(key), 'files/2024/' + citation + ' [' + label + '].pdf')
+        (self.root / self.path('A')).write_bytes(b'edited edition')
+        self.assertEqual((self.root / self.path('B')).read_bytes(), b'identical at import')
+
+    def test_interrupted_sole_source_move_replans_when_a_sibling_arrives(self):
+        naming.initialize(self.db)
+        self.add('FIRST', name='published.pdf')
+        move = naming.plan(self.db, self.root, 'FIRST')
+        os.link(self.root / move[0], self.root / move[1])
+        self.add('SECOND', name='accepted.pdf')
+        self.assertFalse(naming.apply_plan(self.db, self.root, 'FIRST', move))
+        naming.initialize(self.db)
+        self.drain()
+        self.assertFalse((self.root / move[1]).exists())
+        self.assertEqual(self.path('FIRST'), move[1][:-4] + ' [published].pdf')
+        self.assertEqual(self.path('SECOND'), move[1][:-4] + ' [accepted].pdf')
+        versions = list(self.db.execute('SELECT id,version FROM items ORDER BY id'))
+        naming.initialize(self.db)
+        with self.db:
+            naming.queue_owner_files(self.db, 'PARENT01')
+        self.assertEqual(self.drain()['renamed'], 0)
+        self.assertEqual(list(self.db.execute('SELECT id,version FROM items ORDER BY id')), versions)
 
     def test_legacy_init_receipts_and_inflight_upload(self):
         key = 'PDF00001'

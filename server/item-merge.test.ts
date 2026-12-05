@@ -246,13 +246,10 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   const files = db.prepare('SELECT id,path,name FROM attachments ORDER BY id').all();
   assert.equal(files.length, 4);
   const storage = Object.fromEntries(files.map((row) => [String(row.id), String(row.path)]));
-  assert.equal(storage.KEEP, 'files/2024/mine.pdf');
+  assert.equal(storage.KEEP, 'files/2024/Chen - 2024 - Field guide [mine].pdf');
   assert.equal(storage.EPUB, 'files/2024/Chen - 2024 - Field guide.epub');
-  assert.notEqual(storage.SUP1, storage.SUP2);
-  assert.deepEqual([storage.SUP1, storage.SUP2].sort().map((p) => p.replace(/SUP[12]/, 'key')), [
-    'files/2024/appendix [key].pdf',
-    'files/2024/appendix.pdf',
-  ]);
+  assert.equal(storage.SUP1, 'files/2024/Chen - 2024 - Field guide [SUP1].pdf');
+  assert.equal(storage.SUP2, 'files/2024/Chen - 2024 - Field guide [SUP2].pdf');
   for (const [key, bytes] of Object.entries({ KEEP: 'same', SUP1: 'aaaa', SUP2: 'bbbb', EPUB: 'epub' })) {
     assert.equal(readFileSync(join(dir, storage[key]), 'utf8'), bytes);
     assert.equal(item(key).filename, storage[key].split('/').pop());

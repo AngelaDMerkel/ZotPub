@@ -499,9 +499,12 @@ test('a genuine concurrent online filename edit survives a rename during metadat
   const state = await f.run();
   assert.equal(state.phase, 'Up to date', state.detail);
   const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(pdf)!.copy);
-  assert.match(String(f.cloud.items.get(copy)!.data.filename), /Coastal trees/);
-  assert.match(stored(f).name, /Coastal trees/);
-  assert.equal(f.cloud.items.get(pdf)!.data.filename, 'web-edition.pdf');
+  const citation = 'Chen - 2024 - Coastal trees';
+  assert.equal(f.cloud.items.get(copy)!.data.filename, citation + ' [source].pdf');
+  assert.equal(stored(f).name, citation + ' [web-edition].pdf');
+  assert.equal(f.cloud.items.get(pdf)!.data.filename, stored(f).name);
+  const sibling = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(copy)!;
+  assert.deepEqual(readFileSync(join(f.dir, String(sibling.path))), bytes);
   assert.deepEqual(readFileSync(stored(f).path), bytes);
   assert.equal(f.cloud.storageCalls, 0);
 });

@@ -904,8 +904,8 @@ class DirectoryImport(DesktopLibraryFixture):
         engine.pdf_naming.set_setting(self.dst, True)
         self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
         renamed = path_of('ATTACH01')
-        # Multiple candidate PDFs were imported together without a designated primary.
-        self.assertEqual(renamed, 'files/2024/paper.pdf')
+        # Each same-kind edition uses its original stem.
+        self.assertEqual(renamed, 'files/2024/Smith and Institute - 2024 - Research paper [paper].pdf')
         receipt = self.dst.execute(
             "SELECT path,sha256 FROM zotero_directory_files WHERE id='ATTACH01'"
         ).fetchone()
@@ -1491,7 +1491,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
         path, mime, original = self.dst.execute(
             "SELECT a.path,a.mime,b.primary_path FROM attachments a JOIN zotero_pdf_working b USING(id) WHERE a.id='ATTACH01'").fetchone()
-        self.assertEqual(path, 'files/2024/paper.pdf')
+        self.assertEqual(path, 'files/2024/Smith and Institute - 2024 - Research paper [paper].pdf')
         self.assertEqual(mime, 'application/pdf')
         self.assertEqual((self.data / path).read_bytes(), b'%PDF-local')
         self.assertEqual(original, 'nested/paper.pdf')

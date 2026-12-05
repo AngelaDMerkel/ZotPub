@@ -77,7 +77,7 @@ def source_kind(name, mime):
 
 ENQUEUE = """
     INSERT INTO pdf_naming_originals(id,name) VALUES(NEW.id,NEW.name)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name;
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name {when_changed};
     INSERT INTO pdf_naming_queue(id,enabled) SELECT NEW.id,enabled FROM pdf_naming_settings WHERE id=1
         ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,existing=0;
 """
@@ -114,58 +114,82 @@ def initialize_pdf_schema(db):
     db.execute(
         'CREATE TABLE pdf_naming_cleanup(path TEXT PRIMARY KEY,id TEXT NOT NULL,target TEXT NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL)'
     )
-    db.execute(
-        "INSERT INTO pdf_naming_originals SELECT id,name FROM attachments WHERE lower(mime)='application/pdf'"
-    )
-    db.execute(
-        "CREATE TRIGGER pdf_naming_new AFTER INSERT ON attachments WHEN lower(NEW.mime)='application/pdf' BEGIN "
-        + ENQUEUE
-        + ' END'
-    )
-    # Ingesters install new bytes at flat staging paths. Worker publications in year folders must not requeue.
-    db.execute(
-        """CREATE TRIGGER pdf_naming_replaced AFTER UPDATE OF path ON attachments
-        WHEN OLD.path!=NEW.path AND lower(NEW.mime)='application/pdf' AND instr(substr(NEW.path,7),'/')=0 BEGIN """
-        + ENQUEUE
-        + ' END'
-    )
 
 
 def initialize_document_formats(db):
-    if (has_table(db, 'pdf_naming_roles') and db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='source_document_new'").fetchone()):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='source_sibling_attachments_added'").fetchone():
         return
-    db.execute('''CREATE TABLE IF NOT EXISTS pdf_naming_roles(
-            id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, declared INTEGER, primary_owner TEXT)''')
-    for name in ('source_document_new', 'source_document_replaced', 'source_naming_new', 'source_naming_replaced'):
+    # Earlier workers distinguished a designated primary from its supplements.
+    # Reuse the saved original basenames and retire their enqueue triggers.
+    for name in ('pdf_naming_new', 'pdf_naming_replaced', 'source_document_new', 'source_document_replaced',
+                 'source_naming_new', 'source_naming_replaced', 'source_citation_changed'):
         db.execute('DROP TRIGGER IF EXISTS ' + name)
-    other = "lower(NEW.mime)!='application/pdf'"
-    db.execute(f"CREATE TRIGGER source_document_new AFTER INSERT ON attachments WHEN {other} BEGIN {ENQUEUE} END")
-    db.execute(f"""CREATE TRIGGER source_document_replaced AFTER UPDATE OF path ON attachments
-        WHEN OLD.path!=NEW.path AND {other} AND instr(substr(NEW.path,7),'/')=0 BEGIN {ENQUEUE} END""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS source_citation_changed AFTER UPDATE OF data ON items
-        WHEN (SELECT enabled FROM pdf_naming_settings WHERE id=1)
-          AND (NEW.data->>'$.title' IS NOT OLD.data->>'$.title' OR NEW.data->>'$.date' IS NOT OLD.data->>'$.date'
-               OR NEW.data->>'$.creators' IS NOT OLD.data->>'$.creators')
-        BEGIN
-          INSERT INTO pdf_naming_queue(id,enabled) SELECT id,1 FROM attachments WHERE item_id=NEW.id AND id<>NEW.id
-            ON CONFLICT(id) DO NOTHING;
-          UPDATE pdf_naming_moves SET enabled=-1 WHERE id IN
-            (SELECT id FROM attachments WHERE item_id=NEW.id AND id<>NEW.id);
-        END""")
-    enabled, = db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()
-    rows = db.execute("""SELECT a.id,a.item_id,a.name,a.mime,a.path,o.name,i.data FROM attachments a
-            LEFT JOIN pdf_naming_originals o USING(id) LEFT JOIN items i ON i.id=a.item_id""").fetchall()
-    for key, owner, name, mime, path, original, data in rows:
-        db.execute('INSERT OR IGNORE INTO pdf_naming_originals VALUES(?,?)', (key, name))
-        if path.count('/') == 1 and enabled:
-            db.execute('INSERT OR IGNORE INTO pdf_naming_queue VALUES(?,1,1)', (key,))
-        elif original and original != name and source_kind(original, mime):
-            year, cited = citation_parts(json_object(data))
-            ext = file_extension(path, original, mime)
-            if cited and path.startswith('files/' + year + '/') and any(
-                    name == managed_name(cited, suffix, ext) for suffix in ('', ' [' + key + ']')):
-                db.execute('INSERT OR IGNORE INTO pdf_naming_roles(id,primary_owner) VALUES(?,?)', (key, owner))
+    db.execute("CREATE INDEX IF NOT EXISTS source_naming_item_parent ON items(json_extract(data,'$.parentItem'))")
+    db.execute("CREATE INDEX IF NOT EXISTS source_naming_overlay_parent ON web_file_data(json_extract(data,'$.parentItem'))")
+    db.execute('''CREATE TABLE pdf_naming_waiters(path TEXT NOT NULL,
+        id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE, PRIMARY KEY(path,id))''')
+    # Match the Web API's effective parent, including legacy metadata overlays.
+    # Each branch can look up a parent's children through an index.
+    db.execute("""CREATE VIEW source_naming_children(id,owner) AS
+        SELECT key,json_extract(data,'$.parentItem') FROM web_file_data
+            WHERE json_type(data,'$.parentItem') IS NOT NULL
+        UNION ALL SELECT i.id,json_extract(i.data,'$.parentItem') FROM items i
+            WHERE json_type(i.data,'$.parentItem') IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM web_file_data f WHERE f.key=i.id AND json_type(f.data,'$.parentItem') IS NOT NULL)
+        UNION ALL SELECT a.id,a.item_id FROM attachments a
+            WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.id=a.id AND json_type(i.data,'$.parentItem') IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM web_file_data f WHERE f.key=a.id AND json_type(f.data,'$.parentItem') IS NOT NULL)""")
+    db.execute("CREATE TRIGGER source_document_new AFTER INSERT ON attachments BEGIN " + ENQUEUE.format(when_changed='') + " END")
+    # A content replacement can reuse the current citation filename. In that
+    # case keep the original source name that supplied its edition suffix.
+    replaced = ENQUEUE.format(when_changed='WHERE NEW.name IS NOT OLD.name')
+    db.execute("""CREATE TRIGGER source_document_replaced AFTER UPDATE OF path ON attachments
+        WHEN OLD.path!=NEW.path AND instr(substr(NEW.path,7),'/')=0 BEGIN """ + replaced + ' END')
+
+    def requeue(event, trigger, owners, when='1'):
+        files = 'SELECT a.id FROM source_naming_children c JOIN attachments a ON a.id=c.id WHERE c.owner IN (' + owners + ')'
+        db.execute(f"""CREATE TRIGGER source_sibling_{trigger} AFTER {event}
+            WHEN (SELECT enabled FROM pdf_naming_settings WHERE id=1) AND ({when})
+            BEGIN
+              INSERT INTO pdf_naming_queue(id,enabled,existing) SELECT id,1,1 FROM ({files}) WHERE true
+                ON CONFLICT(id) DO NOTHING;
+              UPDATE pdf_naming_moves SET enabled=-1 WHERE id IN ({files});
+            END""")
+
+    requeue('INSERT ON attachments', 'attachments_added', 'NEW.item_id,(SELECT owner FROM source_naming_children WHERE id=NEW.id)')
+    requeue('DELETE ON attachments', 'attachments_removed', 'OLD.item_id')
+    requeue('UPDATE OF item_id,mime ON attachments', 'attachments_changed',
+            'OLD.item_id,NEW.item_id,(SELECT owner FROM source_naming_children WHERE id=NEW.id)',
+            'OLD.item_id IS NOT NEW.item_id OR OLD.mime IS NOT NEW.mime')
+    requeue('UPDATE OF name ON pdf_naming_originals', 'original_changed',
+            '(SELECT owner FROM source_naming_children WHERE id=NEW.id)', 'OLD.name IS NOT NEW.name')
+    for table, key in [('items', 'id'), ('web_file_data', 'key')]:
+        for event, sides in [('INSERT', ['NEW']), ('DELETE', ['OLD']), ('UPDATE OF data', ['OLD', 'NEW'])]:
+            owners = [f"json_extract({side}.data,'$.parentItem')" for side in sides]
+            current = sides[-1] + '.' + key
+            owners.append(f'(SELECT item_id FROM attachments WHERE id={current})')
+            if table == 'items':
+                owners.append(current)  # A parent's citation or trash status changed.
+            fields = ['parentItem', 'linkMode', 'deleted', 'itemType']
+            if table == 'items':
+                fields.extend(['title', 'date', 'creators'])
+            if len(sides) == 2:
+                when = ' OR '.join(f"NEW.data->>'$.{field}' IS NOT OLD.data->>'$.{field}'" for field in fields)
+                if table == 'items':
+                    when += """ OR (NOT EXISTS (SELECT 1 FROM attachments WHERE id=NEW.id) AND
+                        (NEW.data->>'$.filename' IS NOT OLD.data->>'$.filename' OR
+                         NEW.data->>'$.contentType' IS NOT OLD.data->>'$.contentType'))"""
+            elif table == 'web_file_data':
+                when = ' OR '.join(f"json_type({sides[0]}.data,'$.{field}') IS NOT NULL" for field in fields)
+            else:
+                when = '1'
+            requeue(event + ' ON ' + table, table + '_' + event.split()[0].lower(), ','.join(owners), when)
+
+    db.execute('INSERT OR IGNORE INTO pdf_naming_originals SELECT id,name FROM attachments')
+    if db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]:
+        # One-time upgrade. Pending captures and imports keep their pinned choices.
+        db.execute('INSERT OR IGNORE INTO pdf_naming_queue SELECT id,1,1 FROM attachments')
+        db.execute('UPDATE pdf_naming_moves SET enabled=-1 WHERE enabled=1')
 
 
 def queue_import(db, key, enabled):
@@ -283,54 +307,61 @@ def citation_parts(parent):
     return year or 'Undated', ' - '.join(part for part in (creator, year, title) if part)
 
 
-def capture_role(db, key, kind):
-    if not has_table(db, 'connector_file_candidates'):
-        return
-    group = db.execute("""SELECT c.source,c.name,c.mime,c.designated,u.source FROM connector_uploads u
-        JOIN connector_file_candidates own ON own.session=u.session_id AND own.source=u.source
-        JOIN connector_file_candidates c ON c.session=own.session AND c.owner=own.owner
-        WHERE u.attachment_id=?""", (key,))
-    siblings = [(source, bool(designated), source == current) for source, name, mime, designated, current in group
-                if source_kind(name, mime) == kind]
-    if not any(current for _, _, current in siblings):
-        return
-    selected = [current for _, designated, current in siblings if designated]
-    if selected or len(siblings) > 1:
-        role = int(selected == [True])
-        db.execute("""INSERT INTO pdf_naming_roles(id,declared) VALUES(?,?)
-            ON CONFLICT(id) DO UPDATE SET declared=excluded.declared""", (key, role))
+def edition_suffix(db, owner, key, kind, citation):
+    rows = db.execute("""SELECT c.id,coalesce(o.name,a.name,i.data->>'$.filename',''),
+            coalesce(a.mime,i.data->>'$.contentType',''),a.path
+        FROM source_naming_children c LEFT JOIN attachments a ON a.id=c.id
+        LEFT JOIN pdf_naming_originals o ON o.id=c.id LEFT JOIN items i ON i.id=c.id
+        LEFT JOIN web_file_data f ON f.key=c.id WHERE c.owner=? AND c.id<>c.owner
+            AND NOT coalesce(f.data->>'$.deleted',i.data->>'$.deleted',0)
+            AND (a.id IS NOT NULL OR i.data->>'$.itemType'='attachment')
+            AND coalesce(f.data->>'$.linkMode',i.data->>'$.linkMode',
+                CASE WHEN a.id IS NOT NULL THEN 'imported_file' END) IN ('imported_file','imported_url')
+        """, (owner,))
+    labels = {}
+    for identity, name, media, path in rows:
+        if source_kind(name, media) != kind:
+            continue
+        cleaned = clean_filename(name)
+        ext = file_extension(path or name, name, media)
+        label = cleaned[:-len(ext)] if ext and cleaned.lower().endswith(ext.lower()) else cleaned
+        # An export can return with the already-published basename as its
+        # only original. Reuse that edition instead of nesting the citation.
+        published = re.search(r' \[([^\[\]]+)\]$', label)
+        if published and fold(cleaned) == fold(managed_name(citation, published[0], ext)):
+            label = published[1]
+        elif fold(cleaned) == fold(managed_name(citation, '', ext)):
+            label = ''
+        # Reserve room for the citation, file extension and physical collision suffix.
+        labels[identity] = clean_component(label).encode()[:96].decode('utf8', 'ignore').rstrip(' .')
+    if len(labels) < 2 or key not in labels:
+        return ''
+    # Reserve the actual key labels as well: an original can literally be named
+    # after a different attachment's fallback key.
+    while True:
+        grouped = {}
+        for identity, label in labels.items():
+            grouped.setdefault(fold(label), []).append(identity)
+        conflicts = {identity for label, ids in grouped.items() if not label or len(ids) > 1 for identity in ids
+                     if labels[identity] != key_label(identity)}
+        if not conflicts:
+            break
+        for identity in conflicts:
+            labels[identity] = key_label(identity)
+    return ' [' + labels[key] + ']'
 
 
 def name_parts(db, key, owner, original, enabled, mime):
     row = db.execute('SELECT data FROM items WHERE id=?', (owner,)).fetchone()
-    year, citation = citation_parts(json_object(row[0]) if row else {})
+    parent = json_object(row[0]) if row else {}
+    year, citation = citation_parts(parent)
     original = clean_filename(original) or clean_component(key)
     kind = source_kind(original, mime)
-    if kind:
-        capture_role(db, key, kind)
-    if not (enabled and citation and kind):
-        return year, original
-    rows = db.execute("""SELECT a.id,coalesce(o.name,a.name),a.mime,r.declared,r.primary_owner
-        FROM attachments a LEFT JOIN pdf_naming_originals o USING(id) LEFT JOIN pdf_naming_roles r USING(id)
-        LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.item_id=?
-        AND coalesce(json_extract(f.data,'$.linkMode'),json_extract(i.data,'$.linkMode'),'')
-            NOT IN ('embedded_image','linked_url')
-        AND NOT coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)
-        UNION ALL SELECT i.id,json_extract(i.data,'$.filename'),json_extract(i.data,'$.contentType'),NULL,NULL
-        FROM items i WHERE json_extract(i.data,'$.parentItem')=? AND json_extract(i.data,'$.itemType')='attachment'
-        AND json_extract(i.data,'$.linkMode') IN ('imported_file','imported_url')
-        AND NOT coalesce(json_extract(i.data,'$.deleted'),0) AND NOT EXISTS(SELECT 1 FROM attachments WHERE id=i.id)""",
-        (owner, owner))
-    candidates = [(k, declared, established) for k, name, media, declared, established in rows
-                  if source_kind(name, media) == kind and declared != 0]
-    established = [k for k, _, prior in candidates if prior == owner]
-    designated = [k for k, declared, _ in candidates if declared]
-    primary = established or designated or [k for k, _, _ in candidates]
-    if primary == [key]:
-        db.execute("""INSERT INTO pdf_naming_roles(id,primary_owner) VALUES(?,?)
-            ON CONFLICT(id) DO UPDATE SET primary_owner=excluded.primary_owner""", (key, owner))
-        return year, citation
-    return year, original
+    if parent.get('deleted'):
+        return year, None, ''
+    if not (enabled and citation and kind and key != owner):
+        return year, original, ''
+    return year, citation, edition_suffix(db, owner, key, kind, citation)
 
 
 @contextmanager
@@ -376,9 +407,10 @@ def identity(info):
 
 def keyed(db, key):
     return db.execute(
-        """SELECT a.item_id,a.path,a.name,o.name,q.enabled,a.mime,
+        """SELECT coalesce((SELECT owner FROM source_naming_children WHERE id=q.id),a.id),a.path,a.name,o.name,q.enabled,a.mime,
         coalesce(json_extract(f.data,'$.linkMode'),json_extract(i.data,'$.linkMode')),
-        coalesce(json_extract(f.data,'$.filename'),json_extract(i.data,'$.filename')) FROM pdf_naming_queue q
+        coalesce(json_extract(f.data,'$.filename'),json_extract(i.data,'$.filename')),
+        coalesce(f.data->>'$.deleted',i.data->>'$.deleted',0) FROM pdf_naming_queue q
         JOIN attachments a ON a.id=q.id JOIN pdf_naming_originals o ON o.id=q.id
         LEFT JOIN items i ON i.id=q.id LEFT JOIN web_file_data f ON f.key=q.id WHERE q.id=?""",
         (key,),
@@ -440,23 +472,38 @@ class NameIndex:
             self.disk[folder] = self.signature(fd), old[1]
 
 
-def choose_path(db, root, key, source, year, stem, index, extension, siblings=()):
+def key_label(key):
+    return clean_component(key).encode()[:48].decode('utf8', 'ignore') or 'attachment'
+
+
+def choose_path(db, root, key, source, year, stem, index, extension, siblings=(), edition=''):
     folder = 'files/' + year
     claimed = index.database(db, folder)
     with parent_fd(root, folder + '/placeholder', create=True) as (fd, _):
         disk = index.filesystem(folder, fd)
     current = source.rsplit('/', 1)[1] if source.startswith(folder + '/') else None
-    identifier = clean_component(key).encode()[:48].decode('utf8', 'ignore') or 'attachment'
+    identifier = key_label(key)
     i = 0
     while True:
         suffix = '' if i == 0 else ' [' + identifier + ('' if i == 1 else '-' + str(i)) + ']'
-        name = managed_name(stem, suffix, extension)
+        extra = edition + suffix
+        if edition == ' [' + identifier + ']' and i:
+            extra = ' [' + identifier + '-' + str(i + 1) + ']'
+        name = managed_name(stem, extra, extension)
         taken = disk.get(fold(name), set())
         if fold(name) not in siblings and not (taken - {current}) and not (claimed.get(fold(name), set()) - {key}):
             dest = folder + '/' + name
             if fold(source) == fold(dest):
                 return source
             return dest
+        # The holder can itself be moving under the new citation. Retry this
+        # attachment when the old link is retired, even across a worker crash.
+        for occupant in taken - {current}:
+            occupied_path = folder + '/' + occupant
+            db.execute('''INSERT OR IGNORE INTO pdf_naming_waiters(path,id)
+                SELECT ?,? WHERE EXISTS(SELECT 1 FROM pdf_naming_cleanup WHERE path=?)
+                    OR EXISTS(SELECT 1 FROM attachments a JOIN pdf_naming_queue q ON a.id=q.id WHERE a.path=? AND a.id<>?)''',
+                       (occupied_path, key, occupied_path, occupied_path, key))
         i += 1
 
 
@@ -490,20 +537,33 @@ def plan(db, root, key, index=None):
         if previous:
             return previous
         if not row:
+            # Some older catalogs reassigned a child key without moving its
+            # naming receipts. Adopt the current basename before placement.
+            db.execute('INSERT OR IGNORE INTO pdf_naming_originals SELECT id,name FROM attachments WHERE id=?', (key,))
+            row = keyed(db, key)
+            if not row:
+                db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
+                return None
+        owner, source, _label, original, enabled, mime, mode, recorded_filename, deleted = row
+        # A metadata conflict can reserve a second key before its bytes are
+        # copied. The source temporarily carries the online edition's metadata.
+        # Publishing the sibling will enqueue this family again.
+        forking = has_table(db, 'zotero_sync_attachment_forks') and db.execute(
+            'SELECT 1 FROM zotero_sync_attachment_forks WHERE source=?', (key,)).fetchone()
+        if deleted or forking or mode not in (None, '', 'imported_file', 'imported_url'):
+            db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
             return None
-        owner, source, _label, original, enabled, mime, mode, recorded_filename = row
-        kind = source_kind(original, mime)
-        if mode in ('embedded_image', 'linked_url'):
+        year, stem, edition = name_parts(db, key, owner, original, enabled, mime)
+        if stem is None:
             db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
             return None
         with parent_fd(root, source) as (fd, name):
             dev, ino = identity(entry(fd, name))
-        year, stem = name_parts(db, key, owner, original, enabled, mime)
         extension = file_extension(source, original, mime, supplied=bool(recorded_filename))
         if len(extension.encode()) > 80:
             extension = ''
         siblings = companion_names(db, root, key)
-        target = choose_path(db, root, key, source, year, stem, index, extension, siblings)
+        target = choose_path(db, root, key, source, year, stem, index, extension, siblings, edition)
         if target == source:
             update_names(db, key, owner, source, target)
             db.execute('DELETE FROM pdf_naming_queue WHERE id=?', (key,))
@@ -567,6 +627,8 @@ def update_names(db, key, owner, source, target):
             WHERE key=? AND json_extract(data,'$.filename') IS NOT ?""",
             (name, key, name),
         )
+    if source == target:
+        return
     if has_table(db, 'zotero_directory_files'):
         db.execute('UPDATE zotero_directory_files SET path=? WHERE id=? AND path=?', (target, key, source))
     if has_table(db, 'web_file_hashes'):
@@ -694,6 +756,10 @@ def cleanup(db, root, source):
                                 raise NamingError('Destination changed before cleanup; original retained.')
                     os.unlink(name, dir_fd=fd)
                     os.fsync(fd)
+            db.execute("""INSERT INTO pdf_naming_queue(id,enabled,existing)
+                SELECT id,1,1 FROM pdf_naming_waiters WHERE path=? AND (SELECT enabled FROM pdf_naming_settings WHERE id=1)
+                ON CONFLICT(id) DO NOTHING""", (source,))
+        db.execute('DELETE FROM pdf_naming_waiters WHERE path=?', (source,))
         db.execute('DELETE FROM pdf_naming_cleanup WHERE path=?', (source,))
 
 
@@ -702,22 +768,29 @@ def drain(db, root):
     count = 0
     errors = []
     index = NameIndex()
-    keys = db.execute(
-        'SELECT id FROM pdf_naming_queue UNION SELECT id FROM pdf_naming_moves ORDER BY id'
-    ).fetchall()
-    for (key,) in keys:
-        try:
-            while move := plan(db, root, key, index):
-                if apply_plan(db, root, key, move, index):
-                    count += 1
-                    break
-        except (NamingError, OSError, sqlite3.Error) as exc:
-            errors.append({'key': key, 'error': str(exc)})
-    for key, path in db.execute('SELECT id,path FROM pdf_naming_cleanup').fetchall():
-        try:
-            cleanup(db, root, path)
-        except (NamingError, OSError, sqlite3.Error) as exc:
-            errors.append({'key': key, 'error': str(exc)})
+    failed_keys, failed_paths = set(), set()
+    while True:
+        keys = [k for k, in db.execute('SELECT id FROM pdf_naming_queue UNION SELECT id FROM pdf_naming_moves ORDER BY id')
+                if k not in failed_keys]
+        cleanups = [p for p, in db.execute('SELECT path FROM pdf_naming_cleanup') if p not in failed_paths]
+        if not keys and not cleanups:
+            break
+        for source in cleanups:
+            try:
+                cleanup(db, root, source)
+            except (NamingError, OSError, sqlite3.Error) as exc:
+                failed_paths.add(source)
+                row = db.execute('SELECT id FROM pdf_naming_cleanup WHERE path=?', (source,)).fetchone()
+                errors.append({'key': row[0] if row else source, 'error': str(exc)})
+        for key in keys:
+            try:
+                while move := plan(db, root, key, index):
+                    if apply_plan(db, root, key, move, index):
+                        count += 1
+                        break
+            except (NamingError, OSError, sqlite3.Error) as exc:
+                failed_keys.add(key)
+                errors.append({'key': key, 'error': str(exc)})
     return {
         'renameSourceFiles': bool(
             db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]

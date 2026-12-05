@@ -37,6 +37,9 @@ export function planFileCopy(db: DatabaseSync, keys: SyncKeys, source: string, s
   if (!data) throw new Error('The NAS attachment copy is missing its metadata.');
   const name = copyName(String(requested ? data.filename || filename : filename), sibling);
   const parent = String(data.parentItem || sibling);
+  const original = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pdf_naming_settings'").get() &&
+    db.prepare('SELECT enabled FROM pdf_naming_settings WHERE id=1').get()?.enabled &&
+    db.prepare('SELECT o.name,a.name AS published FROM pdf_naming_originals o JOIN attachments a USING(id) WHERE id=?').get(source);
   return {
     sibling, name, parent, data, savedSHA: receipt?.sibling === sibling ? String(receipt.savedSHA) : undefined,
     create() {
@@ -56,6 +59,15 @@ export function planFileCopy(db: DatabaseSync, keys: SyncKeys, source: string, s
       keys.cloud('items',sibling);
     },
     record(savedSHA: string) {
+      if (original) {
+        const remember = db.prepare('UPDATE pdf_naming_originals SET name=? WHERE id=? AND name IS NOT ?');
+        remember.run(original.name,sibling,original.name);
+        // A concurrent filename edit belongs to the online edition. Preserve
+        // it as that edition's original when the local version is forked.
+        if (requested && typeof current.filename === 'string' && current.filename && current.filename !== original.published) {
+          remember.run(current.filename,source,current.filename);
+        }
+      }
       db.prepare('INSERT OR REPLACE INTO zotero_sync_file_copies VALUES(?,?,?,?)').run(source,sha,sibling,savedSHA);
       db.prepare('INSERT OR IGNORE INTO zotero_sync_preserved_items VALUES(?),(?)').run(source,sibling);
       db.prepare('DELETE FROM zotero_sync_attachment_forks WHERE source=? AND sibling=?').run(source,sibling);
