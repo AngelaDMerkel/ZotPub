@@ -39,6 +39,33 @@ class LibraryFidelityTest(unittest.TestCase):
         f.run_job('import')
         self.assertFalse(item('TRASH002').get('deleted'))
 
+    def test_note_and_annotation_verification_respects_desktop_trash(self):
+        # A child can inherit Trash state from its parent. Desktop stores only
+        # explicitly trashed keys in deletedItems.
+        for trashed, key, parent in [(5, 'CHILD001', 'PAPER001'), (1, 'CHILD001', 'PAPER001'),
+                                     (9, 'ANNOT001', 'ATTACH01'), (2, 'ANNOT001', 'ATTACH01')]:
+            with self.subTest(trashed=trashed), contextlib.ExitStack() as cleanup:
+                f = fixtures.DirectoryImport()
+                f.setUp()
+                cleanup.callback(f.doCleanups)
+                with contextlib.closing(sqlite3.connect(f.input)) as db, db:
+                    db.execute('INSERT INTO deletedItems(itemID) VALUES(?)', (trashed,))
+                next(row for row in f.manifest['files'] if row['path']=='zotero.sqlite')['size'] = f.input.stat().st_size
+                f.resolve()
+                for _ in range(2):
+                    report = f.run_job('import')
+                    self.assertEqual(next(r['status'] for r in report['records'] if r['key']==key), 'verified')
+                    note = json.loads(f.dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()[0])
+                    self.assertEqual(note['parentItem'], parent)
+                    self.assertEqual(bool(note.get('deleted')), trashed in (5, 9))
+                out = f.data.parent / 'roundtrip'
+                export_library(f.data, out)
+                with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+                    deleted = {k for k, in db.execute('SELECT key FROM items JOIN deletedItems USING(itemID)')}
+                    mapped = dict(f.dst.execute("SELECT source,desktop FROM zotero_desktop_keys WHERE kind='items'"))
+                    self.assertIn(mapped[key if trashed in (5, 9) else parent], deleted)
+                    self.assertNotIn(mapped[parent if trashed in (5, 9) else key], deleted)
+
     def test_group_export_keeps_all_rows_and_relations_in_the_group(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)/'group'

@@ -741,7 +741,7 @@ def audit(report, category, key, status, **details):
     report['records'].append(dict(kind=category, key=key, status=status, **details))
 
 
-def verify_note_rows(dst, data_by_key, inserted, report, held):
+def verify_note_rows(dst, records, data_by_key, inserted, report, held):
     for key, source in data_by_key.items():
         kind = source['itemType']
         if kind not in ('note', 'annotation'):
@@ -751,11 +751,15 @@ def verify_note_rows(dst, data_by_key, inserted, report, held):
             continue
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         dest = json.loads(row[0]) if row else {}
-        same = bool(row and not dest.get('deleted') and check_data(kind, source) == check_data(kind, dest))
+        same = (row is not None and bool(dest.get('deleted')) == bool(records[key]['trashed'])
+                and check_data(kind, source) == check_data(kind, dest))
         parent = source.get('parentItem')
         if same and parent:
             parent_row = dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone()
-            same = (not json.loads(parent_row[0]).get('deleted') if parent_row else bool(dst.execute('SELECT 1 FROM attachments WHERE id=?', (parent,)).fetchone()))
+            if parent_row:
+                same = not json.loads(parent_row[0]).get('deleted') or records[key]['inTrash']
+            else:
+                same = bool(dst.execute('SELECT 1 FROM attachments WHERE id=?', (parent,)).fetchone())
         if key in inserted and not same:
             raise Problem('verification', 'Note or annotation verification failed for ' + key + '.')
         audit(
@@ -1227,6 +1231,13 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 for key in attachments.keys() & (file_aliases.keys() | paths.keys()):
                     target = file_aliases.get(key, key)
                     path = paths.get(target)
+                    if path is None and key == target and records[key]['trashed']:
+                        # An exact replay may verify the same imported file in Trash.
+                        # Other incoming keys must never reuse its bytes.
+                        prior = dst.execute("""SELECT a.path FROM attachments a JOIN zotero_imported z
+                            ON z.id=a.id AND z.kind='attachment' WHERE a.id=?""", (key,)).fetchone()
+                        if prior:
+                            path = prior[0]
                     spec = available.get(key)
                     reason = 'Source file could not be verified against attachment ' + target
                     if path and spec:
@@ -1262,7 +1273,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
                 restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
-                verify_note_rows(dst, data_by_key, inserted, report, held)
+                verify_note_rows(dst, records, data_by_key, inserted, report, held)
                 for spec in available.values():
                     if spec.get('replaceFile') and any(
                         pdf_bundle.current_stamp(data, path) != stamp for path, stamp in spec['workingStamps'].items()
