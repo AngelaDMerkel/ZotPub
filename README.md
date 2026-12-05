@@ -28,7 +28,7 @@ ZotPub can sync a personal library with zotero.org from the NAS. Configure a ded
 
 ### File Renaming
 
-With **Settings → Rename Source Files** enabled, ZotPub names primary source documents by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names. A multi-file PDF has an ordinary readable primary on the bind mount and a verified archive for its companion files.
+With **Settings → Rename Source Files** enabled, ZotPub names primary source documents by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names. For a multi-file PDF, the named PDF and its companions are ordinary editable files on the bind mount. ZotPub assembles a ZIP when you download the complete attachment or sync changed files.
 
 ### ZotPub Connector
 
