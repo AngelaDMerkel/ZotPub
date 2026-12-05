@@ -1,12 +1,12 @@
 # Running the library
 
-The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the connector. The library service owns a SQLite database and attachment files in a Docker volume. Chrome saves directly to that service. No Zotero account or desktop process is required. Optional account sync connects the NAS to zotero.org.
+The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the Connector and Web Library. The library service owns a SQLite database and attachment files on the configured NAS bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. Optional account sync connects the NAS to zotero.org.
 
 ## Start on the NAS
 
 Place the release’s `compose.yaml` and a `.env` file in the same directory. Configure the existing bind mount or initialize a new library as described below before starting Compose. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234`. The base address opens the Web Library directly.
 
-Each release’s Compose download pins the library and translator by image digest. To upgrade, back up the volume, replace the Compose file with the new release’s copy, then run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
+Each release’s Compose download pins the library and translator by image digest. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
 
 Set `LIBRARY_DATA` to the existing directory on your NAS containing `library.sqlite` and `files/`. Compose refuses to create an absent host directory. ZotPub checks the catalog before opening it. The directory must support SQLite locking and hard links, and be writable by the configured container user. Stop the library or take a consistent filesystem snapshot to back up this directory.
 
@@ -25,7 +25,7 @@ docker run --rm --user 1000:1000 \
   "$ZOTPUB_RELEASE_IMAGE" python3 scripts/migrate_library_data.py /previous /destination/zotpub
 ```
 
-The tool copies into a temporary directory, preserves hard links, verifies file hashes and checks both SQLite catalogs and record counts. It publishes the selected directory only after verification. Set `LIBRARY_DATA=/volume1/research/zotpub` in the release environment and start the new Compose file. Keep the old volume until you have opened the library and checked your files.
+The tool copies into a temporary directory, preserves hard links, and verifies file hashes and record counts for My Library and its registered groups. It checks pending file operations against the source before updating their ownership records on the copy. A missing group catalog or an unverifiable pending operation stops publication and identifies what needs attention. It publishes the selected directory only after verification. Set `LIBRARY_DATA=/volume1/research/zotpub` in the release environment and start the new Compose file. Keep the old volume until you have opened the library and checked your files.
 
 ## Upgrading a bind-mounted library
 
@@ -136,7 +136,7 @@ The service stages jobs in `directory-imports/` under the library data directory
 
 In the Web Library, click **Export for Zotero Desktop…** beside the import icon and Settings. On mobile, open the navigation menu. Select **Download ZIP** and extract **Zotero Desktop.zip**. The extracted `Zotero/` directory contains a native `zotero.sqlite` and stored documents under `storage/<attachment-key>/`.
 
-To open the copy, use a fresh Zotero Desktop profile or back up your current data directory first. In **Settings → Advanced → Files and Folders**, choose the extracted `Zotero/` folder as the data directory and restart Zotero. This opens a separate personal library. To add items to an existing library, open the copy separately first.
+To open the copy, use a fresh Zotero Desktop profile or back up your current data directory first. In **Settings → Advanced → Files and Folders**, choose the extracted `Zotero/` folder as the data directory and restart Zotero. An export from My Library opens as a personal library. A group export retains the original numeric Zotero group ID and places its records in that group. Opening the exported directory in a separate profile keeps your existing Desktop library available.
 
 The CLI can export directly from the library volume. Mount an existing output directory writable by the container user.
 
@@ -157,7 +157,7 @@ The bundled empty database comes from a fresh Zotero Desktop 10.0.9 profile. The
 
 | Component | Where the pin lives | How to verify an update |
 |---|---|---|
-| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build applies the network/asset patch and the two UI mount patches. Import and filename components live in `native-ui/features/`. |
+| Zotero Web Library, reader and note editor | `native-ui/build.sh` pins Web Library, whose submodules pin its reader and editor. The same script pins the CSL style catalog. | Build the image, then browse, edit, and open a PDF in the web UI. The build script lists the patches applied to the pinned client. ZotPub feature modules live in `native-ui/features/`. |
 | Citation-file import | `translation/Dockerfile` pins the upstream Zotero translation server, including its translator and schema submodules. | Build the service, import a citation file in Chrome, and verify the resulting items and collection. |
 | Chrome Connector and translators | `connector/Dockerfile` pins each repository. | Build and pair an unpacked extension, capture a citation and PDF, then verify collection assignment. |
 | Zotero Desktop compatibility | `scripts/test-desktop-compat.py` pins the release schema and its checksum. | Run that script and the importer tests on a closed copy before migrating an existing library. |
@@ -177,6 +177,6 @@ Set `TRANSLATION_SERVER_URL` when running the Node tests to include RIS, BibTeX,
 
 For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
 
-Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The library volume persists across container recreation.
+Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The configured host data directory persists across container recreation.
 
 This release supports My Library and separately authorized imported Zotero group libraries. The NAS implements the Web API operations used for library browsing, editing, collections, tags, notes, PDF annotations, local bibliographies, and managed attachments. Some commands exposed by the upstream frontend require other Zotero services, including identifier translation, advanced export formats, and cloud sharing. Each synced library has an independent cloud checkpoint. Desktop word-processor integration remains outside this release.

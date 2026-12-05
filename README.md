@@ -1,6 +1,6 @@
 # ZotPub
 
-ZotPub is a self-hosted alternative to [Zotero Desktop](https://www.zotero.org/download/) for personal research libraries. It extends Zotero’s Web Library and connects a modified [Zotero Connector](https://www.zotero.org/download/) directly to your server.
+ZotPub is a self-hosted alternative to [Zotero Desktop](https://www.zotero.org/download/) for personal and authorized group research libraries. It extends Zotero’s Web Library and connects a modified [Zotero Connector](https://www.zotero.org/download/) directly to your server.
 
 ![ZotPub in dark mode with collections, references, and details for a selected paper.](assets/library-dark.png)
 
@@ -8,7 +8,7 @@ ZotPub is a self-hosted alternative to [Zotero Desktop](https://www.zotero.org/d
 
 ### Import and Export
 
-Use the Web Library’s **Import from a File** action for RIS or BibTeX citations. Use **Import entire Zotero library…** for a Desktop data folder. ZotPub supports round-trip import and export of personal Zotero Desktop libraries, including source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
+Use the Web Library’s **Import from a File** action for RIS or BibTeX citations. Use **Import entire Zotero library…** for a Desktop data folder. Desktop folder imports include My Library and eligible groups. Export the selected library with its source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
 
 ![Import review showing one duplicate reference and one missing document in a 12-reference library.](assets/import-review-dark.png)
 
@@ -40,43 +40,13 @@ If an active attachment’s file disappears from the bind mount, file sync can r
 
 ### ZotPub Connector
 
-Save references and available PDFs from Chrome directly to a ZotPub collection. The Connector also imports RIS, BibTeX, and Refer citation files.
+The Chrome Connector saves references and the attachments supplied by the site translator to My Library or one of its collections. For an imported group, use its existing Web Library file and item actions. The Connector also imports RIS, BibTeX, and Refer citation files.
 
 ![Saving a paper and its PDF to the Canopy surveys collection in ZotPub.](assets/connector-save.gif)
 
 ## Docker Compose
 
-### `compose.yaml`
-
-```yaml
-services:
-  library:
-    image: ghcr.io/angeladmerkel/zotpub-library:latest
-    restart: unless-stopped
-    env_file: .env
-    environment:
-      APP_DATA: /data
-    command: ["node", "server/http.ts", "--require-library-directory"]
-    ports:
-      - "51234:8080"
-    volumes:
-      - type: bind
-        source: "${LIBRARY_DATA:?Set your NAS library directory}"
-        target: /data
-        bind:
-          create_host_path: false
-    networks: [default, import-service]
-
-  translation:
-    image: ghcr.io/angeladmerkel/zotpub-translation:latest
-    restart: unless-stopped
-    networks: [import-service]
-
-networks:
-  import-service:
-    internal: true
-
-```
+Download `compose.yaml` from the same release as your Connector. Its image digests identify the tested library and translation services. Place the file and the `.env` below in the same directory. [Release Compose download](https://github.com/AngelaDMerkel/ZotPub/releases/latest/download/compose.yaml)
 
 ### `.env`
 
@@ -96,15 +66,17 @@ LIBRARY_TOKEN=
 # ZOTERO_API_KEY=
 ```
 
-### Optional Compose settings
+Start the services with `docker compose up -d` and open `http://SERVER-IP:51234` or your configured address. For an upgrade, follow the [deployment and backup instructions](DEPLOY.md#start-on-the-nas).
 
-The [release Compose file](compose.yaml) supports these overrides in `.env`.
+### Compose settings
+
+Set these options in `.env` for the release Compose deployment.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `LIBRARY_USERNAME` | `library` | Browser sign-in name. |
 | `LIBRARY_PASSWORD` | Value of `LIBRARY_TOKEN` | Browser sign-in password. |
-| `ZOTERO_API_KEY` | Empty | Dedicated personal-library key used by the NAS sync worker. |
+| `ZOTERO_API_KEY` | Empty | Dedicated key for the personal or group libraries you intend to sync. |
 | `ZOTERO_API_KEY_FILE` | Empty | Container path to a mounted secret containing the key. |
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | An existing explicit `false` keeps metadata-only sync. Otherwise ZotPub uses the file permissions granted to the key. |
 | `LIBRARY_PORT` | `51234` | Host port. Set `0` for a free port and find it with `docker compose port library 8080`. |

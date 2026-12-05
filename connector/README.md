@@ -18,7 +18,7 @@ docker build --output type=local,dest="$HOME/nas-zotero-connector" connector
 
 Load and connect the generated directory using the instructions above. Existing installations paired with `connector/pair.py` continue to use their private `nas-endpoint.json` until a connection is saved in Options. For scripted pairing, run `python3 connector/pair.py DIRECTORY ORIGIN` and enter the token at the prompt. In an unpacked release, use the included `pair.py`. For internationalized hostnames, use Python 3.10 or newer, or supply the ASCII (Punycode) spelling.
 
-The extension reads its pinned translators from the unpacked directory and sends saves to the paired origin. It fetches linked PDFs using the browsing session. A failed NAS save cannot fall back to the Zotero online library. The local application handles the supported capture endpoints. Other desktop integrations, such as word processor citation dialogs, require additional server capabilities.
+The extension reads its pinned translators from the unpacked directory and sends saves to the paired origin. It uses the browsing session to fetch attachments supplied by the translator, including PDFs. Capture destinations are My Library and its collections. A failed NAS save cannot fall back to the Zotero online library. The local application handles the supported capture endpoints. Other desktop integrations, such as word processor citation dialogs, require additional server capabilities.
 
 ## Source
 
