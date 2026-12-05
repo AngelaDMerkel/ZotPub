@@ -48,7 +48,7 @@ export async function createPdfNaming(db: DatabaseSync, dataDir: string) {
       if (result.errors.length) {
         throw new RequestError(
           409,
-          'The setting was saved. Some PDFs could not be placed. Check free space and file permissions on the NAS.',
+          'The setting was saved. Some attachment files could not be placed. Check free space and file permissions on the NAS.',
         );
       }
       return { enabled: result.renameSourceFiles };

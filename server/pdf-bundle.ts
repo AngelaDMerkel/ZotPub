@@ -154,18 +154,18 @@ export async function migratePdfBundles(root: string) {
 
 async function measure(path: string, signal?: AbortSignal) {
   const before = currentStamp(path), saved = recent.get(path);
-  if (!before) throw new RetryMergeError('A managed PDF bundle file is missing.');
+  if (!before) throw new RetryMergeError('A managed attachment file is missing.');
   if (saved?.stamp === before) return saved;
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    if (fileStamp(await handle.stat({ bigint: true })) !== before) throw new RetryMergeError('The PDF bundle moved.');
+    if (fileStamp(await handle.stat({ bigint: true })) !== before) throw new RetryMergeError('The attachment moved.');
     const md5 = createHash('md5'), sha = createHash('sha256');
     for await (const chunk of handle.createReadStream({autoClose:false,signal})) {
       md5.update(chunk);
       sha.update(chunk);
     }
     if (currentStamp(path) !== before || fileStamp(await handle.stat({ bigint: true })) !== before) {
-      throw new RetryMergeError('The PDF bundle changed during verification.');
+      throw new RetryMergeError('The attachment changed during verification.');
     }
     const result = {stamp:before, md5:md5.digest('hex'), sha:sha.digest('hex')};
     recent.delete(path);
@@ -211,7 +211,7 @@ export async function inspectBundle(root: string, primary: string, bundle: PdfBu
   const verify = () => {
     if (bundle.kind === 'working' && newMembers(root, bundle).length || currentStamp(primary) !== files.primaryStamp ||
       files.members.some(m => currentStamp(m.absolute) !== m.stamp || existingManagedFile(root, m.path) !== m.absolute)) {
-      throw new RetryMergeError('The PDF or its companion files changed during use.');
+      throw new RetryMergeError('The primary or a companion file changed during use.');
     }
   };
   if (bundle.kind === 'working' && cached?.stamp === files.stamp) {
