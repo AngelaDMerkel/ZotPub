@@ -807,6 +807,36 @@ test('a regular PDF discovers supplemental files on a new object revision even w
 
 });
 
+test('a plain remote PDF cannot implicitly discard a local bundle’s companions', async t => {
+  const f = fixture(t, true), zip = join(f.dir, 'complete.zip');
+  const primary = '%PDF-1.4 published';
+  execFileSync('python3', ['-c',
+    "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'x'); z.writestr('paper.pdf',sys.argv[2]); z.writestr('data/observations.csv','ok'); z.close()",
+    zip, primary]);
+  f.cloud.compressed.add(a);
+  f.cloud.files.set(a, readFileSync(zip));
+  const data = { itemType: 'attachment', linkMode: 'imported_file', filename: 'paper.pdf',
+    contentType: 'application/pdf', md5: checksum(primary), mtime: 100 };
+  f.cloud.save(a, data);
+  assert.equal((await f.first()).phase, 'Up to date');
+  const archive = String(f.db.prepare('SELECT path FROM zotero_pdf_bundles WHERE id=?').get(a)!.path);
+  const replacement = '%PDF-1.7 online edit';
+  f.cloud.compressed.delete(a);
+  f.cloud.files.set(a, Buffer.from(replacement));
+  f.cloud.save(a, { ...data, md5: checksum(replacement), mtime: 200 });
+  assert.match((await f.run()).detail, /Different attachment contents/);
+  assert.deepEqual(readFileSync(join(f.dir, archive)), readFileSync(zip));
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  assert.equal(readFileSync(join(f.dir, path), 'utf8'), primary);
+  f.db.prepare("UPDATE zotero_sync_file_conflicts SET choice='remote' WHERE key=?").run(a);
+  await f.restart();
+  const resolved = await f.run();
+  assert.equal(resolved.phase, 'Up to date', resolved.detail);
+  assert.equal(f.db.prepare('SELECT 1 FROM zotero_pdf_bundles WHERE id=?').get(a), undefined);
+  const current = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
+  assert.equal(readFileSync(join(f.dir, current), 'utf8'), replacement);
+});
+
 test('ambiguous legacy collection ownership requires a choice and preserves the selected destination', async (t) => {
   for (const side of ['local', 'remote']) {
     const f = fixture(t), uri = 'http://zotero.org/users/1/collections/' + b;
