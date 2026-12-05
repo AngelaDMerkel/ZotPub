@@ -1,10 +1,11 @@
 import test from 'node:test';
 import { constants as sqlite, DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { recoverSyncParts } from './zotero-files.ts';
 import { NoteLinks } from './note-links.ts';
 import { fixture, python } from './test-support/zotero.ts';
 import { webEntity } from './web-read.ts';
@@ -788,8 +789,12 @@ test('a regular PDF discovers supplemental files on a new object revision even w
   assert.equal((await f.run()).phase, 'Up to date');
   const stored = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
   assert.equal(readFileSync(join(f.dir, stored), 'utf8'), 'Primary');
-  const archivePath = String(f.db.prepare('SELECT path FROM zotero_pdf_bundles WHERE id=?').get(a)!.path);
-  assert.deepEqual(readFileSync(join(f.dir, archivePath)), readFileSync(zip));
+  const member = String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=? AND member=?').get(a,'extra.txt')!.path);
+  assert.equal(readFileSync(join(f.dir, member), 'utf8'), 'new');
+  assert.equal(f.cloud.bodyUploads, 0);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.bodyUploads, 0);
+  writeFileSync(join(f.dir, member), 'edited supplement');
 
   writeFileSync(join(f.dir, stored), 'Edited primary');
   assert.equal((await f.run()).phase, 'Up to date');
@@ -798,13 +803,100 @@ test('a regular PDF discovers supplemental files on a new object revision even w
   const unpacked = execFileSync('python3', ['-c',
     "import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode() for n in z.namelist()}))",
     uploaded], {encoding:'utf8'});
-  assert.deepEqual(JSON.parse(unpacked), {'main.pdf':'Edited primary','extra.txt':'new'});
+  assert.deepEqual(JSON.parse(unpacked), {'main.pdf':'Edited primary','extra.txt':'edited supplement'});
   const uploads = f.cloud.bodyUploads;
   await f.restart();
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.bodyUploads, uploads);
   assert.equal(f.db.prepare('SELECT md5 FROM web_file_hashes WHERE item=?').get(a)?.md5, checksum('Edited primary'));
 
+});
+
+test('recompression, legacy receipts and companion edits compare the logical PDF bundle', async t => {
+  const f = fixture(t, true), zip = join(f.dir, 'remote.zip'), primary = 'Working PDF';
+  function publish(asset: string, comment: string) {
+    execFileSync('python3', ['-c',
+      "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); z.writestr('paper.pdf',sys.argv[2]); z.writestr('data/notes.txt',sys.argv[3]); z.comment=sys.argv[4].encode(); z.close()",
+      zip, primary, asset, comment]);
+    f.cloud.files.set(a, readFileSync(zip));
+  }
+  const data = { itemType: 'attachment', linkMode: 'imported_file', filename: 'paper.pdf',
+    contentType: 'application/pdf', md5: checksum(primary), mtime: 100 };
+  f.cloud.save(a, data);
+  f.cloud.compressed.add(a);
+  publish('source', 'original');
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  const member = String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=?').get(a)!.path);
+  const path = join(f.dir, member);
+  assert.equal(readFileSync(path, 'utf8'), 'source');
+  assert.equal(readdirSync(join(f.dir, 'files'), {recursive:true}).some(n => String(n).endsWith('.zip')), false);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_bundle_stages').get()!.n, 0);
+  // The old receipt names the received ZIP. A changed ZIP encoding still
+  // represents exactly the same logical files and needs no upload or replacement.
+  f.db.prepare(`UPDATE zotero_sync_files SET format='archive',
+    sha=(SELECT source_sha256 FROM zotero_pdf_working WHERE id=?) WHERE key=?`).run(a, a);
+  publish('source', 'recompressed');
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.bodyUploads, 0);
+  assert.equal(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=?').get(a)!.path, member);
+  assert.equal(f.db.prepare('SELECT archiveMD5 FROM zotero_sync_files WHERE key=?').get(a)!.archiveMD5,
+    createHash('md5').update(f.cloud.files.get(a)!).digest('hex'));
+
+  writeFileSync(path, 'local-only');
+  publish('source', 'another encoding');
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.bodyUploads, 1);
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.bodyUploads, 1);
+  writeFileSync(path, 'local conflict');
+  publish('remote conflict', 'new source');
+  assert.match((await f.run()).detail, /Different attachment/);
+  choose(f, 'files', a, 'remote');
+  writeFileSync(path, 'new local edit invalidates choice');
+  await f.restart();
+  assert.match((await f.run()).detail, /Different attachment/);
+  assert.equal(f.db.prepare('SELECT choice FROM zotero_sync_file_conflicts WHERE key=?').get(a)?.choice, null);
+  choose(f, 'files', a, 'remote');
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const replacement = String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=?').get(a)!.path);
+  assert.equal(readFileSync(join(f.dir, replacement), 'utf8'), 'remote conflict');
+  assert.equal(existsSync(path), false);
+});
+
+test('recovery of an interrupted cloud intake removes its companions and preserves a replacement PDF', async t => {
+  const f = fixture(t, true);
+  await f.first();
+  const root = realpathSync(f.dir), token = 'interrupted-cloud-download';
+  const stage = 'files/companions/' + token, primary = 'files/import-pdf-' + token + '.pdf';
+  const source = 'files/interrupted.zip';
+  execFileSync('python3', ['-c',
+    "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'x'); z.writestr('paper.pdf','Original PDF'); z.writestr('aux.txt','Original companion'); z.close()",
+    join(root, source)]);
+  f.db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(source);
+  f.db.prepare('INSERT INTO zotero_sync_bundle_stages VALUES(?)').run(stage);
+  const staged = JSON.parse(python('pdf_bundle.py',
+    ['--extract', join(root, source), 'paper.pdf', join(root, primary), root, a, '--stage-dir', stage]));
+  const member = join(root, staged.members[0].path);
+  assert.equal(readFileSync(member, 'utf8'), 'Original companion');
+  const replacement = join(root, 'replacement.pdf');
+  writeFileSync(replacement, 'external replacement');
+  renameSync(replacement, join(root, primary));
+  f.svc.enable(false);
+  f.db.prepare("INSERT INTO zotero_sync_lease VALUES(1,'live-sync',unixepoch()+60)").run();
+  assert.equal(await recoverSyncParts(f.db, root), false);
+  assert.equal(existsSync(member), true);
+  assert.equal(existsSync(join(root, source)), true);
+  f.db.exec('UPDATE zotero_sync_lease SET expires=unixepoch()-1');
+  assert.equal(await recoverSyncParts(f.db, root), true);
+  assert.equal(f.db.prepare('SELECT owner FROM zotero_sync_lease').get(), undefined);
+  assert.equal(readFileSync(join(root, primary), 'utf8'), 'external replacement');
+  assert.equal(existsSync(member), false);
+  assert.equal(existsSync(join(root, source)), false);
+  assert.equal(existsSync(join(root, 'files/.pdf-stage-' + token)), false);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_bundle_stages').get()!.n, 0);
 });
 
 test('a plain remote PDF cannot implicitly discard a local bundle’s companions', async t => {
@@ -819,20 +911,21 @@ test('a plain remote PDF cannot implicitly discard a local bundle’s companions
     contentType: 'application/pdf', md5: checksum(primary), mtime: 100 };
   f.cloud.save(a, data);
   assert.equal((await f.first()).phase, 'Up to date');
-  const archive = String(f.db.prepare('SELECT path FROM zotero_pdf_bundles WHERE id=?').get(a)!.path);
+  const member = String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=?').get(a)!.path);
   const replacement = '%PDF-1.7 online edit';
   f.cloud.compressed.delete(a);
   f.cloud.files.set(a, Buffer.from(replacement));
   f.cloud.save(a, { ...data, md5: checksum(replacement), mtime: 200 });
   assert.match((await f.run()).detail, /Different attachment contents/);
-  assert.deepEqual(readFileSync(join(f.dir, archive)), readFileSync(zip));
+  assert.equal(readFileSync(join(f.dir, member), 'utf8'), 'ok');
   const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
   assert.equal(readFileSync(join(f.dir, path), 'utf8'), primary);
   f.db.prepare("UPDATE zotero_sync_file_conflicts SET choice='remote' WHERE key=?").run(a);
   await f.restart();
   const resolved = await f.run();
   assert.equal(resolved.phase, 'Up to date', resolved.detail);
-  assert.equal(f.db.prepare('SELECT 1 FROM zotero_pdf_bundles WHERE id=?').get(a), undefined);
+  assert.equal(f.db.prepare('SELECT 1 FROM zotero_pdf_working WHERE id=?').get(a), undefined);
+  assert.equal(existsSync(join(f.dir, member)), false);
   const current = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
   assert.equal(readFileSync(join(f.dir, current), 'utf8'), replacement);
 });
@@ -1177,6 +1270,29 @@ test('a confirmed library applies a clean online merge and protects edits below 
       assert.equal(Boolean(state(f, a).deleted), !newNote);
       assert(!f.cloud.items.has(d));
     }
+  }
+});
+
+test('merge review checks companion edits and accepts a previously verified clean working PDF', async t => {
+  for (const edit of [false, true]) {
+    const f = fixture(t, true), zip = join(f.dir, 'source.zip');
+    f.cloud.save(a, { itemType: 'book', title: 'Old' });
+    f.cloud.save(c, { itemType: 'attachment', parentItem: a, linkMode: 'imported_file',
+      filename: 'p.pdf', contentType: 'application/pdf', md5: checksum('Primary') });
+    execFileSync('python3', ['-c',
+      "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('p.pdf','Primary'); z.writestr('notes.txt','Original'); z.close()", zip]);
+    f.cloud.compressed.add(c);
+    f.cloud.files.set(c, readFileSync(zip));
+    assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+    await f.run();
+    const path = String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=?').get(c)!.path);
+    if (edit) writeFileSync(join(f.dir, path), 'Updated companion');
+    f.cloud.save(b, { itemType: 'book', title: 'Survivor', relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + a } });
+    f.cloud.save(a, { ...f.cloud.items.get(a)!.data, deleted: 1 });
+    f.cloud.remove(c);
+    const result = await f.run();
+    assert.equal(result.phase, edit ? 'Review needed' : 'Up to date', result.detail);
+    assert.equal(Boolean(state(f, a).deleted), !edit);
   }
 });
 

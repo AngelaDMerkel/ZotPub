@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
+import { bundleFiles, pdfBundle } from './pdf-bundle.ts';
 import { existingManagedFile } from './managed-files.ts';
 import { currentStamp } from './zotero-files.ts';
 import { currentIndex, schema } from './web-read.ts';
@@ -227,12 +228,13 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       ) {
         const receipt = acknowledged?.get(id, key);
         try {
-          const stamp = currentStamp(existingManagedFile(dir, file.path));
+          const primary = existingManagedFile(dir, file.path), bundle = pdfBundle(db, id);
+          const stamp = bundle ? bundleFiles(dir, primary, bundle).stamp : currentStamp(primary);
           if (stamp && (receipt?.stamp !== stamp || receipt?.hashed !== receipt?.sha)) {
             editedFiles.set(key, stamp);
           }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') editedFiles.set(key, 'unverified');
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || pdfBundle(db, id)) editedFiles.set(key, 'unverified');
         }
       }
     }

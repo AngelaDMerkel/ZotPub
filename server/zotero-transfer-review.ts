@@ -1,8 +1,8 @@
-import { pdfBundle } from './pdf-bundle.ts';
+import { bundleFiles, pdfBundle } from './pdf-bundle.ts';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import { existingManagedFile, fileIdentity } from './managed-files.ts';
+import { existingManagedFile, fileStamp } from './managed-files.ts';
 import { hasVerifiedFileReceipts } from './zotero-files.ts';
 import { currentIndex } from './web-read.ts';
 import type { Data, SyncKeys } from './zotero-data.ts';
@@ -36,14 +36,15 @@ export function estimateTransfers(
   const signature = createHash('sha256');
   const digestTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_digests'").get();
   const digest = digestTable
-    ? db.prepare('SELECT md5 FROM zotero_sync_digests WHERE key=? AND stamp=?')
+    ? db.prepare('SELECT md5,sha FROM zotero_sync_digests WHERE key=? AND stamp=?')
     : null;
   const packaged = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()
     ? db.prepare('SELECT 1 FROM zotero_zip_formats WHERE id=? AND primaryPath IS NOT NULL')
     : null;
+  const libraryVersion = db.prepare('SELECT version FROM zotero_sync_checkpoint WHERE user=?').get(keys.user)?.version;
   const verified = hasVerifiedFileReceipts(db)
     ? db.prepare(
-      "SELECT 1 FROM zotero_sync_files WHERE key=? AND format='plain' AND md5=? AND mtime IS ? AND version=?",
+      "SELECT * FROM zotero_sync_files WHERE key=? AND md5=? AND mtime IS ? AND version=?",
     )
     : null;
   for (const key of [...metadata.keys()].sort()) {
@@ -74,27 +75,28 @@ export function estimateTransfers(
       }
     }
     const bundle = pdfBundle(db,id);
-    let companionStamp = '';
+    let stamp = stat ? fileStamp(stat) : '';
     let transferSize = Number(stat?.size ?? 0);
-    if (bundle) {
+    if (bundle && file && stat) {
       try {
-        const archive = lstatSync(existingManagedFile(dir,bundle.path), {bigint:true});
-        companionStamp = fileIdentity(archive) + ':' + archive.ctimeNs;
-        transferSize = Number(archive.size);
+        const files = bundleFiles(dir, existingManagedFile(dir, file.path), bundle);
+        stamp = files.stamp;
+        transferSize = files.bytes;
       } catch {
-        companionStamp = 'unavailable';
+        stamp += '/unavailable';
       }
     }
-    const stamp = stat ? fileIdentity(stat) + ':' + stat.ctimeNs : '';
-    signature.update(JSON.stringify([key, stamp, companionStamp, r?.md5, r?.mtime]));
+    signature.update(JSON.stringify([key, stamp, r?.md5, r?.mtime]));
     if (!stat) {
       if (r?.md5) downloads++;
       continue;
     }
-    if (
-      !bundle && !packaged?.get(id) && r?.md5 && digest?.get(id, stamp)?.md5 === r.md5 &&
-      verified?.get(key, r.md5, Number(r.mtime) || null, remote.items.get(key)!.version)
-    ) continue;
+    const known = digest?.get(id, stamp), receipt = r?.md5
+      ? verified?.get(key, r.md5, Number(r.mtime) || null, remote.items.get(key)!.version)
+      : undefined;
+    if (known && receipt && known.md5 === r?.md5 && known.sha === receipt.sha &&
+      (bundle ? receipt.format === 'working' && receipt.archiveRevision === libraryVersion
+        : !packaged?.get(id) && receipt.format === 'plain')) continue;
     uploads++;
     bytes += transferSize;
     if (r?.md5) downloads++;
