@@ -8,7 +8,7 @@ import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
 export { schema };
 
 type Fields = Record<string, any>;
-type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string; pdfMember?: string };
+type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string; pdfMember?: string; hasBundle?: boolean };
 type Entity = { key: string; version: number; data: Fields; updated: string };
 const library = {
   type: 'user',
@@ -143,11 +143,13 @@ function indexLibrary(db: DatabaseSync) {
   }
   for (
     const row of db.prepare(
-      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash FROM attachments a
+      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash,b.id AS bundleID FROM attachments a
+       LEFT JOIN zotero_pdf_bundles b ON b.id=a.id
        LEFT JOIN web_file_data o ON o.key=a.id LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path`,
     ).iterate()
   ) {
     const file = row as unknown as FileInfo;
+    file.hasBundle = !!row.bundleID;
     if (file.mime === 'application/zip') file.pdfMember = pdfMembers.get(file.id);
     files.set(file.id, file);
     const existing = items.get(file.id);
@@ -264,10 +266,10 @@ function envelope(index: LibraryIndex, kind: WebKind, record: Entity, dataDir?: 
     const file = index.files.get(key);
     if (file) {
       links.enclosure = {
-        href: '/files/' + encodeURIComponent(key) + (file.pdfMember ? '/archive' : ''),
-        type: file.mime,
-        length: fileSize(dataDir, file),
-        title: file.name,
+        href: '/files/' + encodeURIComponent(key) + (file.pdfMember || file.hasBundle ? '/archive' : ''),
+        type: file.hasBundle ? 'application/zip' : file.mime,
+        ...(file.hasBundle ? {} : { length: fileSize(dataDir, file) }),
+        title: file.hasBundle ? file.name + '.zip' : file.name,
       };
     }
     const candidates = childKeys.map((k) => index.files.get(k)).filter((f): f is FileInfo => Boolean(f));
@@ -424,7 +426,7 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
     const file = '/files/' + encodeURIComponent(item);
     if (route.slice(3).join('/') === 'view/url') return response(file, revision, undefined, 200, true);
     if (route.length === 3 || route.slice(3).join('/') === 'view') {
-      const location = route.length === 3 && stored.pdfMember ? file + '/archive' : file;
+      const location = route.length === 3 && (stored.pdfMember || stored.hasBundle) ? file + '/archive' : file;
       return new Response(null, { status: 302, headers: { Location: location } });
     }
     return error(404, 'Unknown file endpoint.');

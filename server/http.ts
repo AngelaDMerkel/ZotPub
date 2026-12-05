@@ -1,3 +1,4 @@
+import { bundlePayload, migratePdfBundles, pdfBundle } from './pdf-bundle.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ import {
   RequestError,
   saveItem,
 } from './library.ts';
-import { connector, connectorHeaders, serverName } from './connector.ts';
+import { connector, connectorHeaders, initializeConnector, serverName } from './connector.ts';
 import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
@@ -49,10 +50,18 @@ const digest = (value: string | Buffer) => createHash('sha256').update(value).di
 const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
 const db = openLibrary(dataDir);
+initializeConnector(db);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);
 retryFileCleanup(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
+// Older verified archives remain readable even if a missing file prevents an upgrade.
+if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get() &&
+    db.prepare("SELECT 1 FROM zotero_zip_formats WHERE lower(contentType)='application/pdf' AND primaryPath IS NOT NULL LIMIT 1").get()) {
+  try { await migratePdfBundles(dataDir); }
+  catch (error) { console.warn('PDF bundle migration pending:', (error as Error).message.slice(0, 400)); }
+  await naming.flush();
+}
 const autoMerge = automaticMerges(db, dataDir, async () => {
   retryFileCleanup(db, dataDir);
   await naming.flush();
@@ -144,7 +153,21 @@ function openAttachment(id: string) {
 async function attachment(req: IncomingMessage, res: ServerResponse, id: string, archive: boolean) {
   const { fd: stored, row, path } = openAttachment(id);
   let fd = stored;
-  if (row.pdfMember && !archive) {
+  const bundle = archive ? pdfBundle(db, id) : undefined;
+  if (bundle) {
+    // The reader uses the managed plain PDF. An explicit archive download also
+    // includes the companions, even after a browser or filesystem PDF edit.
+    closeSync(stored);
+    const prepared = await bundlePayload(dataDir, path, bundle);
+    try {
+      fd = openSync(prepared.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try { prepared.verify(); } catch (error) { closeSync(fd); throw error; }
+    } finally {
+      await prepared.close();
+    }
+    row.mime = 'application/zip';
+    row.name += '.zip';
+  } else if (row.pdfMember && !archive) {
     try {
       fd = await pdfReader.open(stored, String(row.pdfMember));
     } finally {
@@ -272,7 +295,7 @@ const server = createServer(async (req, res) => {
       const result = await connector(await toWebRequest(req, url, limit, client.signal), db, dataDir);
       if (
         result.ok && method === 'POST' &&
-        (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment')
+        (path === '/connector/saveAttachment' || path === '/connector/saveStandaloneAttachment' || path === '/connector/saveSingleFile')
       ) await naming.flush();
       return await sendWebResponse(res, result, method);
     }

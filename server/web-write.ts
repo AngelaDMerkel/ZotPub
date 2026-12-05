@@ -1,3 +1,4 @@
+import { queueBundleRemoval } from './pdf-bundle.ts';
 import { ensureAttachmentOwner, key as newItemKey, storedItemData } from './library.ts';
 import { NoteLinks } from './note-links.ts';
 import { randomBytes } from 'node:crypto';
@@ -306,7 +307,10 @@ function removeItems(db: DatabaseSync, keys: Iterable<string>, dataDir: string) 
   // All files need an unlink receipt before any item deletion can cascade.
   for (const id of removed) {
     const file = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
-    if (file) queueFileRemoval(db, dataDir, String(file.path));
+    if (file) {
+      queueBundleRemoval(db, dataDir, id);
+      queueFileRemoval(db, dataDir, String(file.path));
+    }
     db.prepare('DELETE FROM attachments WHERE id=?').run(id);
   }
   for (const id of removed) {

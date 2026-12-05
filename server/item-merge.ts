@@ -6,6 +6,7 @@ import { NoteLinks } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { attachmentConflict, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
+import { queueBundleRemoval } from './pdf-bundle.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
@@ -310,6 +311,7 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
     db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
   }
   for (const file of files.slice(1)) {
+    queueBundleRemoval(db, root, file.id);
     queueFileRemoval(db, root, file.path, file.identity);
     db.prepare('DELETE FROM attachments WHERE id=?').run(file.id);
     db.prepare('DELETE FROM items WHERE id=?').run(file.id);
