@@ -1,3 +1,4 @@
+import { syncDirectory } from './managed-files.ts';
 import { BodyError, readJsonObject } from './http-body.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -213,13 +214,20 @@ function reply(res: ServerResponse, status: number, data?: unknown) {
 }
 function atomicJson(file: string, data: unknown) {
   const part = file + '.tmp';
-  writeFileSync(part, JSON.stringify(data), { mode: 0o600 });
+  writeFileSync(part, JSON.stringify(data), { mode: 0o600, flush: true });
   renameSync(part, file);
+  syncDirectory(dirname(file));
 }
 function privateDir(path: string) {
-  mkdirSync(path, { recursive: true, mode: 0o700 });
+  const first = mkdirSync(path, { recursive: true, mode: 0o700 });
   if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) {
     throw new Error('Unexpected staging directory.');
+  }
+  if (first) {
+    for (let created = path; ; created = dirname(created)) {
+      syncDirectory(dirname(created));
+      if (created === first) break;
+    }
   }
 }
 function inventory(raw: unknown): Inventory {
@@ -573,6 +581,7 @@ export function createDirectoryImports(
             path,
           );}
         renameSync(part, target);
+        syncDirectory(dirname(target));
         db.prepare('UPDATE jobs SET updated=unixepoch() WHERE id=?').run(j.id);
       });
     } finally {
