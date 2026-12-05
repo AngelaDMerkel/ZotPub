@@ -4,9 +4,11 @@ set -euo pipefail
 : "${LIBRARY_IMAGE:?Set the built library image}" "${TRANSLATION_IMAGE:?Set the built translation image}"
 translator=
 library=
+data=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zotpub-release-data.XXXXXXXX")
 cleanup() {
   if [[ -n "$library" ]]; then docker rm -f "$library" >/dev/null; fi
   if [[ -n "$translator" ]]; then docker rm -f "$translator" >/dev/null; fi
+  rm -rf -- "$data"
 }
 trap cleanup EXIT
 
@@ -16,7 +18,8 @@ translator=$(docker run -d --network none "$TRANSLATION_IMAGE")
 export TRANSLATION_SERVER_URL=http://127.0.0.1:1969
 export LIBRARY_TOKEN
 LIBRARY_TOKEN=$(openssl rand -hex 32)
-library=$(docker run -d --network "container:$translator" -e LIBRARY_TOKEN -e TRANSLATION_SERVER_URL "$LIBRARY_IMAGE")
+library=$(docker run -d --network "container:$translator" -e LIBRARY_TOKEN -e TRANSLATION_SERVER_URL \
+  --user "$(id -u):$(id -g)" --mount "type=bind,source=$data,target=/data" "$LIBRARY_IMAGE")
 docker exec -i "$library" node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -104,6 +107,8 @@ assert.ok(Buffer.from(await archive.arrayBuffer()).includes(Buffer.from('Zotero/
 JS
 
 docker exec -i "$library" node --input-type=module < .github/scripts/verify-web-api.mjs
+docker exec -i "$library" python3 -B - < .github/scripts/verify-managed-library.py
+test -s "$data/files/2024/Chen - 2024 - Release bundle.pdf"
 
 docker run --rm --network "container:$translator" -e TRANSLATION_SERVER_URL \
   -v "$PWD:/src:ro" -w /src "$LIBRARY_IMAGE" \

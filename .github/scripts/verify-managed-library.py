@@ -1,0 +1,97 @@
+"""Exercise the packaged folder-import worker, normal Web API and Desktop exporter on the release bind mount."""
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+import zipfile
+
+base = 'http://127.0.0.1:8080'
+headers = {'Authorization': 'Bearer ' + os.environ['LIBRARY_TOKEN']}
+
+
+def request(method, path, data=None):
+    h = dict(headers)
+    if isinstance(data, dict):
+        data = json.dumps(data).encode()
+        h['Content-Type'] = 'application/json'
+    with urlopen(Request(base + path, method=method, headers=h, data=data), timeout=60) as response:
+        raw = response.read()
+        return json.loads(raw) if response.headers.get_content_type() == 'application/json' and raw else raw
+
+
+def wait(path, phase):
+    for _ in range(200):
+        job = request('GET', path)
+        if job['phase'] == phase:
+            return job
+        if job['phase'] == 'error':
+            raise RuntimeError(job['error'])
+        time.sleep(0.1)
+    raise TimeoutError(f'Import did not reach {phase}')
+
+
+def import_folder(files):
+    job = request('POST', '/api/directory-imports', {
+        'folder': 'Zotero',
+        'files': [{'path': path, 'size': len(data)} for path, data in files.items()],
+    })
+    path = '/api/directory-imports/' + job['id']
+
+    def put(name):
+        request('PUT', path + '/file?path=' + quote(name, safe=''), files[name])
+
+    put('zotero.sqlite')
+    request('POST', path + '/scan')
+    reviewed = wait(path, 'review')
+    assert not reviewed['missing']
+    for entry in reviewed['remaining']:
+        put(entry['path'])
+    request('POST', path + '/start')
+    return wait(path, 'done')['report']['checks']
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    source = Path(tmp) / 'zotero.sqlite'
+    source.write_bytes(gzip.decompress(Path('/app/scripts/desktop-template.sqlite.gz').read_bytes()))
+    with sqlite3.connect(source) as db:
+        for number, kind, key in [(1, 'book', 'PAPRA234'), (2, 'attachment', 'FILEA234'), (3, 'annotation', 'MARKA234')]:
+            db.execute("""INSERT INTO items(itemID,itemTypeID,libraryID,key)
+                SELECT ?,itemTypeID,1,? FROM itemTypes WHERE typeName=?""", (number, key, kind))
+        for field, value in [('title', 'Release bundle'), ('date', '2024')]:
+            value_id = db.execute('INSERT INTO itemDataValues(value) VALUES(?)', (value,)).lastrowid
+            db.execute('INSERT INTO itemData SELECT 1,fieldID,? FROM fields WHERE fieldName=?', (value_id, field))
+        db.execute("INSERT INTO creators(creatorID,firstName,lastName,fieldMode) VALUES(1,'Dana','Chen',0)")
+        db.execute("INSERT INTO itemCreators SELECT 1,1,creatorTypeID,0 FROM creatorTypes WHERE creatorType='author'")
+        db.execute("""INSERT INTO itemAttachments(itemID,parentItemID,linkMode,contentType,path)
+            VALUES(2,1,0,'application/pdf','storage:article/paper.pdf')""")
+        db.execute("""INSERT INTO itemAnnotations(itemID,parentItemID,type,text,color,sortIndex,position,isExternal)
+            VALUES(3,2,1,'Verified highlight','#ffff00','00000','{"pageIndex":0}',0)""")
+    db.close()
+    pdf = b'%PDF-1.4 release fixture'
+    companion = b'publisher companion bytes'
+    inputs = {'zotero.sqlite': source.read_bytes(), 'storage/FILEA234/article/paper.pdf': pdf,
+              'storage/FILEA234/data/results.csv': companion}
+    for _ in range(2):
+        checks = import_folder(inputs)
+        assert checks['missing'] == 0 and checks['annotations'] == 1 and checks['files'] == 1, checks
+    primary = Path('/data/files/2024/Chen - 2024 - Release bundle.pdf')
+    assert primary.read_bytes() == pdf
+    assert request('GET', '/zapi/users/1/items/MARKA234')['data']['parentItem'] == 'FILEA234'
+    assert request('GET', '/files/FILEA234') == pdf
+    # An ordinary filesystem edit must also reach downloads and Desktop exports.
+    updated = pdf + b' (NAS edit)'
+    primary.write_bytes(updated)
+    with zipfile.ZipFile(io.BytesIO(request('GET', '/files/FILEA234/archive'))) as archive:
+        assert archive.read('article/paper.pdf') == updated
+        assert archive.read('data/results.csv') == companion
+    download = request('POST', '/api/desktop-exports', {})
+    with zipfile.ZipFile(io.BytesIO(request('GET', download['url']))) as archive:
+        assert archive.read('Zotero/storage/FILEA234/article/' + primary.name) == updated
+        assert archive.read('Zotero/storage/FILEA234/data/results.csv') == companion
+print('Verified readable PDF on bind mount, companion, annotation, replay and export after a NAS edit.')
