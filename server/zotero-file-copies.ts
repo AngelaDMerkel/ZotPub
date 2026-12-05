@@ -48,6 +48,10 @@ export function planFileCopy(db: DatabaseSync, keys: SyncKeys, source: string, s
         fields.relations = { ...fields.relations };
         delete fields.relations['dc:replaces'];
       }
+      const related = fields.relations?.['dc:relation'];
+      fields.relations = { ...fields.relations, 'dc:relation': [...new Set([
+        ...(Array.isArray(related) ? related : related ? [related] : []), keys.itemPrefix(false) + source,
+      ])] };
       itemWrite(db,sibling,fields,false,existing?.data,true);
       keys.cloud('items',sibling);
     },

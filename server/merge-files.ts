@@ -1,3 +1,4 @@
+import { apiPrefix, localLibrary } from './library-scope.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
@@ -21,6 +22,7 @@ type FileRow = {
   primary: string | null;
   legacyHash: string | null;
   members: Member[];
+  related: string[];
 };
 type PinnedFile = { absolute: string; stamp: string };
 type Candidate = FileRow & PinnedFile & {
@@ -35,9 +37,11 @@ function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
   }
   // One snapshot covers each source, its attachments, and all registered companion paths.
   const rows = db.prepare(`SELECT a.id,a.path,a.owner,coalesce(w.primary_path,b.primary_path) AS primaryMember,
-    w.id AS workingID,b.path AS legacyPath,b.sha256 AS legacyHash,m.member,m.path AS memberPath
+    w.id AS workingID,b.path AS legacyPath,b.sha256 AS legacyHash,m.member,m.path AS memberPath,
+    coalesce(overlay.data->'$."relations"."dc:relation"',metadata.data->'$."relations"."dc:relation"') AS related
     FROM json_each(?) s JOIN web_attachment_owners a ON a.owner=s.value
     JOIN attachments stored ON stored.id=a.id
+    LEFT JOIN items metadata ON metadata.id=a.id LEFT JOIN web_file_data overlay ON overlay.key=a.id
     LEFT JOIN zotero_pdf_working w ON w.id=a.id LEFT JOIN zotero_pdf_members m ON m.id=w.id
     LEFT JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.deleted=0
       AND NOT EXISTS(SELECT 1 FROM zotero_sync_preserved_items p WHERE p.key=a.id)
@@ -52,6 +56,7 @@ function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
         id, path: String(r.path), owner: String(r.owner),
         primary: r.primaryMember === null ? null : String(r.primaryMember),
         legacyHash: r.legacyHash === null ? null : String(r.legacyHash), members: [],
+        related: [JSON.parse(String(r.related ?? '[]'))].flat().filter(uri => typeof uri === 'string'),
       };
       if (r.legacyPath !== null) file.members.push({ name: '', path: String(r.legacyPath) });
       files.set(id, file);
@@ -139,7 +144,22 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
       group.push(file);
       byHash.set(hash, group);
     }
-    duplicates.push(...[...byHash.values()].filter((group) => group.length > 1));
+    for (const group of byHash.values()) {
+      if (group.length < 2) continue;
+      const prefix = '://zotero.org' + apiPrefix(localLibrary(db)) + '/items/';
+      const ids = new Set(group.map(file => file.id));
+      const separate = new Set<string>();
+      for (const file of group) {
+        for (const uri of file.related) {
+          const target = uri.replace(/^https?/, '');
+          if (!target.startsWith(prefix)) continue;
+          const key = target.slice(prefix.length);
+          if (key !== file.id && ids.has(key)) { separate.add(file.id); separate.add(key); }
+        }
+      }
+      const eligible = group.filter(file => !separate.has(file.id));
+      if (eligible.length > 1) duplicates.push(eligible);
+    }
   }
   return {
     duplicates,

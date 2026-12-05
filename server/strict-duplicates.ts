@@ -1,3 +1,4 @@
+import { apiPrefix, localLibrary } from './library-scope.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -174,7 +175,14 @@ function oldestFirst(left: Source, right: Source) {
 
 function deliberatelySeparate(db: DatabaseSync, sources: Source[]) {
   const preserved = db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?');
-  return sources.some(source => preserved.get(source.key));
+  const prefix = '://zotero.org' + apiPrefix(localLibrary(db)) + '/items/';
+  return sources.some(source => {
+    if (preserved.get(source.key)) return true;
+    const values = source.data.relations?.['dc:relation'];
+    const links = new Set(Array.isArray(values) ? values : [values]);
+    return sources.some(other => other.key !== source.key &&
+      (links.has('http' + prefix + other.key) || links.has('https' + prefix + other.key)));
+  });
 }
 
 export function assertStrictPair(db: DatabaseSync, sources: Source[], files: FileGroups) {

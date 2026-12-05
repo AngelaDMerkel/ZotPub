@@ -963,3 +963,19 @@ test('group merge rewrites only same-group relations and note links', async t =>
   assert.equal(webEntity(db,'items','KEEP')!.library.type,'group');
   assert.match(webEntity(db,'items','KEEP')!.links.self.href,/groups\/42\/items\/KEEP$/);
 });
+
+test('same-library relationships keep version copies distinct on a client without local conflict receipts', async t => {
+  const {db,dir,add,selection} = fixture(t);
+  const relation = (key: string) => ({ 'dc:relation': 'http://zotero.org/users/1/items/' + key });
+  add('ONE', article);
+  add('TWO', { ...article, relations: relation('ONE') });
+  assert.equal((await previewDuplicates(db,dir)).eligible.length,0);
+  for (const [key,parent] of [['FILE1','ONE'],['FILE2','TWO']]) {
+    add(key, {itemType:'attachment',linkMode:'imported_file',contentType:'application/pdf',parentItem:parent,
+      ...(key === 'FILE2' && {relations:relation('FILE1')})});
+    writeFileSync(join(dir,'files',key),'identical contents');
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(key,parent,'paper.pdf','application/pdf','files/'+key);
+  }
+  await mergeItems(db,{items:selection('ONE','TWO')},dir);
+  assert.deepEqual(db.prepare('SELECT id FROM attachments ORDER BY id').all().map(r=>r.id),['FILE1','FILE2']);
+});
