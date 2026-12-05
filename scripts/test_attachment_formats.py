@@ -69,6 +69,13 @@ class DesktopAttachmentFormats(unittest.TestCase):
             for p in f.source.rglob('*') if p.is_file()])
         first = f.run_job('import')
         self.assertFalse([r for r in first['records'] if r.get('key','').startswith('TYPE') and r['status']=='missing'])
+        reports = {(r['kind'],r['key'],r.get('name')) for r in first['records']}
+        for key,name,*_ in formats:
+            self.assertIn(('files',key,name if key != 'TYPESAAA' else 'index.html.zip'), reports)
+        self.assertIn(('attachment member','TYPEWAAA','data/results.csv'), reports)
+        self.assertIn(('attachment member','TYPESAAA','styles/page.css'), reports)
+        self.assertTrue(any(kind=='reference' and key=='PAPER001' for kind,key,_ in reports))
+        self.assertTrue(any(kind=='collection' for kind,_,_ in reports))
         def managed(key):
             path, = f.dst.execute('SELECT path FROM attachments WHERE id=?',(key,)).fetchone()
             return f.data / path

@@ -565,7 +565,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(report['duplicateResults'], {'filled':1,'skipped':0})
         self.assertEqual([get()[f] for f in ('date','abstractNote','title')], ['Local date','Local abstract','Local title'])
         self.assertEqual(len(get()['creators']),2)
-        self.assertEqual([r['fields'] for r in report['records'] if r['kind']=='reference'], [['creators']])
+        self.assertEqual([r['fields'] for r in report['records'] if r['kind']=='reference' and r['key']=='PAPER001'], [['creators']])
         self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle' AND NOT coalesce(json_extract(data,'$.deleted'),0)").fetchone()[0],1)
 
     def test_doi_match_remaps_children_and_survives_edit_and_deletion(self):

@@ -741,6 +741,43 @@ def audit(report, category, key, status, **details):
     report['records'].append(dict(kind=category, key=key, status=status, **details))
 
 
+def complete_inventory(db, report, records, collections, attachments, owned, inserted, held, retired, aliases):
+    """Add catalog and member outcomes to the existing detailed import report."""
+    rows = report['records']
+    documented = {(r['kind'], r['key']) for r in rows if 'key' in r}
+    file_results = {r['key']: r for r in rows if r['kind'] == 'files'}
+    stored_collections = {key for key, in db.execute('SELECT id FROM collections')}
+    for key, (name, parent) in collections.items():
+        status = 'already present' if ('collection', key) in owned else 'imported'
+        if key not in stored_collections:
+            status = 'excluded'
+        rows.append(dict(kind='collection', key=key, parent=parent, name=name, status=status,
+                         reason='Preserved local deletion' if status == 'excluded' else ''))
+    for key, row in records.items():
+        kind = {'note':'notes', 'annotation':'annotations', 'attachment':'attachment'}.get(row['itemType'], 'reference')
+        if (kind, key) not in documented and not (kind == 'attachment' and key in file_results):
+            reason = held.get(key)
+            if key in retired:
+                reason = 'Preserved local deletion'
+            target = aliases.get(key, key)
+            if key in inserted:
+                status = 'imported'
+            elif reason:
+                status = 'excluded'
+            else:
+                status = 'already present'
+            rows.append(dict(kind=kind, key=key, name=row['title'], parent=row['parent'],
+                             status=status, targetKey=target, reason=reason or ''))
+        if key not in file_results:
+            continue
+        spec = attachments[key]
+        members = spec.get('snapshotMembers') or dict(spec.get('bundleSignature', (None, []))[1])
+        result = file_results[key]
+        for name, digest in sorted(members.items()):
+            rows.append(dict(kind='attachment member', key=key, parent=key, name=name, status=result['status'],
+                             sourceSHA256=digest, reason=result.get('reason', '')))
+
+
 def verify_note_rows(dst, records, data_by_key, inserted, report, held):
     for key, source in data_by_key.items():
         kind = source['itemType']
@@ -1274,6 +1311,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 )
                 restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
+                complete_inventory(dst, report, records, collections, attachments, owned, inserted, held, preserved_deletes, file_aliases)
                 for spec in available.values():
                     if spec.get('replaceFile') and any(
                         pdf_bundle.current_stamp(data, path) != stamp for path, stamp in spec['workingStamps'].items()
