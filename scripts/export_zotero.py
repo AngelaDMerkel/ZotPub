@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import errno
+from dataclasses import dataclass
 import gzip
 from html import unescape
 import json
@@ -30,109 +31,110 @@ def file_revision(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def copy_payloads(src, data, work):
-    paths = [((key, 'primary'), path) for key, path in src.execute('SELECT id,path FROM attachments')]
-    if has_table(src, 'zotero_pdf_bundles'):
-        paths.extend(((key, 'archive'), path) for key, path in src.execute('SELECT id,path FROM zotero_pdf_bundles'))
-    if has_table(src, 'zotero_pdf_members'):
-        paths.extend(((key, 'member', member), path)
-                     for key, member, path in src.execute('SELECT id,member,path FROM zotero_pdf_members'))
-    copies = {}
-    for index, (slot, relative) in enumerate(paths):
-        key = slot[0]
+@dataclass(frozen=True)
+class SourceFile:
+    root: Path
+    relative: str
+    key: str
+    revision: tuple | None
+
+    @classmethod
+    def capture(cls, data, relative, key):
         try:
             with parent_fd(data, relative) as (fd, name):
-                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        except FileNotFoundError:
-            continue
-        target = work / f'payload-{index}'
-        with os.fdopen(descriptor, 'rb') as reader:
-            info = os.fstat(reader.fileno())
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f'{key}: invalid managed file')
+                raise ValueError(f'{key}: invalid managed file ({relative})')
             revision = file_revision(info)
-            with target.open('xb') as writer:
-                shutil.copyfileobj(reader, writer, length=1024 * 1024)
-            if file_revision(os.fstat(reader.fileno())) != revision:
-                raise ValueError(f'{key}: attachment changed during export. Retry the export.')
-        copies[slot] = target, revision
-    return copies
+        except FileNotFoundError:
+            revision = None
+        return cls(data, relative, key, revision)
+
+    def changed(self):
+        return ValueError(f'{self.key}: attachment changed during export ({self.relative}). Retry the export.')
+
+    @contextlib.contextmanager
+    def open(self):
+        try:
+            with parent_fd(self.root, self.relative) as (fd, name):
+                handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError as error:
+            raise self.changed() from error
+        with os.fdopen(handle, 'rb') as reader:
+            if file_revision(os.fstat(handle)) != self.revision:
+                raise self.changed()
+            yield reader
+            if file_revision(os.fstat(handle)) != self.revision:
+                raise self.changed()
 
 
-def verified_copy(data, relative, key, copy):
-    target, expected = copy or (None, None)
-    try:
-        with parent_fd(data, relative) as (fd, name):
-            actual = file_revision(os.stat(name, dir_fd=fd, follow_symlinks=False))
-    except FileNotFoundError:
-        actual = None
-    if expected != actual:
-        raise ValueError(f'{key}: attachment changed during export. Retry the export.')
-    return target
+def capture_library(src, data):
+    records = read_records(src)
+    files = records[1]
+    source_dates = ({key: json.loads(fields) for key, fields in src.execute('SELECT id,fields FROM zotero_source_dates')}
+                    if has_table(src, 'zotero_source_dates') else {})
+    note_accounts = {}
+    if has_table(src, 'zotero_import_values'):
+        for key, field, value in src.execute("SELECT source,field,value FROM zotero_import_values WHERE field IN ('note-accounts','note-link-order')"):
+            order, accounts = note_accounts.setdefault(key, ({}, set()))
+            if field == 'note-link-order':
+                order.update(json.loads(value))
+            else:
+                accounts.add(value)
+    imported_files = set()
+    if has_table(src, 'zotero_imported'):
+        imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
+        # Untouched legacy rows still contain their imported values. For edited rows without a
+        # baseline, preserve the NAS text literally until the original source is supplied again.
+        imports = src.execute("SELECT id,version FROM items JOIN zotero_imported USING(id) WHERE kind='item'")
+        for key, version in imports:
+            item = records[0].get(key)
+            if (key not in source_dates and version == 1 and item and item.get('key') == key
+                    and item['itemType'] in TYPE_DATES):
+                source_dates[key] = source_date_values(item)
+    formats = ({key: (primary, mime) for key, primary, mime in src.execute('SELECT * FROM zotero_zip_formats')}
+               if has_table(src, 'zotero_zip_formats') else {})
+    bundles = ({key: (primary, path, sha) for key, primary, path, sha in
+                src.execute('SELECT id,primary_path,path,sha256 FROM zotero_pdf_bundles')}
+               if has_table(src, 'zotero_pdf_bundles') else {})
+    working = (dict(src.execute('SELECT id,primary_path FROM zotero_pdf_working'))
+               if has_table(src, 'zotero_pdf_working') else {})
+    warnings = []
+    inventory = {}
+    def capture(key, path):
+        file = SourceFile.capture(data, path, key)
+        inventory[path] = file
+        return file if file.revision is not None else None
 
-
-def pin_files(data, work):
-    """Copy bytes outside the writer lock, then check the source revisions against the captured records."""
-    with contextlib.closing(sqlite3.connect((data / 'library.sqlite').as_uri() + '?mode=rw', uri=True, timeout=30)) as src:
-        src.row_factory = sqlite3.Row
-        copies = copy_payloads(src, data, work)
-        src.execute('BEGIN IMMEDIATE')
-        records = read_records(src)
-        files = records[1]
-        source_dates = ({key: json.loads(fields) for key, fields in src.execute('SELECT id,fields FROM zotero_source_dates')}
-                        if has_table(src, 'zotero_source_dates') else {})
-        note_accounts = {}
-        if has_table(src, 'zotero_import_values'):
-            for key, field, value in src.execute("SELECT source,field,value FROM zotero_import_values WHERE field IN ('note-accounts','note-link-order')"):
-                order, accounts = note_accounts.setdefault(key, ({}, set()))
-                if field == 'note-link-order':
-                    order.update(json.loads(value))
-                else:
-                    accounts.add(value)
-        imported_files = set()
-        if has_table(src, 'zotero_imported'):
-            imported_files = {r[0] for r in src.execute("SELECT id FROM zotero_imported WHERE kind='attachment'")}
-            # Untouched legacy rows still contain their imported values. For edited rows without a
-            # baseline, preserve the NAS text literally until the original source is supplied again.
-            imports = src.execute("SELECT id,version FROM items JOIN zotero_imported USING(id) WHERE kind='item'")
-            for key, version in imports:
-                item = records[0].get(key)
-                if (key not in source_dates and version == 1 and item and item.get('key') == key
-                        and item['itemType'] in TYPE_DATES):
-                    source_dates[key] = source_date_values(item)
-        formats = ({key: (primary, mime) for key, primary, mime in src.execute('SELECT * FROM zotero_zip_formats')}
-                   if has_table(src, 'zotero_zip_formats') else {})
-        bundles = ({key: (primary, path, sha) for key, primary, path, sha in
-                    src.execute('SELECT id,primary_path,path,sha256 FROM zotero_pdf_bundles')}
-                   if has_table(src, 'zotero_pdf_bundles') else {})
-        working = (dict(src.execute('SELECT id,primary_path FROM zotero_pdf_working'))
-                   if has_table(src, 'zotero_pdf_working') else {})
-        companions = {}
-        if working:
-            for key, member, path in src.execute('SELECT id,member,path FROM zotero_pdf_members'):
-                target = verified_copy(data, path, key, copies.get((key, 'member', member)))
-                if not target:
-                    raise ValueError(f'{key}: PDF companion unavailable ({member})')
-                companions.setdefault(key, {})[member] = target
-        for key, file in files.items():
-            target = verified_copy(data, file['path'], key, copies.get((key, 'primary')))
-            file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
-            if key in working:
-                if not target:
-                    raise ValueError(f'{key}: primary PDF unavailable')
-                primary, members = working[key], companions.get(key, {})
-                if primary in members:
+    for key, file in files.items():
+        target = capture(key, file['path'])
+        file.update(source=target, imported=key in imported_files, zip_format=formats.get(key))
+        if key in working:
+            primary = working[key]
+            members = {}
+            for entry in pdf_bundle.discover_companions(src, data, key):
+                name = entry['member']
+                if name == primary:
                     raise ValueError(f'{key}: PDF manifest also lists the primary as a companion')
-                file['working_pdf'] = primary, {primary: target, **members}
-            elif key in bundles:
-                primary, path, sha = bundles[key]
-                package = verified_copy(data, path, key, copies.get((key, 'archive')))
-                if not target or not package:
-                    raise ValueError(f'{key}: primary PDF or companion archive unavailable')
+                member = capture(key, entry['path'])
+                if member:
+                    members[name] = member
+                else:
+                    warnings.append(f'{key}: PDF companion unavailable ({name})')
+            if target:
+                members[primary] = target
+            else:
+                warnings.append(f'{key}: primary PDF unavailable ({primary})')
+            file['working_pdf'] = primary, members
+        elif key in bundles:
+            primary, path, sha = bundles[key]
+            package = capture(key, path)
+            if not package:
+                warnings.append(f'{key}: companion archive unavailable ({path})')
+            elif target:
                 file['legacy_pdf'] = primary, package, sha
-        key_maps = reserve_desktop_keys(src, records[0], records[2])
-        src.commit()
-        return (*records, key_maps, source_dates, note_accounts)
+    key_maps = reserve_desktop_keys(src, records[0], records[2])
+    return (*records, key_maps, source_dates, note_accounts), inventory, warnings
 
 
 def portable_name(name, fallback):
@@ -150,12 +152,8 @@ class Output:
         self.directory, self.archive = directory, archive
 
     def add(self, relative, source):
-        if self.archive:
-            self.archive.write(source, 'Zotero/' + relative)
-        else:
-            dest = self.directory / relative
-            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copyfile(source, dest)
+        with source.open() as reader, self.member(relative) as dest:
+            shutil.copyfileobj(reader, dest, length=1024 * 1024)
 
     @contextlib.contextmanager
     def member(self, relative):
@@ -231,13 +229,13 @@ def restore_pdf(output, prefix, primary, entries, opener, filename, warnings, ca
 
 
 def restore_archived_pdf(output, prefix, package, primary, current, filename, warnings, case_insensitive):
-    with zipfile.ZipFile(package) as archive:
+    with package.open() as handle, zipfile.ZipFile(handle) as archive:
         entries = pdf_bundle.members(archive, primary, preserve_names=True)
         canonical = unicodedata.normalize('NFC', primary)
         primary = next(name for name in entries if unicodedata.normalize('NFC', name) == canonical)
 
         def opener(name):
-            return current.open('rb') if current and name == primary else archive.open(entries[name])
+            return current.open() if current and name == primary else archive.open(entries[name])
 
         return restore_pdf(output, prefix, primary, entries, opener, filename, warnings, case_insensitive)
 
@@ -247,7 +245,7 @@ def restore_snapshot(output, prefix, file, primary, mime, warnings):
     def keep(reason):
         warnings.append(f'{file["id"]}: original ZIP retained, {reason} ({file["name"]})')
 
-    with zipfile.ZipFile(file['pinned']) as archive:
+    with file['source'].open() as handle, zipfile.ZipFile(handle) as archive:
         entries = [i for i in archive.infolist() if not i.is_dir()]
         if len(entries) > 100000 or sum(i.file_size for i in entries) > MAX_BYTES:
             return keep('snapshot exceeds the safe expansion limit')
@@ -310,21 +308,26 @@ def rename_new(archive, destination):
         raise OSError(code, os.strerror(code), destination)
 
 
-def export_library(data, output_path, *, zipped=False, work_dir=None):
+def export_library(data, output_path, *, zipped=False):
     data, output_path = Path(data).resolve(), Path(output_path).absolute()
     if output_path.exists() or output_path.is_symlink():
         raise ValueError('Choose a new output path; an export already exists there.')
-    with tempfile.TemporaryDirectory(prefix='.desktop-pins-', dir=work_dir or data) as pins, \
+    with contextlib.closing(sqlite3.connect((data / 'library.sqlite').as_uri() + '?mode=rw', uri=True, timeout=30)) as src, \
             tempfile.TemporaryDirectory(prefix='.zotero-output-', dir=output_path.parent) as partial:
-        work, staging = Path(pins), Path(partial)
-        items, files, collections, memberships, settings, aliases, key_maps, source_dates, note_accounts = pin_files(data, work)
+        src.row_factory = sqlite3.Row
+        src.execute('BEGIN IMMEDIATE')
+        catalog, inventory, initial_warnings = capture_library(src, data)
+        revision = src.execute('PRAGMA data_version').fetchone()[0]
+        src.commit()
+        items, files, collections, memberships, settings, aliases, key_maps, source_dates, note_accounts = catalog
+        staging = Path(partial)
         root = staging / 'Zotero'
         root.mkdir(mode=0o700)
         (root / 'storage').mkdir(mode=0o700)
         db_path = root / 'zotero.sqlite'
-        with gzip.open(TEMPLATE, 'rb') as src, db_path.open('xb') as dst:
-            shutil.copyfileobj(src, dst)
-        warnings = []
+        with gzip.open(TEMPLATE, 'rb') as template, db_path.open('xb') as dst:
+            shutil.copyfileobj(template, dst)
+        warnings = initial_warnings.copy()
         archive_path = staging / 'archive.zip'
         contains_pdf_bundles = any(file.get('working_pdf') or file.get('legacy_pdf')
                                    or (file['zip_format'] and (file['zip_format'][1] or '').lower() == 'application/pdf')
@@ -342,7 +345,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
                 native = DesktopLibrary(db, items, collections, warnings, aliases, key_maps, source_dates, note_accounts)
                 stored = {}
                 for key, file in files.items():
-                    if not file['pinned']:
+                    if not file['source'] and not file.get('working_pdf'):
                         continue
                     prefix = 'storage/' + native.item_keys[key] + '/'
                     name = file['name']
@@ -351,20 +354,20 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
                     if file.get('working_pdf'):
                         primary, members = file['working_pdf']
                         stored[key] = restore_pdf(output, prefix, primary, members,
-                                                  lambda member: members[member].open('rb'), name, warnings, case_insensitive)
+                                                  lambda member: members[member].open(), name, warnings, case_insensitive)
                         continue
                     if file.get('legacy_pdf'):
                         primary, package, expected = file['legacy_pdf']
-                        with package.open('rb') as handle:
+                        with package.open() as handle:
                             if digest_stream(handle) != expected:
                                 raise ValueError(f'{key}: stored PDF bundle checksum changed.')
-                        stored[key] = restore_archived_pdf(output, prefix, package, primary, file['pinned'], name,
+                        stored[key] = restore_archived_pdf(output, prefix, package, primary, file['source'], name,
                                                            warnings, case_insensitive)
                         continue
                     if file['zip_format']:
                         primary, mime = file['zip_format']
                         if primary and (mime or '').lower() == 'application/pdf':
-                            stored[key] = restore_archived_pdf(output, prefix, file['pinned'], primary, None,
+                            stored[key] = restore_archived_pdf(output, prefix, file['source'], primary, None,
                                                                PurePosixPath(primary).name, warnings, case_insensitive)
                             continue
                         if primary:
@@ -378,20 +381,36 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
                         stored[key] = snapshot
                     else:
                         filename = portable_name(name if retained else items[key].get('filename') or name, native.item_keys[key])
-                        output.add(prefix + filename, file['pinned'])
+                        output.add(prefix + filename, file['source'])
                         stored[key] = filename, file['mime'] if retained else (items[key].get('contentType') or file['mime'])
                 native.populate(memberships, settings, stored)
                 if db.execute('PRAGMA foreign_key_check').fetchone() or db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise ValueError('Desktop database failed integrity verification')
             if archive:
-                output.add('zotero.sqlite', db_path)
+                with db_path.open('rb') as database, output.member('zotero.sqlite') as target:
+                    shutil.copyfileobj(database, target, length=1024 * 1024)
             if warnings:
                 with output.member('export-report.txt') as report:
                     report.write(('Attachments requiring attention\n' + '\n'.join(warnings) + '\n').encode())
+        # Publish only an internally consistent catalog and inventory. A concurrent
+        # sync heartbeat alone need not invalidate a large export.
+        src.execute('BEGIN IMMEDIATE')
+        if src.execute('PRAGMA data_version').fetchone()[0] != revision or any(f.get('working_pdf') for f in files.values()):
+            current, current_files, current_warnings = capture_library(src, data)
+            for path, file in inventory.items():
+                if current_files.get(path) != file:
+                    raise file.changed()
+            if current != catalog or current_warnings != initial_warnings:
+                raise ValueError('Library records or attachment membership changed during export. Retry the export.')
+        else:
+            for path, file in inventory.items():
+                if SourceFile.capture(data, path, file.key) != file:
+                    raise file.changed()
         if zipped:
             publish_zip(archive_path, output_path)
         else:
             rename_new(root, output_path)
+        src.commit()
         return len(items), len(collections), len(stored), warnings
 
 
@@ -400,11 +419,10 @@ def main():
     parser.add_argument('--data', type=Path, default=Path('data'), help='NAS directory containing library.sqlite and files/')
     parser.add_argument('--output', type=Path, required=True, help='new directory (or a new .zip file with --zip)')
     parser.add_argument('--zip', action='store_true', help='package a single Zotero/ data directory in a ZIP')
-    parser.add_argument('--work-dir', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        items, collections, files, warnings = export_library(args.data, args.output, zipped=args.zip, work_dir=args.work_dir)
+        items, collections, files, warnings = export_library(args.data, args.output, zipped=args.zip)
     except (ValueError, OSError, RuntimeError, sqlite3.Error, zipfile.BadZipFile) as exc:
         parser.exit(1, f'Export failed: {exc}\n')
     if args.json:

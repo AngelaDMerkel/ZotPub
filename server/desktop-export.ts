@@ -49,7 +49,7 @@ export async function createDesktopExports(root: string) {
         try {
           directory = await mkdtemp(join(root, prefix));
           const { stdout } = await run('python3', [worker, '--data', root, '--output', join(directory, 'archive.zip'),
-            '--zip', '--json', '--work-dir', directory], { signal: controller.signal, maxBuffer: 16384 });
+            '--zip', '--json'], { signal: controller.signal, maxBuffer: 16384 });
           controller.signal.throwIfAborted();
           const { missing } = JSON.parse(stdout);
           const id = randomUUID();

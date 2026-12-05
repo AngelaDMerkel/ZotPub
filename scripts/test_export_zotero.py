@@ -168,13 +168,17 @@ class DesktopExportTest(unittest.TestCase):
         self.assertEqual({f.relative_to(self.nas).as_posix() for f in (self.nas / 'files').rglob('*') if f.is_file()},
                          {'files/2024/forest.pdf', 'files/image', 'files/snapshot', *paths.values()})
 
-    def test_missing_working_pdf_companion_prevents_export_publication(self):
+    def test_missing_companion_reports_an_incomplete_export_with_available_files(self):
         paths = self.stage_working_pdf({'support.txt': b'companion'})
         (self.nas / paths['support.txt']).unlink()
         output = self.root / 'Desktop.zip'
-        with self.assertRaisesRegex(ValueError, 'PDF companion unavailable'):
-            export_library(self.nas, output, zipped=True)
-        self.assertFalse(output.exists())
+        warnings = export_library(self.nas, output, zipped=True)[3]
+        self.assertIn('FILEABCD: PDF companion unavailable (support.txt)', warnings)
+        with zipfile.ZipFile(output) as archive:
+            self.assertIn('FILEABCD: PDF companion unavailable (support.txt)',
+                          archive.read('Zotero/export-report.txt').decode())
+            self.assertIn('Zotero/storage/FILEABCD/forest.pdf', archive.namelist())
+            self.assertIn('Zotero/storage/IMAGEABC/leaf.png', archive.namelist())
 
     def test_zip_reports_missing_bytes_and_excludes_nas_files(self):
         (self.nas/'files/2024/forest.pdf').unlink()
@@ -580,11 +584,40 @@ class DesktopExportTest(unittest.TestCase):
             add(output, relative, source)
 
         first = self.root / 'first.zip'
-        with patch.object(Output, 'add', overlap):
+        with patch.object(Output, 'add', overlap), self.assertRaisesRegex(ValueError, 'FILEABCD: attachment changed'):
             export_library(self.nas, first, zipped=True)
-        with zipfile.ZipFile(first) as archive:
-            self.assertEqual(archive.read('Zotero/storage/FILEABCD/forest.pdf'), original)
+        self.assertFalse(first.exists())
         self.assertEqual((second / 'storage/FILEABCD/forest.pdf').read_bytes(), original)
+
+    def test_companion_added_during_stream_is_included_on_retry(self):
+        from export_zotero import Output
+        paths = self.stage_working_pdf({'support.txt': b'companion'})
+        new = (self.nas / paths['support.txt']).with_name('added.txt')
+        out = self.root / 'Desktop.zip'
+        original = Output.add
+        def add_companion(output, relative, source):
+            original(output, relative, source)
+            if not new.exists():
+                new.write_bytes(b'new working file')
+        with patch.object(Output, 'add', add_companion), self.assertRaisesRegex(ValueError, 'membership changed'):
+            export_library(self.nas, out, zipped=True)
+        self.assertFalse(out.exists())
+        export_library(self.nas, out, zipped=True)
+        with zipfile.ZipFile(out) as archive:
+            self.assertEqual(archive.read('Zotero/storage/FILEABCD/added.txt'), b'new working file')
+
+    def test_metadata_change_before_publication_prevents_export(self):
+        from export_zotero import Output
+        add = Output.add
+        def edit_item(output, relative, source):
+            add(output, relative, source)
+            if relative.endswith('/forest.pdf'):
+                with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+                    db.execute("UPDATE items SET data=json_set(data,'$.title','Concurrent edit') WHERE id='PAPERABC'")
+        out = self.root/'retry.zip'
+        with patch.object(Output, 'add', edit_item), self.assertRaisesRegex(ValueError, 'Library records'):
+            export_library(self.nas, out, zipped=True)
+        self.assertFalse(out.exists())
 
     def test_in_place_edit_during_export_aborts_before_publication(self):
         import shutil
