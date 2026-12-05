@@ -803,8 +803,7 @@ def managed_digest(dst, root, key, relative, *, missing_ok=False):
 
 
 def publish_verified(dst, root, key, spec, created):
-    relative = shared.publish_import_file(root / 'files', spec['temp'], key, spec['sha256'])
-    created.append(root / relative)
+    relative = shared.publish_import_file(root, spec['temp'], key, spec['sha256'], created)
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')
@@ -1300,10 +1299,14 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     before_commit()
                 dst.commit()
             except BaseException:
-                # Remove files exclusively created by this attempt before releasing its DB write lock.
+                # A NAS editor can replace or edit a published file before the transaction commits.
                 try:
-                    for path in created:
-                        path.unlink(missing_ok=True)
+                    for relative, published in created:
+                        with pdf_naming.parent_fd(data, relative) as (fd, name):
+                            current = pdf_naming.entry(fd, name)
+                            if current and pdf_bundle.stamp(current) == pdf_bundle.stamp(published):
+                                os.unlink(name, dir_fd=fd)
+                                os.fsync(fd)
                 finally:
                     dst.rollback()
                 raise

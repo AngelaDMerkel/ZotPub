@@ -208,28 +208,24 @@ def managed_stamp(root, relative):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def publish_import_file(files, staged, key, digest):
+def publish_import_file(root, staged, key, digest, created):
     """Install a private staging inode without overwriting an unmanaged file."""
     stem = f'import-{key}-{digest}'
     name = stem
-    with staged.open('rb') as data:
+    with staged.open('rb') as data, pdf_naming.parent_fd(root, 'files/' + stem) as (directory, _):
         os.fsync(data.fileno())
-    directory = os.open(files, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
         while True:
             try:
                 os.link(staged, name, dst_dir_fd=directory)
                 break
             except FileExistsError:
                 name = stem + '-' + uuid4().hex
-        try:
-            os.fsync(directory)
-        except BaseException:
-            os.unlink(name, dir_fd=directory)
-            raise
-        return 'files/' + name
-    finally:
-        os.close(directory)
+        relative = 'files/' + name
+        # The hardlink changes ctime. Take the receipt from the pinned source
+        # inode before fsync so a directory-sync failure uses the same rollback.
+        created.append((relative, os.fstat(data.fileno())))
+        os.fsync(directory)
+        return relative
 
 
 def finish_pdf_naming(dst, root, keys, owners):

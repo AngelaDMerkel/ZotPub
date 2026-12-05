@@ -1390,6 +1390,37 @@ class DirectoryImport(DesktopLibraryFixture):
             'SELECT path FROM attachments UNION ALL SELECT path FROM zotero_pdf_members')}
         self.assertEqual({path for path in (self.data / 'files').rglob('*') if path.is_file()}, registered)
 
+    def test_import_rollback_removes_only_unchanged_publications(self):
+        self.resolve()
+        files = self.data / 'files'
+        paths = {}
+        independent = self.data / 'independent'
+
+        def reject_publication():
+            for key in ('ATTACH01', 'LINKED01', 'IMG00001', 'ATTACH02'):
+                paths[key], = files.glob('import-' + key + '-*')
+            # An editor's atomic save and an in-place write can both keep the original length.
+            replacement = self.data / 'save.tmp'
+            replacement.write_bytes(b'%PDF-other')
+            replacement.replace(paths['ATTACH01'])
+            paths['LINKED01'].write_bytes(b'local edit!')
+            # A separately owned hardlink may even contain identical bytes.
+            independent.write_bytes(paths['IMG00001'].read_bytes())
+            saved_link = self.data / 'saved-link'
+            saved_link.hardlink_to(independent)
+            saved_link.replace(paths['IMG00001'])
+            raise RuntimeError('publication declined')
+
+        with self.assertRaisesRegex(RuntimeError, 'publication declined'):
+            engine.execute_single('import', self.source, self.data, self.manifest, 1,
+                                  before_commit=reject_publication)
+        self.assertFalse(self.dst.execute('SELECT 1 FROM attachments').fetchone())
+        self.assertEqual(paths['ATTACH01'].read_bytes(), b'%PDF-other')
+        self.assertEqual(paths['LINKED01'].read_bytes(), b'local edit!')
+        self.assertTrue(paths['IMG00001'].samefile(independent))
+        self.assertEqual(independent.read_bytes(), b'picture bytes')
+        self.assertFalse(paths['ATTACH02'].exists())
+
     def test_webdav_bundle_publishes_only_editable_files_and_rolls_back_failed_publication(self):
         package = self.webdav_dir / 'ATTACH02.zip'
         companions = {'supplements/v1.csv': b'experiment', 'supplements/e\u0301.txt': b'original Unicode spelling',
