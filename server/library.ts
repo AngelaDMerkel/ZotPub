@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { currentIndex, withLibrarySnapshot } from './web-read.ts';
 import { collectionWrite, itemWrite, WriteError, writeItemRecord } from './library-writer.ts';
@@ -51,9 +51,24 @@ export function storedItemData(db: DatabaseSync, key: string) {
   };
 }
 
+// A long-lived SQLite connection can still read the old inode after a NAS remount.
+const mounts = new WeakMap<DatabaseSync, string[]>();
+export function libraryMount(db: DatabaseSync) {
+  const mount = mounts.get(db);
+  if (!mount) throw new Error('Cannot verify the open library mount.');
+  return mount;
+}
+function mountIdentity(path: string, directory: boolean) {
+  const s = lstatSync(path, { bigint: true });
+  if (directory ? !s.isDirectory() : !s.isFile()) throw new Error('Invalid managed library mount.');
+  return [s.dev, s.ino].join(':');
+}
+
 export function openLibrary(root: string) {
   mkdirSync(join(root, 'files'), { recursive: true });
+  const mount = [mountIdentity(root, true), mountIdentity(join(root, 'files'), true)];
   const db = new DatabaseSync(join(root, 'library.sqlite'));
+  mounts.set(db, [...mount, mountIdentity(join(root, 'library.sqlite'), false)]);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;

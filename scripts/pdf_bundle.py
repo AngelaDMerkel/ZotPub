@@ -5,6 +5,7 @@ import binascii
 import contextlib
 import copy
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -215,7 +216,7 @@ def inspect_archive(source, primary, *, as_primary=None):
                 raise ValueError('Primary name conflicts with a companion.')
             checks[as_primary] = checks.pop(original)
             check_topology(checks)
-        return {'tree': tree_digest(checks), 'companions': [name for name in entries if name != original]}
+        return {'tree': tree_digest(checks), 'hashes': checks, 'companions': [name for name in entries if name != original]}
 
 
 def place_companions(db, root, key):
@@ -647,14 +648,32 @@ def recover_stages(db, root, *, errors=None):
     with pdf_naming.locked(db):
         with pdf_naming.parent_fd(root, 'files/probe') as (fd, _):
             for name in os.listdir(fd):
-                if re.fullmatch(r'\.pdf-stage-local-[a-zA-Z0-9_-]*-[0-9a-f]{32}', name):
+                repair = re.fullmatch(r'\.pdf-stage-repair-[0-9a-f]{32}', name)
+                if repair or re.fullmatch(r'\.pdf-stage-local-[a-zA-Z0-9_-]*-[0-9a-f]{32}', name):
                     try:
-                        finish_stage(db, root, name[len(STAGE_PREFIX):])
+                        token = name[len(STAGE_PREFIX):]
+                        with contextlib.ExitStack() as active:
+                            if repair:
+                                stage = active.enter_context(stage_folder(root, token))
+                                try:
+                                    fcntl.flock(stage, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                except BlockingIOError:
+                                    continue  # A live restorer is verifying the incoming bytes.
+                            finish_stage(db, root, token)
                     except UnverifiedStage as exc:
                         if errors is None:
                             print(exc, file=sys.stderr)
                         else:
                             errors.append(str(exc))
+
+
+def mark_stage(fd, token):
+    with open_new(fd, 'owner') as owner:
+        owner.write(owner_bytes(token))
+        owner.flush()
+        os.fsync(owner.fileno())
+    os.link('owner', 'owner-' + token, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    os.fsync(fd)
 
 
 def install_members(root, key, source, primary, *, token=None, primary_target=None, owned=None):
@@ -669,12 +688,7 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
         checked_token(owned)
     parent = 'files/companions/' + ('.incoming-' if owned else '') + token
     with stage_folder(root, token, create=True) as fd:
-        with open_new(fd, 'owner') as owner:
-            owner.write(owner_bytes(token))
-            owner.flush()
-            os.fsync(owner.fileno())
-        os.link('owner', 'owner-' + token, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-        os.fsync(fd)
+        mark_stage(fd, token)
         with open_new(fd, 'Case'):
             pass
         insensitive = pdf_naming.entry(fd, 'case') is not None
@@ -1050,7 +1064,8 @@ def main():
                     raise ValueError('Expanded upload exceeds 128 MiB.')
                 if not args.stage_dir:
                     with archive.open(entries[primary]) as reader:
-                        result = dict(primary=primary, size=entries[primary].file_size, **digest_pair(reader))
+                        result = dict(primary=primary, size=entries[primary].file_size, **digest_pair(reader),
+                                      companions=[name for name in entries if name != primary])
             source.seek(0)
             if args.stage_dir:
                 token = checked_token(args.stage_dir)

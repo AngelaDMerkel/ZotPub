@@ -5,11 +5,13 @@
 !server/**
 server/*.test.ts
 !scripts/
+!scripts/attachment_recovery.py
 !scripts/pdf_bundle.py
 !scripts/desktop_data.py
 !scripts/sync_snapshot.py
 !scripts/zotero_sync_review.py
 !scripts/directory_import.py
+!scripts/directory_import_groups.py
 !scripts/pdf_naming.py
 !scripts/import_duplicates.py
 !scripts/export_zotero.py

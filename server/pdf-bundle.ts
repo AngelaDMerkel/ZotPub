@@ -15,6 +15,7 @@ const worker = fileURLToPath(new URL('../scripts/pdf_bundle.py', import.meta.url
 type Member = { member: string; path: string; sha256: string };
 type Working = { kind: 'working'; id: string; primary_path: string; source_sha256: string; source_md5: string; source_tree: string; members: Member[]; directory?: string; reserved?: string[] };
 type Legacy = { kind: 'legacy'; id: string; primary_path: string; path: string; sha256: string; primary_md5: string };
+export { inspectMissingFiles, restoreMissingFiles, type MissingFiles } from './attachment-recovery.ts';
 export type PdfBundle = Working | Legacy;
 export type ExtractedBundle = Omit<Working, 'kind' | 'id'> & { md5: string; sha256: string; pendingPlacement: boolean };
 const recent = new Map<string, { stamp: string; sha: string; md5: string }>();
@@ -140,7 +141,7 @@ export async function discardBundleStage(root: string, stage: string) {
 }
 
 export function remoteBundleTree(archive: string, primary: string, logicalPrimary: string, signal: AbortSignal) {
-  return workerJSON<{ tree: string; companions: string[] }>(['--inspect', archive, primary, '--as-primary', logicalPrimary], signal);
+  return workerJSON<{ tree: string; companions: string[]; hashes: Record<string,string> }>(['--inspect', archive, primary, '--as-primary', logicalPrimary], signal);
 }
 
 export async function placeCompanions(root: string, id: string) {
@@ -176,6 +177,13 @@ async function measure(path: string, signal?: AbortSignal) {
   }
 }
 
+export class MissingCompanionError extends RequestError {
+  constructor(id: string, member: string, path: string) {
+    super(409, 'Missing companion for ' + id + ': ' + member + '. Sync can restore a verified copy. '
+      + 'You can also restore it from a NAS backup at ' + path + '.');
+  }
+}
+
 /** Stat all working files, including their logical names, for review and retirement receipts. */
 export function bundleFiles(root: string, primary: string, bundle: PdfBundle) {
   const primaryInfo = lstatSync(primary, { bigint: true });
@@ -187,7 +195,7 @@ export function bundleFiles(root: string, primary: string, bundle: PdfBundle) {
       return { member, path, absolute, stamp: fileStamp(stat), size: Number(stat.size) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      throw new RequestError(409, 'Missing companion for ' + bundle.id + ': ' + member + '. Restore it at ' + path + '.');
+      throw new MissingCompanionError(bundle.id, member, path);
     }
   });
   const stamp = createHash('sha256').update(JSON.stringify([
@@ -207,7 +215,7 @@ export async function inspectBundle(root: string, primary: string, bundle: PdfBu
     }
   };
   if (bundle.kind === 'working' && cached?.stamp === files.stamp) {
-    return { ...files, primaryMd5: cached.md5, tree: cached.sha, archiveMd5: undefined, verify };
+    return { ...files, primaryMd5: cached.md5, tree: cached.sha, archiveMd5: undefined, hashes: undefined, verify };
   }
   const pdf = await measure(primary, signal);
   const records = [{ name: Buffer.from(bundle.primary_path), sha: pdf.sha }];
@@ -226,7 +234,8 @@ export async function inspectBundle(root: string, primary: string, bundle: PdfBu
     tree.update(name).update('\0').update(sha).update('\n');
   }
   verify();
-  return { ...files, primaryMd5: pdf.md5, tree: tree.digest('hex'), archiveMd5, verify };
+  const hashes = new Map(records.map(({name, sha}) => [name.toString('utf8'), sha]));
+  return { ...files, primaryMd5: pdf.md5, hashes, tree: tree.digest('hex'), archiveMd5, verify };
 }
 
 /** A transport ZIP exists only while the attachment is being served or uploaded. */

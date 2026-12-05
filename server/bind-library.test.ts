@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -26,4 +26,19 @@ test('a fresh bind directory requires explicit initialization, then reopens as t
   mkdirSync(wrong);
   writeFileSync(join(wrong, 'library.sqlite'), '');
   assert.throws(() => openBoundLibrary(wrong), /recognized ZotPub database/);
+});
+
+test('a populated catalog cannot initialize a replacement for missing or symlinked managed storage', t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-populated-mount-'));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  writeFileSync(join(root,'.zotpub-new-library'),'');
+  const db = openBoundLibrary(root);
+  db.prepare("INSERT INTO items(id,data,updated) VALUES('ITEMAAAA','{}','2025-01-01')").run();
+  db.prepare("INSERT INTO attachments VALUES('FILEAAAA','ITEMAAAA','paper.pdf','application/pdf','files/paper.pdf')").run();
+  db.close();
+  renameSync(join(root,'files'),join(root,'offline'));
+  assert.throws(() => openBoundLibrary(root), /Check the bind mount or restore/);
+  assert.ok(!readdirSync(root).includes('files'));
+  symlinkSync(join(root,'offline'),join(root,'files'));
+  assert.throws(() => openBoundLibrary(root), /Check the bind mount or restore/);
 });
