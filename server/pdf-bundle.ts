@@ -51,7 +51,14 @@ export function extractBundle(archive: string, member: string, dest: string, roo
 }
 
 export async function discardBundleStage(root: string, stage: string) {
-  await run('python3', [worker, '--discard-stage', root, stage]);
+  try {
+    await run('python3', [worker, '--discard-stage', root, stage]);
+  } catch (error) {
+    const failure = error as { code?: number; stderr?: string };
+    // The worker leaves an unverified directory intact for the administrator.
+    if (failure.code === 3) return failure.stderr?.trim() || 'Unverified PDF staging directory for ' + stage;
+    throw error;
+  }
 }
 
 export function remoteBundleTree(archive: string, primary: string, logicalPrimary: string, signal: AbortSignal) {

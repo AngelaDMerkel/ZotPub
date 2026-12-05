@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { constants as sqlite, DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -875,6 +875,9 @@ test('recovery of an interrupted cloud intake removes its companions and preserv
     "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'x'); z.writestr('paper.pdf','Original PDF'); z.writestr('aux.txt','Original companion'); z.close()",
     join(root, source)]);
   f.db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(source);
+  const receipt = lstatSync(join(root, source), { bigint: true });
+  f.db.prepare('INSERT INTO zotero_sync_part_owners(path,identity) VALUES(?,?)')
+    .run(source, [receipt.dev, receipt.ino, receipt.birthtimeNs].join(':'));
   f.db.prepare('INSERT INTO zotero_sync_bundle_stages VALUES(?)').run(stage);
   const staged = JSON.parse(python('pdf_bundle.py',
     ['--extract', join(root, source), 'paper.pdf', join(root, primary), root, a, '--stage-dir', stage]));
@@ -897,6 +900,32 @@ test('recovery of an interrupted cloud intake removes its companions and preserv
   assert.equal(existsSync(join(root, 'files/.pdf-stage-' + token)), false);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_bundle_stages').get()!.n, 0);
+});
+
+test('an unverifiable interrupted directory stays journaled while independent files sync', async t => {
+  const f = fixture(t, true);
+  await f.first();
+  const token = 'foreign-directory-at-stage-path';
+  const stage = 'files/companions/' + token;
+  const hidden = join(f.dir, 'files/.pdf-stage-' + token);
+  mkdirSync(hidden);
+  writeFileSync(join(hidden, 'owner'), 'unrelated file at the same path');
+  f.db.prepare('INSERT INTO zotero_sync_bundle_stages VALUES(?)').run(stage);
+  const logged = t.mock.method(console, 'warn', () => {});
+  assert.equal(await recoverSyncParts(f.db, f.dir), true);
+  assert.match(String(logged.mock.calls[0].arguments[0]), /Unverified PDF staging directory/);
+  logged.mock.restore();
+  const bytes = Buffer.from('%PDF-1.7 independent attachment');
+  f.cloud.files.set(a, bytes);
+  f.cloud.save(a, {
+    itemType: 'attachment', filename: 'independent.pdf', linkMode: 'imported_file', contentType: 'application/pdf',
+    md5: createHash('md5').update(bytes).digest('hex'), mtime: 100,
+  });
+  assert.match((await f.run()).detail, /Unverified PDF staging directory/);
+  const saved = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a);
+  assert.deepEqual(readFileSync(join(f.dir, String(saved!.path))), bytes);
+  assert.ok(f.db.prepare('SELECT path FROM zotero_sync_bundle_stages WHERE path=?').get(stage));
+  assert.equal(readFileSync(join(hidden, 'owner'), 'utf8'), 'unrelated file at the same path');
 });
 
 test('a plain remote PDF cannot implicitly discard a local bundle’s companions', async t => {

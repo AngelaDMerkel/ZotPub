@@ -6,6 +6,7 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  linkSync,
   lstatSync,
   realpathSync,
   unlinkSync,
@@ -19,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
-import { currentStamp, existingManagedFile, fileStamp, isManagedFileReferenced, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
+import { currentStamp, existingManagedFile, fileIdentity, fileStamp, isManagedFileReferenced, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
 import { ensureAttachmentOwner, RetryMergeError, transaction } from './library.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion, setWebFileHash } from './web-versions.ts';
@@ -84,8 +85,11 @@ export function hasVerifiedFileReceipts(db: DatabaseSync) {
 function stageSchema(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS zotero_sync_parts(path TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS zotero_sync_part_owners(
-      path TEXT PRIMARY KEY REFERENCES zotero_sync_parts(path) ON DELETE CASCADE, identity TEXT);
+      path TEXT PRIMARY KEY REFERENCES zotero_sync_parts(path) ON DELETE CASCADE, identity TEXT, proof TEXT);
     CREATE TABLE IF NOT EXISTS zotero_sync_bundle_stages(path TEXT PRIMARY KEY);`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_part_owners') WHERE name='proof'").get()) {
+    db.exec('ALTER TABLE zotero_sync_part_owners ADD COLUMN proof TEXT');
+  }
 }
 
 function schema(db: DatabaseSync) {
@@ -139,18 +143,75 @@ async function digest(db: DatabaseSync, key: string, file: string, signal: Abort
 function partIdentity(stat: BigIntStats) {
   return [stat.dev, stat.ino, stat.birthtimeNs].join(':');
 }
-function discardPart(db: DatabaseSync, dir: string, path: string) {
-  if (!isManagedFileReferenced(db, path) && existsSync(join(dir, path))) {
-    const owner = db.prepare(`SELECT o.identity,o.path AS guarded FROM zotero_sync_parts p
-      LEFT JOIN zotero_sync_part_owners o USING(path) WHERE p.path=?`).get(path);
-    if (!owner) return;
-    const stat = lstatSync(join(dir, path), { bigint: true });
-    // Old journals predate identity receipts. New reservations never authorize
-    // removal until an exclusive create has identified the actual file.
-    if (!owner.guarded || owner.identity === partIdentity(stat) || owner.identity === fileStamp(stat)) {
-      unlinkSync(existingManagedFile(dir, path));
-    }
+function pinName(part: string) {
+  const uuid = /^files\/([0-9a-f-]{36})\.(?:zip|sync)$/.exec(part)?.[1];
+  return uuid && 'files/.sync-proof-' + uuid;
+}
+
+function pinPart(db: DatabaseSync, root: string, part: string, proof: string, original: BigIntStats) {
+  const source = existingManagedFile(root, part);
+  if (currentStamp(source) !== fileStamp(original)) throw new LocalSyncChange('The staged attachment changed.');
+  const receipt = db.prepare('UPDATE zotero_sync_part_owners SET identity=?,proof=? WHERE path=?');
+  // A reserved path is not evidence. Only a link verified against the created
+  // file can identify it by comparing the two names on a different mount.
+  receipt.run(null, proof, part);
+  try {
+    linkSync(source, join(root, proof));
+  } catch (error) {
+    if (!['EPERM','ENOTSUP','EOPNOTSUPP','ENOSYS','EMLINK'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
+    receipt.run(partIdentity(original), null, part);
+    return fileStamp(original);
   }
+  const pinned = lstatSync(existingManagedFile(root, proof), {bigint:true});
+  if (fileIdentity(pinned) !== fileIdentity(original) || currentStamp(source) !== fileStamp(pinned)) {
+    throw new LocalSyncChange('The staged attachment changed during registration.');
+  }
+  syncDirectory(join(root, 'files'));
+  receipt.run(partIdentity(pinned), proof, part);
+  return fileStamp(pinned);
+}
+
+function discardPart(db: DatabaseSync, root: string, path: string): string | undefined {
+  const owner = db.prepare(`SELECT o.identity,o.proof FROM zotero_sync_parts p
+    LEFT JOIN zotero_sync_part_owners o USING(path) WHERE p.path=?`).get(path);
+  if (!owner) return;
+  const proof = owner.proof === null ? undefined : String(owner.proof);
+  const warning = 'Unverified cloud staging file ' + path + (proof ? ' (proof ' + proof + ')' : '') +
+    '. Check the preserved paths before retrying.';
+  if (!/^files\/[^/\\\x00-\x1f]+$/.test(path) || proof && proof !== pinName(path)) return warning;
+  let after: string | undefined, before: string | undefined;
+  try {
+    const dir = join(realpathSync(root), 'files');
+    if (realpathSync(dir) !== dir) return warning;
+    const partPath = join(dir, basename(path)), proofPath = proof && join(dir, basename(proof));
+    const raw = lstatSync(partPath, {bigint:true, throwIfNoEntry:false});
+    const pin = proofPath ? lstatSync(proofPath, {bigint:true, throwIfNoEntry:false}) : undefined;
+    if (raw && !raw.isFile() || pin && !pin.isFile()) return warning;
+    const paired = !!raw && !!pin && !!owner.identity && raw.ino !== 0n && raw.ino === pin.ino && raw.dev === pin.dev;
+    if (raw && pin && !paired) return warning;
+    const live = isManagedFileReferenced(db, path);
+    if (raw && !live && !paired && owner.identity !== partIdentity(raw) && owner.identity !== fileStamp(raw)) return warning;
+    if (pin && !raw && !(String(owner.identity) + ':').startsWith(partIdentity(pin) + ':')) return warning;
+    if (pin && proof && proofPath && !isManagedFileReferenced(db, proof)) {
+      if (currentStamp(proofPath) !== fileStamp(pin)) return warning;
+      unlinkSync(proofPath);
+    }
+    if (raw) {
+      const current = lstatSync(partPath, {bigint:true});
+      // Unlinking the private proof updates ctime. It does not change bytes.
+      if (fileIdentity(current) !== fileIdentity(raw)) return warning;
+      if (!live) unlinkSync(partPath);
+      else if (pin) {
+        before = fileStamp(raw);
+        after = fileStamp(current);
+      }
+    }
+    if (pin || raw && !live) syncDirectory(dir);
+  } catch (err) {
+    return warning + ' ' + (err as Error).message;
+  }
+  if (before && after) db.prepare(`UPDATE zotero_sync_digests SET stamp=? WHERE stamp=?
+    AND key IN (SELECT id FROM attachments WHERE path=?)`).run(after, before, path);
   db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(path);
 }
 async function primaryHash(
@@ -466,10 +527,11 @@ async function download(
   const expected = inspected?.md5 || source.md5;
   const compressed = source.compressed;
   const part = 'files/' + randomUUID() + (compressed ? '.zip' : '.sync');
+  const proof = pinName(part)!;
   transaction(db, () => {
     verify();
     db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(part);
-    db.prepare('INSERT INTO zotero_sync_part_owners(path) VALUES(?)').run(part);
+    db.prepare('INSERT INTO zotero_sync_part_owners(path,proof) VALUES(?,?)').run(part, proof);
   });
   if (realpathSync(join(realpathSync(dir), 'files')) !== join(realpathSync(dir), 'files')) {
     throw new Error('Invalid attachment storage directory.');
@@ -497,12 +559,12 @@ async function download(
     let pkg: { primary: string; md5: string } | null = null;
     let strong = reused?.sha, archiveMD5: string | null = null;
     if (reused) {
-      verifiedStamp = reused.stamp;
+      verifiedStamp = pinPart(db, dir, part, proof, reused.info);
       await response.body?.cancel();
     } else {
       const out = await open(dest, 'wx', 0o600);
       try {
-        own(partIdentity(await out.stat({bigint:true})));
+        pinPart(db, dir, part, proof, await out.stat({bigint:true}));
         await pipeline(
           inspected?.bodyPath ? createReadStream(inspected.bodyPath) : await fileBody(client, response, id),
           check, createWriteStream(dest, {fd:out.fd, autoClose:false}), { signal: client.signal },
@@ -605,8 +667,7 @@ async function download(
       incoming?.verify();
       if (!incoming) db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
         .run(id, verifiedStamp, archiveMD5 ?? row.data.md5, strong!);
-      // The staged ZIP stays journaled until cleanup after the metadata commits.
-      if (!pdfPart) db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(part);
+      // Keep the raw file and its proof journaled until post-commit cleanup.
       db.prepare(
         'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version,archiveMD5,archiveRevision) VALUES(?,?,?,?,?,?,?,?)',
       ).run(
@@ -622,13 +683,13 @@ async function download(
       published();
     });
   } finally {
-    transaction(db, () => {
-      discardPart(db, dir, part);
-    });
+    const partWarning = transaction(db, () => discardPart(db, dir, part));
+    let stageWarning: string | undefined;
     if (stage) {
-      await discardBundleStage(dir, stage);
-      db.prepare('DELETE FROM zotero_sync_bundle_stages WHERE path=?').run(stage);
+      stageWarning = await discardBundleStage(dir, stage);
+      if (!stageWarning) db.prepare('DELETE FROM zotero_sync_bundle_stages WHERE path=?').run(stage);
     }
+    if (partWarning || stageWarning) throw new Error([partWarning, stageWarning].filter(Boolean).join(' '));
   }
   retryFileCleanup(db, dir);
   if (extracted && pdfPart && incoming) {
@@ -671,22 +732,27 @@ export function pruneFileConflicts(db: DatabaseSync, remote: RemoteLibrary, keys
 }
 
 async function cleanSyncStages(db: DatabaseSync, dir: string, guarded: (action: () => void) => void) {
+  const warnings: string[] = [];
   let stages: string[] = [];
   guarded(() => {
     for (const row of db.prepare('SELECT path FROM zotero_sync_parts').all()) {
-      discardPart(db, dir, String(row.path));
+      const warning = discardPart(db, dir, String(row.path));
+      if (warning) warnings.push(warning);
     }
     stages = db.prepare('SELECT path FROM zotero_sync_bundle_stages').all().map(row => String(row.path));
   });
   for (const stage of stages) {
     // The Python worker checks registrations under its own SQLite write lock.
-    await discardBundleStage(dir, stage);
-    guarded(() => db.prepare('DELETE FROM zotero_sync_bundle_stages WHERE path=?').run(stage));
+    const warning = await discardBundleStage(dir, stage);
+    if (warning) warnings.push(warning);
+    else guarded(() => db.prepare('DELETE FROM zotero_sync_bundle_stages WHERE path=?').run(stage));
   }
+  return warnings;
 }
 
 /** Recover registered staging even when cloud sync is disabled. A live lease
- * leaves the journals untouched and the caller can retry after it expires. */
+ * leaves the journals untouched and the caller can retry after it expires.
+ * Unverifiable paths stay journaled for the next start or file-sync pass. */
 export async function recoverSyncParts(db: DatabaseSync, dir: string): Promise<boolean> {
   const pending = ['zotero_sync_parts', 'zotero_sync_bundle_stages'].some(table =>
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) &&
@@ -702,13 +768,14 @@ export async function recoverSyncParts(db: DatabaseSync, dir: string): Promise<b
   });
   if (!acquired) return false;
   try {
-    await cleanSyncStages(db, dir, action => transaction(db, () => {
+    const warnings = await cleanSyncStages(db, dir, action => transaction(db, () => {
       if (!db.prepare('SELECT 1 FROM zotero_sync_lease WHERE id=1 AND owner=?').get(owner)) {
         throw new LocalSyncChange('Another worker took over staged file recovery.');
       }
       action();
       db.prepare('UPDATE zotero_sync_lease SET expires=unixepoch()+60 WHERE id=1 AND owner=?').run(owner);
     }));
+    for (const warning of warnings) console.warn(warning);
     return true;
   } finally {
     db.prepare('DELETE FROM zotero_sync_lease WHERE id=1 AND owner=?').run(owner);
@@ -729,10 +796,9 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     if (!client.config.files) return;
     revision.check();
     schema(db);
-    await cleanSyncStages(db, dir, revision.recordReceipt);
+    const problems = await cleanSyncStages(db, dir, revision.recordReceipt);
     const localItems = currentIndex(db).items;
     const files = [...remote.items.values()].filter((row) => activeAttachment(remote.items, row.key, held));
-    const problems: string[] = [];
     let quota = false, pendingUploads = 0;
     for (const [i, row] of files.entries()) {
       revision.check();
