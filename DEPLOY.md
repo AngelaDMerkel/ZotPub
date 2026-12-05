@@ -2,15 +2,50 @@
 
 The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the Connector and Web Library. The library service owns a SQLite database and attachment files on the configured NAS bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. Optional account sync connects the NAS to zotero.org.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    Connector["Chrome Connector"] -->|Captured records and files| API
+    Desktop["Zotero Desktop data folder"] <-->|Folder import and ZIP export| Web["Web Library in the browser"]
+    Web <-->|Web API v3 and import jobs| API["ZotPub library service · TypeScript"]
+    API <-->|Citation text and translated items| Translator["Private Zotero translation service"]
+    API <-->|Staged import, export and file jobs| Worker["Python workers in the library container"]
+    subgraph NAS["NAS bind mount · LIBRARY_DATA"]
+        Catalog[("SQLite catalog per library")]
+        Files["Managed primary files and companions"]
+    end
+    API <--> Catalog
+    API <--> Files
+    Worker <--> Catalog
+    Worker <--> Files
+    API <-->|Optional record and file sync| Cloud["zotero.org"]
+```
+
+The Connector captures sources and the Web Library handles review and editing. The library service assigns keys, checks versions and coordinates transfers. The Desktop worker uses the same SQLite write operations during folder import. The private translator converts citation text and returns records to the caller. Only the library service is published by Compose.
+
+My Library owns `library.sqlite` and `files/` at the mount root. Each imported group owns the corresponding paths under `groups/<groupID>/`. Each catalog records parentage, memberships, file locations and its own cloud sync checkpoint. The files on the mount are editable working copies. ZotPub assembles transfer archives as needed.
+
 ## Start on the NAS
 
 Place the release’s `compose.yaml` and a `.env` file in the same directory. Configure the existing bind mount or initialize a new library as described below before starting Compose. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234`. The base address opens the Web Library directly.
 
-The weekly workflow tests the library and translator on both Linux AMD64 and ARM64 before publishing. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
+Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
 
 Set `LIBRARY_DATA` to the existing directory on your NAS containing `library.sqlite` and `files/`. Compose refuses to create an absent host directory. ZotPub checks the catalog before opening it. The directory must support SQLite locking and hard links, and be writable by the configured container user. Stop the library or take a consistent filesystem snapshot to back up this directory.
 
 For a new installation, create the intended directory using your NAS file manager and place an empty file named `.zotpub-new-library` in it. ZotPub consumes the file on the first start. Selecting a different empty directory later produces a startup error. Existing ZotPub libraries are recognized from their catalog.
+
+## Back up a bind-mounted library
+
+Stop the library and pause edits through the NAS file manager before copying. With a Compose file and library image from this release, run the read-only preflight against the same data directory.
+
+```sh
+docker compose stop library
+docker compose run --rm --no-deps library python3 scripts/migrate_library_data.py --check-backup /data
+```
+
+A pending rename, cleanup or staged transfer can still depend on the original filesystem identity. If the check reports one, resolve it on the original mount and rerun the check after stopping the service. After it passes, copy the **entire** data directory, including group directories and SQLite sidecar files, and keep the matching Compose file. Restart the service after the copy finishes. To test a restore, start a separate Compose project on the restored directory with cloud credentials omitted, then open a reference, its children and an attachment.
 
 ## Moving an existing named volume to a bind mount
 
@@ -105,6 +140,8 @@ A multi-file attachment has one Zotero key. The editable primary document follow
 
 Complete-attachment downloads and file uploads assemble a temporary ZIP from those working files. Desktop export writes the files into the attachment’s Desktop storage folder. Back up the whole data directory, including SQLite and `files/companions/`. The first start after upgrading verifies and extracts companions from previously retained PDF archives and recognized, verifiable HTML snapshot archives. If an editable PDF already exists, its bytes take precedence. ZotPub removes the old archive after the new files and database records are durable. An archive that fails verification is kept for recovery and the service logs the affected attachment. Allow temporary space for the extracted files during upgrade. Startup also checks for interrupted transfers. If the service cannot verify ownership of a staged file or directory, it logs the path and preserves it for inspection. Other attachments can still sync.
 
+Ordinary edits to a managed file are reflected in Web API checksums and item versions. A companion-only edit can advance the attachment version while its primary MD5 stays the same. Missing files remain registered for recovery.
+
 Only the NAS-managed copy is organized. Reader links and annotations keep their attachment keys. If the server reports that a PDF could not be placed, check NAS permissions and free space. A restart retries pending placements. The data directory needs a filesystem with SQLite locking and same-filesystem hard-link support.
 
 To merge sources, select two or more records of the same item type and click the **Merge Source Records** icon in the toolbar. On touch devices, it appears in the bottom toolbar in selection mode. The top selected record is the default keeper. Choose the values to keep, then select **Merge records**.
@@ -130,6 +167,8 @@ In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to ide
 
 **Deduplicate Imports** is a library-wide setting, enabled by default. A matching Zotero key, a previously matched or merged reference, or a unique normalized DOI of the same item type identifies a shared record. The importer keeps its populated citation fields and adds new notes, missing citation fields, creators, tags, and collections. Previously imported notes keep their local edits. If several existing references share a DOI, the incoming record and its children are skipped and reported until a unique match can be made. The import review shows a duplicate count and the downloaded report identifies each match. For records imported before metadata receipts existed, the first reimport establishes a baseline and preserves local removals. Turning the setting off allows distinct keys with the same DOI to import separately; known Zotero keys and prior matches still retain their identities. A scan uses the same setting through transfer and retries.
 
+The review shows counts for My Library and each eligible group. A skipped group shows the reason beside its name and numeric ID when one is available. Related Items, My Publications membership and attachment character sets travel with the Desktop import and export.
+
 The service stages jobs in `directory-imports/` under the library data directory, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. On restart, ZotPub cleans temporary files it can identify as belonging to an interrupted job. After a failed import, published files that were edited independently remain in place. Older scratch directories or published paths whose ownership cannot be verified are retained for inspection. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata. Multi-file webpage snapshots retain the HTML, stylesheets and images as working files.
 
 ## Export to Zotero Desktop
@@ -152,6 +191,12 @@ The copy includes the current records, item and collection keys, membership, not
 For patents, cases, and statutes, the importer remembers the original type-specific dates. Editing one date on the NAS preserves the full text you enter. For older, edited records without this history, export preserves the current NAS text. Reimporting the original Desktop source supplies the missing date history while keeping NAS edits.
 
 The bundled empty database comes from a fresh Zotero Desktop 10.0.9 profile. The exporter creates a new local library identity for each copy. Desktop initializes its own search indexes. To regenerate the catalog from an empty, closed Desktop profile, run `python3 scripts/make_desktop_template.py /path/to/empty/zotero.sqlite scripts/desktop-template.sqlite.gz`. The generator copies the schema, field catalogs, and release version settings. The upstream schema license accompanies the template.
+
+## Release verification and publication
+
+Pull requests and manual runs of **Weekly containers and Chrome connector** verify the selected revision on native Linux AMD64 and ARM64 runners. The AMD64 job also packages the shared Chrome extension. These runs have read-only repository permissions.
+
+To enable scheduled publication, the repository owner sets the GitHub Actions repository variable `ZOTPUB_PUBLISH_RELEASES` to `true`. The weekly run checks `main` for eligible merges, tests that revision on both architectures, then publishes the tested images and the matching Compose and Connector downloads. Leave the variable unset during private rehearsal.
 
 ## Upstream maintenance and checks
 
