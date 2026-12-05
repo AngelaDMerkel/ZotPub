@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import stat
+import sys
 import unicodedata
 import uuid
 import zipfile
@@ -33,7 +34,7 @@ def initialize(db):
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primary_path TEXT NOT NULL,
         source_sha256 TEXT NOT NULL, source_md5 TEXT NOT NULL, source_tree TEXT NOT NULL)''')
     db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_members(
-        id TEXT REFERENCES zotero_pdf_working(id) ON DELETE CASCADE, member TEXT NOT NULL,
+        id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE, member TEXT NOT NULL,
         path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, PRIMARY KEY(id,member))''')
 
 
@@ -365,84 +366,163 @@ def referenced(db, path):
     return False
 
 
-def staging_identity(fd):
-    here = os.fstat(fd)
-    return f'zotpub-pdf-stage/1 {here.st_dev} {here.st_ino}'.encode('ascii')
+class UnverifiedStage(ValueError):
+    def __init__(self, token, reason):
+        super().__init__(f'Unverified PDF staging directory {stage_path(token)}: {reason}. Files retained for recovery.')
+
+
+def owner_bytes(token):
+    return f'zotpub-pdf-stage/2 {token}'.encode('ascii')
+
+
+def read_stage_file(fd, filename):
+    handle = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    return os.fdopen(handle, 'rb')
+
+
+def read_plan(fd, token, items):
+    if 'receipt' not in items:
+        return None, []
+    with read_stage_file(fd, 'receipt') as receipt:
+        plan = json.load(receipt)
+    folder, targets = plan['directory'], plan['files']
+    for slot, path in targets:
+        if (not re.fullmatch(r'[0-9]+', slot) or not (path == 'files/import-pdf-' + token + '.pdf'
+                or path.startswith('files/companions/' + token + '/'))):
+            raise ValueError('Invalid publication path')
+        storage.safe_name(path)
+    return folder, targets
+
+
+def pinned_publication(root, fd, slot, path, *, unlink=False):
+    """Compare live hardlinks in the current mount's identity namespace."""
+    try:
+        with pdf_naming.parent_fd(root, path) as (parent, basename):
+            pinned = os.stat(slot, dir_fd=fd, follow_symlinks=False)
+            current = os.stat(basename, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(pinned.st_mode) or not os.path.samestat(pinned, current):
+                return False
+            if unlink:
+                os.unlink(basename, dir_fd=parent)
+                os.fsync(parent)
+            return True
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+            raise
+        return False
+
+
+def verify_stage(root, fd, token, items):
+    witness = 'owner-' + token
+    for name in items:
+        if (name not in ('owner', witness, 'receipt', 'pending', 'Case') and not re.fullmatch(r'[0-9]+', name)
+                or not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)):
+            raise UnverifiedStage(token, 'unexpected staging entry')
+    if not items:
+        return None, []
+    marker = 'owner' if 'owner' in items else witness
+    if marker not in items:
+        raise UnverifiedStage(token, 'ownership marker is missing')
+    with read_stage_file(fd, marker) as owner:
+        identity = owner.read(256)
+        portable = identity == owner_bytes(token)
+        legacy = re.fullmatch(rb'zotpub-pdf-stage/1 ([0-9]+) ([0-9]+)', identity)
+        if not portable and not legacy:
+            raise UnverifiedStage(token, 'ownership marker does not match this operation')
+        if items == {witness} or (portable and items == {'owner'}):
+            # A crash while creating or removing the marker pair. No data files remain.
+            return None, []
+        folder, targets = read_plan(fd, token, items)
+        if witness in items:
+            peer = os.stat(witness, dir_fd=fd, follow_symlinks=False)
+            if marker != 'owner' or not os.path.samestat(os.fstat(owner.fileno()), peer):
+                raise UnverifiedStage(token, 'ownership markers are not linked')
+        elif legacy:
+            here = os.fstat(fd)
+            if ((here.st_dev, here.st_ino) != tuple(map(int, legacy.groups()))
+                    and not any(pinned_publication(root, fd, slot, path) for slot, path in targets)):
+                raise UnverifiedStage(token, 'legacy mount identity changed and no published hardlink verifies the stage')
+            # Verification must survive a second crash after the last published link is removed.
+            os.link('owner', witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            os.fsync(fd)
+            items.add(witness)
+        else:
+            raise UnverifiedStage(token, 'ownership hardlink is missing')
+    return folder, targets
+
+
+def owns_companion_directory(root, fd, token, folder, targets):
+    if not folder:
+        return False
+    relative = 'files/companions/' + token
+    try:
+        with pdf_naming.parent_fd(root, relative) as (parent, basename):
+            info = pdf_naming.entry(parent, basename)
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                return False
+            if folder == [info.st_dev, info.st_ino]:
+                return True
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+            raise
+        return False
+    return any(path.startswith(relative + '/') and pinned_publication(root, fd, slot, path) for slot, path in targets)
 
 
 def finish_stage(db, root, token):
-    """A private hardlink pins the exact inode of each publication across a crash."""
-    try:
-        with stage_folder(root, token) as fd:
-            items = os.listdir(fd)
-            if 'owner' not in items:
-                # A similarly named unmanaged directory, or an interruption before any publication.
-                if items:
-                    return
-            else:
-                with os.fdopen(os.open('owner', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as owner:
-                    if owner.read(128) != staging_identity(fd):
-                        return
-            if 'receipt' in items:
-                with os.fdopen(os.open('receipt', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), 'rb') as receipt:
-                    plan = json.load(receipt)
-                targets = plan['files']
-                folder = plan['directory']
-                owned_folder = False
-                if folder:
-                    try:
-                        with pdf_naming.parent_fd(root, 'files/companions/' + token) as (parent, basename):
-                            info = pdf_naming.entry(parent, basename)
-                            owned_folder = info is not None and [info.st_dev, info.st_ino] == folder
-                    except OSError as exc:
-                        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                            raise
-                for index, path in targets:
-                    if (not re.fullmatch(r'[0-9]+', index) or
-                            not (path == 'files/import-pdf-' + token + '.pdf' or path.startswith('files/companions/' + token + '/'))):
-                        raise ValueError('Invalid PDF publication receipt.')
-                    storage.safe_name(path)
-                    if referenced(db, path):
-                        continue
-                    try:
-                        with pdf_naming.parent_fd(root, path) as (parent, basename):
-                            pinned = os.stat(index, dir_fd=fd, follow_symlinks=False)
-                            occupant = os.stat(basename, dir_fd=parent, follow_symlinks=False)
-                            if stat.S_ISREG(pinned.st_mode) and os.path.samestat(pinned, occupant):
-                                os.unlink(basename, dir_fd=parent)
-                                os.fsync(parent)
-                    except OSError as exc:
-                        # A symlink, non-directory or unrepresentable component cannot reach
-                        # our publication through its original dirfd-confined path.
-                        if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
-                            raise
-                    if owned_folder:
-                        prune_companions(root, path)
-            for name in items:
-                if name in ('receipt', 'pending', 'Case') or re.fullmatch(r'[0-9]+', name):
-                    os.unlink(name, dir_fd=fd)
-            if 'owner' in items:
-                os.unlink('owner', dir_fd=fd)
-            os.fsync(fd)
+    """Retire a verified publication journal, preserving registered and replaced files."""
+    with contextlib.ExitStack() as stack:
+        try:
+            fd = stack.enter_context(stage_folder(root, token))
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise UnverifiedStage(token, 'the staging directory could not be opened safely') from exc
+        try:
+            items = set(os.listdir(fd))
+            folder, targets = verify_stage(root, fd, token, items)
+            owned_folder = owns_companion_directory(root, fd, token, folder, targets)
+        except UnverifiedStage:
+            raise
+        except (OSError, TypeError, KeyError, ValueError) as exc:
+            raise UnverifiedStage(token, 'ownership or publication receipt could not be verified') from exc
+        for slot, path in targets:
+            if referenced(db, path):
+                continue
+            pinned_publication(root, fd, slot, path, unlink=True)
+            if owned_folder:
+                prune_companions(root, path)
+        witness = 'owner-' + token
+        for name in items - {'owner', witness}:
+            os.unlink(name, dir_fd=fd)
+        os.fsync(fd)
+        for marker in ('owner', witness):
+            if marker in items:
+                os.unlink(marker, dir_fd=fd)
+        os.fsync(fd)
         with pdf_naming.parent_fd(root, stage_path(token)) as (parent, name):
+            if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                raise UnverifiedStage(token, 'the staging directory was replaced during cleanup')
             os.rmdir(name, dir_fd=parent)
             os.fsync(parent)
-    except FileNotFoundError:
-        return
 
 
-def recover_stages(db, root):
+def recover_stages(db, root, *, errors=None):
     # Local writers always hold the same SQLite write lock while creating a stage.
-    # Sync stages instead have explicit ownership in zotero_sync_parts.
+    # Cloud operations journal their individual tokens in zotero_sync_bundle_stages.
     if not (root / 'files').exists():
         return
     with pdf_naming.locked(db):
         with pdf_naming.parent_fd(root, 'files/probe') as (fd, _):
             for name in os.listdir(fd):
                 if re.fullmatch(r'\.pdf-stage-local-[a-zA-Z0-9_-]*-[0-9a-f]{32}', name):
-                    info = pdf_naming.entry(fd, name)
-                    if info and stat.S_ISDIR(info.st_mode):
+                    try:
                         finish_stage(db, root, name[len(STAGE_PREFIX):])
+                    except UnverifiedStage as exc:
+                        if errors is None:
+                            print(exc, file=sys.stderr)
+                        else:
+                            errors.append(str(exc))
 
 
 def install_members(root, key, source, primary, *, token=None, primary_target=None):
@@ -456,9 +536,11 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
     checked_token(parent)
     with stage_folder(root, token, create=True) as fd:
         with open_new(fd, 'owner') as owner:
-            owner.write(staging_identity(fd))
+            owner.write(owner_bytes(token))
             owner.flush()
             os.fsync(owner.fileno())
+        os.link('owner', 'owner-' + token, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.fsync(fd)
         with open_new(fd, 'Case'):
             pass
         insensitive = pdf_naming.entry(fd, 'case') is not None
@@ -663,10 +745,10 @@ def migrate(db, root, *, only_keys=None, errors=None):
     root = Path(root)
     with pdf_naming.locked(db):
         initialize(db)
-    recover_stages(db, root)
+    failures = []
+    recover_stages(db, root, errors=failures)
     clean_archives(db, root)
     keys = legacy_keys(db)
-    failures = []
     count = 0
     for key in sorted(keys if only_keys is None else keys.intersection(only_keys)):
         token = stage_token(key)
@@ -677,8 +759,11 @@ def migrate(db, root, *, only_keys=None, errors=None):
         except (OSError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile) as exc:
             failures.append(f'{key}: {exc}')
         finally:
-            with pdf_naming.locked(db):
-                finish_stage(db, root, token)
+            try:
+                with pdf_naming.locked(db):
+                    finish_stage(db, root, token)
+            except UnverifiedStage as exc:
+                failures.append(str(exc))
             clean_archives(db, root)
     if errors is not None:
         errors.extend(failures)
@@ -732,8 +817,11 @@ def main():
     elif args.discard_stage:
         data, relative = args.discard_stage
         root = Path(data).resolve(strict=True)
-        with database(root) as db, pdf_naming.locked(db):
-            finish_stage(db, root, checked_token(relative))
+        try:
+            with database(root) as db, pdf_naming.locked(db):
+                finish_stage(db, root, checked_token(relative))
+        except UnverifiedStage as exc:
+            parser.exit(3, str(exc) + '\n')
         result = {}
     elif args.extract:
         source, primary, dest, data, key = args.extract

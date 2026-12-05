@@ -1,8 +1,10 @@
 """Regression tests for PDF package conversion, recovery and temporary transport."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -102,6 +104,97 @@ with bundle.database(root) as db:
         self.assertEqual(len(list(self.files.glob('import-pdf-*.pdf'))), 1)
         self.assertFalse(archive.exists())
         self.assertFalse(list(self.files.glob('.pdf-stage-*')))
+
+    def stage_download(self, token):
+        archive = self.seed(token, {'data/notes.txt': b'notes'})
+        stage = self.root / bundle.stage_path(token)
+        primary = 'files/import-pdf-' + token + '.pdf'
+        with archive.open('rb') as source:
+            result = bundle.install_members(self.root, 'REMOTE', source, 'nested/paper.pdf', token=token, primary_target=primary)
+        return stage, self.root / primary, self.root / result['members'][0]['path']
+
+    def test_remounted_stage_uses_live_hardlinks_for_ownership(self):
+        token = 'cloud-intake'
+        stage, current, member = self.stage_download(token)
+        # Copy the mount into a new inode namespace, retaining hardlinks as a bind mount does.
+        mirror = self.root / 'remounted'
+        seen = {}
+        for source in (self.files, *self.files.rglob('*')):
+            dest = mirror / source.relative_to(self.root)
+            if source.is_dir():
+                dest.mkdir(parents=True)
+            else:
+                info = source.stat()
+                index = (info.st_dev, info.st_ino)
+                if index in seen:
+                    os.link(seen[index], dest)
+                else:
+                    shutil.copyfile(source, dest)
+                    seen[index] = dest
+        moved_stage = mirror / stage.relative_to(self.root)
+        self.assertFalse(os.path.samefile(stage, moved_stage))
+        moved_pdf = mirror / current.relative_to(self.root)
+        moved_pdf.unlink()
+        moved_pdf.write_bytes(b'unrelated replacement')
+        bundle.finish_stage(self.db, mirror, token)
+        self.assertEqual(moved_pdf.read_bytes(), b'unrelated replacement')
+        self.assertFalse(moved_stage.exists())
+        self.assertFalse((mirror / 'files/companions' / token).exists())
+        self.assertTrue(member.exists())
+
+    def test_legacy_marker_recovers_with_same_namespace_or_a_pinned_publication(self):
+        for remount in (False, True):
+            with self.subTest(remount=remount):
+                token = 'old-stage-remounted' if remount else 'old-stage-local'
+                stage, current, member = self.stage_download(token)
+                (stage / ('owner-' + token)).unlink()
+                info = stage.stat()
+                old_dev, old_ino = (0, 0) if remount else (info.st_dev, info.st_ino)
+                (stage / 'owner').write_text(f'zotpub-pdf-stage/1 {old_dev} {old_ino}')
+                plan = json.loads((stage / 'receipt').read_text())
+                if remount:
+                    plan['directory'] = [0, 0]
+                    (stage / 'receipt').write_text(json.dumps(plan))
+                current.unlink()
+                current.write_bytes(b'a replacement')
+                bundle.finish_stage(self.db, self.root, token)
+                self.assertEqual(current.read_bytes(), b'a replacement')
+                self.assertFalse(member.exists())
+                self.assertFalse(stage.exists())
+                self.assertFalse((self.files / 'companions' / token).exists())
+
+    def test_unverified_stage_keeps_the_journal_and_other_migrations_can_finish(self):
+        token = bundle.stage_token('old-source')
+        stage, current, member = self.stage_download(token)
+        witness = stage / ('owner-' + token)
+        witness.unlink()
+        witness.write_bytes((stage / 'owner').read_bytes())  # Same marker text, different inode.
+        current.unlink()
+        current.write_bytes(b'external PDF')
+        command = [sys.executable, bundle.__file__, '--discard-stage', str(self.root), 'files/companions/' + token]
+        rejected = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 3, rejected.stderr)
+        self.assertIn('ownership markers are not linked', rejected.stderr)
+        self.assertNotIn('Traceback', rejected.stderr)
+        self.assertTrue(stage.exists())
+        self.assertEqual(current.read_bytes(), b'external PDF')
+        self.assertEqual(member.read_bytes(), b'notes')
+        (stage / 'owner').write_bytes(b'zotpub-pdf-stage/2 wrong-operation')
+        errors = []
+        self.assertEqual(bundle.migrate(self.db, self.root, errors=errors), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('ownership marker does not match', errors[0])
+        self.assertEqual(current.read_bytes(), b'external PDF')
+        self.assertEqual(member.read_bytes(), b'notes')
+        witness.unlink()
+        (stage / 'owner').write_bytes(b'zotpub-pdf-stage/1 0 0')
+        member.unlink()
+        member.write_bytes(b'external notes')
+        rejected = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 3, rejected.stderr)
+        self.assertIn('no published hardlink verifies', rejected.stderr)
+        self.assertEqual(member.read_bytes(), b'external notes')
+        self.assertTrue((stage / 'receipt').is_file())
 
     def test_legacy_download_preserves_files_while_a_conflicting_tree_awaits_repair(self):
         archive = self.seed('LEGACY', {'a': b'file', 'a/other.txt': b'child', '.zotero-reader-state': b'state'},
