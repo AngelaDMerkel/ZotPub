@@ -1,49 +1,120 @@
-"""Keep the editable PDF and its verified Zotero storage archive under one attachment key."""
+"""Materialize Zotero PDF packages as editable files and rebuild temporary transfer ZIPs."""
 import argparse
+import base64
+import binascii
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import sqlite3
 import stat
-import tempfile
 import unicodedata
+import uuid
 import zipfile
 
 import desktop_data as storage
 import pdf_naming
 
 MAX_BYTES = 1024**3
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+STAGE_PREFIX = '.pdf-stage-'
 
 
 def initialize(db):
+    # Read old receipts until each individual attachment has been converted.
     db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primary_path TEXT NOT NULL,
         path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, primary_md5 TEXT NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_working(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primary_path TEXT NOT NULL,
+        source_sha256 TEXT NOT NULL, source_md5 TEXT NOT NULL, source_tree TEXT NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_members(
+        id TEXT REFERENCES zotero_pdf_working(id) ON DELETE CASCADE, member TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, PRIMARY KEY(id,member))''')
 
 
-def members(archive, primary, *, preserve_names=False):
-    primary = unicodedata.normalize('NFC', primary)
-    raw = storage.zip_members(archive)
-    entries = {unicodedata.normalize('NFC', name): info for name, info in raw.items()}
-    if len(entries) != len(raw) or primary not in entries:
-        raise ValueError('PDF bundle contains duplicate names or is missing its primary document.')
-    if len(entries) > 100000 or sum(i.file_size for i in entries.values()) > MAX_BYTES:
+class MissingPrimary(ValueError):
+    pass
+
+
+def nfc(name):
+    return unicodedata.normalize('NFC', name)
+
+
+def members(archive, primary=None, *, preserve_names=False, transfer_only=False):
+    """Decode Zotero names once, keeping even dotfiles from an existing package."""
+    files, directories, size = {}, set(), 0
+    if len(archive.infolist()) > 100000:
         raise ValueError('PDF bundle exceeds the import limit.')
-    if problem := storage.portable_path_error(raw, case_insensitive=False, windows_names=False):
+    for info in archive.infolist():
+        name = info.orig_filename
+        is_dir = info.is_dir()
+        if is_dir:
+            name = name[:-1]
+        if name.endswith('%ZB64'):
+            try:
+                name = base64.b64decode(name[:-5], validate=True).decode('utf8')
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError('Invalid encoded PDF bundle filename.') from exc
+        storage.safe_name(name)
+        kind = stat.S_IFMT(info.external_attr >> 16)
+        if kind not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG):
+            raise ValueError('PDF bundle contains a nonregular member.')
+        if name in files or name in directories:
+            raise ValueError('PDF bundle contains a duplicate member.')
+        if is_dir:
+            directories.add(name)
+        else:
+            size += info.file_size
+            files[name] = info
+    if size > MAX_BYTES:
+        raise ValueError('PDF bundle exceeds the import limit.')
+    if transfer_only:
+        if primary is not None and sum(nfc(name) == nfc(primary) for name in files) != 1:
+            raise MissingPrimary('Missing or ambiguous primary PDF.')
+        return files
+    check_topology(files)
+    # Explicit directory entries can also conflict with a file or spell a parent
+    # differently. Use the same component rules without inventing dummy names.
+    folder_names = {nfc(str(p)): str(p) for name in files for p in PurePosixPath(name).parents}
+    file_names = {nfc(name) for name in files}
+    for directory in directories:
+        for part in (PurePosixPath(directory), *PurePosixPath(directory).parents):
+            raw = str(part)
+            if nfc(raw) in file_names or folder_names.setdefault(nfc(raw), raw) != raw:
+                raise ValueError('PDF bundle contains conflicting directory entries.')
+    if primary is not None and nfc(primary) not in file_names:
+        raise MissingPrimary('PDF bundle is missing its primary document.')
+    return files if preserve_names else {nfc(name): info for name, info in files.items()}
+
+
+def check_topology(names, *, case_insensitive=False):
+    if problem := storage.portable_path_error(names, case_insensitive=case_insensitive, windows_names=os.name == 'nt'):
         raise storage.ImportProblem('PDF bundle ' + problem + '.')
-    return raw if preserve_names else entries
+
+
+def digest_pair(reader):
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+        sha.update(chunk)
+        md5.update(chunk)
+    return {'sha256': sha.hexdigest(), 'md5': md5.hexdigest()}
 
 
 def digests(path):
-    with path.open('rb') as handle:
-        md5, sha = hashlib.md5(), hashlib.sha256()
-        while chunk := handle.read(1024 * 1024):
-            md5.update(chunk)
-            sha.update(chunk)
-    return {'md5': md5.hexdigest(), 'sha256': sha.hexdigest()}
+    with Path(path).open('rb') as reader:
+        return digest_pair(reader)
+
+
+def tree_digest(checks):
+    digest = hashlib.sha256()
+    for name, sha in sorted(checks.items()):
+        digest.update(name.encode('utf8') + b'\0' + sha.encode('ascii') + b'\n')
+    return digest.hexdigest()
 
 
 @contextlib.contextmanager
@@ -51,20 +122,22 @@ def new_output(path):
     with path.open('xb') as handle:
         try:
             yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
         except BaseException:
-            path.unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(handle.fileno()), path.lstat()):
+                    path.unlink()
             raise
 
 
 def split(source, primary, output):
-    """Validate all member CRCs and extract the readable primary into a new file."""
-    primary = unicodedata.normalize('NFC', primary)
+    """Extract a primary for Desktop duplicate matching; validate all file CRCs."""
     with zipfile.ZipFile(source) as archive, new_output(output) as dest:
-        entries = members(archive, primary)
         checks = {}
-        for name, entry in entries.items():
+        for name, entry in members(archive, primary).items():
             with archive.open(entry) as reader:
-                if name == primary:
+                if name == nfc(primary):
                     digest = hashlib.sha256()
                     storage.bounded_copy(reader, dest, MAX_BYTES, digest=digest)
                     checks[name] = digest.hexdigest()
@@ -74,11 +147,10 @@ def split(source, primary, output):
 
 
 def render(source, primary, current, output):
-    primary = unicodedata.normalize('NFC', primary)
+    """Serve an edited primary even when a legacy package awaits conversion."""
     with zipfile.ZipFile(source) as archive, new_output(output) as dest:
-        entries = members(archive, primary)
-        if sum(i.file_size for name, i in entries.items() if name != primary) + current.stat().st_size > MAX_BYTES:
-            raise ValueError('Updated PDF bundle exceeds the transfer limit.')
+        entries = members(archive, primary, preserve_names=True, transfer_only=True)
+        primary = primary_name(entries, primary)
         with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED) as result:
             result.comment = archive.comment
             size = 0
@@ -89,39 +161,24 @@ def render(source, primary, current, output):
 
 
 def archive_signature(primary, checks):
-    # Desktop export may change the primary basename to the current managed name.
-    return str(PurePosixPath(primary).parent), tuple(sorted((k, v) for k, v in checks.items() if k != primary))
+    primary = nfc(primary)
+    return str(PurePosixPath(primary).parent), tuple(sorted((nfc(k), v) for k, v in checks.items() if nfc(k) != primary))
 
 
 def sibling_names(names, primary):
-    primary = unicodedata.normalize('NFC', primary)
+    primary = nfc(primary)
     parent = PurePosixPath(primary).parent
     siblings = set()
-    for original in names:
-        name = unicodedata.normalize('NFC', original)
-        path = PurePosixPath(name)
-        if name != primary and path != parent and path.is_relative_to(parent):
+    for name in names:
+        path = PurePosixPath(nfc(name))
+        if str(path) != primary and path != parent and path.is_relative_to(parent):
             siblings.add(path.relative_to(parent).parts[0].casefold())
     return siblings
 
 
-def current_signature(db, root, key):
-    row = db.execute('SELECT primary_path,path,sha256 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
-    if not row:
-        return None
-    primary, relative, expected = row
-    primary = unicodedata.normalize('NFC', primary)
-    with managed_reader(root, relative) as handle:
-        if storage.digest_stream(handle) != expected:
-            raise ValueError(f'{key}: stored PDF bundle checksum changed.')
-        with zipfile.ZipFile(handle) as archive:
-            entries = members(archive, primary)
-            checks = storage.member_digests({k: v for k, v in entries.items() if k != primary}, archive.open)
-    return archive_signature(primary, checks)
-
-
 @contextlib.contextmanager
 def managed_reader(root, relative):
+    storage.safe_name(relative)
     with pdf_naming.parent_fd(root, relative) as (fd, name):
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as reader:
             if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
@@ -129,109 +186,576 @@ def managed_reader(root, relative):
             yield reader
 
 
+def stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def current_stamp(root, relative):
+    with pdf_naming.parent_fd(root, relative) as (fd, name):
+        return stamp(os.stat(name, dir_fd=fd, follow_symlinks=False))
+
+
+def primary_name(entries, primary):
+    return next(name for name in entries if nfc(name) == nfc(primary))
+
+
+def inspect_archive(source, primary, *, as_primary=None):
+    with zipfile.ZipFile(source) as archive:
+        entries = members(archive, primary, preserve_names=True)
+        checks = storage.member_digests(entries, archive.open)
+        original = primary_name(entries, primary)
+        if as_primary and as_primary != original:
+            storage.safe_name(as_primary)
+            if as_primary in checks:
+                raise ValueError('Primary name conflicts with a companion.')
+            checks[as_primary] = checks.pop(original)
+            check_topology(checks)
+        return {'tree': tree_digest(checks)}
+
+
+def manifest(db, key):
+    row = db.execute('SELECT primary_path,source_sha256,source_md5,source_tree FROM zotero_pdf_working WHERE id=?',
+                     (key,)).fetchone()
+    if not row:
+        return None
+    result = dict(zip(('primary_path', 'source_sha256', 'source_md5', 'source_tree'), row))
+    result['members'] = [dict(zip(('member', 'path', 'sha256'), item)) for item in
+                         db.execute('SELECT member,path,sha256 FROM zotero_pdf_members WHERE id=? ORDER BY member', (key,))]
+    return result
+
+
+def physical_alias(member):
+    # On a case-insensitive NAS, logical asset directories (e.g. assets/ and
+    # ASSETS/) may collide. Isolate every file in this package, retaining its basename.
+    return '.members/' + hashlib.sha256(member.encode()).hexdigest() + '/' + PurePosixPath(member).name
+
+
+def working_paths(db, key, package):
+    path, = db.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()
+    paths = {storage.safe_name(package['primary_path']): path}
+    for entry in package['members']:
+        name, relative = storage.safe_name(entry['member']), storage.safe_name(entry['path'])
+        parts = relative.split('/', 3)
+        if (name in paths or len(parts) != 4 or parts[:2] != ['files', 'companions']
+                or parts[3] not in (name, physical_alias(name))):
+            raise ValueError('Invalid managed PDF companion manifest.')
+        paths[name] = relative
+    check_topology(paths)
+    return paths
+
+
+def current_signature(db, root, key):
+    if pdf_naming.has_table(db, 'zotero_pdf_working') and (package := manifest(db, key)):
+        paths = working_paths(db, key, package)
+        del paths[package['primary_path']]
+        checks, stamps = {}, {}
+        for name, path in paths.items():
+            with managed_reader(root, path) as reader:
+                stamps[path] = stamp(os.fstat(reader.fileno()))
+                checks[name] = storage.digest_stream(reader)
+        if any(current_stamp(root, path) != expected for path, expected in stamps.items()):
+            raise ValueError('PDF companion changed during comparison.')
+        return archive_signature(package['primary_path'], checks)
+    if pdf_naming.has_table(db, 'zotero_pdf_bundles'):
+        old = db.execute('SELECT primary_path,path,sha256 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
+        if old:
+            primary, relative, expected = old
+            with managed_reader(root, relative) as reader:
+                if storage.digest_stream(reader) != expected:
+                    raise ValueError(f'{key}: stored PDF bundle checksum changed.')
+                with zipfile.ZipFile(reader) as archive:
+                    entries = members(archive, primary, preserve_names=True)
+                    return archive_signature(primary, storage.member_digests(entries, archive.open))
+    return None
+
+
+def pack(db, root, key, output, *, filename=None):
+    package = manifest(db, key)
+    if package is None:
+        raise ValueError('Missing working PDF manifest.')
+    primary = package['primary_path']
+    paths = working_paths(db, key, package)
+    renamed = primary
+    if filename is not None:
+        if PurePosixPath(storage.safe_name(filename)).name != filename or nfc(filename).casefold() in sibling_names(paths, primary):
+            raise ValueError('Invalid or conflicting PDF filename for transfer.')
+        renamed = str(PurePosixPath(primary).with_name(filename))
+    checks, stamps, size = {}, {}, 0
+    with new_output(Path(output)) as dest:
+        with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED) as result:
+            for name, relative in sorted(paths.items()):
+                member = renamed if name == primary else name
+                if member.endswith('%ZB64'):
+                    member = base64.b64encode(member.encode()).decode() + '%ZB64'
+                info = zipfile.ZipInfo(member)  # Stable epoch, permissions, encoding and compression.
+                info.create_system = 3
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (stat.S_IFREG | 0o600) << 16
+                sha = hashlib.sha256()
+                with managed_reader(root, relative) as reader, result.open(info, 'w') as writer:
+                    stamps[relative] = stamp(os.fstat(reader.fileno()))
+                    if name == primary:
+                        primary_md5 = hashlib.md5()
+                    for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+                        size += len(chunk)
+                        if size > MAX_BYTES:
+                            raise ValueError('Updated PDF bundle exceeds the transfer limit.')
+                        writer.write(chunk)
+                        sha.update(chunk)
+                        if name == primary:
+                            primary_md5.update(chunk)
+                    checks[name] = sha.hexdigest()
+        if any(current_stamp(root, relative) != expected for relative, expected in stamps.items()):
+            raise ValueError('PDF files changed during packaging.')
+    return dict(digests(output), primaryMd5=primary_md5.hexdigest(), tree=tree_digest(checks))
+
+
+def stage_token(key):
+    safe_key = re.sub('[^a-zA-Z0-9_-]', '_', key)[:64]
+    return 'local-' + safe_key + '-' + uuid.uuid4().hex
+
+
+def checked_token(relative):
+    match = re.fullmatch(r'files/companions/([a-zA-Z0-9_-]{1,128})', relative)
+    if not match:
+        raise ValueError('Invalid PDF companion staging directory.')
+    return match[1]
+
+
+def stage_path(token):
+    return 'files/' + STAGE_PREFIX + token
+
+
+@contextlib.contextmanager
+def stage_folder(root, token, *, create=False):
+    with pdf_naming.parent_fd(root, stage_path(token)) as (parent, name):
+        if create:
+            os.mkdir(name, 0o700, dir_fd=parent)
+            os.fsync(parent)
+        fd = os.open(name, DIRECTORY, dir_fd=parent)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+
+def open_new(fd, name):
+    return os.fdopen(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd), 'wb')
+
+
+def prune_companions(root, relative):
+    parts = relative.split('/')
+    if parts[:2] != ['files', 'companions']:
+        return
+    for end in range(len(parts) - 1, 2, -1):
+        try:
+            with pdf_naming.parent_fd(root, '/'.join(parts[:end])) as (fd, name):
+                os.rmdir(name, dir_fd=fd)
+                os.fsync(fd)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
+
+
+def referenced(db, path):
+    for table in ('attachments', 'zotero_pdf_members', 'zotero_pdf_bundles'):
+        if pdf_naming.has_table(db, table) and db.execute(f'SELECT 1 FROM {table} WHERE path=?', (path,)).fetchone():
+            return True
+    return False
+
+
+def staging_identity(fd):
+    here = os.fstat(fd)
+    return f'zotpub-pdf-stage/1 {here.st_dev} {here.st_ino}'.encode('ascii')
+
+
+def finish_stage(db, root, token):
+    """A private hardlink pins the exact inode of each publication across a crash."""
+    try:
+        with stage_folder(root, token) as fd:
+            items = os.listdir(fd)
+            if 'owner' not in items:
+                # A similarly named unmanaged directory, or an interruption before any publication.
+                if items:
+                    return
+            else:
+                with os.fdopen(os.open('owner', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as owner:
+                    if owner.read(128) != staging_identity(fd):
+                        return
+            if 'receipt' in items:
+                with os.fdopen(os.open('receipt', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), 'rb') as receipt:
+                    plan = json.load(receipt)
+                targets = plan['files']
+                folder = plan['directory']
+                owned_folder = False
+                if folder:
+                    try:
+                        with pdf_naming.parent_fd(root, 'files/companions/' + token) as (parent, basename):
+                            info = pdf_naming.entry(parent, basename)
+                            owned_folder = info is not None and [info.st_dev, info.st_ino] == folder
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                            raise
+                for index, path in targets:
+                    if (not re.fullmatch(r'[0-9]+', index) or
+                            not (path == 'files/import-pdf-' + token + '.pdf' or path.startswith('files/companions/' + token + '/'))):
+                        raise ValueError('Invalid PDF publication receipt.')
+                    storage.safe_name(path)
+                    if referenced(db, path):
+                        continue
+                    try:
+                        with pdf_naming.parent_fd(root, path) as (parent, basename):
+                            pinned = os.stat(index, dir_fd=fd, follow_symlinks=False)
+                            occupant = os.stat(basename, dir_fd=parent, follow_symlinks=False)
+                            if stat.S_ISREG(pinned.st_mode) and os.path.samestat(pinned, occupant):
+                                os.unlink(basename, dir_fd=parent)
+                                os.fsync(parent)
+                    except OSError as exc:
+                        # A symlink, non-directory or unrepresentable component cannot reach
+                        # our publication through its original dirfd-confined path.
+                        if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+                            raise
+                    if owned_folder:
+                        prune_companions(root, path)
+            for name in items:
+                if name in ('receipt', 'pending', 'Case') or re.fullmatch(r'[0-9]+', name):
+                    os.unlink(name, dir_fd=fd)
+            if 'owner' in items:
+                os.unlink('owner', dir_fd=fd)
+            os.fsync(fd)
+        with pdf_naming.parent_fd(root, stage_path(token)) as (parent, name):
+            os.rmdir(name, dir_fd=parent)
+            os.fsync(parent)
+    except FileNotFoundError:
+        return
+
+
+def recover_stages(db, root):
+    # Local writers always hold the same SQLite write lock while creating a stage.
+    # Sync stages instead have explicit ownership in zotero_sync_parts.
+    if not (root / 'files').exists():
+        return
+    with pdf_naming.locked(db):
+        with pdf_naming.parent_fd(root, 'files/probe') as (fd, _):
+            for name in os.listdir(fd):
+                if re.fullmatch(r'\.pdf-stage-local-[a-zA-Z0-9_-]*-[0-9a-f]{32}', name):
+                    info = pdf_naming.entry(fd, name)
+                    if info and stat.S_ISDIR(info.st_mode):
+                        finish_stage(db, root, name[len(STAGE_PREFIX):])
+
+
+def install_members(root, key, source, primary, *, token=None, primary_target=None):
+    """Prepare, verify, then link files without replacing any existing path.
+
+    Persist the complete publication plan before the first link. The caller
+    owns the SQL transaction or has already journaled the sync stage token.
+    """
+    token = token or stage_token(key)
+    parent = 'files/companions/' + token
+    checked_token(parent)
+    with stage_folder(root, token, create=True) as fd:
+        with open_new(fd, 'owner') as owner:
+            owner.write(staging_identity(fd))
+            owner.flush()
+            os.fsync(owner.fileno())
+        with open_new(fd, 'Case'):
+            pass
+        insensitive = pdf_naming.entry(fd, 'case') is not None
+        before = stamp(os.fstat(source.fileno()))
+        source.seek(0)
+        original_hashes = digest_pair(source)
+        with zipfile.ZipFile(source) as archive:
+            entries = members(archive, primary, preserve_names=True)
+            primary = primary_name(entries, primary)
+            isolate = insensitive and storage.portable_path_error(entries, case_insensitive=True, windows_names=False)
+            checks, targets, companions = {}, [], []
+            for index, (name, info) in enumerate(entries.items()):
+                slot = str(index)
+                sha, md5 = hashlib.sha256(), hashlib.md5()
+                path = primary_target if name == primary else parent + '/' + (physical_alias(name) if isolate else name)
+                if path:
+                    targets.append((slot, path))
+                dest = open_new(fd, slot) if path else contextlib.nullcontext()
+                with archive.open(info) as reader, dest as writer:
+                    for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+                        sha.update(chunk)
+                        if name == primary:
+                            md5.update(chunk)
+                        if writer:
+                            writer.write(chunk)
+                    if writer:
+                        writer.flush()
+                        os.fsync(writer.fileno())
+                checks[name] = sha.hexdigest()
+                if name == primary:
+                    primary_md5 = md5.hexdigest()
+                else:
+                    companions.append({'member': name, 'path': path, 'sha256': checks[name]})
+        if before != stamp(os.fstat(source.fileno())):
+            raise ValueError('PDF archive changed during extraction.')
+        result = dict(primary_path=primary, md5=primary_md5, sha256=checks[primary],
+                      source_sha256=original_hashes['sha256'], source_md5=original_hashes['md5'],
+                      source_tree=tree_digest(checks), members=companions)
+        folder_id = None
+        if companions:
+            with pdf_naming.parent_fd(root, parent, create=True) as (directory, name):
+                os.mkdir(name, 0o700, dir_fd=directory)
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                folder_id = [info.st_dev, info.st_ino]
+                os.fsync(directory)
+        with open_new(fd, 'pending') as receipt:
+            receipt.write(json.dumps({'directory': folder_id, 'files': targets}, ensure_ascii=True).encode('ascii'))
+            receipt.flush()
+            os.fsync(receipt.fileno())
+        os.rename('pending', 'receipt', src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+        expected = {entry['path']: entry['sha256'] for entry in companions}
+        if primary_target:
+            expected[primary_target] = result['sha256']
+        stamps = {}
+        for slot, path in targets:
+            with pdf_naming.parent_fd(root, path, create=True) as (directory, name):
+                os.link(slot, name, src_dir_fd=fd, dst_dir_fd=directory, follow_symlinks=False)
+                os.fsync(directory)
+            with managed_reader(root, path) as reader:
+                info = os.fstat(reader.fileno())
+                if (not os.path.samestat(info, os.stat(slot, dir_fd=fd, follow_symlinks=False))
+                        or storage.digest_stream(reader) != expected[path]):
+                    raise ValueError('Stored PDF member failed checksum verification.')
+                stamps[path] = stamp(info)
+        if any(current_stamp(root, path) != expected for path, expected in stamps.items()):
+            raise ValueError('PDF files changed during publication.')
+        return result
+
+
+def record(db, key, result):
+    db.execute('INSERT INTO zotero_pdf_working VALUES(?,?,?,?,?)',
+               (key, result['primary_path'], result['source_sha256'], result['source_md5'], result['source_tree']))
+    db.executemany('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)',
+                   ((key, r['member'], r['path'], r['sha256']) for r in result['members']))
+
+
+def materialize(db, root, key, source, primary):
+    if not db.in_transaction:
+        raise ValueError('Working file publication requires a transaction.')
+    with Path(source).open('rb') as handle:
+        result = install_members(root, key, handle, primary)
+    record(db, key, result)
+    return result
+
+
+def legacy_keys(db):
+    keys = set()
+    if pdf_naming.has_table(db, 'zotero_zip_formats'):
+        keys.update(row[0] for row in db.execute("""SELECT z.id FROM zotero_zip_formats z JOIN attachments a USING(id)
+            WHERE lower(z.contentType)='application/pdf' AND z.primaryPath IS NOT NULL AND lower(a.mime)='application/zip'"""))
+    if pdf_naming.has_table(db, 'zotero_pdf_bundles'):
+        keys.update(row[0] for row in db.execute('SELECT id FROM zotero_pdf_bundles'))
+    return keys
+
+
 def has_legacy(db):
-    return pdf_naming.has_table(db, 'zotero_zip_formats') and db.execute(
-        "SELECT 1 FROM zotero_zip_formats WHERE lower(contentType)='application/pdf' AND primaryPath IS NOT NULL LIMIT 1"
-    ).fetchone() is not None
+    return bool(legacy_keys(db))
+
+
+def receipt_identity(info):
+    return 'stat1:' + ':'.join(map(str, stamp(info)))
+
+
+def queue_archive(db, relative, info):
+    db.execute('CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY)')
+    db.execute('''CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY
+                  REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL)''')
+    db.execute('INSERT OR IGNORE INTO web_pending_unlinks(path) VALUES(?)', (relative,))
+    db.execute('INSERT OR REPLACE INTO web_unlink_identities VALUES(?,?)', (relative, receipt_identity(info)))
+
+
+def clean_archives(db, root):
+    if not pdf_naming.has_table(db, 'web_unlink_identities'):
+        return
+    with pdf_naming.locked(db):
+        rows = db.execute("SELECT path,identity FROM web_unlink_identities WHERE identity LIKE 'stat1:%'").fetchall()
+        for relative, identity in rows:
+            if not referenced(db, relative):
+                try:
+                    with pdf_naming.parent_fd(root, relative) as (fd, basename):
+                        entry = pdf_naming.entry(fd, basename)
+                        if entry and stat.S_ISREG(entry.st_mode) and receipt_identity(entry) == identity:
+                            os.unlink(basename, dir_fd=fd)
+                            os.fsync(fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue
+            db.execute('DELETE FROM web_unlink_identities WHERE path=?', (relative,))
+            db.execute('DELETE FROM web_pending_unlinks WHERE path=?', (relative,))
+
+
+def migrate_primary(db, key, dest, result):
+    basename = PurePosixPath(result['primary_path']).name
+    if pdf_naming.has_table(db, 'zotero_sync_snapshot_names'):
+        logical = db.execute('SELECT filename FROM zotero_sync_snapshot_names WHERE id=?', (key,)).fetchone()
+        if logical and logical[0]:
+            basename = PurePosixPath(storage.safe_name(logical[0])).name
+    db.execute("UPDATE attachments SET name=?,mime='application/pdf',path=? WHERE id=?", (basename, dest, key))
+    for table, column in [('items', 'id'), ('web_file_data', 'key')]:
+        if pdf_naming.has_table(db, table):
+            bump = ',version=version+1' if table == 'items' else ''
+            db.execute(f"""UPDATE {table} SET data=json_set(data,'$.filename',?,'$.contentType','application/pdf'){bump}
+                WHERE {column}=?""", (basename, key))
+    if pdf_naming.has_table(db, 'zotero_directory_files'):
+        db.execute('UPDATE zotero_directory_files SET path=?,sha256=? WHERE id=?', (dest, result['sha256'], key))
+    if pdf_naming.has_table(db, 'web_file_hashes'):
+        db.execute('INSERT OR REPLACE INTO web_file_hashes VALUES(?,?,?)', (key, dest, result['md5']))
+
+
+def migrate_one(db, root, key, token):
+    old = db.execute('SELECT primary_path,path,sha256,primary_md5 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
+    if old:
+        primary, archive, archive_sha, primary_md5 = old
+        raw = db.execute('SELECT path,mime FROM attachments WHERE id=?', (key,)).fetchone()
+        if not raw or raw[1].lower() != 'application/pdf' or raw[0] == archive:
+            raise ValueError('Invalid archived PDF attachment.')
+        # Never replace the editable primary. Ensure it is readable before retiring its archive.
+        with managed_reader(root, raw[0]) as handle:
+            raw_stamp = stamp(os.fstat(handle.fileno()))
+    else:
+        if not pdf_naming.has_table(db, 'zotero_zip_formats'):
+            return False
+        row = db.execute("""SELECT a.path,z.primaryPath FROM attachments a JOIN zotero_zip_formats z USING(id)
+            WHERE a.id=? AND lower(a.mime)='application/zip' AND lower(z.contentType)='application/pdf'""", (key,)).fetchone()
+        if not row:
+            return False
+        archive, primary = row
+        archive_sha = primary_md5 = None
+        if pdf_naming.has_table(db, 'zotero_directory_files'):
+            receipt = db.execute('SELECT sha256 FROM zotero_directory_files WHERE id=? AND path=?', (key, archive)).fetchone()
+            if receipt:
+                archive_sha = receipt[0]
+
+    target = None if old else 'files/import-pdf-' + token + '.pdf'
+    with managed_reader(root, archive) as handle:
+        initial = os.fstat(handle.fileno())
+        result = install_members(root, key, handle, primary, token=token, primary_target=target)
+        if archive_sha and result['source_sha256'] != archive_sha:
+            raise ValueError('Stored PDF bundle checksum changed.')
+        if pdf_naming.has_table(db, 'zotero_sync_primary_hashes'):
+            receipt = db.execute('SELECT md5 FROM zotero_sync_primary_hashes WHERE key=? AND sha=? AND member=?',
+                                 (key, result['source_sha256'], primary)).fetchone()
+            if receipt and receipt[0] != result['md5']:
+                raise ValueError('Archived primary PDF checksum changed.')
+        if primary_md5 and result['md5'] != primary_md5:
+            raise ValueError('Archived primary PDF checksum changed.')
+        if current_stamp(root, archive) != stamp(initial) or (old and current_stamp(root, raw[0]) != raw_stamp):
+            raise ValueError('PDF files changed during migration.')
+        record(db, key, result)
+        if target:
+            migrate_primary(db, key, target, result)
+        db.execute('DELETE FROM zotero_pdf_bundles WHERE id=?', (key,))
+        if pdf_naming.has_table(db, 'zotero_zip_formats'):
+            db.execute('DELETE FROM zotero_zip_formats WHERE id=?', (key,))
+        queue_archive(db, archive, initial)
+    return True
 
 
 def migrate(db, root, *, only_keys=None, errors=None):
-    if not pdf_naming.has_table(db, 'zotero_zip_formats'):
-        return 0
-    keys = db.execute("SELECT id FROM zotero_zip_formats WHERE lower(contentType)='application/pdf' AND primaryPath IS NOT NULL").fetchall()
+    root = Path(root)
+    with pdf_naming.locked(db):
+        initialize(db)
+    recover_stages(db, root)
+    clean_archives(db, root)
+    keys = legacy_keys(db)
+    failures = []
     count = 0
-    for (key,) in keys:
-        if only_keys is not None and key not in only_keys:
-            continue
-        created = None
-        with tempfile.TemporaryDirectory(dir=root / 'files', prefix='.bundle-') as work:
-            staged = Path(work) / 'primary.pdf'
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                row = db.execute('''SELECT a.path,z.primaryPath FROM attachments a JOIN zotero_zip_formats z USING(id)
-                    WHERE a.id=? AND lower(a.mime)='application/zip' AND lower(z.contentType)='application/pdf' ''', (key,)).fetchone()
-                if not row:
-                    db.rollback()
-                    continue
-                relative, primary = row
-                primary = unicodedata.normalize('NFC', storage.safe_name(primary))
-                with managed_reader(root, relative) as handle:
-                    initial = os.fstat(handle.fileno())
-                    archive_hash = storage.digest_stream(handle)
-                    if pdf_naming.has_table(db, 'zotero_directory_files'):
-                        receipt = db.execute('SELECT sha256 FROM zotero_directory_files WHERE id=? AND path=?', (key, relative)).fetchone()
-                        if receipt and receipt[0] != archive_hash:
-                            raise ValueError(f'{key}: archived PDF checksum changed.')
-                    split(handle, primary, staged)
-                    with managed_reader(root, relative) as current:
-                        now = os.fstat(current.fileno())
-                    if (not os.path.samestat(initial, now) or initial.st_ctime_ns != now.st_ctime_ns
-                            or initial.st_size != now.st_size):
-                        raise ValueError(f'{key}: archived PDF changed during migration.')
-                hashes = digests(staged)
-                if pdf_naming.has_table(db, 'zotero_sync_primary_hashes'):
-                    receipt = db.execute('SELECT md5 FROM zotero_sync_primary_hashes WHERE key=? AND sha=? AND member=?',
-                                         (key, archive_hash, primary)).fetchone()
-                    if receipt and receipt[0] != hashes['md5']:
-                        raise ValueError(f'{key}: archived primary PDF checksum changed.')
-                dest = storage.publish_import_file(root / 'files', staged, 'PDF', hashes['sha256'])
-                created = root / dest
-                initialize(db)
-                db.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)', (key, primary, relative, archive_hash, hashes['md5']))
-                basename = PurePosixPath(primary).name
-                if pdf_naming.has_table(db, 'zotero_sync_snapshot_names'):
-                    logical = db.execute('SELECT filename FROM zotero_sync_snapshot_names WHERE id=?', (key,)).fetchone()
-                    if logical and logical[0]:
-                        basename = PurePosixPath(storage.safe_name(logical[0])).name
-                db.execute("UPDATE attachments SET name=?,mime='application/pdf',path=? WHERE id=?", (basename, dest, key))
-                # Only the storage fields change. All first-class children, labels, and other overlays survive.
-                for table, column in [('items', 'id'), ('web_file_data', 'key')]:
-                    if pdf_naming.has_table(db, table):
-                        bump = ',version=version+1' if table == 'items' else ''
-                        db.execute(f"UPDATE {table} SET data=json_set(data,'$.filename',?,'$.contentType','application/pdf'){bump} WHERE {column}=?", (basename, key))
-                if pdf_naming.has_table(db, 'zotero_directory_files'):
-                    db.execute('UPDATE zotero_directory_files SET path=?,sha256=? WHERE id=?', (dest, hashes['sha256'], key))
-                if pdf_naming.has_table(db, 'web_file_hashes'):
-                    db.execute('INSERT OR REPLACE INTO web_file_hashes VALUES(?,?,?)', (key, dest, hashes['md5']))
-                db.execute('DELETE FROM zotero_zip_formats WHERE id=?', (key,))
-                db.commit()
-                count += 1
-            except BaseException as exc:
-                if created:
-                    created.unlink(missing_ok=True)
-                db.rollback()
-                if errors is None or not isinstance(exc, (OSError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile)):
-                    raise
-                errors.append(f'{key}: {exc}')
+    for key in sorted(keys if only_keys is None else keys.intersection(only_keys)):
+        token = stage_token(key)
+        try:
+            with pdf_naming.locked(db):
+                converted = migrate_one(db, root, key, token)
+            count += int(converted)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            failures.append(f'{key}: {exc}')
+        finally:
+            with pdf_naming.locked(db):
+                finish_stage(db, root, token)
+            clean_archives(db, root)
+    if errors is not None:
+        errors.extend(failures)
+    elif failures:
+        raise ValueError('Some PDF archives could not be materialized: ' + ' / '.join(failures[:5]))
     return count
 
 
-if __name__ == '__main__':
+@contextlib.contextmanager
+def database(root, *, readonly=False):
+    uri = (root / 'library.sqlite').as_uri() + ('?mode=ro' if readonly else '?mode=rw')
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=30)) as db:
+        db.execute('PRAGMA foreign_keys=ON')
+        yield db
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--split', nargs=3, metavar=('ARCHIVE', 'PRIMARY_PATH', 'OUTPUT_PDF'))
     modes.add_argument('--render', nargs=4, metavar=('ARCHIVE', 'PRIMARY_PATH', 'CURRENT_PDF', 'OUTPUT'))
+    modes.add_argument('--extract', nargs=5, metavar=('ARCHIVE', 'PRIMARY_PATH', 'OUTPUT_PDF', 'DATA_ROOT', 'KEY'))
+    modes.add_argument('--pack', nargs=3, metavar=('DATA_ROOT', 'KEY', 'OUTPUT'))
+    modes.add_argument('--inspect', nargs=2, metavar=('ARCHIVE', 'PRIMARY_PATH'))
+    modes.add_argument('--discard-stage', nargs=2, metavar=('DATA_ROOT', 'STAGE_DIR'))
     modes.add_argument('--migrate', action='store_true')
+    parser.add_argument('--filename')
+    parser.add_argument('--as-primary')
+    parser.add_argument('--stage-dir')
     parser.add_argument('--data', type=Path)
     args = parser.parse_args()
     if args.migrate:
         if not args.data:
             parser.error('--migrate requires --data')
         root = args.data.resolve(strict=True)
-        with contextlib.closing(sqlite3.connect((root / 'library.sqlite').as_uri() + '?mode=rw', uri=True, timeout=30)) as db:
-            db.execute('PRAGMA foreign_keys=ON')
+        with database(root) as db:
             pdf_naming.initialize(db)
             errors = []
-            count = migrate(db, root, errors=errors)
-            print(json.dumps({'migrated': count}))
-            if errors:
-                parser.exit(1, 'Some PDF archives could not be materialized: ' + ' / '.join(errors[:5]) + '\n')
+            result = {'migrated': migrate(db, root, errors=errors)}
+        if errors:
+            print(json.dumps(result))
+            parser.exit(1, 'Some PDF archives could not be materialized: ' + ' / '.join(errors[:5]) + '\n')
+    elif args.pack:
+        data, key, output = args.pack
+        root = Path(data).resolve(strict=True)
+        with database(root, readonly=True) as db:
+            db.execute('BEGIN')
+            result = pack(db, root, key, output, filename=args.filename)
+    elif args.inspect:
+        result = inspect_archive(*args.inspect, as_primary=args.as_primary)
+    elif args.discard_stage:
+        data, relative = args.discard_stage
+        root = Path(data).resolve(strict=True)
+        with database(root) as db, pdf_naming.locked(db):
+            finish_stage(db, root, checked_token(relative))
+        result = {}
+    elif args.extract:
+        source, primary, dest, data, key = args.extract
+        root = Path(data).resolve(strict=True)
+        if not args.stage_dir:
+            parser.error('--extract requires --stage-dir to support interruption recovery')
+        token = checked_token(args.stage_dir)
+        target = 'files/import-pdf-' + token + '.pdf'
+        if Path(dest).parent.resolve(strict=True) / Path(dest).name != root / target:
+            parser.error('--extract output must match its registered PDF stage')
+        with Path(source).open('rb') as handle:
+            result = install_members(root, key, handle, primary, token=token, primary_target=target)
+    elif args.render:
+        source, primary, current, output = args.render
+        render(source, primary, Path(current), Path(output))
+        result = digests(output)
     else:
-        source, primary, *remaining = args.split or args.render
-        primary = unicodedata.normalize('NFC', primary)
-        output = Path(remaining[-1])
-        if args.split:
-            split(source, primary, output)
-        else:
-            render(source, primary, Path(remaining[0]), output)
-        print(json.dumps(digests(output)))
+        source, primary, output = args.split
+        split(source, primary, Path(output))
+        result = digests(output)
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    main()
