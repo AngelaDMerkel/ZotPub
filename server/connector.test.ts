@@ -180,6 +180,18 @@ test('the EPUB download basename is preserved separately from the translator tit
   assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), 'EPUB bytes');
 });
 
+test('a generic supplementary document keeps its URL basename and the translator title', async t => {
+  const { db, post, upload, dir, close } = fixture();
+  t.after(close);
+  await post('saveItems', { sessionID: 'supp', items: [{ id: 'ref', itemType: 'book', title: 'Book' }] });
+  const metadata = { id: 'appendix', parentItemID: 'ref', url: 'https://example.org/Supplement%20B.docx?download', title: 'Appendix' };
+  assert.equal((await upload('saveAttachment', 'supp', metadata, 'office document', 'application/octet-stream')).status, 201);
+  const stored = db.prepare('SELECT * FROM attachments').get()!;
+  assert.equal(stored.name, 'Supplement B.docx');
+  assert.equal(webEntity(db, 'items', String(stored.id))?.data.title, 'Appendix');
+  assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), 'office document');
+});
+
 test('startup repairs older capture children while retaining reserved keys and prior session fingerprints', async t => {
   const { db, post, upload, close } = fixture();
   t.after(close);

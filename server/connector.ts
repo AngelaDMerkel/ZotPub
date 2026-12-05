@@ -632,10 +632,16 @@ type Upload = {
   mime: string;
   bytes: Uint8Array;
 };
-function sourceFilename(file: Upload, extension: '.pdf' | '.epub') {
+function sourceFilename(file: Upload, extension = '') {
   try {
-    const basename = decodedTitle(decodeURIComponent(new URL(file.url).pathname.split('/').pop() || ''));
-    if (basename.toLowerCase().endsWith(extension)) return basename;
+    const original = decodeURIComponent(new URL(file.url).pathname.split('/').pop() || '');
+    const basename = decodedTitle(original);
+    if (original === basename && basename) {
+      if (extension && basename.toLowerCase().endsWith(extension)) return basename;
+      if (!extension && /[^.]\.[a-z0-9]{1,16}$/i.test(basename) && !/\.(?:cgi|php|aspx?|jsp|do|action)$/i.test(basename)) {
+        return basename;
+      }
+    }
   } catch { /* Some translators supply a title without a file URL. */ }
   const title = file.title || 'Attachment';
   return title.toLowerCase().endsWith(extension) ? title : title + extension;
@@ -697,9 +703,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         closeSync(fd);
       }
       syncDirectory(join(dataDir, 'files'));
-      let filename = name;
-      if (file.mime === 'application/pdf') filename = sourceFilename(file, '.pdf');
-      if (file.mime === 'application/epub+zip') filename = sourceFilename(file, '.epub');
+      const filename = file.mime === 'text/html' ? name : sourceFilename(file, suffix);
       db.prepare('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)').run(
         id,
         parent.item_id,
