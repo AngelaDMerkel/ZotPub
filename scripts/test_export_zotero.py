@@ -128,37 +128,53 @@ class DesktopExportTest(unittest.TestCase):
                 self.assertEqual(primary.read_bytes(), stored)
                 self.assertEqual(companion.read_bytes(), archived)
 
-    def test_pdf_bundle_desktop_zip_preserves_names_with_a_portability_warning(self):
+    def stage_working_pdf(self, members):
         primary = self.nas / 'files/2024/forest.pdf'
-        stored = primary.read_bytes()
-        companion = self.nas / 'files/bundle.zip'
-        with zipfile.ZipFile(companion, 'w') as archive:
-            archive.writestr('forest.pdf', stored)
-            archive.writestr('assets/readme.txt', b'lowercase')
-            archive.writestr('ASSETS/README.txt', b'uppercase')
-            archive.writestr('aux.txt', b'valid Zotero companion')
-        archived = companion.read_bytes()
-        with contextlib.closing(sqlite3.connect(self.nas / 'library.sqlite')) as db, db:
-            pdf_bundle.initialize(db)
-            db.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
-                       ('FILEABCD', 'forest.pdf', 'files/bundle.zip', hashlib.sha256(archived).hexdigest(),
-                        hashlib.md5(stored).hexdigest()))
+        package = self.root / 'source.zip'
+        with zipfile.ZipFile(package, 'w') as archive:
+            archive.writestr('forest.pdf', primary.read_bytes())
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        with contextlib.closing(sqlite3.connect(self.nas / 'library.sqlite')) as db:
+            with db:
+                pdf_bundle.initialize(db)
+                db.execute('BEGIN IMMEDIATE')
+                pdf_bundle.materialize(db, self.nas, 'FILEABCD', package, 'forest.pdf')
+            pdf_bundle.recover_stages(db, self.nas)
+            return dict(db.execute("SELECT member,path FROM zotero_pdf_members WHERE id='FILEABCD'"))
+
+    def test_pdf_bundle_desktop_zip_preserves_names_with_a_portability_warning(self):
+        members = {'assets/readme.txt': b'lowercase', 'ASSETS/README.txt': b'uppercase',
+                   'aux.txt': b'valid Zotero companion', 'figures/e\u0301.png': b'decomposed name'}
+        paths = self.stage_working_pdf(members)
+        primary = self.nas / 'files/2024/forest.pdf'
+        primary.write_bytes(b'%PDF-edited')
+        members['aux.txt'] = b'edited companion'
+        (self.nas / paths['aux.txt']).write_bytes(members['aux.txt'])
         output = self.root / 'Desktop.zip'
         self.assertIn('Original companion paths preserved', export_library(self.nas, output, zipped=True)[3][0])
         with zipfile.ZipFile(output) as export:
             prefix = 'Zotero/storage/FILEABCD/'
-            self.assertEqual(export.read(prefix + 'forest.pdf'), stored)
-            self.assertEqual(export.read(prefix + 'assets/readme.txt'), b'lowercase')
-            self.assertEqual(export.read(prefix + 'ASSETS/README.txt'), b'uppercase')
-            self.assertEqual(export.read(prefix + 'aux.txt'), b'valid Zotero companion')
+            self.assertEqual({name[len(prefix):]: export.read(name) for name in export.namelist() if name.startswith(prefix)},
+                             {'forest.pdf': b'%PDF-edited', **members})
             self.assertIn(b'Original companion paths preserved', export.read('Zotero/export-report.txt'))
         folder = self.root / 'Desktop'
         with patch('export_zotero.case_insensitive_folder', return_value=True):
             with self.assertRaisesRegex(ValueError, 'paths collide on a case-insensitive filesystem'):
                 export_library(self.nas, folder)
         self.assertFalse(folder.exists())
-        self.assertEqual(companion.read_bytes(), archived)
-        self.assertEqual(primary.read_bytes(), stored)
+        self.assertEqual(primary.read_bytes(), b'%PDF-edited')
+        self.assertEqual((self.nas / paths['aux.txt']).read_bytes(), b'edited companion')
+        self.assertEqual({f.relative_to(self.nas).as_posix() for f in (self.nas / 'files').rglob('*') if f.is_file()},
+                         {'files/2024/forest.pdf', 'files/image', 'files/snapshot', *paths.values()})
+
+    def test_missing_working_pdf_companion_prevents_export_publication(self):
+        paths = self.stage_working_pdf({'support.txt': b'companion'})
+        (self.nas / paths['support.txt']).unlink()
+        output = self.root / 'Desktop.zip'
+        with self.assertRaisesRegex(ValueError, 'PDF companion unavailable'):
+            export_library(self.nas, output, zipped=True)
+        self.assertFalse(output.exists())
 
     def test_zip_reports_missing_bytes_and_excludes_nas_files(self):
         (self.nas/'files/2024/forest.pdf').unlink()

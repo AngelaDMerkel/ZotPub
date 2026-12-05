@@ -31,11 +31,15 @@ def file_revision(info):
 
 
 def copy_payloads(src, data, work):
-    paths = [(key, path, 'primary') for key, path in src.execute('SELECT id,path FROM attachments')]
+    paths = [((key, 'primary'), path) for key, path in src.execute('SELECT id,path FROM attachments')]
     if has_table(src, 'zotero_pdf_bundles'):
-        paths.extend((key, path, 'bundle') for key, path in src.execute('SELECT id,path FROM zotero_pdf_bundles'))
+        paths.extend(((key, 'archive'), path) for key, path in src.execute('SELECT id,path FROM zotero_pdf_bundles'))
+    if has_table(src, 'zotero_pdf_members'):
+        paths.extend(((key, 'member', member), path)
+                     for key, member, path in src.execute('SELECT id,member,path FROM zotero_pdf_members'))
     copies = {}
-    for index, (key, relative, kind) in enumerate(paths):
+    for index, (slot, relative) in enumerate(paths):
+        key = slot[0]
         try:
             with parent_fd(data, relative) as (fd, name):
                 descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -51,7 +55,7 @@ def copy_payloads(src, data, work):
                 shutil.copyfileobj(reader, writer, length=1024 * 1024)
             if file_revision(os.fstat(reader.fileno())) != revision:
                 raise ValueError(f'{key}: attachment changed during export. Retry the export.')
-        copies[key, kind] = target, revision
+        copies[slot] = target, revision
     return copies
 
 
@@ -101,15 +105,31 @@ def pin_files(data, work):
         bundles = ({key: (primary, path, sha) for key, primary, path, sha in
                     src.execute('SELECT id,primary_path,path,sha256 FROM zotero_pdf_bundles')}
                    if has_table(src, 'zotero_pdf_bundles') else {})
+        working = (dict(src.execute('SELECT id,primary_path FROM zotero_pdf_working'))
+                   if has_table(src, 'zotero_pdf_working') else {})
+        companions = {}
+        if working:
+            for key, member, path in src.execute('SELECT id,member,path FROM zotero_pdf_members'):
+                target = verified_copy(data, path, key, copies.get((key, 'member', member)))
+                if not target:
+                    raise ValueError(f'{key}: PDF companion unavailable ({member})')
+                companions.setdefault(key, {})[member] = target
         for key, file in files.items():
             target = verified_copy(data, file['path'], key, copies.get((key, 'primary')))
             file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
-            if key in bundles:
+            if key in working:
+                if not target:
+                    raise ValueError(f'{key}: primary PDF unavailable')
+                primary, members = working[key], companions.get(key, {})
+                if primary in members:
+                    raise ValueError(f'{key}: PDF manifest also lists the primary as a companion')
+                file['working_pdf'] = primary, {primary: target, **members}
+            elif key in bundles:
                 primary, path, sha = bundles[key]
-                package = verified_copy(data, path, key, copies.get((key, 'bundle')))
+                package = verified_copy(data, path, key, copies.get((key, 'archive')))
                 if not target or not package:
                     raise ValueError(f'{key}: primary PDF or companion archive unavailable')
-                file['bundle'] = (primary, package, sha)
+                file['legacy_pdf'] = primary, package, sha
         key_maps = reserve_desktop_keys(src, records[0], records[2])
         src.commit()
         return (*records, key_maps, source_dates, note_accounts)
@@ -184,30 +204,42 @@ def case_insensitive_folder(directory):
         return (Path(probe) / 'case').exists()
 
 
-def restore_pdf(output, prefix, package, primary, current, filename, warnings, case_insensitive):
+def restore_pdf(output, prefix, primary, entries, opener, filename, warnings, case_insensitive):
+    for name in entries:
+        safe_name(name)
+    if problem := portable_path_error(entries, case_insensitive=False, windows_names=False):
+        raise ValueError(f'{prefix}: PDF bundle {problem}.')
+    logical = PurePosixPath(primary).with_name(portable_name(filename, PurePosixPath(primary).name))
+    # A user rename can match a companion file or directory, even only by case.
+    occupied = {unicodedata.normalize('NFC', str(p)).casefold() for name in entries if name != primary
+                for p in (PurePosixPath(name), *PurePosixPath(name).parents)}
+    if unicodedata.normalize('NFC', str(logical)).casefold() in occupied:
+        logical = PurePosixPath(primary)
+    names = [logical if name == primary else name for name in entries]
+    if not output.archive:
+        problem = portable_path_error(names, case_insensitive=case_insensitive, windows_names=os.name == 'nt')
+        if problem:
+            raise ValueError(f'{prefix}: PDF bundle {problem} for this destination.')
+    if problem := portable_path_error(names):
+        warnings.append(f'{prefix}: PDF bundle {problem}. Original companion paths preserved.')
+    remaining = MAX_BYTES
+    for name in entries:
+        relative = str(logical) if name == primary else name
+        with opener(name) as reader, output.member(prefix + relative) as dest:
+            remaining -= bounded_copy(reader, dest, remaining)
+    return str(logical), 'application/pdf'
+
+
+def restore_archived_pdf(output, prefix, package, primary, current, filename, warnings, case_insensitive):
     with zipfile.ZipFile(package) as archive:
         entries = pdf_bundle.members(archive, primary, preserve_names=True)
         canonical = unicodedata.normalize('NFC', primary)
         primary = next(name for name in entries if unicodedata.normalize('NFC', name) == canonical)
-        logical = PurePosixPath(primary).with_name(portable_name(filename, PurePosixPath(primary).name))
-        # A user rename can match a companion file or directory, even only by case.
-        occupied = {unicodedata.normalize('NFC', str(p)).casefold() for name in entries if name != primary
-                    for p in (PurePosixPath(name), *PurePosixPath(name).parents)}
-        if unicodedata.normalize('NFC', str(logical)).casefold() in occupied:
-            logical = PurePosixPath(primary)
-        names = [logical if name == primary else name for name in entries]
-        if not output.archive:
-            problem = portable_path_error(names, case_insensitive=case_insensitive, windows_names=os.name == 'nt')
-            if problem:
-                raise ValueError(f'{prefix}: PDF bundle {problem} for this destination.')
-        if problem := portable_path_error(names):
-            warnings.append(f'{prefix}: PDF bundle {problem}. Original companion paths preserved.')
-        for name, info in entries.items():
-            relative = str(logical) if name == primary else name
-            source = current.open('rb') if current and name == primary else archive.open(info)
-            with source as reader, output.member(prefix + relative) as dest:
-                bounded_copy(reader, dest, MAX_BYTES)
-        return str(logical), 'application/pdf'
+
+        def opener(name):
+            return current.open('rb') if current and name == primary else archive.open(entries[name])
+
+        return restore_pdf(output, prefix, primary, entries, opener, filename, warnings, case_insensitive)
 
 
 def restore_snapshot(output, prefix, file, primary, mime, warnings):
@@ -294,7 +326,8 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
             shutil.copyfileobj(src, dst)
         warnings = []
         archive_path = staging / 'archive.zip'
-        contains_pdf_bundles = any(file.get('bundle') or (file['zip_format'] and file['zip_format'][1] == 'application/pdf')
+        contains_pdf_bundles = any(file.get('working_pdf') or file.get('legacy_pdf')
+                                   or (file['zip_format'] and (file['zip_format'][1] or '').lower() == 'application/pdf')
                                    for file in files.values())
         case_insensitive = not zipped and contains_pdf_bundles and case_insensitive_folder(root)
         with contextlib.ExitStack() as stack:
@@ -315,18 +348,24 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
                     name = file['name']
                     snapshot = None
                     retained = False
-                    if file.get('bundle'):
-                        primary, package, expected = file['bundle']
+                    if file.get('working_pdf'):
+                        primary, members = file['working_pdf']
+                        stored[key] = restore_pdf(output, prefix, primary, members,
+                                                  lambda member: members[member].open('rb'), name, warnings, case_insensitive)
+                        continue
+                    if file.get('legacy_pdf'):
+                        primary, package, expected = file['legacy_pdf']
                         with package.open('rb') as handle:
                             if digest_stream(handle) != expected:
                                 raise ValueError(f'{key}: stored PDF bundle checksum changed.')
-                        stored[key] = restore_pdf(output, prefix, package, primary, file['pinned'], name, warnings, case_insensitive)
+                        stored[key] = restore_archived_pdf(output, prefix, package, primary, file['pinned'], name,
+                                                           warnings, case_insensitive)
                         continue
                     if file['zip_format']:
                         primary, mime = file['zip_format']
-                        if primary and mime == 'application/pdf':
-                            stored[key] = restore_pdf(output, prefix, file['pinned'], primary, None,
-                                                      PurePosixPath(primary).name, warnings, case_insensitive)
+                        if primary and (mime or '').lower() == 'application/pdf':
+                            stored[key] = restore_archived_pdf(output, prefix, file['pinned'], primary, None,
+                                                               PurePosixPath(primary).name, warnings, case_insensitive)
                             continue
                         if primary:
                             snapshot = restore_snapshot(output, prefix, file, primary, mime, warnings)

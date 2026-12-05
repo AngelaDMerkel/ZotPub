@@ -682,9 +682,9 @@ class FileCopies:
         if parent in self.owners:
             self.by_owner[parent].append((key, relative))
 
-    def find(self, parent, size, sha256):
+    def matching(self, parent, size, sha256):
         if parent not in self.owners:
-            return None
+            return
         version = self.db.execute('PRAGMA data_version').fetchone()[0]
         if self.version != version:
             self.by_owner.clear()
@@ -721,10 +721,9 @@ class FileCopies:
                         raise ValueError('An attachment changed during comparison. Retry the import.')
                     self.hashes[stamp] = digest.hexdigest()
                 if self.hashes[stamp] == sha256:
-                    return key, relative, stamp[1:]
+                    yield key, relative, stamp[1:]
             except FileNotFoundError:
                 continue
-        return None
 
 
 def attachment_note_receipt(note, flags):

@@ -1125,11 +1125,12 @@ class DirectoryImport(DesktopLibraryFixture):
     def test_partial_checks_existing_bytes_even_when_source_is_missing(self):
         self.resolve()
         self.run_job('import')
-        file = self.data / self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH02'").fetchone()[0]
-        self.manifest['resolutions'].pop('ATTACH02')
+        key = 'ATTACH01'
+        file = self.data / self.dst.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
+        self.manifest['files'] = [entry for entry in self.manifest['files'] if key not in entry['path']]
         self.manifest['allowMissing'] = True
         report = self.run_job('import')
-        row = next(r for r in report['records'] if r['key'] == 'ATTACH02')
+        row = next(r for r in report['records'] if r['key'] == key)
         self.assertEqual(row['status'], 'missing')
         self.assertIn('destinationSHA256', row)
         self.assertEqual(report['verified']['files'], 4)
@@ -1181,9 +1182,18 @@ class DirectoryImport(DesktopLibraryFixture):
         from export_zotero import export_library
         from desktop_test_fixture import TARGET
 
-        self.manifest['allowMissing'] = True
+        key = 'ATTACHAB'
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.executemany('UPDATE items SET key=? WHERE key=?',
+                           [(key, 'ATTACH01'), ('PAPERABC', 'PAPER001'), ('ANNOTABC', 'ANNOT001')])
+        (self.source / 'storage/ATTACH01').rename(self.source / 'storage' / key)
+
+        def manifest(folder):
+            return [{'path': f.relative_to(folder).as_posix(), 'size': f.stat().st_size}
+                    for f in folder.rglob('*') if f.is_file()]
+
+        self.manifest.update(allowMissing=True, files=manifest(self.source))
         self.run_job('import')
-        key = 'ATTACH01'
         mime, current = self.dst.execute('SELECT mime,path FROM attachments WHERE id=?', (key,)).fetchone()
         self.assertEqual(mime, 'application/pdf')
         self.assertTrue(current.startswith('files/2024/Smith'))
@@ -1192,7 +1202,7 @@ class DirectoryImport(DesktopLibraryFixture):
         (root / 'article').mkdir()
         (root / 'paper.pdf').rename(root / 'article/paper.pdf')
         companions = {'article/' + primary.name: b'different PDF using the assigned name',
-                      'article/' + primary.stem.upper() + ' [ATTACH01].PDF/note.txt': b'directory collision',
+                      'article/' + primary.stem.upper() + ' [ATTACHAB].PDF/note.txt': b'directory collision',
                       'data/tables/results.csv': b'1,2,3\n', '.assets/graph.png': b'figure', 'literal%ZB64': b'bytes'}
         for name, contents in companions.items():
             member = root / name
@@ -1200,82 +1210,117 @@ class DirectoryImport(DesktopLibraryFixture):
             member.write_bytes(contents)
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("UPDATE itemAttachments SET path='storage:article/paper.pdf' WHERE itemID=2")
-        def manifest(folder):
-            return [{'path': f.relative_to(folder).as_posix(), 'size': f.stat().st_size}
-                    for f in folder.rglob('*') if f.is_file()]
         self.manifest['files'] = manifest(self.source)
         needed = {entry['path'] for entry in self.run_job('scan')['needed']}
         self.assertTrue({'storage/' + key + '/' + name for name in companions} <= needed)
         imported = self.run_job('import')
         self.assertEqual(imported['verified']['annotations'], 1)
-        row = self.dst.execute('SELECT primary_path,path,sha256 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
+        row = self.dst.execute('SELECT primary_path,source_sha256 FROM zotero_pdf_working WHERE id=?', (key,)).fetchone()
         self.assertEqual(row[0], 'article/paper.pdf')
-        self.assertEqual(engine.digest_file(self.data / row[1]), row[2])
+        self.assertRegex(row[1], r'^[0-9a-f]{64}$')
+        members = self.working_members(self.dst, key)
+        self.assertEqual({name: (self.data / path).read_bytes() for name, path in members.items()}, companions)
         primary = self.data / self.dst.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
-        self.assertTrue(primary.name.endswith(' [ATTACH01-2].pdf'), primary.name)
+        self.assertTrue(primary.name.endswith(' [ATTACHAB-2].pdf'), primary.name)
         self.assertEqual(primary.read_bytes(), b'%PDF-local')
-        # Cloud transfer can use exactly this basename in the original relative folder.
-        from sync_snapshot import renamed_archive
-        transport = self.data.parent / 'transfer.zip'
-        renamed_archive(self.data / row[1], row[0], primary.name, transport)
-        with zipfile.ZipFile(transport) as packed:
-            self.assertEqual(packed.read('article/' + primary.name), b'%PDF-local')
-            self.assertEqual(packed.read('article/' + (self.data / current).name), b'different PDF using the assigned name')
-            self.assertEqual(packed.read(engine.shared.zip_members(packed)['literal%ZB64']), b'bytes')
-        self.assertEqual(self.run_job('import')['verified'], imported['verified'])
-        self.assertEqual(self.dst.execute('SELECT path FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone(), (row[1],))
-        # Export takes the current main document while leaving the archived supplements intact.
+        self.assert_working_files_only()
+        for _ in range(2):
+            self.assertEqual(self.run_job('import')['verified'], imported['verified'])
+            self.assertEqual(self.working_members(self.dst, key), members)
+            self.assert_working_files_only()
+
         primary.write_bytes(b'%PDF-edited')
+        edited_member = 'data/tables/results.csv'
+        companions[edited_member] = b'4,5,6\n'
+        (self.data / members[edited_member]).write_bytes(companions[edited_member])
+        old_source = self.run_job('import')
+        row = next(r for r in old_source['records'] if r['key'] == key and r['kind'] == 'files')
+        self.assertEqual(row['status'], 'preserved')
+
         export = self.data.parent / 'Desktop'
         export_library(self.data, export)
         with contextlib.closing(sqlite3.connect(export / 'zotero.sqlite')) as db:
             external, path = db.execute("""SELECT p.key,a.path FROM itemAnnotations n
                 JOIN itemAttachments a ON a.itemID=n.parentItemID JOIN items p ON p.itemID=a.itemID""").fetchone()
+        self.assertEqual(external, key)
         self.assertEqual(path, 'storage:article/' + primary.name)
         expected = {**companions, 'article/' + primary.name: b'%PDF-edited'}
         files = export / 'storage' / external
         self.assertEqual({f.relative_to(files).as_posix(): f.read_bytes() for f in files.rglob('*') if f.is_file()}, expected)
+
+        export_manifest = {'files': manifest(export), 'allowMissing': True}
+        report = engine.execute('import', export, self.data, export_manifest)
+        self.assertEqual(report['verified']['annotations'], 1)
+        row = next(r for r in report['records'] if r['key'] == key and r['kind'] == 'files')
+        self.assertEqual(row['status'], 'verified')
+        self.assertEqual(engine.digest_file(primary), row['destinationSHA256'])
+        self.assertEqual(self.dst.execute("SELECT id FROM zotero_pdf_working").fetchall(), [(key,)])
+        self.assertEqual(self.working_members(self.dst, key), members)
+        self.assert_working_files_only()
         fresh = self.data.parent / 'restored'
         fresh.mkdir()
         with contextlib.closing(sqlite3.connect(fresh / 'library.sqlite')) as db:
             db.executescript(TARGET)
-            result = engine.execute('import', export, fresh, {'files': manifest(export), 'allowMissing': True})
+            result = engine.execute('import', export, fresh, export_manifest)
             self.assertEqual(result['verified']['annotations'], 1)
-            archived, named = db.execute('SELECT b.path,a.path FROM zotero_pdf_bundles b JOIN attachments a USING(id) WHERE b.id=?', (external,)).fetchone()
+            named, = db.execute('SELECT path FROM attachments WHERE id=?', (external,)).fetchone()
             self.assertEqual((fresh / named).read_bytes(), b'%PDF-edited')
-            with zipfile.ZipFile(fresh / archived) as z:
-                self.assertEqual({name: z.read(info) for name, info in engine.shared.zip_members(z).items()}, expected)
+            self.assertEqual({name: (fresh / path).read_bytes() for name, path in self.working_members(db, external).items()},
+                             companions)
 
-    def test_webdav_bundle_preserves_exact_archive_and_rolls_back_failed_publication(self):
+    def working_members(self, db, key):
+        return dict(db.execute('SELECT member,path FROM zotero_pdf_members WHERE id=?', (key,)))
+
+    def assert_working_files_only(self):
+        registered = {self.data / path for path, in self.dst.execute(
+            'SELECT path FROM attachments UNION ALL SELECT path FROM zotero_pdf_members')}
+        self.assertEqual({path for path in (self.data / 'files').rglob('*') if path.is_file()}, registered)
+
+    def test_webdav_bundle_publishes_only_editable_files_and_rolls_back_failed_publication(self):
         package = self.webdav_dir / 'ATTACH02.zip'
+        companions = {'supplements/v1.csv': b'experiment', 'supplements/e\u0301.txt': b'original Unicode spelling',
+                      '.zotero-reader-state': b'existing package member'}
         with zipfile.ZipFile(package, 'a') as archive:
-            archive.writestr('supplements/v1.csv', b'experiment')
+            for member, contents in companions.items():
+                archive.writestr(member, contents)
+        companions['.zotero-ft-cache'] = b'cache'
         self.resolve()
         with patch.object(engine, 'verify_note_rows', side_effect=RuntimeError('forced rollback')):
             with self.assertRaisesRegex(RuntimeError, 'forced rollback'):
                 self.run_job('import')
-        self.assertFalse(any((self.data / 'files').iterdir()))
-        self.run_job('import')
-        archive, current = self.dst.execute("""SELECT b.path,a.path FROM zotero_pdf_bundles b
+        self.assertFalse(any(path.is_file() for path in (self.data / 'files').rglob('*')))
+        self.assertFalse(self.dst.execute('SELECT 1 FROM attachments').fetchone())
+        first = self.run_job('import')
+        source, md5, current = self.dst.execute("""SELECT b.source_sha256,b.source_md5,a.path FROM zotero_pdf_working b
             JOIN attachments a USING(id) WHERE b.id='ATTACH02'""").fetchone()
-        self.assertEqual((self.data / archive).read_bytes(), package.read_bytes())
+        self.assertEqual(source, engine.digest_file(package))
+        self.assertEqual(md5, engine.digest_file(package, 'md5'))
         self.assertEqual((self.data / current).read_bytes(), b'%PDF-remote')
-        output = self.data.parent / 'updated.zip'
-        edited = self.data.parent / 'edit.pdf'
-        edited.write_bytes(b'%PDF-updated')
-        engine.pdf_bundle.render(self.data / archive, 'remote.pdf', edited, output)
-        with zipfile.ZipFile(output) as z:
-            entries = engine.shared.zip_members(z)
-            self.assertEqual(z.read(entries['remote.pdf']), b'%PDF-updated')
-            self.assertEqual(z.read(entries['supplements/v1.csv']), b'experiment')
-        other = self.data.parent / 'second.zip'
-        engine.pdf_bundle.render(self.data / archive, 'remote.pdf', edited, other)
-        self.assertEqual(output.read_bytes(), other.read_bytes())
-        with self.assertRaises(FileExistsError):
-            engine.pdf_bundle.render(self.data / archive, 'remote.pdf', edited, other)
-        (self.data / archive).write_bytes(b'invalid bundle')
-        with self.assertRaisesRegex(ValueError, 'bundle checksum changed'):
-            self.run_job('import')
+        members = self.working_members(self.dst, 'ATTACH02')
+        self.assertEqual({name: (self.data / path).read_bytes() for name, path in members.items()}, companions)
+        self.assertEqual(self.run_job('import')['verified'], first['verified'])
+        self.assert_working_files_only()
+
+    def test_webdav_zip_with_only_a_primary_retains_its_relative_directory(self):
+        from export_zotero import export_library
+
+        package = self.webdav_dir / 'ATTACH02.zip'
+        with zipfile.ZipFile(package, 'w') as archive:
+            archive.writestr('nested/remote.pdf', b'%PDF-remote')
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute("UPDATE itemAttachments SET path='storage:nested/remote.pdf' WHERE itemID=(SELECT itemID FROM items WHERE key='ATTACH02')")
+        self.resolve()
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT primary_path FROM zotero_pdf_working WHERE id='ATTACH02'").fetchone(),
+                         ('nested/remote.pdf',))
+        self.assertEqual(self.working_members(self.dst, 'ATTACH02'), {})
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM zotero_pdf_working WHERE id='ATTACH01'").fetchone())
+        self.assert_working_files_only()
+        output = self.data.parent / 'Desktop'
+        export_library(self.data, output)
+        external, = self.dst.execute("SELECT desktop FROM zotero_desktop_keys WHERE kind='items' AND source='ATTACH02'").fetchone()
+        directory = output / 'storage' / external / 'nested'
+        self.assertEqual([file.read_bytes() for file in directory.iterdir()], [b'%PDF-remote'])
 
     def test_pdf_bundle_import_rejects_unrepresentable_companions_before_publication(self):
         package = self.webdav_dir / 'ATTACH02.zip'
@@ -1306,14 +1351,18 @@ class DirectoryImport(DesktopLibraryFixture):
             archive.writestr('ASSETS/NOTES.txt', 'uppercase')
         self.resolve()
         self.run_job('import')
-        archive, primary = self.dst.execute("""SELECT b.path,a.path FROM zotero_pdf_bundles b
-            JOIN attachments a USING(id) WHERE a.id='ATTACH02'""").fetchone()
-        self.assertEqual((self.data / archive).read_bytes(), package.read_bytes())
+        primary, = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH02'").fetchone()
         self.assertEqual((self.data / primary).read_bytes(), b'%PDF-remote')
+        self.assertEqual({name: (self.data / path).read_bytes() for name, path in self.working_members(self.dst, 'ATTACH02').items()},
+                         {'.zotero-ft-cache': b'cache', 'aux.txt': b'a valid Zotero companion',
+                          'assets/notes.txt': b'lowercase', 'ASSETS/NOTES.txt': b'uppercase'})
+        self.assert_working_files_only()
 
-    def test_archived_pdf_migration_keeps_keys_labels_and_original_zip(self):
+    def test_archived_pdf_migration_keeps_keys_labels_and_ordinary_files(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
+        old, = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH01'").fetchone()
+        (self.data / old).unlink()
         archive = self.data / 'files' / 'legacy.zip'
         with zipfile.ZipFile(archive, 'w') as z:
             z.writestr('nested/paper.pdf', b'%PDF-local')
@@ -1326,11 +1375,16 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(engine.pdf_bundle.migrate(self.dst, self.data), 1)
         self.assertEqual(engine.pdf_bundle.migrate(self.dst, self.data), 0)
         self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
-        path, mime, original = self.dst.execute("SELECT a.path,a.mime,b.path FROM attachments a JOIN zotero_pdf_bundles b USING(id) WHERE a.id='ATTACH01'").fetchone()
+        path, mime, original = self.dst.execute(
+            "SELECT a.path,a.mime,b.primary_path FROM attachments a JOIN zotero_pdf_working b USING(id) WHERE a.id='ATTACH01'").fetchone()
         self.assertTrue(path.startswith('files/2024/Smith'))
         self.assertEqual(mime, 'application/pdf')
         self.assertEqual((self.data / path).read_bytes(), b'%PDF-local')
-        self.assertEqual(original, 'files/legacy.zip')
+        self.assertEqual(original, 'nested/paper.pdf')
+        self.assertFalse(archive.exists())
+        companion = self.working_members(self.dst, 'ATTACH01')['metadata.json']
+        self.assertEqual((self.data / companion).read_bytes(), b'{}')
+        self.assert_working_files_only()
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.title') FROM items WHERE id='ATTACH01'").fetchone(), ('My label',))
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
 
@@ -1352,12 +1406,31 @@ class DirectoryImport(DesktopLibraryFixture):
         self.manifest['allowMissing'] = True
         self.review_duplicates()
         self.run_job('import')
-        rows = self.dst.execute("SELECT a.id,b.path FROM attachments a JOIN zotero_pdf_bundles b USING(id) WHERE a.item_id='DEST0001'").fetchall()
+        rows = dict(self.dst.execute("SELECT a.id,b.path FROM attachments a JOIN zotero_pdf_members b USING(id) WHERE a.item_id='DEST0001'"))
         self.assertEqual(len(rows), 2)
-        captions = {}
-        for key, path in rows:
-            with zipfile.ZipFile(self.data / path) as archive:
-                captions[key] = archive.read('caption.txt')
+        captions = {key: (self.data / path).read_bytes() for key, path in rows.items()}
         self.assertEqual(set(captions.values()), {b'first', b'second'})
         parent, = self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()
         self.assertEqual(captions[parent], b'first')
+
+        # A later import must skip the first same-primary candidate and reuse the group whose
+        # live companion contents match, including changes made directly on the NAS.
+        second, = (key for key in captions if key != parent)
+        (self.data / rows[second]).write_bytes(b'edited')
+        source = self.source / 'storage' / 'ATTACH04'
+        source.mkdir()
+        (source / 'duplicate.pdf').write_bytes(b'%PDF-local')
+        (source / 'caption.txt').write_bytes(b'edited')
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute("""INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+                VALUES(70,2,1,'ATTACH04','2025-01-01','2025-01-02')""")
+            db.execute("""INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType)
+                VALUES(70,1,'storage:duplicate.pdf',0,'application/pdf')""")
+        self.manifest['files'] = [{'path': p.relative_to(self.source).as_posix(), 'size': p.stat().st_size}
+                                  for p in self.source.rglob('*') if p.is_file() and not {'ATTACH01', 'ATTACH02'} & set(p.parts)]
+        self.review_duplicates()
+        merged = self.run_job('import')
+        record = next(r for r in merged['records'] if r['kind'] == 'files' and r['key'] == 'ATTACH04')
+        self.assertEqual(record['targetKey'], second)
+        self.assertEqual((self.data / rows[second]).read_bytes(), b'edited')
+        self.assert_working_files_only()

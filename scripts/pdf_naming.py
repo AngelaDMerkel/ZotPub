@@ -411,6 +411,26 @@ def choose_path(db, root, key, source, year, stem, index, extension, siblings=()
         i += 1
 
 
+def companion_names(db, root, key):
+    from pdf_bundle import managed_reader, members, sibling_names
+
+    if has_table(db, 'zotero_pdf_working'):
+        working = db.execute('SELECT primary_path FROM zotero_pdf_working WHERE id=?', (key,)).fetchone()
+        if working:
+            names = (member for member, in db.execute('SELECT member FROM zotero_pdf_members WHERE id=?', (key,)))
+            return sibling_names(names, working[0])
+    if has_table(db, 'zotero_pdf_bundles'):
+        archive_row = db.execute('SELECT primary_path,path FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
+        if archive_row:
+            primary, path = archive_row
+            try:
+                with managed_reader(root, path) as reader, zipfile.ZipFile(reader) as archive:
+                    return sibling_names(members(archive, primary), primary)
+            except (ValueError, zipfile.BadZipFile) as exc:
+                raise NamingError('Invalid PDF companion archive.') from exc
+    return ()
+
+
 def plan(db, root, key, index=None):
     index = index or NameIndex()
     with locked(db):
@@ -433,16 +453,7 @@ def plan(db, root, key, index=None):
         extension = file_extension(source, original, mime)
         if len(extension.encode()) > 80:
             extension = ''
-        siblings = ()
-        if kind == 'application/pdf' and has_table(db, 'zotero_pdf_bundles'):
-            bundle = db.execute('SELECT primary_path,path FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
-            if bundle:
-                from pdf_bundle import managed_reader, members, sibling_names
-                try:
-                    with managed_reader(root, bundle[1]) as reader, zipfile.ZipFile(reader) as archive:
-                        siblings = sibling_names(members(archive, bundle[0]), bundle[0])
-                except (ValueError, zipfile.BadZipFile) as exc:
-                    raise NamingError('Invalid PDF companion archive.') from exc
+        siblings = companion_names(db, root, key) if kind == 'application/pdf' else ()
         target = choose_path(db, root, key, source, year, stem, index, extension, siblings)
         if target == source:
             update_names(db, key, owner, source, target)

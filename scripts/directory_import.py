@@ -341,19 +341,26 @@ def write_payload(root, spec, path):
             total = sum(p.stat().st_size for p in entries.values())
         elif spec['source'] == 'webdav':
             archive = stack.enter_context(zipfile.ZipFile(main))
-            raw = shared.zip_members(archive)
-            entries = {unicodedata.normalize('NFC', n): info for n, info in raw.items()}
-            if len(entries) != len(raw):
-                raise Problem('invalid', 'Archive contains duplicate normalized names.')
-            if spec['relative'] not in entries:
-                raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
+            if mime == 'application/pdf':
+                try:
+                    entries = pdf_bundle.members(archive, spec['relative'])
+                except pdf_bundle.MissingPrimary as exc:
+                    raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.') from exc
+            else:
+                raw = shared.zip_members(archive)
+                entries = {unicodedata.normalize('NFC', n): info for n, info in raw.items()}
+                if len(entries) != len(raw):
+                    raise Problem('invalid', 'Archive contains duplicate normalized names.')
+                if spec['relative'] not in entries:
+                    raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
             opener = archive.open
             total = sum(info.file_size for info in entries.values())
 
-        if len(entries) > 1 and (is_snapshot(name, mime) or mime.lower() == 'application/pdf'):
+        pdf_package = mime == 'application/pdf' and (len(entries) > 1 or spec['source'] == 'webdav')
+        if pdf_package or (len(entries) > 1 and is_snapshot(name, mime)):
             if total > MAX_BYTES or len(entries) > 100000:
                 raise Problem('invalid', 'Attachment bundle exceeds the import limit.')
-            if mime.lower() == 'application/pdf':
+            if pdf_package:
                 package = path.with_suffix('.zip')
                 if spec['source'] == 'webdav':
                     with main.open('rb') as reader, package.open('xb') as dest:
@@ -365,7 +372,7 @@ def write_payload(root, spec, path):
                     checks = pdf_bundle.split(package, spec['relative'], path)
                     if checks != expected:
                         raise Problem('verification', 'PDF bundle contents differ for ' + key + '.')
-                spec.update(bundleTemp=package, bundleSHA=digest_file(package), primaryMD5=digest_file(path, 'md5'),
+                spec.update(bundleTemp=package, bundleSHA=digest_file(package),
                             bundleSignature=pdf_bundle.archive_signature(spec['relative'], checks))
                 return name, 'application/pdf', checks[spec['relative']]
             with path.open('xb') as dest:
@@ -712,6 +719,9 @@ def managed_digest(dst, root, key, relative, *, missing_ok=False):
         if missing_ok and not dest.exists():
             return None
         raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
+    if dst.execute('SELECT 1 FROM zotero_pdf_working WHERE id=?', (key,)).fetchone():
+        with pdf_bundle.managed_reader(root, relative) as reader:
+            return shared.digest_stream(reader)
     actual = digest_file(dest)
     initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
     # A content-addressed filename can verify an older import with no checksum receipt.
@@ -771,19 +781,17 @@ def compatible_bundle(dst, root, key, spec):
     return current is None or current == spec['bundleSignature']
 
 
-def retain_bundle(dst, root, key, spec, created):
+def retain_bundle(dst, root, key, spec):
     if 'bundleTemp' not in spec:
         return
-    if dst.execute('SELECT 1 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone():
-        if not compatible_bundle(dst, root, key, spec):
+    current = pdf_bundle.current_signature(dst, root, key)
+    if current is not None:
+        if current != spec['bundleSignature']:
             raise Problem('verification', 'Merged sources contain different PDF companions for ' + key + '.')
         return
-    archive = shared.publish_import_file(root / 'files', spec['bundleTemp'], key, spec['bundleSHA'])
-    created.append(root / archive)
-    if digest_file(root / archive) != spec['bundleSHA']:
+    if digest_file(spec['bundleTemp']) != spec['bundleSHA']:
         raise Problem('verification', 'PDF bundle checksum verification failed for ' + key + '.')
-    dst.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
-                (key, spec['relative'], archive, spec['bundleSHA'], spec['primaryMD5']))
+    pdf_bundle.materialize(dst, root, key, spec['bundleTemp'], spec['relative'])
     # A plain PDF imported by an earlier version may already occupy a name used
     # by a recovered companion. Let the naming worker reserve a safe primary basename.
     name, = dst.execute('SELECT name FROM attachments WHERE id=?', (key,)).fetchone()
@@ -806,8 +814,8 @@ def match_import_files(dst, root, available, records, matches, aliases):
     if pdf_naming.has_table(dst, 'web_deleted'):
         reserved.update(r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
     staged = {}
-    claimed = {aliases.get(k, k): spec['bundleSignature'] for k, spec in available.items()
-               if spec.get('verifiedFile') and spec.get('bundleTemp')}
+    claimed = {aliases.get(k, k): spec.get('bundleSignature') for k, spec in available.items()
+               if spec.get('verifiedFile')}
     copies = duplicates.FileCopies(dst, owners, lambda relative: shared.confined(root, relative))
     for key in sorted(available, key=lambda k: records[k]['parent'] in matches):
         original = records[key]['parent']
@@ -822,14 +830,23 @@ def match_import_files(dst, root, available, records, matches, aliases):
         elif dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone():
             continue
         spec = available[key]
-        identity = (parent, spec['sha256'], spec.get('bundleSignature'))
+        signature = spec.get('bundleSignature')
+        identity = (parent, spec['sha256'], signature)
         target = staged.get(identity)
-        if not target and (existing := copies.find(parent, spec['temp'].stat().st_size, spec['sha256'])):
-            signature = spec.get('bundleSignature')
-            if (not signature or claimed.get(existing[0], signature) == signature) and compatible_bundle(dst, root, existing[0], spec):
-                target = existing[0]
-                if signature:
-                    claimed[target] = signature
+        if not target:
+            upgrade = None
+            for candidate, _path, _stamp in copies.matching(parent, spec['temp'].stat().st_size, spec['sha256']):
+                if candidate in claimed and claimed[candidate] != signature:
+                    continue
+                current = pdf_bundle.current_signature(dst, root, candidate)
+                if current == signature:
+                    target = candidate
+                    break
+                if current is None and signature and not upgrade and compatible_bundle(dst, root, candidate, spec):
+                    upgrade = candidate
+            target = target or upgrade
+            if target:
+                claimed[target] = signature
         if target:
             aliases[key] = target
         staged[identity] = target or key
@@ -890,7 +907,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects, owners=owners)
-            retain_bundle(dst, root, target, spec, created)
+            retain_bundle(dst, root, target, spec)
             remember_verified_format(dst, target, spec)
             retired[key] = target
             if row:
@@ -936,7 +953,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             and data.get('parentItem') == source_parent
         )
         if same:
-            retain_bundle(dst, root, key, spec, created)
+            retain_bundle(dst, root, key, spec)
             remember_verified_format(dst, key, spec)
         if same and enrich:
             duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects, owners=owners)
@@ -1016,9 +1033,8 @@ def execute(command, source, data, manifest):
             data_by_key.update({k: item_metadata(src, row, attachments.get(k)) for k, row in records.items() if k not in refs})
             created = []
             pdf_naming.initialize(dst)
-            if pdf_bundle.has_legacy(dst):
-                aliases = duplicates.attachment_redirects(dst)
-                pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available})
+            aliases = duplicates.attachment_redirects(dst)
+            pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available})
             dst.execute('BEGIN IMMEDIATE')
             try:
                 index = duplicates.MatchIndex(dst, enabled)
@@ -1057,10 +1073,14 @@ def execute(command, source, data, manifest):
                 dst.commit()
             except BaseException:
                 # Remove files exclusively created by this attempt before releasing its DB write lock.
-                for path in created:
-                    path.unlink(missing_ok=True)
-                dst.rollback()
+                try:
+                    for path in created:
+                        path.unlink(missing_ok=True)
+                finally:
+                    dst.rollback()
                 raise
+            finally:
+                pdf_bundle.recover_stages(dst, data)
         shared.finish_pdf_naming(dst, data, attachments, {match['target'] for match in matches.values()})
         return report
 

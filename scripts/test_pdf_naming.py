@@ -70,6 +70,32 @@ class PDFNaming(unittest.TestCase):
         self.assertEqual(report['pending'], 0)
         return report
 
+    def test_working_manifest_reserves_companion_file_and_directory_names(self):
+        import pdf_bundle
+
+        naming.initialize(self.db)
+        self.add('PDF00001')
+        pdf_bundle.initialize(self.db)
+        name = 'Chen - 2024 - Mapping the urban forest'
+        companions = {
+            'nested/' + name.upper() + '.PDF': b'companion PDF',
+            'nested/' + name + ' [PDF00001].pdf/figure.txt': b'companion directory',
+        }
+        with self.db:
+            self.db.execute('INSERT INTO zotero_pdf_working VALUES(?,?,?,?,?)',
+                            ('PDF00001', 'nested/original.pdf', 'a' * 64, 'b' * 32, 'c' * 64))
+            for member, data in companions.items():
+                path = 'files/companions/group/' + member
+                working = self.root / path
+                working.parent.mkdir(parents=True, exist_ok=True)
+                working.write_bytes(data)
+                self.db.execute('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)',
+                                ('PDF00001', member, path, hashlib.sha256(data).hexdigest()))
+        self.drain()
+        self.assertEqual(self.path('PDF00001'), 'files/2024/' + name + ' [PDF00001-2].pdf')
+        for member, data in companions.items():
+            self.assertEqual((self.root / 'files/companions/group' / member).read_bytes(), data)
+
     def test_global_batch_and_physical_bytes(self):
         naming.initialize(self.db)
         self.assertEqual(self.drain()['renameSourceFiles'], True)
