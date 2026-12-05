@@ -4,10 +4,11 @@ import { transaction, verifyLibraryMount } from './library.ts';
 import { currentStamp, existingManagedFile } from './managed-files.ts';
 import { bundleFiles, inspectBundle, measureWorkingFile, MissingCompanionError, pdfBundle } from './pdf-bundle.ts';
 import { measureArchivedFile, storedArchive } from './web-upload.ts';
-import { objectVersion, setWebFileHash } from './web-versions.ts';
+import { ensureWebVersions, objectVersion, setWebFileHash } from './web-versions.ts';
 
 /** Observe edits to the working files independently of the last cloud or Desktop agreement. */
 export function fileRevisions(db: DatabaseSync, root: string) {
+  ensureWebVersions(db);
   const query = `SELECT a.id,a.path,a.mime,h.md5,o.stamp,o.contents,coalesce(v.version,1) AS version,
     coalesce(w.id,b.id) AS bundle FROM attachments a
     LEFT JOIN web_versions v ON v.kind='items' AND v.key=a.id
@@ -30,7 +31,20 @@ export function fileRevisions(db: DatabaseSync, root: string) {
       try {
         const absolute = existingManagedFile(root, path);
         const bundle = row.bundle ? pdfBundle(db, id, root) : undefined;
-        const stamp = bundle ? bundleFiles(root, absolute, bundle).stamp : currentStamp(absolute);
+        let stamp: string | undefined;
+        try {
+          stamp = bundle ? bundleFiles(root, absolute, bundle).stamp : currentStamp(absolute);
+        } catch (error) {
+          if (!(error instanceof MissingCompanionError)) throw error;
+          // A lost companion does not retire its receipt or hide edits to the surviving primary.
+          const observed = await measureWorkingFile(absolute, cancel.signal);
+          verifyLibraryMount(db, root);
+          transaction(db, () => {
+            if (registered.get(id)?.path === path && objectVersion(db, 'items', id) === row.version
+                && currentStamp(absolute) === observed.stamp) setWebFileHash(db, id, path, observed.md5);
+          });
+          continue;
+        }
         if (!stamp || stamp === row.stamp && row.md5) continue;
         let md5: string, contents: string;
         if (bundle) {
