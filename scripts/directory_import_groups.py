@@ -8,7 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-import tempfile
+import import_scratch
 
 import pdf_naming
 
@@ -126,7 +126,7 @@ def combine(total, result, group, name):
     total['previouslyImported'] = total['previouslyImported'] and result['previouslyImported']
 
 
-def run(command, source, data, manifest, single, group_access, reviewed):
+def run(command, source, data, manifest, single, group_access, reviewed, scratch=None):
     from directory_import import manifest_input, open_source
     import import_duplicates
     source, data = source.resolve(strict=True), data.resolve(strict=True)
@@ -136,7 +136,7 @@ def run(command, source, data, manifest, single, group_access, reviewed):
         # different libraries claim the key, require a separately scoped resolution.
         contested = {key for key, in src.execute("""SELECT i.key FROM items i JOIN itemAttachments a USING(itemID)
             WHERE a.linkMode IN (0,1,4) GROUP BY i.key HAVING count(DISTINCT i.libraryID)>1""")} if groups else set()
-    result = single(command, source, data, scoped_manifest(manifest, None), personal, contested=contested)
+    result = single(command, source, data, scoped_manifest(manifest, None), personal, contested=contested, scratch=scratch)
     if not groups:
         return result
     get_access = group_access or (lambda: {})
@@ -161,12 +161,13 @@ def run(command, source, data, manifest, single, group_access, reviewed):
                     if command == 'import':
                         target.parent.mkdir(exist_ok=True, mode=0o700)
                         base = target.parent
-                    tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='.group-import-', dir=base))
+                    tmp = stack.enter_context(import_scratch.workspace(base, '.group-import-', scratch))
                     stage = Path(tmp) / str(group)
                     initialize_group(stage, group, name, account)
                 with import_duplicates.group_scope(group):
                     group_result = single(command, source, stage, scoped_manifest(manifest, group), local, group=group,
-                                          contested=contested, before_commit=verify if stage == target else None)
+                                          contested=contested, before_commit=verify if stage == target else None,
+                                          scratch=tmp if stage != target else scratch)
                 if command == 'import':
                     if stage != target:
                         verify()

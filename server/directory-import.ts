@@ -2,7 +2,7 @@ import { syncDirectory } from './managed-files.ts';
 import { BodyError, readJsonObject } from './http-body.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -375,9 +375,25 @@ export function createDirectoryImports(
       ...(j.summary ? { report: JSON.parse(j.summary) } : {}),
     };
   }
+  function clearWorkerScratch(id: string) {
+    const scratch = join(paths(id).temp, 'worker'), records = join(scratch, 'external');
+    try {
+      if (existsSync(records)) {
+        const cleanup = fileURLToPath(new URL('../scripts/import_scratch.py', import.meta.url));
+        execFileSync(python, [cleanup, realpathSync(dataDir), records], {stdio:['ignore','ignore','inherit']});
+      }
+      rmSync(scratch, {recursive:true, force:true});
+      return true;
+    } catch {
+      console.warn('Import scratch cleanup awaits retry:', id);
+      return false;
+    }
+  }
   function erase(id: string) {
+    if (!clearWorkerScratch(id)) return false;
     rmSync(paths(id).dir, { recursive: true, force: true });
     db.prepare('DELETE FROM jobs WHERE id=?').run(id);
+    return true;
   }
   // Old incomplete jobs are disposable; completed reports retain no staged research files.
   function prune() {
@@ -391,9 +407,9 @@ export function createDirectoryImports(
     }
   }
   for (const row of db.prepare('SELECT id,phase FROM jobs').all()) {
-    if (row.phase === 'done') removeStaging(String(row.id));
-    const tmp = paths(String(row.id)).temp;
-    if (existsSync(tmp)) rmSync(tmp, { recursive: true, force: true });
+    const id = String(row.id);
+    if (row.phase === 'done') removeStaging(id);
+    else if (clearWorkerScratch(id)) rmSync(paths(id).temp, {recursive:true, force:true});
   }
   prune();
   function ensureIdle(id: string) {
@@ -461,7 +477,7 @@ export function createDirectoryImports(
           clearTimeout(timeout);
         }
       }
-      erase(j.id);
+      if (!erase(j.id)) conflict('Import scratch cleanup is pending. Check the service log and retry.');
     } finally {
       cancelling.delete(j.id);
     }
@@ -719,7 +735,7 @@ export function createDirectoryImports(
   function removeStaging(id: string) {
     const p = paths(id);
     rmSync(p.source, { recursive: true, force: true });
-    rmSync(p.temp, { recursive: true, force: true });
+    if (clearWorkerScratch(id)) rmSync(p.temp, { recursive: true, force: true });
     rmSync(p.manifest, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
   }
@@ -819,6 +835,9 @@ export function createDirectoryImports(
         row.source, { target: row.target, fields: Object.keys(JSON.parse(String(row.detail)).fields) },
       ]),
     ) : undefined;
+    clearWorkerScratch(id);
+    const scratch = join(p.temp, 'worker');
+    privateDir(scratch);
     atomicJson(p.manifest, {
       files,
       resolutions,
@@ -853,6 +872,7 @@ export function createDirectoryImports(
         PATH: process.env.PATH,
         LANG: 'C.UTF-8',
         PYTHONDONTWRITEBYTECODE: '1',
+        ZOTPUB_IMPORT_SCRATCH: scratch,
       },
     });
     workers.set(id, child);
@@ -883,6 +903,7 @@ export function createDirectoryImports(
         return;
       }
       try {
+        if (action === 'scan' || spawnFailed || code !== 0 || !existsSync(p.report)) clearWorkerScratch(id);
         if (spawnFailed || !existsSync(p.report)) {
           throw new Error('Worker unavailable.');
         }

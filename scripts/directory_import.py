@@ -21,6 +21,7 @@ import desktop_data as shared
 import import_duplicates as duplicates
 import pdf_naming
 import pdf_bundle
+import import_scratch
 
 WRITER_SCHEMA = (Path(__file__).resolve().parents[1] / 'server' / 'library-writer.sql').read_text()
 MAX_BYTES = pdf_bundle.MAX_BYTES
@@ -1148,12 +1149,12 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     duplicates.route_stored_file_links(dst, retired, note_scope)
 
 
-def execute(command, source, data, manifest, *, group_access=None, reviewed_groups=None):
+def execute(command, source, data, manifest, *, group_access=None, reviewed_groups=None, scratch=None):
     import directory_import_groups
-    return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups)
+    return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups, scratch)
 
 
-def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None):
+def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None, scratch=None):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
     duplicate_mode = manifest.get('duplicateMode')
@@ -1210,7 +1211,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
+        with import_scratch.workspace(output, '.import-', scratch) as temp:
             available = {key: spec for key, spec in attachments.items() if 'source' in spec and key not in held}
             prepare_files(source, available, records, report['needed'], Path(temp))
             data_by_key = dict(refs)
@@ -1332,7 +1333,8 @@ def main():
         from directory_import_groups import request_access
         reviewed = manifest.get('reviewedGroups') if args.group_channel else None
         result = execute(args.command, args.source, args.data, manifest,
-                         group_access=request_access if args.group_channel else None, reviewed_groups=reviewed)
+                         group_access=request_access if args.group_channel else None, reviewed_groups=reviewed,
+                         scratch=Path(os.environ['ZOTPUB_IMPORT_SCRATCH']) if 'ZOTPUB_IMPORT_SCRATCH' in os.environ else None)
     except Problem as exc:
         output_json(args.report, dict(error=str(exc), code=exc.code))
         return 1

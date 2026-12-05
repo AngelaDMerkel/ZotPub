@@ -14,6 +14,7 @@ server/*.test.ts
 !scripts/directory_import_groups.py
 !scripts/pdf_naming.py
 !scripts/import_duplicates.py
+!scripts/import_scratch.py
 !scripts/export_zotero.py
 !scripts/migrate_library_data.py
 !scripts/desktop_export_data.py
