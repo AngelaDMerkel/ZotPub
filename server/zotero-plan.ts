@@ -228,13 +228,13 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       ) {
         const receipt = acknowledged?.get(id, key);
         try {
-          const primary = existingManagedFile(dir, file.path), bundle = pdfBundle(db, id);
+          const primary = existingManagedFile(dir, file.path), bundle = pdfBundle(db, id, dir);
           const stamp = bundle ? bundleFiles(dir, primary, bundle).stamp : currentStamp(primary);
           if (stamp && (receipt?.stamp !== stamp || receipt?.hashed !== receipt?.sha)) {
             editedFiles.set(key, stamp);
           }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || pdfBundle(db, id)) editedFiles.set(key, 'unverified');
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || pdfBundle(db, id, dir)) editedFiles.set(key, 'unverified');
         }
       }
     }

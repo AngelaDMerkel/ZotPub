@@ -169,7 +169,7 @@ function openAttachment(id: string) {
 async function attachment(req: IncomingMessage, res: ServerResponse, id: string, archive: boolean) {
   const { fd: stored, row, path } = openAttachment(id);
   let fd = stored;
-  const bundle = archive ? pdfBundle(db, id) : undefined;
+  const bundle = archive ? pdfBundle(db, id, dataDir) : undefined;
   if (bundle) {
     // The reader uses the managed plain PDF. An explicit archive download also
     // includes the companions, even after a browser or filesystem PDF edit.
@@ -183,7 +183,7 @@ async function attachment(req: IncomingMessage, res: ServerResponse, id: string,
       try {
         prepared.verify();
         const owner = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
-        const current = pdfBundle(db, id);
+        const current = pdfBundle(db, id, dataDir);
         if (currentStamp(path) !== original || owner?.path !== row.path || !isDeepStrictEqual(current, bundle)) {
           throw new RequestError(409, 'Attachment changed. Retry the download.');
         }

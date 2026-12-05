@@ -4,6 +4,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { constants, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { pdfBundle } from './pdf-bundle.ts';
 import { RetryMergeError } from './library.ts';
 import { existingManagedFile, fileStamp } from './managed-files.ts';
 
@@ -27,7 +28,11 @@ type Candidate = FileRow & PinnedFile & {
   memberStamps?: Map<string, string>;
 };
 
-function filesFor(db: DatabaseSync, keys: string[]): FileRow[] {
+function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
+  for (const { id } of db.prepare(`SELECT w.id FROM json_each(?) s JOIN web_attachment_owners a ON a.owner=s.value
+      JOIN zotero_pdf_working w ON w.id=a.id WHERE a.deleted=0`).all(JSON.stringify(keys))) {
+    pdfBundle(db, String(id), root);
+  }
   // One snapshot covers each source, its attachments, and all registered companion paths.
   const rows = db.prepare(`SELECT a.id,a.path,a.owner,coalesce(w.primary_path,b.primary_path) AS primaryMember,
     w.id AS workingID,b.path AS legacyPath,b.sha256 AS legacyHash,m.member,m.path AS memberPath
@@ -80,7 +85,7 @@ async function digest(file: PinnedFile, buffer: Buffer, signal?: AbortSignal) {
 // Read bytes before taking the SQLite write lock. A changed file or selection
 // invalidates the comparison before any metadata or filesystem cleanup commits.
 export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
-  const rows = filesFor(db, keys);
+  const rows = filesFor(db, keys, root);
   const sizes = new Map<bigint, Candidate[]>();
   for (const row of rows) {
     try {
@@ -138,7 +143,7 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
   return {
     duplicates,
     verify() {
-      if (!isDeepStrictEqual(filesFor(db, keys), rows)) changed();
+      if (!isDeepStrictEqual(filesFor(db, keys, root), rows)) changed();
       for (const group of sizes.values()) {
         for (const file of group) {
           try {

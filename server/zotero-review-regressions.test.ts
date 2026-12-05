@@ -862,7 +862,7 @@ test('recompression, legacy receipts and companion edits compare the logical PDF
   assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
   const replacement = String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=?').get(a)!.path);
   assert.equal(readFileSync(join(f.dir, replacement), 'utf8'), 'remote conflict');
-  assert.equal(existsSync(path), false);
+  assert.equal(replacement, member);
 });
 
 test('recovery of an interrupted cloud intake removes its companions and preserves a replacement PDF', async t => {

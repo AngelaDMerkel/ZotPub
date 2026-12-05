@@ -1,4 +1,4 @@
-import { bundlePayload, discardBundleStage, extractBundle, inspectBundle, pdfBundle, queueBundleRemoval, remoteBundleTree, type BundleDigest, type ExtractedBundle } from './pdf-bundle.ts';
+import { bundlePayload, discardBundleStage, extractBundle, inspectBundle, pdfBundle, placeCompanions, queueBundleRemoval, remoteBundleTree, type BundleDigest, type ExtractedBundle } from './pdf-bundle.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type BigIntStats,
@@ -600,7 +600,7 @@ async function download(
         db.prepare('INSERT INTO zotero_sync_bundle_stages VALUES(?)').run(stage!);
       });
       extracted = await extractBundle(dest, pkg.primary, join(realpathSync(dir), pdfPart), dir, id, stage, client.signal);
-      incoming = await inspectBundle(dir, join(dir, pdfPart), { ...extracted, kind: 'working', id }, client.signal);
+      incoming = await inspectBundle(dir, join(dir, pdfPart), { ...extracted, directory: undefined, kind: 'working', id }, client.signal);
       if (extracted.source_sha256 !== strong || extracted.source_md5 !== archiveMD5 ||
           incoming.tree !== extracted.source_tree || incoming.primaryMd5 !== row.data.md5) {
         throw new Error('Extracted PDF bundle checksum mismatch.');
@@ -648,6 +648,7 @@ async function download(
           const { primary_path, source_sha256, source_md5, source_tree, members } = extracted;
           db.prepare('INSERT INTO zotero_pdf_working(id,primary_path,source_sha256,source_md5,source_tree) VALUES(?,?,?,?,?)')
             .run(id, primary_path, source_sha256, source_md5, source_tree);
+          db.prepare('INSERT INTO zotero_pdf_directories VALUES(?,?) ON CONFLICT(id) DO NOTHING').run(id, extracted.directory!);
           const insert = db.prepare('INSERT INTO zotero_pdf_members(id,member,path,sha256) VALUES(?,?,?,?)');
           for (const m of members) insert.run(id, m.member, m.path, m.sha256);
           db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
@@ -695,7 +696,10 @@ async function download(
   if (extracted && pdfPart && incoming) {
     // Dropping the staging hardlinks changes ctimes. Verify the bytes once more
     // before caching these stamps for future cloud deletion/first-review checks.
-    const verified = await inspectBundle(dir, join(dir, pdfPart), { ...extracted, kind:'working', id }, client.signal);
+    if (extracted.pendingPlacement) {
+      await placeCompanions(dir, id);
+    }
+    const verified = await inspectBundle(dir, join(dir, pdfPart), pdfBundle(db, id, dir)!, client.signal);
     db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
       .run(id, verified.stamp, verified.primaryMd5, verified.tree);
   }
@@ -820,7 +824,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
-        const bundle = pdfBundle(db,id);
+        const bundle = pdfBundle(db, id, dir);
         if (bundle && !file) throw new Error('The primary PDF is missing for ' + id);
         const cached = bundle && db.prepare('SELECT stamp,md5,sha FROM zotero_sync_digests WHERE key=?').get(id) as BundleDigest | undefined;
         const prepared = bundle && file ? await inspectBundle(dir, file, bundle, client.signal, cached) : undefined;

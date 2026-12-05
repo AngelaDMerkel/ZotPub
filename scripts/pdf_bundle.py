@@ -37,6 +37,9 @@ def initialize(db):
         id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE, member TEXT NOT NULL,
         path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, PRIMARY KEY(id,member))''')
 
+    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_directories(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, path TEXT NOT NULL UNIQUE)''')
+
 
 class MissingPrimary(ValueError):
     pass
@@ -214,6 +217,43 @@ def inspect_archive(source, primary, *, as_primary=None):
         return {'tree': tree_digest(checks)}
 
 
+def place_companions(db, root, key):
+    """Publish a committed replacement into its existing owner directory.
+
+    The database always names a readable copy. An interrupted hard-link publication
+    resumes from the same inode, and an unrelated filesystem occupant is preserved.
+    """
+    with pdf_naming.locked(db):
+        package = manifest(db, key)
+        if not package:
+            return
+        folder = companion_directory(db, root, key, package['members'], persist=True)
+        if not folder:
+            return
+        for member in package['members']:
+            source = member['path']
+            if source.startswith(folder + '/'):
+                continue
+            parts = source.split('/', 3)
+            if (len(parts) != 4 or parts[:2] != ['files', 'companions']
+                    or parts[3] not in (member['member'], physical_alias(member['member']))):
+                raise ValueError(f'{key}: invalid incoming companion path')
+            target = folder + '/' + parts[3]
+            with pdf_naming.parent_fd(root, source) as (old, src), pdf_naming.parent_fd(root, target, create=True) as (new, dst):
+                original = pdf_naming.entry(old, src)
+                pdf_naming.identity(original)
+                try:
+                    os.link(src, dst, src_dir_fd=old, dst_dir_fd=new, follow_symlinks=False)
+                    os.fsync(new)
+                except FileExistsError:
+                    pass
+                if not os.path.samestat(original, os.stat(dst, dir_fd=new, follow_symlinks=False)):
+                    raise ValueError(f'{key}: restore or move the conflicting companion at {target}')
+                db.execute('UPDATE zotero_pdf_members SET path=? WHERE id=? AND path=?', (target, key, source))
+                queue_archive(db, source, os.stat(src, dir_fd=old, follow_symlinks=False))
+    clean_archives(db, root)
+
+
 def manifest(db, key):
     row = db.execute('SELECT primary_path,source_sha256,source_md5,source_tree FROM zotero_pdf_working WHERE id=?',
                      (key,)).fetchone()
@@ -229,6 +269,84 @@ def physical_alias(member):
     # On a case-insensitive NAS, logical asset directories (e.g. assets/ and
     # ASSETS/) may collide. Isolate every file in this package, retaining its basename.
     return '.members/' + hashlib.sha256(member.encode()).hexdigest() + '/' + PurePosixPath(member).name
+
+
+def companion_directory(db, root, key, entries, *, persist):
+    if persist and not pdf_naming.has_table(db, 'zotero_pdf_directories'):
+        initialize(db)
+    if pdf_naming.has_table(db, 'zotero_pdf_directories'):
+        owned = db.execute('SELECT path FROM zotero_pdf_directories WHERE id=?', (key,)).fetchone()
+        if owned:
+            checked_token(owned[0])
+            return owned[0]
+    roots = {entry['path'].split('/', 3)[2] for entry in entries
+             if re.fullmatch(r'files/companions/[a-zA-Z0-9_-]{1,128}/.+', entry['path'])}
+    if len(roots) == 1:
+        folder = 'files/companions/' + roots.pop()
+        if (any(not entry['path'].startswith(folder + '/') for entry in entries)
+                or db.execute('SELECT 1 FROM zotero_pdf_members WHERE id<>? AND path GLOB ? LIMIT 1',
+                              (key, folder + '/*')).fetchone()):
+            return None
+    elif not entries and persist:
+        folder = 'files/companions/' + stage_token(key)
+        with pdf_naming.parent_fd(root, folder, create=True) as (fd, name):
+            os.mkdir(name, 0o700, dir_fd=fd)
+            os.fsync(fd)
+    else:
+        return None
+    if persist:
+        db.execute('INSERT INTO zotero_pdf_directories VALUES(?,?)', (key, folder))
+    return folder
+
+
+def discover_companions(db, root, key, *, persist=True):
+    """Keep absent entries so an incomplete mount never authorizes an online deletion.
+
+    A blank source SHA identifies a file that did not come from the original archive.
+    """
+    package = manifest(db, key)
+    if not package:
+        return []
+    registered = package['members']
+    folder = companion_directory(db, root, key, registered, persist=persist)
+    if not folder:
+        return registered
+    known = {entry['path'] for entry in registered}
+    # Directory enumeration on macOS can return a different canonical spelling.
+    physical = {nfc(path) for path in known}
+    names = {nfc(entry['member']) for entry in registered} | {nfc(package['primary_path'])}
+    added = []
+    def visit(fd, prefix):
+        for entry in os.scandir(fd):
+            name = prefix + entry.name
+            path = folder + '/' + name
+            if nfc(path) in physical:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                child = os.open(entry.name, DIRECTORY, dir_fd=fd)
+                try:
+                    visit(child, name + '/')
+                finally:
+                    os.close(child)
+            elif entry.is_file(follow_symlinks=False):
+                storage.safe_name(name)
+                if nfc(name) in names:
+                    raise ValueError(f'{key}: companion name conflicts with an existing member ({name})')
+                names.add(nfc(name))
+                added.append(dict(member=name, path=path, sha256=''))
+                if len(names) > 100000:
+                    raise ValueError(f'{key}: too many PDF companions')
+    try:
+        with pdf_naming.parent_fd(root, folder + '/probe') as (fd, _):
+            visit(fd, '')
+    except FileNotFoundError:
+        return registered
+    if added:
+        check_topology([package['primary_path'], *(r['member'] for r in registered + added)])
+        if persist:
+            db.executemany('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)',
+                           ((key, r['member'], r['path'], '') for r in added))
+    return sorted(registered + added, key=lambda r: r['member'])
 
 
 def working_paths(db, key, package):
@@ -247,6 +365,7 @@ def working_paths(db, key, package):
 
 def current_signature(db, root, key):
     if pdf_naming.has_table(db, 'zotero_pdf_working') and (package := manifest(db, key)):
+        package['members'] = discover_companions(db, root, key, persist=False)
         paths = working_paths(db, key, package)
         del paths[package['primary_path']]
         checks, stamps = {}, {}
@@ -275,6 +394,7 @@ def pack(db, root, key, output, *, filename=None):
     if package is None:
         raise ValueError('Missing working PDF manifest.')
     primary = package['primary_path']
+    package['members'] = discover_companions(db, root, key, persist=False)
     paths = working_paths(db, key, package)
     renamed = primary
     if filename is not None:
@@ -344,11 +464,14 @@ def open_new(fd, name):
     return os.fdopen(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd), 'wb')
 
 
-def prune_companions(root, relative):
+def prune_companions(root, relative, db=None):
     parts = relative.split('/')
     if parts[:2] != ['files', 'companions']:
         return
     for end in range(len(parts) - 1, 2, -1):
+        if db is not None and end == 3 and pdf_naming.has_table(db, 'zotero_pdf_directories') and db.execute(
+                'SELECT 1 FROM zotero_pdf_directories WHERE path=?', ('/'.join(parts[:end]),)).fetchone():
+            break
         try:
             with pdf_naming.parent_fd(root, '/'.join(parts[:end])) as (fd, name):
                 os.rmdir(name, dir_fd=fd)
@@ -388,7 +511,7 @@ def read_plan(fd, token, items):
     folder, targets = plan['directory'], plan['files']
     for slot, path in targets:
         if (not re.fullmatch(r'[0-9]+', slot) or not (path == 'files/import-pdf-' + token + '.pdf'
-                or path.startswith('files/companions/' + token + '/'))):
+                or path.startswith(('files/companions/' + token + '/', 'files/companions/.incoming-' + token + '/')))):
             raise ValueError('Invalid publication path')
         storage.safe_name(path)
     return folder, targets
@@ -451,10 +574,9 @@ def verify_stage(root, fd, token, items):
     return folder, targets
 
 
-def owns_companion_directory(root, fd, token, folder, targets):
+def owns_companion_directory(root, fd, relative, folder, targets):
     if not folder:
         return False
-    relative = 'files/companions/' + token
     try:
         with pdf_naming.parent_fd(root, relative) as (parent, basename):
             info = pdf_naming.entry(parent, basename)
@@ -481,7 +603,9 @@ def finish_stage(db, root, token):
         try:
             items = set(os.listdir(fd))
             folder, targets = verify_stage(root, fd, token, items)
-            owned_folder = owns_companion_directory(root, fd, token, folder, targets)
+            private = 'files/companions/.incoming-' + token
+            directory = private if any(p.startswith(private + '/') for _, p in targets) else 'files/companions/' + token
+            owned_folder = owns_companion_directory(root, fd, directory, folder, targets)
         except UnverifiedStage:
             raise
         except (OSError, TypeError, KeyError, ValueError) as exc:
@@ -491,7 +615,9 @@ def finish_stage(db, root, token):
                 continue
             pinned_publication(root, fd, slot, path, unlink=True)
             if owned_folder:
-                prune_companions(root, path)
+                prune_companions(root, path, db)
+        if owned_folder:
+            prune_companions(root, directory + '/probe', db)
         witness = 'owner-' + token
         for name in items - {'owner', witness}:
             os.unlink(name, dir_fd=fd)
@@ -525,15 +651,17 @@ def recover_stages(db, root, *, errors=None):
                             errors.append(str(exc))
 
 
-def install_members(root, key, source, primary, *, token=None, primary_target=None):
+def install_members(root, key, source, primary, *, token=None, primary_target=None, owned=None):
     """Prepare, verify, then link files without replacing any existing path.
 
     Persist the complete publication plan before the first link. The caller
     owns the SQL transaction or has already journaled the sync stage token.
     """
     token = token or stage_token(key)
-    parent = 'files/companions/' + token
-    checked_token(parent)
+    checked_token('files/companions/' + token)
+    if owned:
+        checked_token(owned)
+    parent = 'files/companions/' + ('.incoming-' if owned else '') + token
     with stage_folder(root, token, create=True) as fd:
         with open_new(fd, 'owner') as owner:
             owner.write(owner_bytes(token))
@@ -578,9 +706,9 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
             raise ValueError('PDF archive changed during extraction.')
         result = dict(primary_path=primary, md5=primary_md5, sha256=checks[primary],
                       source_sha256=original_hashes['sha256'], source_md5=original_hashes['md5'],
-                      source_tree=tree_digest(checks), members=companions)
+                      source_tree=tree_digest(checks), members=companions, directory=owned or parent, pendingPlacement=bool(owned))
         folder_id = None
-        if companions:
+        if companions or not owned:
             with pdf_naming.parent_fd(root, parent, create=True) as (directory, name):
                 os.mkdir(name, 0o700, dir_fd=directory)
                 info = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -612,6 +740,7 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
 
 
 def record(db, key, result):
+    db.execute('INSERT INTO zotero_pdf_directories VALUES(?,?) ON CONFLICT(id) DO NOTHING', (key, result['directory']))
     db.execute('INSERT INTO zotero_pdf_working VALUES(?,?,?,?,?)',
                (key, result['primary_path'], result['source_sha256'], result['source_md5'], result['source_tree']))
     db.executemany('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)',
@@ -622,7 +751,8 @@ def materialize(db, root, key, source, primary):
     if not db.in_transaction:
         raise ValueError('Working file publication requires a transaction.')
     with Path(source).open('rb') as handle:
-        result = install_members(root, key, handle, primary)
+        owned = db.execute('SELECT path FROM zotero_pdf_directories WHERE id=?', (key,)).fetchone()
+        result = install_members(root, key, handle, primary, owned=owned[0] if owned else None)
     record(db, key, result)
     return result
 
@@ -666,6 +796,7 @@ def clean_archives(db, root):
                         if entry and stat.S_ISREG(entry.st_mode) and receipt_identity(entry) == identity:
                             os.unlink(basename, dir_fd=fd)
                             os.fsync(fd)
+                            prune_companions(root, relative, db)
                 except FileNotFoundError:
                     pass
                 except OSError:
@@ -745,9 +876,17 @@ def migrate(db, root, *, only_keys=None, errors=None):
     root = Path(root)
     with pdf_naming.locked(db):
         initialize(db)
+        for key, in db.execute('SELECT id FROM zotero_pdf_working').fetchall():
+            companion_directory(db, root, key, manifest(db, key)['members'], persist=True)
     failures = []
     recover_stages(db, root, errors=failures)
     clean_archives(db, root)
+    for key, in db.execute('SELECT DISTINCT m.id FROM zotero_pdf_members m JOIN zotero_pdf_directories d USING(id) '
+                            "WHERE m.path NOT GLOB d.path || '/*'").fetchall():
+        try:
+            place_companions(db, root, key)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            failures.append(f'{key}: {exc}')
     keys = legacy_keys(db)
     count = 0
     for key in sorted(keys if only_keys is None else keys.intersection(only_keys)):
@@ -786,6 +925,7 @@ def main():
     modes.add_argument('--split', nargs=3, metavar=('ARCHIVE', 'PRIMARY_PATH', 'OUTPUT_PDF'))
     modes.add_argument('--render', nargs=4, metavar=('ARCHIVE', 'PRIMARY_PATH', 'CURRENT_PDF', 'OUTPUT'))
     modes.add_argument('--extract', nargs=5, metavar=('ARCHIVE', 'PRIMARY_PATH', 'OUTPUT_PDF', 'DATA_ROOT', 'KEY'))
+    modes.add_argument('--place', nargs=2, metavar=('DATA_ROOT', 'KEY'))
     modes.add_argument('--pack', nargs=3, metavar=('DATA_ROOT', 'KEY', 'OUTPUT'))
     modes.add_argument('--inspect', nargs=2, metavar=('ARCHIVE', 'PRIMARY_PATH'))
     modes.add_argument('--discard-stage', nargs=2, metavar=('DATA_ROOT', 'STAGE_DIR'))
@@ -806,6 +946,12 @@ def main():
         if errors:
             print(json.dumps(result))
             parser.exit(1, 'Some PDF archives could not be materialized: ' + ' / '.join(errors[:5]) + '\n')
+    elif args.place:
+        data, key = args.place
+        root = Path(data).resolve(strict=True)
+        with database(root) as db:
+            place_companions(db, root, key)
+        result = {}
     elif args.pack:
         data, key, output = args.pack
         root = Path(data).resolve(strict=True)
@@ -832,8 +978,12 @@ def main():
         target = 'files/import-pdf-' + token + '.pdf'
         if Path(dest).parent.resolve(strict=True) / Path(dest).name != root / target:
             parser.error('--extract output must match its registered PDF stage')
+        with database(root, readonly=True) as db:
+            owned = (db.execute('SELECT path FROM zotero_pdf_directories WHERE id=?', (key,)).fetchone()
+                     if pdf_naming.has_table(db, 'zotero_pdf_directories') else None)
         with Path(source).open('rb') as handle:
-            result = install_members(root, key, handle, primary, token=token, primary_target=target)
+            result = install_members(root, key, handle, primary, token=token, primary_target=target,
+                                     owned=owned[0] if owned else None)
     elif args.render:
         source, primary, current, output = args.render
         render(source, primary, Path(current), Path(output))

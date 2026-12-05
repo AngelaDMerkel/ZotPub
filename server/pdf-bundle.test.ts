@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,23 +50,26 @@ test('merges compare working member names and current bytes; cleanup only remove
   const differentPath = workingMember(db, different);
   const equalPath = workingMember(db, equal);
   writeFileSync(join(root, differentPath), 'rewritten on the NAS');
-  const unrelated = join(dirname(join(root, equalPath)), 'unregistered.txt');
-  writeFileSync(unrelated, 'outside the manifest');
+  const extra = join(dirname(join(root, differentPath)), 'new.txt');
+  writeFileSync(extra, 'added to the working directory');
   const items = ['AAA','BBB','CCC','DDD','EEE'].map(key => ({key, version: objectVersion(db, 'items', key)}));
   await mergeItems(db, {items}, root);
   cleanDeletedFiles(db, root);
   assert.deepEqual(db.prepare('SELECT id FROM attachments ORDER BY id').all().map(r => r.id), [keep, different, plain, renamed]);
   assert.equal(existsSync(join(root, equalPath)), false);
-  assert.equal(readFileSync(unrelated, 'utf8'), 'outside the manifest');
+  assert.equal(readFileSync(extra, 'utf8'), 'added to the working directory');
+  assert.ok(db.prepare('SELECT 1 FROM zotero_pdf_members WHERE id=? AND member=?').get(different, 'data/new.txt'));
   const keepMember = workingMember(db, keep);
   writeFileSync(join(root, keepMember), 'edited companion');
   writeFileSync(join(root, 'files/' + keep + '.pdf'), '%PDF-1.7 edited primary');
-  const rendered = await bundlePayload(root, join(root, 'files/' + keep + '.pdf'), pdfBundle(db,keep)!);
+  const paperGroup = String(db.prepare('SELECT path FROM zotero_pdf_directories WHERE id=?').get(keep)!.path);
+  writeFileSync(join(root, paperGroup, 'analysis.csv'), '1,2');
+  const rendered = await bundlePayload(root, join(root, 'files/' + keep + '.pdf'), pdfBundle(db,keep,root)!);
   try {
     const bytes = execFileSync('python3', ['-c',
-      "import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps([z.read('document.pdf').decode(),z.read('data/notes.txt').decode()]))",
+      "import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps([z.read('document.pdf').decode(),z.read('data/notes.txt').decode(),z.read('analysis.csv').decode()]))",
       rendered.path], {encoding: 'utf8'});
-    assert.deepEqual(JSON.parse(bytes), ['%PDF-1.7 edited primary','edited companion']);
+    assert.deepEqual(JSON.parse(bytes), ['%PDF-1.7 edited primary','edited companion','1,2']);
   } finally { await rendered.close(); }
   assert.equal(existsSync(rendered.path), false);
   const req = new Request('http://local/users/1/items/' + keep, {method: 'DELETE',
@@ -177,6 +180,38 @@ test('a replacement during cloud publication leaves the managed pair and replace
   assert.equal(workingMember(f.db, id), companionPath);
   assert.equal(readFileSync(join(f.dir, String(original)), 'utf8'), primary);
   assert.equal(readFileSync(join(f.dir, companionPath), 'utf8'), 'external replacement');
+});
+
+test('sync includes a new NAS companion, holds a missing member and resumes after restoration', async t => {
+  const f = fixture(t, true), id = 'ATTACH22', zip = join(f.dir, 'original.zip'), primary = '%PDF-working';
+  execFileSync('python3', ['-c',
+    'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("paper.pdf",sys.argv[2]); z.writestr("notes.txt","source")',
+    zip, primary]);
+  f.cloud.save(id, { itemType:'attachment', linkMode:'imported_file', filename:'paper.pdf', contentType:'application/pdf',
+    md5:createHash('md5').update(primary).digest('hex') });
+  f.cloud.compressed.add(id);
+  f.cloud.files.set(id, readFileSync(zip));
+  assert.equal((await f.first()).phase, 'Up to date');
+  const member = join(f.dir, workingMember(f.db, id)), folder = dirname(member);
+  mkdirSync(join(folder, 'new'));
+  writeFileSync(join(folder, 'new', 'results.csv'), 'added');
+  symlinkSync(zip, join(folder, 'external'));
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const online = f.cloud.files.get(id)!;
+  const local = join(f.dir, 'sent.zip');
+  writeFileSync(local, online);
+  const names = execFileSync('python3', ['-c',
+    'import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps(sorted(z.namelist())))', local], {encoding:'utf8'});
+  assert.deepEqual(JSON.parse(names), ['new/results.csv', 'notes.txt', 'paper.pdf']);
+  unlinkSync(member);
+  writeFileSync(join(folder, 'another.csv'), 'newer');
+  await f.restart();
+  assert.match((await f.run()).detail, /Missing companion.*ATTACH22.*notes.txt/);
+  assert.deepEqual(f.cloud.files.get(id), online);
+  writeFileSync(member, 'restored');
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.notDeepEqual(f.cloud.files.get(id), online);
 });
 
 test('cloud transfer preserves the original package when a PDF bundle layout cannot be materialized', async t => {

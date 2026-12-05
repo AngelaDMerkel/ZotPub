@@ -70,12 +70,13 @@ export function isManagedFileReferenced(db: DatabaseSync, relative: string) {
     UNION ALL SELECT 1 FROM zotero_pdf_members WHERE path=? LIMIT 1`).get(relative, relative, relative);
 }
 
-function pruneCompanionDirectories(root: string, relative: string) {
+function pruneCompanionDirectories(db: DatabaseSync, root: string, relative: string) {
   if (!relative.startsWith('files/companions/')) return;
   const base = join(realpathSync(root), 'files', 'companions');
   for (let dir = dirname(join(realpathSync(root), relative)); dir.startsWith(base + sep); dir = dirname(dir)) {
     try {
-      if (realpathSync(dir) !== dir) return;
+      if (realpathSync(dir) !== dir || db.prepare('SELECT 1 FROM zotero_pdf_directories WHERE path=?')
+        .get(dir.slice(realpathSync(root).length + 1))) return;
       rmdirSync(dir); // Only remove an empty directory. A user's other files stay in place.
     } catch {
       return;
@@ -98,7 +99,7 @@ export function cleanDeletedFiles(db: DatabaseSync, root: string) {
           const file = existingManagedFile(root, path);
           if (matchesIdentity(lstatSync(file, { bigint: true }), String(row.identity))) {
             unlinkSync(file);
-            pruneCompanionDirectories(root, path);
+            pruneCompanionDirectories(db, root, path);
           }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof RequestError)) {

@@ -74,7 +74,7 @@ export function estimateTransfers(
         }
       }
     }
-    const bundle = pdfBundle(db,id);
+    const bundle = pdfBundle(db, id, dir);
     let stamp = stat ? fileStamp(stat) : '';
     let transferSize = Number(stat?.size ?? 0);
     if (bundle && file && stat) {

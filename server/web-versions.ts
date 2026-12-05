@@ -39,6 +39,8 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_pdf_members(
       id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE,member TEXT NOT NULL,
       path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,PRIMARY KEY(id,member));
+    CREATE TABLE IF NOT EXISTS zotero_pdf_directories(
+      id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
     CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);

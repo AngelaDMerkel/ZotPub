@@ -75,6 +75,24 @@ class WorkingPDF(unittest.TestCase):
         self.assertEqual(bundle.migrate(self.db, self.root, errors=errors), 0)
         self.assertEqual(len(errors), 2)
 
+    def test_empty_package_owns_a_directory_and_discovers_nested_files(self):
+        self.seed('EMPTY', {})
+        self.assertEqual(bundle.migrate(self.db, self.root), 1)
+        folder, = self.db.execute("SELECT path FROM zotero_pdf_directories WHERE id='EMPTY'").fetchone()
+        nested = self.root / folder / 'data'
+        nested.mkdir()
+        new = nested / 'résumé.csv'
+        new.write_bytes(b'current')
+        with self.db:
+            rows = bundle.discover_companions(self.db, self.root, 'EMPTY')
+        out = self.root / 'current.zip'
+        bundle.pack(self.db, self.root, 'EMPTY', out)
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.read(rows[0]['member']), b'current')
+        new.unlink()
+        self.assertEqual(bundle.discover_companions(self.db, self.root, 'EMPTY'), rows)
+        self.assertTrue((self.root / folder).is_dir())
+
     def test_interrupted_publication_retries_without_deleting_replacement_files(self):
         archive = self.seed('PAPER', {'first.txt': b'first', 'nested/second.txt': b'second'})
         worker = """
