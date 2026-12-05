@@ -1,16 +1,17 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { constants, lstatSync, realpathSync, statSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { existingManagedFile, queueFileRemoval } from './managed-files.ts';
-import { RequestError, storedItemData, transaction } from './library.ts';
+import { currentStamp, existingManagedFile, fileStamp, queueFileRemoval, syncDirectory } from './managed-files.ts';
+import { ensureAttachmentOwner, RequestError, transaction } from './library.ts';
+import { currentIndex } from './web-read.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
 const maxBytes = 128 * 1024 * 1024;
 const configured = new WeakSet<DatabaseSync>();
-const active = new Set<string>();
+const active = new Map<string, string>();
 type Upload = {
   token: string;
   item: string;
@@ -20,6 +21,8 @@ type Upload = {
   mtime: number;
   path: string;
   previous: string | null;
+  previous_md5: string | null;
+  ready_stamp: string | null;
   phase: string;
   expires: number;
   version: number | null;
@@ -43,6 +46,14 @@ function discard(path: string) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 }
+function partIdentity(info: BigIntStats) {
+  // Size and times change while receiving a part. Its creation identity remains stable.
+  return [info.dev, info.ino, info.birthtimeNs].join(':');
+}
+function discardPart(path: string, identity: string | null) {
+  const info = lstatSync(path, {bigint: true, throwIfNoEntry: false});
+  if (info && identity && partIdentity(info) === identity) discard(path);
+}
 function initialize(db: DatabaseSync) {
   if (configured.has(db)) return;
   ensureWebVersions(db);
@@ -53,17 +64,34 @@ function initialize(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_upload_parts(path TEXT PRIMARY KEY,expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS web_uploads_expiry ON web_uploads(expires);`,
   );
+  transaction(db, () => {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('web_uploads') WHERE name='previous_md5'").get()) {
+      db.exec(`ALTER TABLE web_uploads ADD COLUMN previous_md5 TEXT;
+        UPDATE web_uploads SET previous_md5=(SELECT h.md5 FROM web_file_hashes h
+          WHERE h.item=web_uploads.item AND h.path=web_uploads.previous) WHERE phase!='committed'`);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('web_upload_parts') WHERE name='identity'").get()) {
+      db.exec('ALTER TABLE web_upload_parts ADD COLUMN identity TEXT');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('web_uploads') WHERE name='ready_stamp'").get()) {
+      db.exec('ALTER TABLE web_uploads ADD COLUMN ready_stamp TEXT');
+    }
+  });
   configured.add(db);
 }
 function cleanup(db: DatabaseSync, dataDir: string) {
-  for (const row of db.prepare('SELECT path FROM web_upload_parts WHERE expires<unixepoch()').all()) {
-    discard(pathFor(dataDir, String(row.path)));
+  const activeParts = new Set(active.values());
+  for (const row of db.prepare('SELECT path,identity FROM web_upload_parts WHERE expires<unixepoch()').all()) {
+    if (activeParts.has(String(row.path))) continue;
+    discardPart(pathFor(dataDir, String(row.path)), row.identity as string | null);
     db.prepare('DELETE FROM web_upload_parts WHERE path=?').run(row.path);
   }
-  for (const row of db.prepare('SELECT token,path,phase FROM web_uploads WHERE expires<unixepoch()').all()) {
+  for (const row of db.prepare('SELECT token,path,phase,ready_stamp FROM web_uploads WHERE expires<unixepoch()').all()) {
     if (active.has(String(row.token))) continue;
-    if (row.phase !== 'committed' && !db.prepare('SELECT 1 FROM attachments WHERE path=?').get(row.path)) {
-      discard(pathFor(dataDir, String(row.path)));
+    if (row.phase === 'ready' && row.ready_stamp) {
+      const path = pathFor(dataDir, String(row.path));
+      const registered = db.prepare('SELECT 1 FROM attachments WHERE path=? UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?').get(row.path, row.path);
+      if (!registered && currentStamp(path) === row.ready_stamp) discard(path);
     }
     db.prepare('DELETE FROM web_uploads WHERE token=?').run(row.token);
   }
@@ -77,7 +105,9 @@ function claim(db: DatabaseSync, id: string, token: string): Upload {
   return row as unknown as Upload;
 }
 function target(db: DatabaseSync, key: string) {
-  const data = storedItemData(db, key);
+  const index = currentIndex(db), data = index.items.get(key)?.data;
+  // An unmigrated legacy attachment still has the ZIP itself as its only physical file.
+  if (index.files.get(key)?.pdfMember) fail(415, 'Restore the readable PDF before replacing its contents.');
   if (!data) fail(404, 'Attachment item not found.');
   if (
     data.itemType !== 'attachment' || !['imported_file', 'imported_url'].includes(data.linkMode) ||
@@ -90,10 +120,66 @@ function target(db: DatabaseSync, key: string) {
 }
 function stored(db: DatabaseSync, id: string) {
   return db.prepare(
-    `SELECT a.path,a.name,h.md5,o.name AS original FROM attachments a
+    `SELECT a.path,a.name,a.mime,a.item_id,h.md5,o.name AS original FROM attachments a
      LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path
      LEFT JOIN pdf_naming_originals o ON o.id=a.id WHERE a.id=?`,
   ).get(id);
+}
+// Read outside the writer transaction and compare the captured inode revision again when publishing.
+async function inspectPdf(path: string, signal: AbortSignal, requireSignature: boolean) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat({ bigint: true });
+    if (!info.isFile()) fail(415, 'Expected a regular PDF file.');
+    if (requireSignature) {
+      const signature = Buffer.alloc(5);
+      await handle.read(signature, 0, signature.length, 0);
+      if (!signature.equals(Buffer.from('%PDF-'))) fail(415, 'The existing file is not a plain PDF.');
+    }
+    const hash = createHash('md5');
+    for await (const chunk of handle.createReadStream({ autoClose: false, signal })) hash.update(chunk);
+    return { md5: hash.digest('hex'), stamp: fileStamp(info), bytes: Number(info.size) };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function verifyReplacement(db: DatabaseSync, dir: string, key: string, signal: AbortSignal) {
+  const previous = stored(db, key);
+  if (!previous) return;
+  target(db, key);
+  const relative = String(previous.path);
+  try {
+    const path = existingManagedFile(dir, relative);
+    const { md5, stamp } = await inspectPdf(path, signal, previous.mime !== 'application/pdf');
+    const check = (current: ReturnType<typeof stored>) => {
+      if (current?.path !== relative || currentStamp(path) !== stamp) fail(412, 'The attachment has changed.');
+      return stamp;
+    };
+    if (md5 !== previous.md5) {
+      transaction(db, () => {
+        check(stored(db, key));
+        setWebFileHash(db, key, relative, md5);
+      });
+    }
+    return check;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') fail(412, 'The attachment has changed.');
+    throw error;
+  }
+}
+
+async function stagedRevision(dir: string, upload: Upload, signal: AbortSignal) {
+  const path = pathFor(dir, upload.path);
+  try {
+    const info = lstatSync(path, {throwIfNoEntry: false});
+    if (!info?.isFile() || info.size !== upload.bytes) return;
+    const file = await inspectPdf(path, signal, true);
+    if (file.bytes === upload.bytes && file.md5 === upload.md5) return file.stamp;
+  } catch (error) {
+    if (!(error instanceof RequestError && error.status === 415)
+        && !['ENOENT', 'ELOOP'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
+  }
 }
 function precondition(req: Request, previous: ReturnType<typeof stored>) {
   const match = req.headers.get('if-match')?.replace(/^"|"$/g, '').toLowerCase();
@@ -115,31 +201,49 @@ function reply(db: DatabaseSync, status: number, data?: unknown, revision = webV
 }
 function metadata(db: DatabaseSync, id: string, file: { filename: string; md5: string; mtime: number }) {
   const now = new Date().toISOString();
-  const data = { ...storedItemData(db, id), filename: file.filename, contentType: 'application/pdf',
-    md5: file.md5, mtime: file.mtime, dateModified: now };
-  db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(JSON.stringify(data), now, id);
-  db.prepare('DELETE FROM web_file_data WHERE key=?').run(id);
-}
-function finish(db: DatabaseSync, dataDir: string, key: string, token: string, req: Request) {
-  const upload = claim(db, key, token);
-  if (upload.phase === 'committed') return reply(db, 204, undefined, upload.version!);
-  const item = target(db, key);
-  const existing = stored(db, key);
-  precondition(req, existing);
-  if ((existing?.path ?? null) !== upload.previous) fail(412, 'The attachment changed during upload.');
-  if (upload.phase !== 'ready' || !existsSync(pathFor(dataDir, upload.path))) {
-    fail(409, 'Upload the file contents first.');
+  const patch = JSON.stringify({ filename: file.filename, contentType: 'application/pdf', md5: file.md5,
+    mtime: file.mtime, dateModified: now });
+  const item = db.prepare('UPDATE items SET data=json_patch(data,?), updated=?,version=version+1 WHERE id=?')
+    .run(patch, now, id);
+  if (item.changes) {
+    db.prepare('UPDATE web_file_data SET data=json_patch(data,?) WHERE key=?').run(patch, id);
+  } else {
+    db.prepare(`INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=json_patch(data,excluded.data)`)
+      .run(id, patch);
   }
-  const parent = item.parentItem || key;
-  if (!db.prepare('SELECT 1 FROM items WHERE id=?').get(parent)) fail(409, 'Attachment parent was removed.');
+}
+function finish(
+  db: DatabaseSync, dataDir: string, key: string, upload: Upload,
+  parent: string, existing: ReturnType<typeof stored>, incomingStamp?: string, verifiedStamp?: string,
+) {
+  if ((existing?.path ?? null) !== upload.previous || (existing?.md5 ?? null) !== upload.previous_md5) {
+    fail(412, 'The attachment changed during upload.');
+  }
+  if (upload.phase !== 'ready') fail(409, 'Upload the file contents first.');
+  if (!incomingStamp || currentStamp(pathFor(dataDir, upload.path)) !== incomingStamp) {
+    // Preserve unexpected bytes. The next transfer supplies a fresh private path.
+    db.prepare("UPDATE web_uploads SET phase='pending',path=? WHERE token=?").run('files/' + randomUUID() + '.pdf', upload.token);
+    return reply(db, 409, { error: 'Staged PDF changed. Upload its contents again.' });
+  }
+  // Byte replacement preserves the existing attachment owner, including older file-only rows.
+  // New payloads can belong to a note that still lives in its parent's legacy JSON.
+  const owner = existing ? String(existing.item_id) : parent;
+  if (!ensureAttachmentOwner(db, owner)) fail(409, 'Attachment parent was removed.');
   db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,'application/pdf',?)
    ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime=excluded.mime,path=excluded.path,item_id=excluded.item_id`)
-    .run(key, parent, upload.filename, upload.path);
-  if (existing) queueFileRemoval(db, dataDir, String(existing.path));
+    .run(key, owner, upload.filename, upload.path);
+  if (existing) {
+    queueFileRemoval(db, dataDir, String(existing.path), verifiedStamp);
+    // The naming worker may place the new bytes back at the original year/name.
+    // A Desktop checksum receipt for the replaced primary must not authenticate the new file.
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_directory_files'").get()) {
+      db.prepare('DELETE FROM zotero_directory_files WHERE id=?').run(key);
+    }
+  }
   setWebFileHash(db, key, upload.path, upload.md5);
   metadata(db, key, upload);
   const version = objectVersion(db, 'items', key);
-  db.prepare("UPDATE web_uploads SET phase='committed',version=? WHERE token=?").run(version, token);
+  db.prepare("UPDATE web_uploads SET phase='committed',version=? WHERE token=?").run(version, upload.token);
   return reply(db, 204, undefined, version);
 }
 
@@ -159,12 +263,25 @@ export async function webUpload(
   const key = match[1], body = await req.text();
   if (Buffer.byteLength(body) > 8192) fail(413, 'Upload form is too large.');
   const form = new URLSearchParams(body);
+  const uploadKey = form.get('upload');
+  const matchHash = req.headers.has('if-match');
+  const pending = uploadKey === null ? undefined : claim(db, key, uploadKey);
+  const incomingStamp = pending?.phase === 'ready' ? await stagedRevision(dataDir, pending, req.signal) : undefined;
+  const needsHash = matchHash || (req.headers.get('if-none-match') === '*' && stored(db, key)?.md5 === null);
+  const checkFile = needsHash && pending?.phase !== 'committed'
+    ? await verifyReplacement(db, dataDir, key, req.signal)
+    : undefined;
   const result = transaction(db, () => {
     cleanup(db, dataDir);
-    if (form.has('upload')) return finish(db, dataDir, key, form.get('upload')!, req);
-    target(db, key);
+    const upload = uploadKey === null ? undefined : claim(db, key, uploadKey);
+    if (upload?.phase === 'committed') return reply(db, 204, undefined, upload.version!);
+    if (upload && pending?.path !== upload.path) fail(409, 'The staged PDF changed. Retry registration.');
+    const item = target(db, key);
     const existing = stored(db, key);
+    if (matchHash && !checkFile) fail(412, 'The attachment has changed.');
+    const stamp = checkFile?.(existing);
     precondition(req, existing);
+    if (upload) return finish(db, dataDir, key, upload, item.parentItem || key, existing, incomingStamp, stamp);
     const filename = form.get('filename') || '', md5 = (form.get('md5') || '').toLowerCase();
     const bytes = Number(form.get('filesize')), mtime = Number(form.get('mtime'));
     if (form.has('zipMD5') || form.has('zipFilename')) fail(415, 'ZIP uploads are unsupported.');
@@ -191,15 +308,16 @@ export async function webUpload(
     }
     const previous = existing?.path ?? null;
     const same = db.prepare(
-      "SELECT token FROM web_uploads WHERE item=? AND filename=? AND md5=? AND bytes=? AND mtime=? AND previous IS ? AND phase!='committed' LIMIT 1",
-    ).get(key, filename, md5, bytes, mtime, previous);
+      "SELECT token FROM web_uploads WHERE item=? AND filename=? AND md5=? AND bytes=? AND mtime=? AND previous IS ? AND previous_md5 IS ? AND phase!='committed' LIMIT 1",
+    ).get(key, filename, md5, bytes, mtime, previous, existing?.md5 ?? null);
     const token = same ? String(same.token) : randomBytes(32).toString('hex');
     if (!same) {
       const count = Number(
         db.prepare("SELECT count(*) n FROM web_uploads WHERE phase!='committed'").get()!.n,
       );
       if (count >= 64) fail(429, 'Too many pending uploads.');
-      db.prepare("INSERT INTO web_uploads VALUES(?,?,?,?,?,?,?,?,'pending',unixepoch()+3600,NULL)").run(
+      db.prepare(`INSERT INTO web_uploads(token,item,filename,md5,bytes,mtime,path,previous,previous_md5,phase,expires)
+        VALUES(?,?,?,?,?,?,?,?,?,'pending',unixepoch()+3600)`).run(
         token,
         key,
         filename,
@@ -208,6 +326,7 @@ export async function webUpload(
         mtime,
         'files/' + randomUUID() + '.pdf',
         previous,
+        existing?.md5 ?? null,
       );
     }
     const path = '/zapi/users/1/items/' + key + '/file/content/' + token;
@@ -240,15 +359,19 @@ export async function webUploadContent(
   const length = req.headers['content-length'];
   if (length !== undefined && Number(length) !== task.bytes) fail(400, 'Incorrect upload length.');
   if (active.has(token)) fail(409, 'Upload already in progress.');
-  const path = pathFor(dataDir, task.path);
   const verified = task.phase === 'ready';
-  const temp = 'files/' + randomUUID() + '.part';
+  const temp = 'files/' + randomUUID() + '.pdf';
+  let identity: string | null = null, published = false;
   const tempPath = pathFor(dataDir, temp);
-  if (!verified) db.prepare('INSERT INTO web_upload_parts VALUES(?,unixepoch()+3600)').run(temp);
-  active.add(token);
+  if (!verified) db.prepare('INSERT INTO web_upload_parts(path,expires) VALUES(?,unixepoch()+3600)').run(temp);
+  active.set(token, temp);
   let handle;
   try {
-    if (!verified) handle = await open(tempPath, 'wx', 0o600);
+    if (!verified) {
+      handle = await open(tempPath, 'wx', 0o600);
+      identity = partIdentity(await handle.stat({bigint:true}));
+      db.prepare('UPDATE web_upload_parts SET identity=? WHERE path=?').run(identity, temp);
+    }
     const hash = createHash('md5');
     let seen = 0, header = Buffer.alloc(0);
     // Leave the HTTP socket usable for a 4xx response after rejecting an oversized chunk.
@@ -265,26 +388,27 @@ export async function webUploadContent(
     }
     if (handle) {
       await handle.sync();
+      syncDirectory(join(dataDir, 'files'));
+      const revision = fileStamp(await handle.stat({bigint:true}));
       await handle.close();
       handle = undefined;
-      transaction(db, () => {
+      published = transaction(db, () => {
         const current = claim(db, key, token);
-        if (current.phase !== 'pending') return;
-        // Atomic across concurrent uploaders and a restart between linking and recording 'ready'.
-        try {
-          linkSync(tempPath, path);
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-        }
-        db.prepare("UPDATE web_uploads SET phase='ready' WHERE token=?").run(token);
+        if (current.phase !== 'pending') return false;
+        if (currentStamp(tempPath) !== revision) fail(409, 'Staged PDF changed. Retry the upload.');
+        // Transfer the staged path and its cleanup receipt atomically.
+        db.prepare("UPDATE web_uploads SET phase='ready',path=?,ready_stamp=? WHERE token=?")
+          .run(temp, revision, token);
+        db.prepare('DELETE FROM web_upload_parts WHERE path=?').run(temp);
+        return true;
       });
     }
     return reply(db, 201);
   } finally {
     active.delete(token);
     await handle?.close();
-    if (!verified) {
-      discard(tempPath);
+    if (!verified && !published) {
+      discardPart(tempPath, identity);
       db.prepare('DELETE FROM web_upload_parts WHERE path=?').run(temp);
     }
   }

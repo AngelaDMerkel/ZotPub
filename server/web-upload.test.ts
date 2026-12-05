@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
+import type { IncomingMessage } from 'node:http';
+import { fixture } from './test-support/zotero.ts';
+import { createPdfNaming } from './pdf-naming.ts';
+import { pdfBundle, bundlePayload } from './pdf-bundle.ts';
+import { webEntity } from './web-read.ts';
+import { webUpload, webUploadContent } from './web-upload.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,12 +131,48 @@ test('local PDF upload validates capability, integrity, ownership, versions and 
     }
     const next = await (await post(file, matching, updated)).json();
     assert.equal((await post(next.url, {}, newer)).status, 201);
-    assert.equal((await post(file, matching, new URLSearchParams({ upload: next.uploadKey }))).status, 204);
+    // An edit to the staged replacement must never retire the still-valid published PDF.
+    const staged = readdirSync(join(dir, 'files')).find(name => name.endsWith('.pdf'))!;
+    const damaged = Buffer.from(newer);
+    damaged[damaged.length - 1] ^= 1;
+    writeFileSync(join(dir, 'files', staged), damaged);
+    const finishNext = new URLSearchParams({ upload: next.uploadKey });
+    assert.equal((await post(file, matching, finishNext)).status, 409);
+    assert.deepEqual(readFileSync(namedPath), bytes);
+    assert.equal((await post(next.url, {}, newer)).status, 201);
+    const localEdit = Buffer.from(bytes);
+    localEdit[localEdit.length - 1] ^= 1;
+    writeFileSync(namedPath, localEdit);
+    const commitNext = new URLSearchParams({ upload: next.uploadKey });
+    assert.equal((await post(file, matching, commitNext)).status, 412);
+    assert.equal((await post(file, matching, form)).status, 412);
+    assert.deepEqual(readFileSync(namedPath), localEdit);
+    const refreshed = await (await fetch(base + '/zapi/users/1/items/PDFKEY01', { headers })).json();
+    const current = { ...matching, 'If-Match': refreshed.data.md5 };
+    assert.equal(current['If-Match'], createHash('md5').update(localEdit).digest('hex'));
+    assert.equal((await post(file, current, commitNext)).status, 412);
+    const replacement = await (await post(file, current, updated)).json();
+    assert.notEqual(replacement.uploadKey, next.uploadKey);
+    assert.equal((await post(replacement.url, {}, newer)).status, 201);
+    assert.equal((await post(file, current, new URLSearchParams({ upload: replacement.uploadKey }))).status, 204);
     assert.deepEqual(readFileSync(namedPath), newer);
     assert.deepEqual(readdirSync(join(dir, 'files', '2024')), ['Chen - 2024 - Article.pdf']);
     const latest = await (await fetch(base + '/zapi/users/1/items/PDFKEY01', { headers })).json();
     assert.equal(latest.data.note, 'Imported note');
     assert.equal(latest.data.mtime, Number(updated.get('mtime')));
+    const second = file.replace('PDFKEY01', 'PDFKEY02');
+    const waiting = await (await post(second, formHeaders, form)).json();
+    assert.equal((await post(waiting.url, {}, bytes)).status, 201);
+    const jobs = new DatabaseSync(join(dir, 'library.sqlite'));
+    try {
+      const row = jobs.prepare('SELECT path FROM web_uploads WHERE token=?').get(waiting.uploadKey)!;
+      const abandoned = join(dir, String(row.path));
+      writeFileSync(abandoned, 'NAS edit retained on expiration');
+      jobs.prepare('UPDATE web_uploads SET expires=unixepoch()-1 WHERE token=?').run(waiting.uploadKey);
+      const again = await (await post(second, formHeaders, form)).json();
+      assert.notEqual(again.uploadKey, waiting.uploadKey);
+      assert.equal(readFileSync(abandoned, 'utf8'), 'NAS edit retained on expiration');
+    } finally { jobs.close(); }
     const removed = await fetch(base + '/zapi/users/1/items/PDFKEY01', {
       method: 'DELETE',
       headers: { ...headers, 'If-Unmodified-Since-Version': String(latest.version) },
@@ -143,3 +186,60 @@ test('local PDF upload validates capability, integrity, ownership, versions and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const bundled of [false, true]) {
+  test('browser replacement preserves ' + (bundled ? 'an imported PDF and its companions' : 'a Connector PDF and its metadata'), async t => {
+    const f = fixture(t, false), naming = await createPdfNaming(f.db, f.dir);
+    const parent = 'PAPER222', id = 'ATTACH22';
+    const prior = Buffer.from('%PDF-source'), edited = Buffer.from('%PDF-edited');
+    const digest = (value: Buffer, algorithm = 'md5') => createHash(algorithm).update(value).digest('hex');
+    await f.write({ key: parent, itemType: 'book', title: 'Book' });
+    if (bundled) await f.write({ key: id, parentItem: parent, itemType: 'attachment', title: 'Publisher copy',
+      linkMode: 'imported_file', contentType: 'application/pdf', filename: 'original.pdf' });
+    const priorPath = 'files/original.pdf';
+    writeFileSync(join(f.dir, priorPath), prior);
+    f.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(id, parent, 'original.pdf',
+      bundled ? 'application/pdf' : 'application/octet-stream', priorPath);
+    const archive = 'files/original.zip', member = 'document/original.pdf';
+    if (bundled) {
+      execFileSync('python3', ['-c', `import sys,zipfile
+with zipfile.ZipFile(sys.argv[1],'w') as z:
+    z.write(sys.argv[2],sys.argv[3])
+    z.writestr('data/supplement.csv',b'1,2,3')`, join(f.dir, archive), join(f.dir, priorPath), member]);
+      f.db.prepare('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)')
+        .run(id, member, archive, digest(readFileSync(join(f.dir, archive)), 'sha256'), digest(prior));
+      f.db.exec('CREATE TABLE zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)');
+      f.db.prepare('INSERT INTO zotero_directory_files VALUES(?,?,?)').run(id, priorPath, digest(prior, 'sha256'));
+    } else {
+      await f.write({ key: id, title: 'Publisher copy', contentType: 'application/pdf' });
+    }
+    await naming.flush();
+    const post = (fields: Record<string, string>) => webUpload(new Request('http://nas/users/1/items/' + id + '/file',
+      { method: 'POST', headers: { 'If-Match': digest(prior) }, body: new URLSearchParams(fields) }), f.db, f.dir, naming.flush);
+    const auth = await (await post({ filename: 'updated.pdf', md5: digest(edited), filesize: String(edited.length), mtime: '5000' }))!.json();
+    const body = Object.assign(Readable.from([edited]), { headers: {} }) as unknown as IncomingMessage;
+    await webUploadContent(body, f.db, f.dir, id, auth.uploadKey);
+    assert.equal((await post({ upload: auth.uploadKey }))!.status, 204);
+    const { path } = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)!;
+    const saved = webEntity(f.db, 'items', id)!.data;
+    assert.equal(saved.parentItem, parent);
+    assert.equal(saved.title, 'Publisher copy');
+    assert.equal(saved.md5, digest(edited));
+    assert.equal(saved.mtime, 5000);
+    assert.deepEqual(readFileSync(join(f.dir, String(path))), edited);
+    if (bundled) {
+      const bundle = pdfBundle(f.db, id)!;
+      assert.equal(bundle.path, archive);
+      const result = await bundlePayload(f.dir, join(f.dir, String(path)), bundle);
+      try {
+        const entries = execFileSync('python3', ['-c', `import json,sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    print(json.dumps({n:z.read(n).decode() for n in z.namelist()}))`, result.path], {encoding:'utf8'});
+        assert.deepEqual(JSON.parse(entries), { [member]: edited.toString(), 'data/supplement.csv': '1,2,3' });
+      } finally { await result.close(); }
+      assert.equal(f.db.prepare('SELECT sha256 FROM zotero_directory_files WHERE id=?').get(id), undefined);
+    } else {
+      assert.equal(f.db.prepare('SELECT 1 FROM items WHERE id=?').get(id), undefined);
+    }
+  });
+}
