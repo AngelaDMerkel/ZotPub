@@ -61,7 +61,7 @@ The library image uses `http://translation:1969` for citation-file imports. Dock
 
 ## Sync with zotero.org
 
-The library container connects to Zotero over outbound HTTPS. Create a dedicated key with personal library, notes, and write access. Grant file access if you intend to transfer stored files. The server verifies the account and permissions and binds the first confirmed sync to the returned Zotero user ID. You can rotate the key for the same account. A key for another account pauses sync. [Zotero account keys](https://www.zotero.org/settings/keys) · [Zotero sync protocol](https://www.zotero.org/support/dev/web_api/v3/syncing)
+The library container connects to Zotero over outbound HTTPS. To sync My Library, use a dedicated key with personal library, notes and write access. Grant file access if you intend to transfer stored files. The server verifies the account and permissions and binds the first confirmed sync to the returned Zotero user ID. You can rotate the key for the same account. A key for another account pauses sync. [Zotero account keys](https://www.zotero.org/settings/keys) · [Zotero sync protocol](https://www.zotero.org/support/dev/web_api/v3/syncing)
 
 Put the key in `ZOTERO_API_KEY` in the library service's `.env`. Alternatively, mount a read-only secret and point `ZOTERO_API_KEY_FILE` at its path inside the container. A nonempty `ZOTERO_API_KEY` takes precedence. Only the availability flag is sent to the browser. With neither source configured, Settings, the toolbar, and the narrow menu omit sync.
 
@@ -72,6 +72,8 @@ Stored attachments transfer automatically when the key grants file access. A pre
 ### Groups
 
 Folder import matches each Desktop group’s permanent Zotero ID against the configured key’s current memberships. It checks the account, the group-specific or all-groups key grant, the account’s role in the group, and the group’s separate policies for editing records and files. A group requires full effective read and write permission for both records and files. Unmatched, partially authorized, or unverifiable groups appear as excluded in the import report. A later permission grant requires a new scan to include that group. Personal import proceeds independently.
+
+A key may have full access to a group without write access to My Library. In that case, select the imported group, enable sync in its existing settings, and confirm that group’s first comparison. This pairs the group independently. If access later becomes incomplete, its transfers pause and its local catalog and files are preserved.
 
 Each accepted group gets its own `groups/<groupID>/library.sqlite` and `groups/<groupID>/files/` under the host bind mount. Its records, attachment keys, merge history and cloud checkpoints are isolated from My Library and other groups. A group export carries the original group ID into Zotero Desktop. Keep the whole bind mount for a complete backup. Cloud access is rechecked for each group, and group sync addresses the group’s own API endpoint. [Zotero library endpoints](https://www.zotero.org/support/dev/web_api/v3/basics#user_and_group_library_urls) · [Group permissions](https://www.zotero.org/support/groups#library_settings)
 
