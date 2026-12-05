@@ -182,7 +182,32 @@ async function main() {
     await library.getByText('Attachments', { exact: true }).first().click();
     await library.getByText('Full Text PDF', { exact: true }).first().waitFor();
     if (ACCEPTANCE_SCREENSHOT) await library.screenshot({ path: ACCEPTANCE_SCREENSHOT });
-    console.log('Chrome capture passed: article, collection move, stable edited note, visible Web Library row, and PDF readback.');
+    // Use the shipped picker and reader. A populated srcdoc alone does not prove
+    // that theme initialization completed and the reader made the frame visible.
+    const snapshotName = 'Field specimen.html';
+    const marker = 'snapshot-fixture-code';
+    const snapshot = '<!doctype html><h1>Observed field specimen</h1><script>console.info("' + marker + '")</script>' +
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="console.info(&quot;' + marker + '&quot;)" width="0" height="0"></svg>';
+    await library.getByTitle('New Item', {exact:true}).first().click();
+    await library.locator('.dropdown-menu .btn-file').filter({hasText:'Upload File'}).locator('input').setInputFiles({
+      name:snapshotName, mimeType:'text/html', buffer:Buffer.from(snapshot),
+    });
+    await poll(async () => (await rows('/items/top')).find(row => row.data.title === snapshotName && row.links.enclosure),
+      'Snapshot upload did not finish');
+    await library.keyboard.press('Escape');
+    const readerPromise = context.waitForEvent('page');
+    await library.getByText(snapshotName, {exact:true}).first().dblclick();
+    const viewer = await readerPromise;
+    const logs = [];
+    viewer.on('console', message => logs.push({type:message.type(), text:message.text()}));
+    const reader = viewer.frameLocator('iframe[src$="/reader/reader.html"]');
+    const snapshotFrame = reader.frameLocator('.primary-view iframe.loaded');
+    await snapshotFrame.getByRole('heading', {name:'Observed field specimen'}).waitFor({state:'visible'});
+    assert.ok(logs.some(entry => /inline script.*Content Security Policy/i.test(entry.text)));
+    assert.ok(logs.some(entry => /event handler.*Content Security Policy/i.test(entry.text)));
+    assert.ok(!logs.some(entry => entry.type === 'info' && entry.text === marker));
+    await viewer.close();
+    console.log('Chrome capture passed: article, collection move, stable edited note, PDF readback, native HTML upload, and sandboxed snapshot rendering.');
   } finally {
     try {
       await context?.close();
