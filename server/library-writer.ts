@@ -13,7 +13,7 @@ export function writeItemRecord(db: DatabaseSync, key: string, data: Data, updat
   } catch (error) {
     // SQLite returns SQLITE_CONSTRAINT_TRIGGER for the shared writer's validation.
     if (error instanceof Error && 'errcode' in error && error.errcode === 1811) {
-      reject(error.message === 'Item metadata is too large' ? 413 : 400, error.message);
+      reject(400, error.message);
     }
     throw error;
   }
@@ -120,6 +120,11 @@ export function itemWrite(
   for (const prop of ['tags', 'creators']) {
     if (prop in data && !Array.isArray(data[prop])) reject(400, prop + ' must be an array');
   }
+  // Earlier captures used string tags. Normalize inherited values on an edit,
+  // while validating explicitly submitted tags against the API format.
+  if (!('tags' in change) && Array.isArray(data.tags)) {
+    data.tags = data.tags.map(tag => typeof tag === 'string' ? { tag } : tag);
+  }
   if ('tags' in data && !(data.tags as unknown[]).every((v) => typeof record(v).tag === 'string')) {
     reject(400, 'Invalid tag');
   }
@@ -142,15 +147,17 @@ export function itemWrite(
     const parentType = obj.data.itemType;
     const imageInNote = data.itemType === 'attachment' && data.linkMode === 'embedded_image';
     const ordinaryParent = !['note', 'annotation', 'attachment'].includes(String(parentType));
-    // Desktop can store a note under an attachment. Keep those notes editable
-    // under the same attachment when they are read back through either client.
-    const existingAttachmentNote = data.itemType === 'note' && parentType === 'attachment' &&
-      original.itemType === 'note' && original.parentItem === parentKey;
+    // Desktop permits attachment notes, and older standalone Connector PDFs
+    // store their bytes under a separate attachment wrapper. Keep those
+    // existing relationships editable without assigning a new item or file key.
+    const existingAttachmentChild = parentType === 'attachment' && original.parentItem === parentKey &&
+      original.itemType === data.itemType && (data.itemType === 'note' ||
+        (data.itemType === 'attachment' && file?.item_id === parentKey));
     const validParent = data.itemType === 'annotation'
       ? parentType === 'attachment'
       : imageInNote
       ? parentType === 'note'
-      : existingAttachmentNote || (['note', 'attachment'].includes(String(data.itemType)) && ordinaryParent);
+      : existingAttachmentChild || (['note', 'attachment'].includes(String(data.itemType)) && ordinaryParent);
     if (!validParent) reject(400, 'Invalid parent item type');
     if (data.itemType === 'annotation' && (original.itemType !== 'annotation' || original.parentItem !== parentKey)) {
       let contentType = obj.data.contentType;

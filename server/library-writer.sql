@@ -8,7 +8,6 @@ CREATE TEMP TRIGGER library_write_item INSTEAD OF INSERT ON library_item_write B
     WHEN NEW.id IS NULL OR NEW.id = '' THEN RAISE(ABORT, 'An item key is required')
     WHEN json_type(NEW.data, '$.itemType') IS NOT 'text' OR trim(NEW.data->>'$.itemType') = ''
       THEN RAISE(ABORT, 'An itemType is required')
-    WHEN length(CAST(NEW.data AS BLOB)) > 1048576 THEN RAISE(ABORT, 'Item metadata is too large')
     WHEN NEW.creating = 0 AND NOT EXISTS (SELECT 1 FROM items WHERE id=NEW.id)
       THEN RAISE(ABORT, 'Item no longer exists')
     WHEN NEW.data->>'$.parentItem' = NEW.id THEN RAISE(ABORT, 'Invalid parent item')
@@ -69,6 +68,5 @@ END;
 -- A legacy file can have attachment bytes and metadata without its own item row.
 CREATE TEMP VIEW library_file_metadata_write(id,data) AS SELECT NULL,NULL WHERE 0;
 CREATE TEMP TRIGGER library_write_file_metadata INSTEAD OF INSERT ON library_file_metadata_write BEGIN
-  SELECT CASE WHEN length(CAST(NEW.data AS BLOB)) > 1048576 THEN RAISE(ABORT, 'Item metadata is too large') END;
   INSERT INTO web_file_data(key,data) VALUES(NEW.id,NEW.data) ON CONFLICT(key) DO UPDATE SET data=excluded.data;
 END;

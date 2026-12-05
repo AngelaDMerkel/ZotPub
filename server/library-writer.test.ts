@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -38,9 +38,11 @@ test('Desktop import, Connector capture and Web API writes round-trip the same i
   `);
   desktop.close();
   const manifest = join(root, 'manifest.json');
-  writeFileSync(manifest, JSON.stringify({ files: [{ path: 'zotero.sqlite', size: statSync(sqlite).size }], deduplicateImports: false }));
-  const importDesktop = () => execFileSync('python3', [join(scripts, 'directory_import.py'), 'import',
-    '--source', source, '--data', root, '--manifest', manifest, '--report', join(root, 'report.json')]);
+  function importDesktop() {
+    writeFileSync(manifest, JSON.stringify({ files: [{ path: 'zotero.sqlite', size: statSync(sqlite).size }], deduplicateImports: false }));
+    execFileSync('python3', [join(scripts, 'directory_import.py'), 'import',
+      '--source', source, '--data', root, '--manifest', manifest, '--report', join(root, 'report.json')]);
+  }
   importDesktop();
 
   const childNote = '<p>Observation</p>';
@@ -97,4 +99,49 @@ test('Desktop import, Connector capture and Web API writes round-trip the same i
   assert.equal(webVersion(db), version);
   assert.equal(db.prepare("SELECT 1 FROM connector_sessions WHERE id='invalid'").get(), undefined);
   assert.deepEqual([...currentIndex(db).items.keys()].sort(), keys);
+
+  const changedSource = new DatabaseSync(sqlite);
+  t.after(() => changedSource.close());
+  // The bad parent is encountered after an independent new book and note.
+  changedSource.exec(`
+    INSERT INTO items VALUES (4,1,1,'NEXTBOOK','2025-01-02','2025-01-02'),
+      (5,2,1,'LONGNOTE','2025-01-02','2025-01-02'),(6,2,1,'LASTNOTE','2025-01-02','2025-01-02');
+    INSERT INTO itemNotes VALUES(6,5,'Last note','Last note');
+  `);
+  const longNote = 'x'.repeat(1048576);
+  changedSource.prepare("INSERT INTO itemNotes VALUES(5,4,?,'Long note')").run(longNote);
+  assert.throws(importDesktop);
+  assert.equal(webVersion(db), version);
+  assert.deepEqual([...currentIndex(db).items.keys()].sort(), keys);
+  assert.equal(db.prepare("SELECT 1 FROM zotero_imported WHERE id='NEXTBOOK'").get(), undefined);
+  changedSource.exec('UPDATE itemNotes SET parentItemID=4 WHERE itemID=6');
+  importDesktop();
+  assert.equal(currentIndex(db).items.get('LONGNOTE')!.data.note, longNote);
+  assert.equal(currentIndex(db).items.get('LASTNOTE')!.data.parentItem, 'NEXTBOOK');
+  assert.equal(webVersion(db), version + 1);
+});
+
+test('a previous Connector standalone PDF retains its distinct wrapper and file identities on edit', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'library-writer-legacy-'));
+  const db = openLibrary(root);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  db.exec(`
+    INSERT INTO items(id,data,updated) VALUES('PDFOWNER','{"itemType":"attachment","tags":["legacy"]}','2025-01-01');
+    INSERT INTO attachments VALUES('PDFBYTES','PDFOWNER','paper.pdf','application/pdf','files/paper.pdf');
+    INSERT INTO web_file_data VALUES('PDFBYTES','{"tags":["legacy"]}');
+  `);
+  const bytes = Buffer.from('%PDF-1.7\nlegacy');
+  writeFileSync(join(root, 'files', 'paper.pdf'), bytes);
+  const item = currentIndex(db).items.get('PDFBYTES')!;
+  const edit = await webWrite(new Request('http://nas/users/1/items/PDFBYTES', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json', 'If-Unmodified-Since-Version': String(item.version) },
+    body: JSON.stringify({ title: 'Revised label' }),
+  }), db, root);
+  assert.equal(edit!.status, 204);
+  const updated = currentIndex(db).items.get('PDFBYTES')!.data;
+  assert.equal(updated.parentItem, 'PDFOWNER');
+  assert.equal(updated.title, 'Revised label');
+  assert.deepEqual(updated.tags, [{ tag: 'legacy' }]);
+  assert.deepEqual(readFileSync(join(root, String(db.prepare("SELECT path FROM attachments WHERE id='PDFBYTES'").get()!.path))), bytes);
 });

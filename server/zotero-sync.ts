@@ -480,7 +480,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
                   const fileData = { ...JSON.parse(String(overlay?.data || '{}')), ...patch };
                   delete fileData.parentItem;
                   delete fileData.collections;
-                  db.prepare('INSERT OR REPLACE INTO web_file_data VALUES(?,?)').run(id, encode(fileData));
+                  db.prepare('INSERT INTO library_file_metadata_write VALUES(?,?)').run(id, encode(fileData));
                 } else {
                   const saved = itemWrite(db, id, patch, false, e.source, true);
                   actual = project(kind, { ...nas, dateAdded: saved.dateAdded || nas?.dateAdded });
