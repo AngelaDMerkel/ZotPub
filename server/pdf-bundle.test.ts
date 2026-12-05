@@ -80,6 +80,24 @@ test('merges compare working member names and current bytes; cleanup only remove
   assert.equal(readFileSync(join(root, differentPath), 'utf8'), 'rewritten on the NAS');
 });
 
+test('discovery excludes other managed files and preserves a repairable manifest on filename conflicts', t => {
+  const root = mkdtempSync(join(tmpdir(), 'working-ownership-')), db = openLibrary(root);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  const id = addWorkingPdf(db, root, 'KEEP', 'notes');
+  const folder = 'files/companions/' + id;
+  const other = folder + '/separate.txt';
+  writeFileSync(join(root, other), 'another attachment');
+  db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run('OTHER', 'KEEP', 'separate.txt', 'text/plain', other);
+  const bundle = pdfBundle(db, id, root)!;
+  assert.ok(bundle.kind === 'working' && bundle.members.length === 1);
+  mkdirSync(join(root, folder, 'document.pdf'));
+  writeFileSync(join(root, folder, 'document.pdf', 'figure'), 'conflict');
+  assert.throws(() => pdfBundle(db, id, root), {status:409});
+  assert.equal(db.prepare('SELECT count(*) AS n FROM zotero_pdf_members WHERE id=?').get(id)?.n, 1);
+  assert.equal(readFileSync(join(root, other), 'utf8'), 'another attachment');
+});
+
 test('a replacement donor companion cannot acquire a merge deletion receipt', async t => {
   const root = mkdtempSync(join(tmpdir(), 'zotpub-bundle-race-')), db = openLibrary(root);
   t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });

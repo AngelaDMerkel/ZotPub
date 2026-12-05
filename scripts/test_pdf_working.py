@@ -81,6 +81,9 @@ class WorkingPDF(unittest.TestCase):
         folder, = self.db.execute("SELECT path FROM zotero_pdf_directories WHERE id='EMPTY'").fetchone()
         nested = self.root / folder / 'data'
         nested.mkdir()
+        foreign = folder + '/other.txt'
+        (self.root / foreign).write_text('belongs to another attachment')
+        self.db.execute("INSERT INTO attachments VALUES('OTHER','other.txt','text/plain',?)", (foreign,))
         new = nested / 'résumé.csv'
         new.write_bytes(b'current')
         with self.db:
@@ -89,6 +92,7 @@ class WorkingPDF(unittest.TestCase):
         bundle.pack(self.db, self.root, 'EMPTY', out)
         with zipfile.ZipFile(out) as z:
             self.assertEqual(z.read(rows[0]['member']), b'current')
+            self.assertNotIn('other.txt', z.namelist())
         new.unlink()
         self.assertEqual(bundle.discover_companions(self.db, self.root, 'EMPTY'), rows)
         self.assertTrue((self.root / folder).is_dir())

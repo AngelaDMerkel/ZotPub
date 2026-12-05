@@ -312,6 +312,11 @@ def discover_companions(db, root, key, *, persist=True):
     if not folder:
         return registered
     known = {entry['path'] for entry in registered}
+    for table in ('attachments', 'zotero_pdf_bundles', 'zotero_pdf_members'):
+        if pdf_naming.has_table(db, table):
+            condition = ' AND id<>?' if table == 'zotero_pdf_members' else ''
+            params = (folder + '/*', key) if condition else (folder + '/*',)
+            known.update(path for path, in db.execute('SELECT path FROM ' + table + ' WHERE path GLOB ?' + condition, params))
     # Directory enumeration on macOS can return a different canonical spelling.
     physical = {nfc(path) for path in known}
     names = {nfc(entry['member']) for entry in registered} | {nfc(package['primary_path'])}

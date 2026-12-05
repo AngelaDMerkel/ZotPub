@@ -13,7 +13,7 @@ import { RequestError, RetryMergeError } from './library.ts';
 const run = promisify(execFile);
 const worker = fileURLToPath(new URL('../scripts/pdf_bundle.py', import.meta.url));
 type Member = { member: string; path: string; sha256: string };
-type Working = { kind: 'working'; id: string; primary_path: string; source_sha256: string; source_md5: string; source_tree: string; members: Member[]; directory?: string };
+type Working = { kind: 'working'; id: string; primary_path: string; source_sha256: string; source_md5: string; source_tree: string; members: Member[]; directory?: string; reserved?: string[] };
 type Legacy = { kind: 'legacy'; id: string; primary_path: string; path: string; sha256: string; primary_md5: string };
 export type PdfBundle = Working | Legacy;
 export type ExtractedBundle = Omit<Working, 'kind' | 'id'> & { md5: string; sha256: string; pendingPlacement: boolean };
@@ -35,15 +35,30 @@ export function pdfBundle(db: DatabaseSync, id: string, root?: string): PdfBundl
         directory = String(db.prepare('SELECT path FROM zotero_pdf_directories WHERE id=?').get(id)!.path);
       }
     }
-    const bundle = { ...working, kind: 'working', members, directory } as Working;
+    if (directory && !/^files\/companions\/[a-zA-Z0-9_-]{1,128}$/.test(directory)) throw new Error('Invalid companion directory.');
+    const pattern = directory + '/*';
+    const reserved = directory && db.prepare(`SELECT path FROM attachments WHERE path GLOB ?
+      UNION SELECT path FROM zotero_pdf_bundles WHERE path GLOB ?
+      UNION SELECT path FROM zotero_pdf_members WHERE path GLOB ? AND id<>? ORDER BY path`)
+      .all(pattern, pattern, pattern, id).map(r => String(r.path));
+    const bundle = { ...working, kind: 'working', members, directory, reserved } as Working;
     if (root && directory) {
       const added = newMembers(root, bundle);
       if (added.length) {
         // An independent import can replace the manifest while the directory is being read.
         const insert = db.prepare(`INSERT INTO zotero_pdf_members SELECT ?,?,?,'' WHERE EXISTS
           (SELECT 1 FROM zotero_pdf_working w JOIN zotero_pdf_directories d USING(id)
-           WHERE w.id=? AND w.source_sha256=? AND d.path=?) ON CONFLICT(id,member) DO NOTHING`);
-        for (const m of added) insert.run(id, m.member, m.path, id, bundle.source_sha256, directory);
+           WHERE w.id=? AND w.source_sha256=? AND d.path=?)
+          AND NOT EXISTS(SELECT 1 FROM attachments WHERE path=? UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?)
+          ON CONFLICT DO NOTHING`);
+        db.exec('SAVEPOINT discover_companions');
+        try {
+          for (const m of added) insert.run(id, m.member, m.path, id, bundle.source_sha256, directory, m.path, m.path);
+          db.exec('RELEASE discover_companions');
+        } catch (error) {
+          db.exec('ROLLBACK TO discover_companions; RELEASE discover_companions');
+          throw error;
+        }
         return pdfBundle(db, id);
       }
     }
@@ -57,7 +72,7 @@ function newMembers(root: string, bundle: Working): Member[] {
   const folder = bundle.directory;
   if (!folder) return [];
   if (!/^files\/companions\/[a-zA-Z0-9_-]{1,128}$/.test(folder)) throw new Error('Invalid companion directory.');
-  const known = new Set(bundle.members.map(m => m.path.normalize()));
+  const known = new Set([...bundle.members.map(m => m.path), ...bundle.reserved || []].map(path => path.normalize()));
   const names = new Set([bundle.primary_path, ...bundle.members.map(m => m.member)].map(s => s.normalize()));
   const added: Member[] = [];
   const base = join(realpathSync(root), folder);
@@ -80,6 +95,18 @@ function newMembers(root: string, bundle: Working): Member[] {
   }
   try { visit(''); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  if (added.length) {
+    const directories = new Map<string, string>();
+    for (const name of [bundle.primary_path, ...bundle.members.map(m => m.member), ...added.map(m => m.member)]) {
+      for (let end = name.indexOf('/'); end !== -1; end = name.indexOf('/', end + 1)) {
+        const raw = name.slice(0, end), normalized = raw.normalize();
+        if (names.has(normalized) || directories.has(normalized) && directories.get(normalized) !== raw) {
+          throw new RequestError(409, 'Conflicting companion path for ' + bundle.id + ': ' + name);
+        }
+        directories.set(normalized, raw);
+      }
+    }
+  }
   return added;
 }
 
