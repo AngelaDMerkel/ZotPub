@@ -209,14 +209,29 @@ function indexLibrary(db: DatabaseSync) {
 
 type LibraryIndex = ReturnType<typeof indexLibrary>;
 const cache = new WeakMap<DatabaseSync, { version: number; changes: number; index: LibraryIndex }>();
+// A Python import may commit between any two SELECTs on this connection.
+// Hold a WAL read snapshot from the version lookup through the last row.
+function withLibrarySnapshot<T>(db: DatabaseSync, read: () => T): T {
+  ensureWebVersions(db);
+  if (db.isTransaction) return read();
+  db.exec('BEGIN');
+  try {
+    return read();
+  } finally {
+    db.exec('ROLLBACK'); // Read-only. Release the snapshot on success or error.
+  }
+}
+
 export function currentIndex(db: DatabaseSync): LibraryIndex {
-  const version = webVersion(db);
-  const changes = Number(db.prepare('SELECT total_changes() AS n').get()!.n);
-  const previous = cache.get(db);
-  if (previous && previous.version === version && previous.changes === changes) return previous.index;
-  const index = indexLibrary(db);
-  cache.set(db, { version, changes, index });
-  return index;
+  return withLibrarySnapshot(db, () => {
+    const version = webVersion(db);
+    const changes = Number(db.prepare('SELECT total_changes() AS n').get()!.n);
+    const previous = cache.get(db);
+    if (previous && previous.version === version && previous.changes === changes) return previous.index;
+    const index = indexLibrary(db);
+    cache.set(db, { version, changes, index });
+    return index;
+  });
 }
 
 function fileSize(dataDir: string | undefined, file: FileInfo) {
@@ -524,7 +539,7 @@ export async function webRead(
   db: DatabaseSync,
   dataDir: string,
 ): Promise<Response | undefined> {
-  const result = read(req, db, dataDir);
+  const result = withLibrarySnapshot(db, () => read(req, db, dataDir));
   if (!result) return;
   const version = Number(result.headers.get('Last-Modified-Version'));
   const since = req.headers.get('If-Modified-Since-Version');

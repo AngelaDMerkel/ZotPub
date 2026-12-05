@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { webEntity, webRead } from './web-read.ts';
-import { ensureWebVersions } from './web-versions.ts';
+import { ensureWebVersions, webVersion } from './web-versions.ts';
+import { openLibrary } from './library.ts';
 
 test('stock library lists, selects, edits locally and resolves PDFs through v3', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'zotero-web-read-'));
@@ -117,4 +118,29 @@ test('stock library lists, selects, edits locally and resolves PDFs through v3',
     'If-Modified-Since-Version': top.headers.get('Last-Modified-Version')!,
   });
   assert.equal(next.status, 200);
+});
+
+test('an importer commit between version lookup and row loading cannot mix revisions in one response', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'web-read-snapshot-'));
+  const db = openLibrary(dir), writer = openLibrary(dir);
+  t.after(() => { writer.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run('BOOKA234', '{"itemType":"book","title":"Before"}', '2025-01-01');
+  const before = webVersion(db);
+  const prepare = db.prepare.bind(db);
+  let committed = false;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (!committed && sql === 'SELECT id,data,updated FROM items') {
+      writer.exec(`UPDATE items SET data=json_set(data,'$.title','After') WHERE id='BOOKA234'`);
+      committed = true;
+    }
+    return prepare(sql);
+  });
+  const read = async () => {
+    const res = await webRead(new Request('http://local/users/1/items/top'), db, dir);
+    return { version: Number(res!.headers.get('Last-Modified-Version')), title: (await res!.json())[0].data.title };
+  };
+  assert.deepEqual(await read(), { version: before, title: 'Before' });
+  assert.ok(committed);
+  assert.deepEqual(await read(), { version: webVersion(db), title: 'After' });
 });
