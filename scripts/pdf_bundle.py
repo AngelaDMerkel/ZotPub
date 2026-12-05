@@ -1,4 +1,4 @@
-"""Materialize Zotero PDF packages as editable files and rebuild temporary transfer ZIPs."""
+"""Materialize Zotero attachment packages as editable files and rebuild temporary transfer ZIPs."""
 import argparse
 import base64
 import binascii
@@ -53,7 +53,7 @@ def members(archive, primary=None, *, preserve_names=False, transfer_only=False)
     """Decode Zotero names once, keeping even dotfiles from an existing package."""
     files, directories, size = {}, set(), 0
     if len(archive.infolist()) > 100000:
-        raise ValueError('PDF bundle exceeds the import limit.')
+        raise ValueError('Attachment package exceeds the import limit.')
     for info in archive.infolist():
         name = info.orig_filename
         is_dir = info.is_dir()
@@ -63,23 +63,23 @@ def members(archive, primary=None, *, preserve_names=False, transfer_only=False)
             try:
                 name = base64.b64decode(name[:-5], validate=True).decode('utf8')
             except (ValueError, binascii.Error) as exc:
-                raise ValueError('Invalid encoded PDF bundle filename.') from exc
+                raise ValueError('Invalid encoded attachment package filename.') from exc
         storage.safe_name(name)
         kind = stat.S_IFMT(info.external_attr >> 16)
         if kind not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG):
-            raise ValueError('PDF bundle contains a nonregular member.')
+            raise ValueError('Attachment package contains a nonregular member.')
         if name in files or name in directories:
-            raise ValueError('PDF bundle contains a duplicate member.')
+            raise ValueError('Attachment package contains a duplicate member.')
         if is_dir:
             directories.add(name)
         else:
             size += info.file_size
             files[name] = info
     if size > MAX_BYTES:
-        raise ValueError('PDF bundle exceeds the import limit.')
+        raise ValueError('Attachment package exceeds the import limit.')
     if transfer_only:
         if primary is not None and sum(nfc(name) == nfc(primary) for name in files) != 1:
-            raise MissingPrimary('Missing or ambiguous primary PDF.')
+            raise MissingPrimary('Missing or ambiguous primary attachment.')
         return files
     check_topology(files)
     # Explicit directory entries can also conflict with a file or spell a parent
@@ -90,15 +90,15 @@ def members(archive, primary=None, *, preserve_names=False, transfer_only=False)
         for part in (PurePosixPath(directory), *PurePosixPath(directory).parents):
             raw = str(part)
             if nfc(raw) in file_names or folder_names.setdefault(nfc(raw), raw) != raw:
-                raise ValueError('PDF bundle contains conflicting directory entries.')
+                raise ValueError('Attachment package contains conflicting directory entries.')
     if primary is not None and nfc(primary) not in file_names:
-        raise MissingPrimary('PDF bundle is missing its primary document.')
+        raise MissingPrimary('Attachment package is missing its primary document.')
     return files if preserve_names else {nfc(name): info for name, info in files.items()}
 
 
 def check_topology(names, *, case_insensitive=False):
     if problem := storage.portable_path_error(names, case_insensitive=case_insensitive, windows_names=os.name == 'nt'):
-        raise storage.ImportProblem('PDF bundle ' + problem + '.')
+        raise storage.ImportProblem('Attachment package ' + problem + '.')
 
 
 def digest_pair(reader):
@@ -186,7 +186,7 @@ def managed_reader(root, relative):
     with pdf_naming.parent_fd(root, relative) as (fd, name):
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as reader:
             if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
-                raise ValueError('Invalid PDF bundle file.')
+                raise ValueError('Invalid attachment package file.')
             yield reader
 
 
@@ -340,7 +340,7 @@ def discover_companions(db, root, key, *, persist=True):
                 names.add(nfc(name))
                 added.append(dict(member=name, path=path, sha256=''))
                 if len(names) > 100000:
-                    raise ValueError(f'{key}: too many PDF companions')
+                    raise ValueError(f'{key}: too many attachment companions')
     try:
         with pdf_naming.parent_fd(root, folder + '/probe') as (fd, _):
             visit(fd, '')
@@ -362,7 +362,7 @@ def working_paths(db, key, package):
         parts = relative.split('/', 3)
         if (name in paths or len(parts) != 4 or parts[:2] != ['files', 'companions']
                 or parts[3] not in (name, physical_alias(name))):
-            raise ValueError('Invalid managed PDF companion manifest.')
+            raise ValueError('Invalid managed attachment companion manifest.')
         paths[name] = relative
     check_topology(paths)
     return paths
@@ -379,7 +379,7 @@ def current_signature(db, root, key):
                 stamps[path] = stamp(os.fstat(reader.fileno()))
                 checks[name] = storage.digest_stream(reader)
         if any(current_stamp(root, path) != expected for path, expected in stamps.items()):
-            raise ValueError('PDF companion changed during comparison.')
+            raise ValueError('Attachment companion changed during comparison.')
         return archive_signature(package['primary_path'], checks)
     if pdf_naming.has_table(db, 'zotero_pdf_bundles'):
         old = db.execute('SELECT primary_path,path,sha256 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
@@ -387,7 +387,7 @@ def current_signature(db, root, key):
             primary, relative, expected = old
             with managed_reader(root, relative) as reader:
                 if storage.digest_stream(reader) != expected:
-                    raise ValueError(f'{key}: stored PDF bundle checksum changed.')
+                    raise ValueError(f'{key}: stored attachment package checksum changed.')
                 with zipfile.ZipFile(reader) as archive:
                     entries = members(archive, primary, preserve_names=True)
                     return archive_signature(primary, storage.member_digests(entries, archive.open))
@@ -397,14 +397,14 @@ def current_signature(db, root, key):
 def pack(db, root, key, output, *, filename=None):
     package = manifest(db, key)
     if package is None:
-        raise ValueError('Missing working PDF manifest.')
+        raise ValueError('Missing working attachment manifest.')
     primary = package['primary_path']
     package['members'] = discover_companions(db, root, key, persist=False)
     paths = working_paths(db, key, package)
     renamed = primary
     if filename is not None:
         if PurePosixPath(storage.safe_name(filename)).name != filename or nfc(filename).casefold() in sibling_names(paths, primary):
-            raise ValueError('Invalid or conflicting PDF filename for transfer.')
+            raise ValueError('Invalid or conflicting attachment filename for transfer.')
         renamed = str(PurePosixPath(primary).with_name(filename))
     checks, stamps, size = {}, {}, 0
     with new_output(Path(output)) as dest:
@@ -425,14 +425,14 @@ def pack(db, root, key, output, *, filename=None):
                     for chunk in iter(lambda: reader.read(1024 * 1024), b''):
                         size += len(chunk)
                         if size > MAX_BYTES:
-                            raise ValueError('Updated PDF bundle exceeds the transfer limit.')
+                            raise ValueError('Updated attachment package exceeds the transfer limit.')
                         writer.write(chunk)
                         sha.update(chunk)
                         if name == primary:
                             primary_md5.update(chunk)
                     checks[name] = sha.hexdigest()
         if any(current_stamp(root, relative) != expected for relative, expected in stamps.items()):
-            raise ValueError('PDF files changed during packaging.')
+            raise ValueError('Attachment files changed during packaging.')
     return dict(digests(output), primaryMd5=primary_md5.hexdigest(), tree=tree_digest(checks))
 
 
@@ -444,7 +444,7 @@ def stage_token(key):
 def checked_token(relative):
     match = re.fullmatch(r'files/companions/([a-zA-Z0-9_-]{1,128})', relative)
     if not match:
-        raise ValueError('Invalid PDF companion staging directory.')
+        raise ValueError('Invalid attachment companion staging directory.')
     return match[1]
 
 
@@ -496,7 +496,7 @@ def referenced(db, path):
 
 class UnverifiedStage(ValueError):
     def __init__(self, token, reason):
-        super().__init__(f'Unverified PDF staging directory {stage_path(token)}: {reason}. Files retained for recovery.')
+        super().__init__(f'Unverified attachment staging directory {stage_path(token)}: {reason}. Files retained for recovery.')
 
 
 def owner_bytes(token):
@@ -708,7 +708,7 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
                 else:
                     companions.append({'member': name, 'path': path, 'sha256': checks[name]})
         if before != stamp(os.fstat(source.fileno())):
-            raise ValueError('PDF archive changed during extraction.')
+            raise ValueError('Attachment archive changed during extraction.')
         result = dict(primary_path=primary, md5=primary_md5, sha256=checks[primary],
                       source_sha256=original_hashes['sha256'], source_md5=original_hashes['md5'],
                       source_tree=tree_digest(checks), members=companions, directory=owned or parent, pendingPlacement=bool(owned))
@@ -737,10 +737,10 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
                 info = os.fstat(reader.fileno())
                 if (not os.path.samestat(info, os.stat(slot, dir_fd=fd, follow_symlinks=False))
                         or storage.digest_stream(reader) != expected[path]):
-                    raise ValueError('Stored PDF member failed checksum verification.')
+                    raise ValueError('Stored attachment member failed checksum verification.')
                 stamps[path] = stamp(info)
         if any(current_stamp(root, path) != expected for path, expected in stamps.items()):
-            raise ValueError('PDF files changed during publication.')
+            raise ValueError('Attachment files changed during publication.')
         return result
 
 
@@ -930,6 +930,8 @@ def main():
     modes.add_argument('--split', nargs=3, metavar=('ARCHIVE', 'PRIMARY_PATH', 'OUTPUT_PDF'))
     modes.add_argument('--render', nargs=4, metavar=('ARCHIVE', 'PRIMARY_PATH', 'CURRENT_PDF', 'OUTPUT'))
     modes.add_argument('--extract', nargs=5, metavar=('ARCHIVE', 'PRIMARY_PATH', 'OUTPUT_PDF', 'DATA_ROOT', 'KEY'))
+    modes.add_argument('--web-upload', nargs=4, metavar=('DATA_ROOT', 'KEY', 'MANAGED_ARCHIVE', 'PRIMARY_NAME'))
+    parser.add_argument('--validate-pdf', action='store_true')
     modes.add_argument('--place', nargs=2, metavar=('DATA_ROOT', 'KEY'))
     modes.add_argument('--pack', nargs=3, metavar=('DATA_ROOT', 'KEY', 'OUTPUT'))
     modes.add_argument('--inspect', nargs=2, metavar=('ARCHIVE', 'PRIMARY_PATH'))
@@ -951,6 +953,40 @@ def main():
         if errors:
             print(json.dumps(result))
             parser.exit(1, 'Some PDF archives could not be materialized: ' + ' / '.join(errors[:5]) + '\n')
+    elif args.web_upload:
+        data, key, relative, filename = args.web_upload
+        root = Path(data).resolve(strict=True)
+        with managed_reader(root, relative) as source:
+            before = stamp(os.fstat(source.fileno()))
+            with zipfile.ZipFile(source) as archive:
+                entries = members(archive, preserve_names=True)
+                matches = [name for name in entries if nfc(name) == nfc(filename)]
+                if not matches:
+                    matches = [name for name in entries if nfc(PurePosixPath(name).name) == nfc(filename)]
+                if len(matches) != 1:
+                    raise MissingPrimary('Missing or ambiguous attachment primary.')
+                primary = matches[0]
+                if args.validate_pdf:
+                    with archive.open(entries[primary]) as reader:
+                        if reader.read(5) != b'%PDF-':
+                            raise ValueError('Invalid PDF signature.')
+                if args.stage_dir and sum(entry.file_size for entry in entries.values()) > 128 * 1024**2:
+                    raise ValueError('Expanded upload exceeds 128 MiB.')
+                if not args.stage_dir:
+                    with archive.open(entries[primary]) as reader:
+                        result = dict(primary=primary, size=entries[primary].file_size, **digest_pair(reader))
+            source.seek(0)
+            if args.stage_dir:
+                token = checked_token(args.stage_dir)
+                target = 'files/import-pdf-' + token + '.pdf' if args.validate_pdf else 'files/import-attachment-' + token
+                with database(root, readonly=True) as db:
+                    owned = db.execute('SELECT path FROM zotero_pdf_directories WHERE id=?', (key,)).fetchone()
+                result = install_members(root, key, source, primary, token=token, primary_target=target,
+                                         owned=owned[0] if owned else None)
+            else:
+                result['archive_sha256'] = storage.digest_stream(source)
+            if before != stamp(os.fstat(source.fileno())):
+                raise ValueError('Attachment archive changed during inspection.')
     elif args.place:
         data, key = args.place
         root = Path(data).resolve(strict=True)
