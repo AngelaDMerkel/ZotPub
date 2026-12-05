@@ -13,8 +13,15 @@ services:
     ports:
       - "${LIBRARY_BIND_ADDRESS:-0.0.0.0}:${LIBRARY_PORT:-51234}:8080"
     env_file: .env
+    environment:
+      APP_DATA: /data
+    command: ["node", "server/http.ts", "--require-library-directory"]
     volumes:
-      - "${LIBRARY_DATA:-library-data}:/data"
+      - type: bind
+        source: "${LIBRARY_DATA:?Set LIBRARY_DATA to your existing NAS library directory}"
+        target: /data
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -31,6 +38,3 @@ services:
 networks:
   import-service:
     internal: true
-
-volumes:
-  library-data:

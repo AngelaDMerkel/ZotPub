@@ -1,3 +1,4 @@
+import { openBoundLibrary } from './bind-library.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { bundlePayload, migratePdfBundles, pdfBundle } from './pdf-bundle.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -50,7 +51,7 @@ if (username.includes(':')) throw new Error('LIBRARY_USERNAME cannot contain a c
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest();
 const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
-const db = openLibrary(dataDir);
+const db = process.argv.includes('--require-library-directory') ? openBoundLibrary(dataDir) : openLibrary(dataDir);
 initializeConnector(db);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const events = changeFeed(db);

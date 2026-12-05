@@ -18,8 +18,9 @@ translator=$(docker run -d --network none "$TRANSLATION_IMAGE")
 export TRANSLATION_SERVER_URL=http://127.0.0.1:1969
 export LIBRARY_TOKEN
 LIBRARY_TOKEN=$(openssl rand -hex 32)
+touch "$data/.zotpub-new-library"
 library=$(docker run -d --network "container:$translator" -e LIBRARY_TOKEN -e TRANSLATION_SERVER_URL \
-  --user "$(id -u):$(id -g)" --mount "type=bind,source=$data,target=/data" "$LIBRARY_IMAGE")
+  --user "$(id -u):$(id -g)" --mount "type=bind,source=$data,target=/data" "$LIBRARY_IMAGE" node server/http.ts --require-library-directory)
 docker exec -i "$library" node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
