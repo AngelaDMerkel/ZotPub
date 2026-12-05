@@ -1,3 +1,4 @@
+import { itemWrite, writeItemRecord, WriteError } from './library-writer.ts';
 import { NoteLinks } from './note-links.ts';
 import { ensureWebVersions, setWebFileHash } from './web-versions.ts';
 import { CitationTranslationError, translateCitationText } from './citation-translation.ts';
@@ -7,7 +8,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeFileSync } 
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { key as newKey, transaction } from './library.ts';
+import { key as newKey, libraryTransaction } from './library.ts';
 
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
@@ -168,12 +169,8 @@ function updateSessionNote(db: DatabaseSync, session: string, row: SavedItem, pa
   }
   if (data && data.itemType === 'note' && !data.deleted && data.parentItem === row.item_id && data.note === row.added_note) {
     if (note) {
-      new NoteLinks(db).prepareEdit(key, data.note, note);
-      data.note = note;
-    } else data.deleted = 1;
-    data.dateModified = now;
-    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?')
-      .run(JSON.stringify(data), now, key);
+      itemWrite(db, key, { note }, false, data, false, now);
+    } else itemWrite(db, key, { deleted: 1 }, false, data, false, now);
   } else {
     // Preserve independent edits to a previously captured note.
     key = note ? insertCaptureItem(db, { itemType: 'note', parentItem: row.item_id, note }, now) : '';
@@ -186,7 +183,7 @@ function updateSessionNote(db: DatabaseSync, session: string, row: SavedItem, pa
 export function initializeConnector(db: DatabaseSync) {
   if (initialized.has(db)) return;
   ensureWebVersions(db);
-  transaction(db, () => {
+  libraryTransaction(db, () => {
     db.exec(`
     CREATE TABLE IF NOT EXISTS connector_sessions (
       id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, target TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
@@ -288,10 +285,15 @@ function beginSession(db: DatabaseSync, id: string, fingerprint: string, destina
 }
 
 function insertCaptureItem(db: DatabaseSync, data: Fields, captured: string, key = newKey(db)) {
-  const metadata = { ...data, dateAdded: data.dateAdded || captured };
-  if (data.accessDate === 'CURRENT_TIMESTAMP') Object.assign(metadata, { accessDate: captured });
-  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(metadata), captured);
+  const metadata = { ...data };
+  if (data.accessDate === 'CURRENT_TIMESTAMP') metadata.accessDate = captured;
+  if (Array.isArray(data.tags)) metadata.tags = normalizedCaptureTags(data.tags);
+  itemWrite(db, key, metadata, false, undefined, false, captured);
   return key;
+}
+
+function normalizedCaptureTags(tags: unknown[]) {
+  return tags.map(tag => typeof tag === 'string' ? { tag } : tag);
 }
 
 function capturedNote(value: unknown) {
@@ -345,18 +347,11 @@ function repairLegacyCaptures(db: DatabaseSync) {
     ? db.prepare("UPDATE zotero_sync_bindings SET local=? WHERE kind='items' AND local=?") : undefined;
   const bindingExists = moveBinding
     ? db.prepare("SELECT 1 FROM zotero_sync_bindings WHERE kind='items' AND local=?") : undefined;
-  const existingEmbedded = db.prepare(`SELECT 1 FROM items i
-    WHERE EXISTS (SELECT 1 FROM json_each(i.data,'$.notes') j
-      WHERE CASE WHEN j.type='object' THEN json_extract(j.value,'$.key') END=?)
-      OR EXISTS (SELECT 1 FROM json_each(i.data,'$.annotations') j
-      WHERE CASE WHEN j.type='object' THEN json_extract(j.value,'$.key') END=?) LIMIT 1`);
-  const retired = db.prepare("SELECT 1 FROM web_deleted WHERE kind='items' AND key=?");
   const sessions = db.prepare('SELECT session_id AS session,source FROM connector_items WHERE item_id=?');
   const unbound = db.prepare(`SELECT c.session_id,c.source,c.added_note FROM connector_items c
     WHERE c.item_id=? AND c.added_note<>'' AND c.added_note_key IS NULL
       AND NOT EXISTS(SELECT 1 FROM connector_promoted_notes n WHERE n.session_id=c.session_id AND n.source=c.source)`);
   const bind = db.prepare('UPDATE connector_items SET added_note_key=? WHERE session_id=? AND source=?');
-  const update = db.prepare('UPDATE items SET data=?,version=version+1 WHERE id=?');
   const parents = db.prepare(`SELECT id,data,updated FROM items
     WHERE json_type(data,'$.notes')='array' OR json_type(data,'$.attachments')='array'`).all();
   for (const row of parents) {
@@ -369,8 +364,7 @@ function repairLegacyCaptures(db: DatabaseSync) {
         const note = capturedNote(value);
         if (!note || note.key) return value;
         let key: string;
-        do { key = newKey(db); } while (used.has(key) || existingEmbedded.get(key, key) ||
-          reservationExists?.get(key) || bindingExists?.get(key) || retired.get(key));
+        do { key = newKey(db); } while (used.has(key) || reservationExists?.get(key) || bindingExists?.get(key));
         used.add(key);
         const legacy = parent + '/note/' + index;
         moveReservation?.run(key, legacy);
@@ -397,13 +391,14 @@ function repairLegacyCaptures(db: DatabaseSync) {
       });
       if (!item.attachments.length) delete item.attachments;
     }
-    if (changed) update.run(JSON.stringify(item), parent);
+    if (changed) writeItemRecord(db, parent, item, null, false);
   }
 }
 
 function saveItem(db: DatabaseSync, session: Session, source: string | null, data: Fields) {
   const captured = new Date().toISOString();
   const { notes, attachments, ...parent } = data;
+  if (source !== null && session.target !== rootTarget) parent.collections = [session.target.slice(1)];
   const key = insertCaptureItem(db, parent, captured);
   if (Array.isArray(notes)) {
     for (const value of notes) {
@@ -427,12 +422,6 @@ function saveItem(db: DatabaseSync, session: Session, source: string | null, dat
     source,
     key,
   );
-  if (session.target !== rootTarget) {
-    db.prepare('INSERT INTO memberships(item_id,collection_id) VALUES(?,?)').run(
-      key,
-      session.target.slice(1),
-    );
-  }
   return key;
 }
 
@@ -471,7 +460,7 @@ function saveItems(db: DatabaseSync, data: Fields, snapshot: boolean) {
       ? JSON.stringify(['webpage', data.url || data.uri, data.title])
       : JSON.stringify(['items', entries]),
   );
-  transaction(db, () => {
+  libraryTransaction(db, () => {
     if (!beginSession(db, id, fingerprint)) return;
     const session = readSession(db, id);
     for (const { source, item } of entries) saveItem(db, session, source, item);
@@ -496,7 +485,7 @@ async function importCitations(req: Request, db: DatabaseSync) {
 
   const destination = target(db);
   const items = await translateCitationText(body, req.signal);
-  return transaction(db, () => {
+  return libraryTransaction(db, () => {
     if (beginSession(db, sessionID, fingerprint, destination)) {
       if (destination !== rootTarget && !db.prepare('SELECT 1 FROM connector_destinations WHERE id=?').get(destination.slice(1))) {
         throw new BadRequest('COLLECTION_NOT_FOUND', 409);
@@ -537,7 +526,7 @@ function tagName(value: unknown) {
 function updateSession(db: DatabaseSync, data: Fields) {
   const id = textField(data.sessionID, 'SESSION_ID_REQUIRED', 256);
   const dest = textField(data.target, 'TARGET_REQUIRED', 256);
-  return transaction(db, () => {
+  return libraryTransaction(db, () => {
     const s = readSession(db, id);
     if (
       dest !== rootTarget &&
@@ -556,16 +545,15 @@ function updateSession(db: DatabaseSync, data: Fields) {
       const peerTags = new Set<string>(peers.flatMap(peer => JSON.parse(String(peer.added_tags))));
       const peerOwns = (target: string) => peers.some(peer => peer.owns_membership && peer.target === target);
       let ownsMembership = row.owns_membership;
+      let collections: Set<string> | undefined;
       if (dest !== s.target) {
-        if (ownsMembership && s.target !== rootTarget && !peerOwns(s.target)) {
-          db.prepare('DELETE FROM memberships WHERE item_id=? AND collection_id=?').run(
-            item_id,
-            s.target.slice(1),
-          );
-        }
+        collections = new Set(db.prepare('SELECT collection_id FROM memberships WHERE item_id=?').all(item_id)
+          .map(member => String(member.collection_id)));
+        if (ownsMembership && s.target !== rootTarget && !peerOwns(s.target)) collections.delete(s.target.slice(1));
         if (dest !== rootTarget) {
-          ownsMembership = Number(db.prepare('INSERT OR IGNORE INTO memberships(item_id,collection_id) VALUES(?,?)')
-            .run(item_id, dest.slice(1)).changes || peerOwns(dest));
+          const collection = dest.slice(1);
+          ownsMembership = Number(!collections.has(collection) || peerOwns(dest));
+          collections.add(collection);
         }
       }
       const original = db.prepare('SELECT data FROM items WHERE id=?').get(item_id)?.data as
@@ -583,13 +571,18 @@ function updateSession(db: DatabaseSync, data: Fields) {
       const nextNote = note === s.note ? row.added_note : note;
       const noteKey = nextNote === row.added_note ? row.added_note_key :
         updateSessionNote(db, id, row, item, nextNote);
-      const updated = JSON.stringify(item);
-      if (original !== updated || dest !== s.target) {
-        db.prepare('UPDATE items SET data=?, updated=?, version=version+1 WHERE id=?').run(
-          updated,
-          new Date().toISOString(),
-          item_id,
-        );
+      if (original !== JSON.stringify(item) || collections) {
+        const before = JSON.parse(original);
+        if (JSON.stringify(before.notes) !== JSON.stringify(item.notes)) {
+          // Older sessions can own an embedded note on an attachment. Preserve the
+          // recorded identity while removing or editing that exact legacy entry.
+          writeItemRecord(db, item_id, item, new Date().toISOString(), false, collections && [...collections]);
+        } else {
+          const change: Fields = {};
+          if (Array.isArray(item.tags)) change.tags = normalizedCaptureTags(item.tags);
+          if (collections) change.collections = [...collections];
+          itemWrite(db, item_id, change, false, before);
+        }
       }
       db.prepare('UPDATE connector_items SET owns_membership=?,added_tags=?,added_note=?,added_note_key=? WHERE session_id=? AND source=?').run(
         ownsMembership,
@@ -659,7 +652,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
   const name = file.title || 'Attachment';
   let created: string | undefined;
   try {
-    transaction(db, () => {
+    libraryTransaction(db, () => {
       if (standalone) {
         if (
           beginSession(db, file.session, hash(JSON.stringify(['standalone', file.url, file.title, digest])))
@@ -689,7 +682,8 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       if (db.prepare('SELECT 1 FROM connector_link_captures WHERE session_id=? AND source=?').get(file.session, identity)) {
         return;
       }
-      const id = newKey(db);
+      const owner = String(parent.item_id);
+      const id = standalone ? owner : newKey(db);
       const path = 'files/' + randomUUID() + suffix;
       mkdirSync(join(dataDir, 'files'), { recursive: true });
       const absolute = join(dataDir, path);
@@ -704,21 +698,14 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       }
       syncDirectory(join(dataDir, 'files'));
       const filename = file.mime === 'text/html' ? name : sourceFilename(file, suffix);
-      db.prepare('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)').run(
-        id,
-        parent.item_id,
-        filename,
-        file.mime,
-        path,
-      );
+      db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
+      const metadata = {
+        itemType: 'attachment', linkMode: 'imported_file', filename, title: name, contentType: file.mime,
+        ...(standalone ? {} : { parentItem: owner }),
+      };
+      itemWrite(db, id, metadata, false, undefined);
       if (file.mime === 'application/pdf') {
         setWebFileHash(db, id, path, createHash('md5').update(file.bytes).digest('hex'));
-      }
-      if (filename !== name) {
-        db.prepare('INSERT INTO web_file_data(key,data) VALUES(?,?)').run(
-          id,
-          JSON.stringify({ title: name }),
-        );
       }
       db.prepare('INSERT INTO connector_uploads(session_id,source,digest,attachment_id) VALUES(?,?,?,?)').run(
         file.session,
@@ -726,10 +713,11 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         digest,
         id,
       );
-      db.prepare('UPDATE items SET version=version+1,updated=? WHERE id=?').run(
-        new Date().toISOString(),
-        parent.item_id,
-      );
+      if (!standalone) {
+        // Legacy callers use the source row version when editing its file list.
+        const row = db.prepare('SELECT data FROM items WHERE id=?').get(owner)!;
+        writeItemRecord(db, owner, JSON.parse(String(row.data)), new Date().toISOString(), false);
+      }
     });
   } catch (error) {
     if (created) unlinkSync(created);
@@ -829,7 +817,7 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
         return json({ error: 'UNSUPPORTED_CONNECTOR_METHOD' }, 404);
     }
   } catch (error) {
-    if (error instanceof BadRequest || error instanceof CitationTranslationError) return json({ error: error.message }, error.status);
+    if (error instanceof BadRequest || error instanceof CitationTranslationError || error instanceof WriteError) return json({ error: error.message }, error.status);
     throw error;
   }
 }

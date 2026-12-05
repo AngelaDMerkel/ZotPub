@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { currentIndex, withLibrarySnapshot } from './web-read.ts';
-import { itemWrite, WriteError } from './web-write.ts';
+import { collectionWrite, itemWrite, WriteError, writeItemRecord } from './library-writer.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
 export class RequestError extends Error {
@@ -30,7 +30,7 @@ export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
   const note = JSON.parse(String(row.data));
   note.itemType = 'note';
   note.parentItem ||= row.id;
-  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(note), note.dateModified || row.updated);
+  writeItemRecord(db, key, note, String(note.dateModified || row.updated), true);
   db.prepare("UPDATE items SET data=json_remove(data,?),version=version+1 WHERE id=?")
     .run('$.notes[' + row.position + ']', row.id);
   return true;
@@ -88,16 +88,21 @@ export function object(value: unknown): JsonObject {
   return value as JsonObject;
 }
 
-export function key(db: DatabaseSync) {
-  const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXY';
-  const exists = db.prepare(
-    'SELECT id FROM items WHERE id=? UNION ALL SELECT id FROM attachments WHERE id=? UNION ALL SELECT id FROM collections WHERE id=?',
-  );
-  let id: string;
-  do {
-    id = Array.from(randomBytes(8), (byte) => alphabet[byte % alphabet.length]).join('');
-  } while (exists.get(id, id, id));
-  return id;
+export function key(db: DatabaseSync, knownItemKeys?: ReadonlySet<string>) {
+  ensureWebVersions(db);
+  const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
+  const exists = db.prepare(`SELECT id FROM items WHERE id=? UNION ALL SELECT id FROM attachments WHERE id=?
+    UNION ALL SELECT id FROM collections WHERE id=?
+    UNION ALL SELECT key FROM web_deleted WHERE kind IN ('items','collections') AND key=?`);
+  const embedded = knownItemKeys ? undefined : db.prepare(`SELECT 1 FROM items i
+    WHERE (json_type(data,'$.notes')='array' OR json_type(data,'$.annotations')='array')
+      AND (EXISTS (SELECT 1 FROM json_each(i.data,'$.notes') n WHERE CASE WHEN n.type='object' THEN n.value->>'$.key' END=?)
+        OR EXISTS (SELECT 1 FROM json_each(i.data,'$.annotations') a WHERE CASE WHEN a.type='object' THEN a.value->>'$.key' END=?))
+    LIMIT 1`);
+  for (;;) {
+    const id = Array.from(randomBytes(8), byte => alphabet[byte % alphabet.length]).join('');
+    if (!exists.get(id, id, id, id) && !knownItemKeys?.has(id) && !embedded?.get(id, id)) return id;
+  }
 }
 function requiredText(value: unknown, label: string, limit: number) {
   if (typeof value !== 'string' || !value.trim() || value.length > limit) {
@@ -127,6 +132,17 @@ export function transaction<T>(db: DatabaseSync, action: () => T): T {
   }
 }
 
+// Zotero readers observe one library version for every committed group of objects.
+export function libraryTransaction<T>(db: DatabaseSync, action: () => T): T {
+  ensureWebVersions(db);
+  return transaction(db, () => {
+    db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
+    const result = action();
+    db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
+    return result;
+  });
+}
+
 export function collections(db: DatabaseSync) {
   return db.prepare('SELECT id,name,parent_id FROM collections ORDER BY name COLLATE NOCASE,id').all();
 }
@@ -135,7 +151,7 @@ export function createCollection(db: DatabaseSync, input: JsonObject) {
   const id = key(db);
   const name = requiredText(input.name, 'collection name', 300);
   const parent = input.parent_id == null ? null : collectionIDs(db, [input.parent_id])[0];
-  db.prepare('INSERT INTO collections(id,name,parent_id) VALUES(?,?,?)').run(id, name, parent);
+  libraryTransaction(db, () => collectionWrite(db, id, { name, parentCollection: parent }, false));
   return { id, name, parent_id: parent };
 }
 
@@ -185,9 +201,7 @@ export function readItem(db: DatabaseSync, id: string) {
 }
 
 export function saveItem(db: DatabaseSync, input: JsonObject, id?: string) {
-  // Initialize the version schema outside the write transaction.
-  ensureWebVersions(db);
-  return transaction(db, () => {
+  return libraryTransaction(db, () => {
     const current = id ? readItem(db, id) : undefined;
     if (current && input.version !== current.version) {
       throw new RequestError(409, 'This item changed in another session. Reopen it before saving.');
@@ -201,50 +215,27 @@ export function saveItem(db: DatabaseSync, input: JsonObject, id?: string) {
         }
         delete patch[field];
       }
-      const itemType = patch.itemType ?? current.data.itemType;
-      if (['attachment', 'note', 'annotation'].includes(String(itemType)) ||
-          ['attachment', 'note', 'annotation'].includes(String(current.data.itemType))) {
-        if (input.collections !== undefined) patch.collections = collectionIDs(db, input.collections);
-        if (Array.isArray(patch.tags)) {
-          patch.tags = patch.tags.map(tag => typeof tag === 'string' ? { tag } : tag);
-        } else if (!('tags' in patch) && Array.isArray(current.data.tags)) {
-          // Earlier records can contain string tags. Use the read projection when editing a child.
-          patch.tags = current.data.tags;
-        }
-        try {
-          itemWrite(db, current.id, patch, false, current.data);
-        } catch (error) {
-          if (error instanceof WriteError) throw new RequestError(error.status, error.message);
-          throw error;
-        }
-        return readItem(db, current.id);
+    }
+    if (input.collections !== undefined) patch.collections = collectionIDs(db, input.collections);
+    const childTypes = ['attachment', 'note', 'annotation'];
+    if (!current || !childTypes.includes(String(patch.itemType ?? current.data.itemType))) {
+      patch.title = requiredText(patch.title ?? current?.data.title, 'title', 10000);
+      patch.itemType = requiredText(patch.itemType || current?.data.itemType || 'document', 'item type', 100);
+      const creators = patch.creators ?? current?.data.creators;
+      if (creators != null && (!Array.isArray(creators) ||
+          !creators.every((x: unknown) => x && typeof x === 'object' && !Array.isArray(x)))) {
+        throw new RequestError(400, 'Invalid creators.');
       }
     }
-    const raw = current && storedItemData(db, current.id);
-    const data = { ...raw, ...patch };
-    if (typeof data.parentItem === 'string' && data.parentItem && current?.data.parentItem !== data.parentItem &&
-        db.prepare("SELECT 1 FROM items WHERE id=? AND data->>'$.deleted'").get(data.parentItem)) {
-      throw new RequestError(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
-    }
-    data.title = requiredText(data.title, 'title', 10000);
-    data.itemType = requiredText(data.itemType || 'document', 'item type', 100);
-    if (
-      data.creators != null &&
-      (!Array.isArray(data.creators) ||
-        !data.creators.every((x: unknown) => x && typeof x === 'object' && !Array.isArray(x)))
-    ) throw new RequestError(400, 'Invalid creators.');
-    if (data.tags != null && !Array.isArray(data.tags)) throw new RequestError(400, 'Invalid tags.');
-    const encoded = JSON.stringify(data);
-    if (Buffer.byteLength(encoded) > 1048576) throw new RequestError(413, 'Item metadata is too large.');
-    const itemID = id || key(db), now = new Date().toISOString();
-    if (current) {
-      db.prepare('UPDATE items SET data=?, updated=?,version=version+1 WHERE id=?').run(encoded, now, itemID);
-    } else db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(itemID, encoded, now);
-    if (input.collections !== undefined) {
-      const ids = collectionIDs(db, input.collections);
-      db.prepare('DELETE FROM memberships WHERE item_id=?').run(itemID);
-      const insert = db.prepare('INSERT INTO memberships VALUES(?,?)');
-      for (const coll of ids) insert.run(itemID, coll);
+    // Legacy callers and earlier rows may use unwrapped tag strings.
+    const tags = patch.tags ?? current?.data.tags;
+    if (Array.isArray(tags)) patch.tags = tags.map(tag => typeof tag === 'string' ? { tag } : tag);
+    const itemID = id || key(db);
+    try {
+      itemWrite(db, itemID, patch, false, current?.data);
+    } catch (error) {
+      if (error instanceof WriteError) throw new RequestError(error.status, error.message);
+      throw error;
     }
     return readItem(db, itemID);
   });

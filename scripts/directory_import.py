@@ -22,6 +22,7 @@ import import_duplicates as duplicates
 import pdf_naming
 import pdf_bundle
 
+WRITER_SCHEMA = (Path(__file__).resolve().parents[1] / 'server' / 'library-writer.sql').read_text()
 MAX_BYTES = pdf_bundle.MAX_BYTES
 MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
 ANNOTATION_TYPES = {1: 'highlight', 2: 'note', 3: 'image', 4: 'ink', 5: 'underline', 6: 'text'}
@@ -465,8 +466,8 @@ def migrate_embedded(db, data_by_key, owned):
                 data[field] = retained
         if changed:
             db.execute(
-                'UPDATE items SET data=?,version=version+1 WHERE id=?',
-                (json.dumps(data, ensure_ascii=False), owner),
+                'INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)',
+                (owner, json.dumps(data, ensure_ascii=False)),
             )
     return old
 
@@ -478,7 +479,7 @@ def imported_collections(dst, collections, owned):
         if dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
             raise Problem('verification', 'A NAS collection already uses source key ' + key + '.')
         if not parent or dst.execute('SELECT 1 FROM collections WHERE id=?', (parent,)).fetchone():
-            dst.execute('INSERT INTO collections(id,name,parent_id) VALUES(?,?,?)', (key, name, parent))
+            dst.execute('INSERT INTO library_collection_write VALUES(?,?,?,1)', (key, name, parent))
         shared.mark(dst, 'collection', key)
 
 
@@ -575,11 +576,12 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             if original['itemType'] == 'attachment' and existing.get('itemType') != 'attachment':
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.recover_note_accounts(dst, key, source_note, existing.get('note'), owners, redirects)
-            if duplicates.rewrite_stored_note(dst, existing, redirects, key):
-                dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
+            changed = duplicates.rewrite_stored_note(dst, existing, redirects, key)
             if redirected_annotation and existing.get('itemType') == 'annotation' and existing.get('parentItem') == records[key]['parent']:
                 existing['parentItem'] = parent
-                dst.execute("UPDATE items SET data=json_set(data,'$.parentItem',?),version=version+1 WHERE id=?", (parent,key))
+                changed = True
+            if changed:
+                dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key, json.dumps(existing, ensure_ascii=False)))
             same_child = (parent and existing.get('parentItem') == parent and existing.get('itemType') == original['itemType'])
             if ('item', key) not in owned:
                 # Older versions promote edited child notes on first edit.
@@ -632,7 +634,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 dst.execute('DELETE FROM web_file_data WHERE key=?', (key,))
             duplicates.recover_note_accounts(dst, key, source_note, value.get('note'), owners, redirects)
         dst.execute(
-            'INSERT INTO items(id,data,updated) VALUES(?,?,?)',
+            'INSERT INTO library_item_write VALUES(?,?,?,1,NULL)',
             (key, json.dumps(value, ensure_ascii=False), value['dateModified']),
         )
         if ('item', key) not in owned:
@@ -746,7 +748,7 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     created.append(root / relative)
     parent = data.get('parentItem') or key
     dst.execute(
-        'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
+        'INSERT INTO library_file_write VALUES(?,?,?,?,?,1)',
         (key, parent, spec['name'], spec['mime'], relative),
     )
     pdf_naming.queue_import(dst, key, rename_pdfs)
@@ -764,8 +766,8 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     if changed:
         data.update(changed)
         dst.execute(
-            'UPDATE items SET data=?,version=version+1 WHERE id=?',
-            (json.dumps(data, ensure_ascii=False), key),
+            'INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)',
+            (key, json.dumps(data, ensure_ascii=False)),
         )
     return relative, actual
 
@@ -996,6 +998,10 @@ def execute(command, source, data, manifest):
         contextlib.closing(sqlite3.connect(target.as_uri() + '?mode=' + mode, uri=True, timeout=30)) as dst,
     ):
         dst.execute('PRAGMA foreign_keys=ON')
+        if command == 'import':
+            # Install the same connection-local mutation commands used by the HTTP server
+            # before beginning any transaction (executescript can commit a pending one).
+            dst.executescript(WRITER_SCHEMA)
         dst.execute('BEGIN')
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
         report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
@@ -1037,6 +1043,9 @@ def execute(command, source, data, manifest):
             pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available})
             dst.execute('BEGIN IMMEDIATE')
             try:
+                versioned = pdf_naming.has_table(dst, 'web_clock')
+                if versioned:
+                    dst.execute('UPDATE web_clock SET batch=version+1 WHERE id=1')
                 index = duplicates.MatchIndex(dst, enabled)
                 current = index.plan(refs, history=history)
                 check_review(current, matches)
@@ -1070,6 +1079,8 @@ def execute(command, source, data, manifest):
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
+                if versioned:
+                    dst.execute('UPDATE web_clock SET batch=NULL WHERE id=1')
                 dst.commit()
             except BaseException:
                 # Remove files exclusively created by this attempt before releasing its DB write lock.

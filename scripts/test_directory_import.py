@@ -15,6 +15,7 @@ from desktop_test_fixture import DesktopLibraryFixture
 class DirectoryImport(DesktopLibraryFixture):
     def setUp(self):
         super().setUp()
+        self.dst.executescript(engine.WRITER_SCHEMA)
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('DELETE FROM items WHERE libraryID=2')
             db.execute('DELETE FROM libraries WHERE libraryID=2')

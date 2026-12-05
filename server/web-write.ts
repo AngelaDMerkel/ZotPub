@@ -1,27 +1,12 @@
 import { queueBundleRemoval } from './pdf-bundle.ts';
 import { ensureAttachmentOwner, key as newItemKey, storedItemData } from './library.ts';
-import { NoteLinks } from './note-links.ts';
-import { randomBytes } from 'node:crypto';
+import { collectionWrite, itemWrite, keyString, record, reject, WriteError } from './library-writer.ts';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { currentIndex, syncMappedTitle, webEntity } from './web-read.ts';
+import { currentIndex, webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
 
 type Data = Record<string, unknown>;
-export class WriteError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-function reject(status: number, message: string): never {
-  throw new WriteError(status, message);
-}
-function record(value: unknown): Data {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) reject(400, 'Expected a JSON object');
-  return value as Data;
-}
 function checkedVersion(value: unknown): number | undefined {
   if (value == null) return undefined;
   if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value))) reject(400, 'Invalid version');
@@ -41,198 +26,6 @@ function response(db: DatabaseSync, status: number, body?: unknown, version = we
   headers.set('Content-Type', 'application/json');
   return new Response(JSON.stringify(body), { status, headers });
 }
-function makeKey(db: DatabaseSync, kind: WebKind, knownKeys = new Set(currentIndex(db)[kind].keys())): string {
-  const chars = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
-  for (;;) {
-    const key = Array.from(randomBytes(8), (n) => chars[n % chars.length]).join('');
-    if (
-      !knownKeys.has(key) &&
-      !db.prepare('SELECT 1 FROM web_deleted WHERE kind=? AND key=?').get(kind, key)
-    ) return key;
-  }
-}
-function keyString(value: unknown): string {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) reject(400, 'Invalid object key');
-  return value;
-}
-function jsonRow(
-  db: DatabaseSync,
-  table: 'web_collection_data' | 'web_file_data',
-  key: string,
-): Data {
-  const row = db.prepare(`SELECT data FROM ${table} WHERE key=?`).get(key);
-  return row ? JSON.parse(String(row.data)) : {};
-}
-
-export function collectionWrite(db: DatabaseSync, key: string, change: Data, replace: boolean) {
-  const previous = db.prepare('SELECT name,parent_id FROM collections WHERE id=?').get(key);
-  const current = replace ? undefined : previous;
-  const name = change.name ?? current?.name;
-  if (typeof name !== 'string' || !name.trim() || name.length > 10000) {
-    reject(400, 'A collection name is required');
-  }
-  const parent = ('parentCollection' in change ? change.parentCollection : current?.parent_id) || null;
-  if (parent !== null) {
-    const seen = new Set([key]);
-    let ancestor: unknown = parent;
-    while (ancestor) {
-      const candidate = keyString(ancestor);
-      if (seen.has(candidate)) reject(400, 'Collection hierarchy contains a cycle');
-      seen.add(candidate);
-      const row = db.prepare('SELECT parent_id FROM collections WHERE id=?').get(candidate);
-      if (!row) reject(400, 'Parent collection does not exist');
-      ancestor = row.parent_id;
-    }
-  }
-  const extras = replace ? {} : jsonRow(db, 'web_collection_data', key);
-  for (const field of ['relations', 'deleted']) if (field in change) extras[field] = change[field];
-  db.prepare(
-    'INSERT INTO collections(id,name,parent_id) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,parent_id=excluded.parent_id',
-  ).run(key, name, parent as string | null);
-  db.prepare('INSERT INTO web_collection_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data')
-    .run(key, JSON.stringify(extras));
-}
-
-function removeEmbedded(db: DatabaseSync, key: string) {
-  for (const field of ['notes', 'annotations']) {
-    const sql = `SELECT DISTINCT i.id,i.data FROM items i,json_each(i.data,'$.${field}') j
-      WHERE CASE WHEN j.type='object' THEN json_extract(j.value,'$.key') END=?`;
-    for (const row of db.prepare(sql).all(key)) {
-      const data = JSON.parse(String(row.data));
-      data[field] = data[field].filter((x: Data) => x?.key !== key);
-      db.prepare('UPDATE items SET data=?,version=version+1,updated=? WHERE id=?').run(
-        JSON.stringify(data),
-        new Date().toISOString(),
-        row.id,
-      );
-    }
-  }
-}
-export function itemWrite(
-  db: DatabaseSync,
-  key: string,
-  change: Data,
-  replace: boolean,
-  previous: Data | undefined,
-  fromSync = false,
-) {
-  const file = db.prepare('SELECT id,item_id FROM attachments WHERE id=?').get(key);
-  const base = storedItemData(db, key);
-  const hasRow = base !== undefined;
-  let fileOnly = !!file && !hasRow;
-  const original = hasRow
-    ? base
-    : fileOnly
-    ? { ...previous, ...jsonRow(db, 'web_file_data', key) }
-    : previous || {};
-  const data: Data = { ...(replace ? {} : original), ...change };
-  // The Web API exposes children as independent entities, even when an older
-  // import physically stored them on the parent. Only a child write may edit them.
-  for (const field of ['notes', 'annotations']) {
-    if (field in change) reject(400, 'Edit child notes and annotations through their item keys');
-    if (field in original) data[field] = original[field];
-  }
-  const memberships = data.collections;
-  delete data.collections;
-  delete data.version;
-  delete data.key;
-  if (typeof data.itemType !== 'string' || !data.itemType.trim()) reject(400, 'An itemType is required');
-  syncMappedTitle(data, change);
-  if (file && data.itemType !== 'attachment') reject(400, 'A file must remain an attachment');
-  for (const prop of ['tags', 'creators']) {
-    if (prop in data && !Array.isArray(data[prop])) reject(400, prop + ' must be an array');
-  }
-  if ('tags' in data && !(data.tags as unknown[]).every((v) => typeof record(v).tag === 'string')) {
-    reject(400, 'Invalid tag');
-  }
-  if (
-    memberships !== undefined &&
-    (!Array.isArray(memberships) ||
-      !memberships.every((id) =>
-        typeof id === 'string' && db.prepare('SELECT 1 FROM collections WHERE id=?').get(id)
-      ))
-  ) reject(400, 'Unknown collection');
-  const parent = data.parentItem || null;
-  if (parent) {
-    const parentKey = keyString(parent);
-    const storedParent = storedItemData(db, parentKey);
-    const obj = storedParent ? { data: storedParent } : webEntity(db, 'items', parentKey);
-    if (!obj || parentKey === key) reject(400, 'Invalid parent item');
-    if (!fromSync && obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
-      reject(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
-    }
-    const parentType = obj.data.itemType;
-    const imageInNote = data.itemType === 'attachment' && data.linkMode === 'embedded_image';
-    const ordinaryParent = !['note', 'annotation', 'attachment'].includes(String(parentType));
-    const validParent = data.itemType === 'annotation'
-      ? parentType === 'attachment'
-      : imageInNote
-      ? parentType === 'note'
-      : ['note', 'attachment'].includes(String(data.itemType)) && ordinaryParent;
-    if (!validParent) reject(400, 'Invalid parent item type');
-    if (data.itemType === 'annotation' && (original.itemType !== 'annotation' || original.parentItem !== parentKey)) {
-      let contentType = obj.data.contentType;
-      if (contentType === 'application/zip' &&
-          db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()) {
-        // A verified archive can be the backing file for a readable Zotero attachment.
-        contentType = db.prepare('SELECT contentType FROM zotero_zip_formats WHERE id=? AND primaryPath IS NOT NULL')
-          .get(parentKey)?.contentType;
-      }
-      const textAnnotation = ['note', 'highlight', 'underline'].includes(String(data.annotationType));
-      if (obj.data.linkMode === 'linked_url' || (contentType !== 'application/pdf' &&
-          !(textAnnotation && ['application/epub+zip', 'text/html'].includes(String(contentType))))) {
-        reject(400, 'Invalid file attachment for this annotation type');
-      }
-    }
-    if (Array.isArray(memberships) && memberships.length) {
-      reject(400, 'Child items cannot be added to collections');
-    }
-  }
-  if (data.itemType === 'annotation' && !parent) reject(400, 'An annotation requires a parent attachment');
-  if (fileOnly && (parent || null) !== (file!.item_id === key ? null : file!.item_id)) {
-    if (!fromSync && (original.parentItem || null) !== parent) {
-      reject(400, 'Changing a stored file’s parent requires an attachment move');
-    }
-    if (parent && !ensureAttachmentOwner(db, String(parent))) reject(409, 'The destination note could not be identified.');
-    if (!parent) {
-      db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(data), new Date().toISOString());
-      fileOnly=false;
-    }
-    db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(String(parent || key),key);
-  }
-  const now = fromSync && typeof change.dateModified === 'string' ? change.dateModified : new Date().toISOString();
-  data.dateAdded = original.dateAdded || data.dateAdded || now;
-  data.dateModified = change.dateModified || now;
-  if (Buffer.byteLength(JSON.stringify(data)) > 1048576) reject(413, 'Item metadata is too large');
-  new NoteLinks(db).prepareEdit(key, original.note, data.note);
-  if (fileOnly) {
-    db.prepare('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data').run(
-      key,
-      JSON.stringify(data),
-    );
-    return data;
-  }
-  if (file && (replace || 'parentItem' in change)) {
-    const owner = String(parent || key);
-    if (file.item_id !== owner) {
-      if (!ensureAttachmentOwner(db, owner)) reject(409, 'The destination note could not be identified.');
-      db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(owner, key);
-    }
-  }
-  // The edited item row now contains the effective metadata. Retiring its old
-  // overlay prevents it from masking an edit or restoring a field omitted by PUT.
-  if (file) db.prepare('DELETE FROM web_file_data WHERE key=?').run(key);
-  if (previous && !hasRow) removeEmbedded(db, key);
-  db.prepare(
-    'INSERT INTO items(id,data,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated,version=items.version+1',
-  ).run(key, JSON.stringify(data), now);
-  if (memberships !== undefined || replace || parent) {
-    db.prepare('DELETE FROM memberships WHERE item_id=?').run(key);
-    const insert = db.prepare('INSERT INTO memberships VALUES(?,?)');
-    for (const collection of new Set((memberships || []) as string[])) insert.run(key, collection);
-  }
-  return data;
-}
 function writeObject(
   db: DatabaseSync,
   kind: WebKind,
@@ -244,7 +37,7 @@ function writeObject(
   batchKeys?: Set<string>,
 ) {
   const change = { ...record(input) };
-  const key = keyString(urlKey ?? change.key ?? makeKey(db, kind, batchKeys));
+  const key = keyString(urlKey ?? change.key ?? newItemKey(db, kind === 'items' ? batchKeys : undefined));
   if (change.key && key !== change.key) reject(400, 'Object key does not match the URL');
   // Real rows have indexed identity and version lookups. Embedded and file-only
   // records still use the canonical projection, including their inherited versions.

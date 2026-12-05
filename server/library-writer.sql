@@ -1,0 +1,74 @@
+-- Connection-local commands for the HTTP server and Desktop import worker.
+-- Callers hold the write transaction across their records, files and retry receipts.
+CREATE TEMP VIEW library_item_write(id, data, updated, creating, collections) AS
+  SELECT NULL, NULL, NULL, NULL, NULL WHERE 0;
+CREATE TEMP TRIGGER library_write_item INSTEAD OF INSERT ON library_item_write BEGIN
+  SELECT CASE
+    WHEN NEW.creating IS NULL OR NEW.creating NOT IN (0, 1) THEN RAISE(ABORT, 'Invalid item write')
+    WHEN NEW.id IS NULL OR NEW.id = '' THEN RAISE(ABORT, 'An item key is required')
+    WHEN json_type(NEW.data, '$.itemType') IS NOT 'text' OR trim(NEW.data->>'$.itemType') = ''
+      THEN RAISE(ABORT, 'An itemType is required')
+    WHEN length(CAST(NEW.data AS BLOB)) > 1048576 THEN RAISE(ABORT, 'Item metadata is too large')
+    WHEN NEW.creating = 0 AND NOT EXISTS (SELECT 1 FROM items WHERE id=NEW.id)
+      THEN RAISE(ABORT, 'Item no longer exists')
+    WHEN NEW.data->>'$.parentItem' = NEW.id THEN RAISE(ABORT, 'Invalid parent item')
+    WHEN NEW.data->>'$.itemType' = 'annotation' AND coalesce(NEW.data->>'$.parentItem','') IN ('',0)
+      THEN RAISE(ABORT, 'An annotation requires a parent attachment')
+    WHEN coalesce(NEW.data->>'$.parentItem','') NOT IN ('',0)
+      AND NOT EXISTS (SELECT 1 FROM items WHERE id=NEW.id AND data->>'$.parentItem'=NEW.data->>'$.parentItem'
+                          AND data->>'$.itemType'=NEW.data->>'$.itemType')
+      AND NOT EXISTS (
+        SELECT 1 FROM (
+          SELECT coalesce(
+            (SELECT data->>'$.itemType' FROM items WHERE id=NEW.data->>'$.parentItem'),
+            (SELECT 'attachment' FROM attachments WHERE id=NEW.data->>'$.parentItem'),
+            (SELECT 'note' FROM items i,json_each(i.data,'$.notes') n
+               WHERE n.type='object' AND n.value->>'$.key'=NEW.data->>'$.parentItem' LIMIT 1)
+          ) AS parent_type
+        ) WHERE parent_type IS NOT NULL AND CASE NEW.data->>'$.itemType'
+          WHEN 'annotation' THEN parent_type='attachment'
+          WHEN 'note' THEN parent_type NOT IN ('note','annotation')
+          WHEN 'attachment' THEN CASE WHEN NEW.data->>'$.linkMode'='embedded_image' THEN parent_type='note'
+                                      ELSE parent_type NOT IN ('attachment','note','annotation') END
+          ELSE 0 END
+      ) THEN RAISE(ABORT, 'Invalid parent item')
+    WHEN coalesce(NEW.data->>'$.parentItem','') NOT IN ('',0) AND json_array_length(NEW.collections) > 0
+      THEN RAISE(ABORT, 'Child items cannot be added to collections')
+    END;
+  INSERT INTO items(id,data,updated) SELECT NEW.id,NEW.data,NEW.updated WHERE NEW.creating;
+  UPDATE items SET data=NEW.data, updated=coalesce(NEW.updated,updated), version=version+1
+    WHERE NOT NEW.creating AND id=NEW.id;
+  DELETE FROM memberships WHERE item_id=NEW.id AND NEW.collections IS NOT NULL
+    AND collection_id NOT IN (SELECT value FROM json_each(NEW.collections));
+  INSERT OR IGNORE INTO library_membership_write(item_id,collection_id)
+    SELECT NEW.id,value FROM json_each(NEW.collections);
+END;
+
+CREATE TEMP VIEW library_membership_write(item_id,collection_id) AS SELECT NULL,NULL WHERE 0;
+CREATE TEMP TRIGGER library_add_membership INSTEAD OF INSERT ON library_membership_write BEGIN
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM items WHERE id=NEW.item_id AND
+      coalesce(data->>'$.parentItem','') NOT IN ('',0))
+    THEN RAISE(ABORT, 'Child items cannot be added to collections') END;
+  INSERT OR IGNORE INTO memberships(item_id,collection_id) VALUES(NEW.item_id,NEW.collection_id);
+END;
+
+CREATE TEMP VIEW library_collection_write(id,name,parent_id,creating) AS SELECT NULL,NULL,NULL,NULL WHERE 0;
+CREATE TEMP TRIGGER library_write_collection INSTEAD OF INSERT ON library_collection_write BEGIN
+  INSERT INTO collections(id,name,parent_id) SELECT NEW.id,NEW.name,NEW.parent_id WHERE NEW.creating;
+  UPDATE collections SET name=NEW.name,parent_id=NEW.parent_id WHERE id=NEW.id AND NOT NEW.creating;
+END;
+
+CREATE TEMP VIEW library_file_write(id,item_id,name,mime,path,creating) AS SELECT NULL,NULL,NULL,NULL,NULL,NULL WHERE 0;
+CREATE TEMP TRIGGER library_write_file INSTEAD OF INSERT ON library_file_write BEGIN
+  INSERT INTO attachments(id,item_id,name,mime,path)
+    SELECT NEW.id,NEW.item_id,NEW.name,NEW.mime,NEW.path WHERE NEW.creating;
+  UPDATE attachments SET item_id=NEW.item_id,name=NEW.name,mime=NEW.mime,path=NEW.path
+    WHERE id=NEW.id AND NOT NEW.creating;
+END;
+
+-- A legacy file can have attachment bytes and metadata without its own item row.
+CREATE TEMP VIEW library_file_metadata_write(id,data) AS SELECT NULL,NULL WHERE 0;
+CREATE TEMP TRIGGER library_write_file_metadata INSTEAD OF INSERT ON library_file_metadata_write BEGIN
+  SELECT CASE WHEN length(CAST(NEW.data AS BLOB)) > 1048576 THEN RAISE(ABORT, 'Item metadata is too large') END;
+  INSERT INTO web_file_data(key,data) VALUES(NEW.id,NEW.data) ON CONFLICT(key) DO UPDATE SET data=excluded.data;
+END;

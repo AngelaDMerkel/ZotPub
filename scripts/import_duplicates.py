@@ -122,9 +122,12 @@ def add_collection(db, source, target, collection):
         "SELECT 1 FROM zotero_import_values WHERE source=? AND field='collections' AND value=?", (source, collection)
     ).fetchone():
         return False
-    cursor = db.execute('INSERT OR IGNORE INTO memberships SELECT ?,id FROM collections WHERE id=?', (target, collection))
+    added = db.execute('''SELECT 1 FROM collections WHERE id=? AND NOT EXISTS
+        (SELECT 1 FROM memberships WHERE item_id=? AND collection_id=?)''', (collection, target, collection)).fetchone()
+    if added:
+        db.execute('INSERT INTO library_membership_write VALUES(?,?)', (target, collection))
     remember(db, source, 'collections', [collection])
-    return cursor.rowcount > 0
+    return bool(added)
 
 
 def field_preview(value):
@@ -389,8 +392,8 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         title = SCHEMA.get(data['itemType'], {}).get('titleField')
         if title in fields:
             data['title'] = fields[title]
-        db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
-                   (encode_merged(data, 'reference'), now, target))
+        db.execute('INSERT INTO library_item_write VALUES(?,?,?,0,NULL)',
+                   (target, encode_merged(data, 'reference'), now))
         if fields.keys() & {'title', 'date', 'creators', title}:
             queue_owner_files(db, target)
     if enrich and data.get('itemType') == incoming['itemType']:
@@ -843,10 +846,10 @@ def remember_file(db, key, target, *contributions, redirects=None, owners=frozen
             data['dateAdded'] = data.get('dateAdded') or row[1]
         encoded = encode_merged(data, 'attachment')
         if row:
-            db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?', (encoded,data['dateModified'],target))
+            db.execute('INSERT INTO library_item_write VALUES(?,?,?,0,NULL)', (target, encoded, data['dateModified']))
             db.execute('DELETE FROM web_file_data WHERE key=?', (target,))
         else:
-            db.execute('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data', (target,encoded))
+            db.execute('INSERT INTO library_file_metadata_write VALUES(?,?)', (target, encoded))
     db.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
 
 

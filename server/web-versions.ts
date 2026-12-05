@@ -1,5 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 
+import { readFileSync } from 'node:fs';
+
+const writerSchema = readFileSync(new URL('./library-writer.sql', import.meta.url), 'utf8');
+
 export type WebKind = 'items' | 'collections';
 const initialized = new WeakSet<DatabaseSync>();
 
@@ -10,6 +14,8 @@ export function ensureWebVersions(db: DatabaseSync) {
     INSERT OR IGNORE INTO web_clock VALUES(1,1,NULL);
     CREATE TABLE IF NOT EXISTS web_versions(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS web_deleted(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
+    CREATE INDEX IF NOT EXISTS web_embedded_hosts ON items(id)
+      WHERE json_type(data,'$.notes')='array' OR json_type(data,'$.annotations')='array';
     CREATE INDEX IF NOT EXISTS web_item_versions_since ON web_versions(version,key) WHERE kind='items';
     CREATE INDEX IF NOT EXISTS web_item_deletions_since ON web_deleted(version,key) WHERE kind='items';
     CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
@@ -87,6 +93,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     'delete',
     mark('items', 'old.item_id', 'EXISTS(SELECT 1 FROM items WHERE id=old.item_id)'),
   );
+  db.exec(writerSchema);
   initialized.add(db);
 }
 

@@ -6,6 +6,7 @@ import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { isManagedFileReferenced, currentStamp, existingManagedFile, fileStamp, queueFileRemoval, syncDirectory } from './managed-files.ts';
 import { ensureAttachmentOwner, RequestError, transaction } from './library.ts';
+import { writeItemRecord } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
@@ -201,15 +202,14 @@ function reply(db: DatabaseSync, status: number, data?: unknown, revision = webV
 }
 function metadata(db: DatabaseSync, id: string, file: { filename: string; md5: string; mtime: number }) {
   const now = new Date().toISOString();
-  const patch = JSON.stringify({ filename: file.filename, contentType: 'application/pdf', md5: file.md5,
-    mtime: file.mtime, dateModified: now });
-  const item = db.prepare('UPDATE items SET data=json_patch(data,?), updated=?,version=version+1 WHERE id=?')
-    .run(patch, now, id);
-  if (item.changes) {
-    db.prepare('UPDATE web_file_data SET data=json_patch(data,?) WHERE key=?').run(patch, id);
-  } else {
-    db.prepare(`INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=json_patch(data,excluded.data)`)
-      .run(id, patch);
+  const patch = { filename: file.filename, contentType: 'application/pdf', md5: file.md5,
+    mtime: file.mtime, dateModified: now };
+  const row = db.prepare('SELECT data FROM items WHERE id=?').get(id);
+  if (row) writeItemRecord(db, id, { ...JSON.parse(String(row.data)), ...patch }, now, false);
+  const overlay = db.prepare('SELECT data FROM web_file_data WHERE key=?').get(id);
+  if (overlay || !row) {
+    const data = { ...JSON.parse(String(overlay?.data || '{}')), ...patch };
+    db.prepare('INSERT INTO library_file_metadata_write VALUES(?,?)').run(id, JSON.stringify(data));
   }
 }
 function finish(
@@ -229,9 +229,8 @@ function finish(
   // New payloads can belong to a note that still lives in its parent's legacy JSON.
   const owner = existing ? String(existing.item_id) : parent;
   if (!ensureAttachmentOwner(db, owner)) fail(409, 'Attachment parent was removed.');
-  db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,'application/pdf',?)
-   ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime=excluded.mime,path=excluded.path,item_id=excluded.item_id`)
-    .run(key, owner, upload.filename, upload.path);
+  db.prepare("INSERT INTO library_file_write VALUES(?,?,?,'application/pdf',?,?)")
+    .run(key, owner, upload.filename, upload.path, Number(!existing));
   if (existing) {
     queueFileRemoval(db, dataDir, String(existing.path), verifiedStamp);
     // The naming worker may place the new bytes back at the original year/name.
