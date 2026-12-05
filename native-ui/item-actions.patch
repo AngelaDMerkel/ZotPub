@@ -1,0 +1,160 @@
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -8,9 +8,8 @@
+ import ExportActions from './actions/export';
+ import UploadAction from './actions/upload';
+ import columnProperties from '../../constants/column-properties';
+-import AddByIdentifier from './actions/add-by-identifier';
+ import { useCanRecognize, useCanReparent, useItemActionHandlers } from '../../hooks';
+-import { currentGoToSubscribeUrl, toggleSelectMode } from '../../actions';
++import { toggleSelectMode } from '../../actions';
+ import { MergeButton } from '../nas-item-merge';
+ import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
+ 
+@@ -31,7 +30,7 @@
+ 	const [isOpen, setIsOpen] = useState(false);
+ 
+ 	const { handleSortModalOpen, handleSortOrderToggle, handleNewItemModalOpen,
+-		handleNewStandaloneNote, handleAddByIdentifierModalOpen } = useItemActionHandlers();
++		handleNewStandaloneNote } = useItemActionHandlers();
+ 
+ 	const sortColumn = columns.find(c => c.sort) || columns.find(c => c.field === 'title');
+ 	const sortColumnLabel = sortColumn.field in columnProperties ?
+@@ -47,10 +46,6 @@
+ 
+ 	const handleSelectModeToggle = useCallback(() => {
+ 		dispatch(toggleSelectMode());
+-	}, [dispatch]);
+-
+-	const handleSubscribeClick = useCallback(() => {
+-		dispatch(currentGoToSubscribeUrl());
+ 	}, [dispatch]);
+ 
+ 	return (
+@@ -97,18 +92,7 @@
+ 								New Standalone Note
+ 							</DropdownItem>
+ 							{isFileUploadAllowed && <UploadAction />}
+-							<DropdownItem onClick={handleAddByIdentifierModalOpen} >
+-								Add By Identifier
+-							</DropdownItem>
+ 							<ImportAction />
+-						</Fragment>
+-					)}
+-					{!isEmbedded && (
+-						<Fragment>
+-							<DropdownItem divider />
+-							<DropdownItem onClick={handleSubscribeClick}>
+-								Subscribe To Feed
+-							</DropdownItem>
+ 						</Fragment>
+ 					)}
+ 				</DropdownMenu>
+@@ -183,13 +167,6 @@
+ 							onNewItemCreate={handleNewItemCreate}
+ 							tabIndex={-2}
+ 						/>
+-						{
+-							(itemsSource === 'collection' || itemsSource === 'top') && (
+-								<AddByIdentifier
+-									onKeyDown={handleKeyDown}
+-									tabIndex={-2}
+-								/>
+-							)}
+ 						{
+ 							(itemsSource === 'collection' || itemsSource === 'top') && (
+ 								<Button
+--- a/src/js/component/item/actions/more-actions.jsx
++++ b/src/js/component/item/actions/more-actions.jsx
+@@ -3,7 +3,7 @@
+ import { useDispatch, useSelector } from 'react-redux';
+ 
+ import { getDOIURL } from '../../../utils';
+-import { currentGoToSubscribeUrl, pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
++import { pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
+ import { useItemActionHandlers, useItemsActions } from '../../../hooks';
+ import { READER_CONTENT_TYPES, READER_CONTENT_TYPES_HUMAN_READABLE } from '../../../constants/reader';
+ import { setModalFocusRestore } from '../../../common/modal-focus-restore';
+@@ -67,7 +67,7 @@
+ 	].map(group => group.filter(Boolean)).filter(group => group.length > 0);
+ };
+ 
+-const MoreActionsItems = ({ divider = false, leadingDivider = false, toggleRef }) => {
++const MoreActionsItems = ({ leadingDivider = false, toggleRef }) => {
+ 	const groups = useMoreActionsGroups(toggleRef);
+ 
+ 	if (groups.length === 0) {
+@@ -87,15 +87,14 @@
+ 					))}
+ 				</Fragment>
+ 			))}
+-			{divider && <DropdownItem divider />}
+ 		</Fragment>
+ 	);
+ }
+ 
+ const MoreActionsDropdownDesktop = memo(props => {
+ 	const { tabIndex, onFocusNext, onFocusPrev } = props;
+-	const dispatch = useDispatch();
+ 	const toggleRef = useRef(null);
++	const hasAnyAction = useMoreActionsGroups(toggleRef).length > 0;
+ 	const [isOpen, setIsOpen] = useState(false);
+ 
+ 	const handleToggleDropdown = useCallback(() => {
+@@ -114,10 +113,6 @@
+ 		}
+ 	}, [onFocusNext, onFocusPrev]);
+ 
+-	const handleSubscribeClick = useCallback(() => {
+-		dispatch(currentGoToSubscribeUrl());
+-	}, [dispatch]);
+-
+ 	return (
+ 		<Dropdown
+ 			isOpen={isOpen}
+@@ -126,6 +121,7 @@
+ 		>
+ 			<DropdownToggle
+ 				ref={toggleRef}
++				disabled={!hasAnyAction}
+ 				className="btn-icon dropdown-toggle"
+ 				onKeyDown={handleKeyDown}
+ 				tabIndex={tabIndex}
+@@ -137,12 +133,9 @@
+ 				// For performance reasons MoreActionsMenu is only mounted when "more actions" is
+ 				// open otherwise it would re-render every time item selection is changed adding
+ 				// unnecesary overhead
+-				isOpen && (
++				isOpen && hasAnyAction && (
+ 					<DropdownMenu>
+-						<MoreActionsItems divider toggleRef={toggleRef} />
+-						<DropdownItem onClick={handleSubscribeClick}>
+-							Subscribe To Feed
+-						</DropdownItem>
++						<MoreActionsItems toggleRef={toggleRef} />
+ 					</DropdownMenu>
+ 				)
+ 			}
+--- a/src/js/component/item/actions/export.jsx
++++ b/src/js/component/item/actions/export.jsx
+@@ -12,6 +12,7 @@
+ 	const dispatch = useDispatch();
+ 	const handleSelect = useCallback(async () => {
+ 		const exportData = await dispatch(currentExportItems(format.key));
++		if (!exportData) return;
+ 		const fileName = ['export-data', format.extension].filter(Boolean).join('.');
+ 		saveAs(exportData, fileName);
+ 	}, [dispatch, format]);
+--- a/src/js/component/modal/export.jsx
++++ b/src/js/component/modal/export.jsx
+@@ -36,8 +36,9 @@
+ 			dispatch(exportItems(itemKeys, libraryKey, format))
+ 		);
+ 
++		setIsBusy(false);
++		if (!exportData) return;
+ 		saveAs(exportData, fileName);
+-		setIsBusy(false);
+ 		dispatch(toggleModal(EXPORT, false));
+ 		dispatch(triggerSelectMode(false, true));
+ 	}, [collectionKey, dispatch, format, itemKeys, libraryKey]);
