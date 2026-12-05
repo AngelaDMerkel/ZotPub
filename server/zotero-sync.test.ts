@@ -9,9 +9,9 @@ import { webEntity } from './web-read.ts';
 import { mergeItems } from './item-merge.ts';
 import { syncConfig } from './zotero-client.ts';
 
-test('configuration requires a key and file transfer is explicitly opt-in', () => {
+test('configured file access enables transfer by default and honors an explicit opt-out', () => {
   assert.equal(syncConfig({ ZOTERO_API_KEY: ' ' }), undefined);
-  assert.deepEqual(syncConfig({ ZOTERO_API_KEY: ' a ' }), { apiKey: 'a', files: false });
+  assert.deepEqual(syncConfig({ ZOTERO_API_KEY: ' a ' }), { apiKey: 'a', files: true });
   assert.equal(syncConfig({ ZOTERO_API_KEY: 'a', ZOTERO_SYNC_ATTACHMENT_FILES: 'true' })?.files, true);
   assert.equal(syncConfig({ ZOTERO_API_KEY: 'a', ZOTERO_SYNC_ATTACHMENT_FILES: '0' })?.files, false);
 });
@@ -88,7 +88,7 @@ test('metadata-only sync includes attachment records and annotations without tou
   assert.equal(f.db.prepare('SELECT count(*) n FROM attachments').get()!.n, 0);
 });
 
-test('file opt-in transfers in both directions, skips acknowledged bytes and holds conflicting replacements', async (t) => {
+test('file sync transfers in both directions, skips acknowledged bytes and preserves conflicting versions', async (t) => {
   const f = fixture(t, true),
     a = 'DDDDDDDD',
     b = 'BBBBBBBB',
@@ -127,8 +127,18 @@ test('file opt-in transfers in both directions, skips acknowledged bytes and hol
   assert.equal(f.cloud.storageCalls, calls);
   writeFileSync(path, 'NAS replacement');
   f.cloud.save(b, { ...f.cloud.items.get(b)!.data, md5: md5(Buffer.from('remote replacement')) });
-  assert.match((await f.run()).detail, /Different attachment contents/);
-  assert.equal(readFileSync(path, 'utf8'), 'NAS replacement');
+  f.cloud.files.set(b,Buffer.from('remote replacement'));
+  const result = await f.run();
+  assert.equal(result.phase,'Up to date',result.detail);
+  const copy = String(f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').get(b)?.sibling);
+  const read = (id: string) => readFileSync(join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)?.path)),'utf8');
+  assert.equal(read(b),'remote replacement');
+  assert.equal(read(copy),'NAS replacement');
+  assert.equal(f.cloud.files.get(copy)?.toString(),'NAS replacement');
+  assert.match(String(f.cloud.items.get(copy)?.data.title),/NAS version/);
+  await f.restart();
+  await f.run();
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_file_copies').get()?.n,1);
 });
 
 test('single-document storage ZIPs reconcile CSV and EPUB edits with ordinary NAS files across restart', async t => {
@@ -168,13 +178,15 @@ test('single-document storage ZIPs reconcile CSV and EPUB edits with ordinary NA
   writeFileSync(path(csv), 'another NAS CSV');
   publish(csv, 'data.csv', 'text/csv', 'cloud CSV', true);
   publish(book, 'book.epub', 'application/epub+zip', 'second EPUB', true);
-  assert.match((await f.run()).detail, /Different attachment contents/);
-  assert.equal(readFileSync(path(csv), 'utf8'), 'another NAS CSV');
+  const result = await f.run();
+  assert.equal(result.phase,'Up to date',result.detail);
+  const copy = String(f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').get(csv)?.sibling);
+  assert.equal(readFileSync(path(copy), 'utf8'), 'another NAS CSV');
+  assert.equal(readFileSync(path(csv), 'utf8'), 'cloud CSV');
   assert.equal(readFileSync(path(book), 'utf8'), 'second EPUB');
-  assert.ok(f.db.prepare('SELECT 1 FROM zotero_sync_file_conflicts WHERE key=?').get(csv));
 });
 
-test('a partially populated incoming PDF package holds the attachment and its registered companions', async t => {
+test('a partially populated incoming PDF package preserves the complete NAS version as a sibling', async t => {
   const f = fixture(t, true), id = 'FFFF2222', path = join(f.dir,'incoming.zip');
   const metadata = {itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf',
     md5:createHash('md5').update('pdf').digest('hex')};
@@ -190,9 +202,98 @@ test('a partially populated incoming PDF package holds the attachment and its re
   assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
   publish(false);
   await f.restart();
-  assert.match((await f.run()).detail, /Different attachment contents/);
-  const ebook = f.db.prepare("SELECT path FROM zotero_pdf_members WHERE id=? AND member='supplement.epub'").get(id);
+  const result = await f.run();
+  assert.equal(result.phase,'Up to date',result.detail);
+  const copy = String(f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').get(id)?.sibling);
+  const ebook = f.db.prepare("SELECT path FROM zotero_pdf_members WHERE id=? AND member='supplement.epub'").get(copy);
   assert.equal(readFileSync(join(f.dir,String(ebook?.path)),'utf8'), 'book');
+});
+
+test('publication retry keeps one NAS sibling after the original cloud revision changes', async t => {
+  const f = fixture(t,true), id='AAAA4444', name='sample.csv';
+  function online(bytes: string) {
+    f.cloud.save(id,{itemType:'attachment',linkMode:'imported_file',filename:name,contentType:'text/csv',
+      md5:createHash('md5').update(bytes).digest('hex')});
+    f.cloud.files.set(id,Buffer.from(bytes));
+  }
+  online('base');
+  await f.first();
+  const path = () => join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)?.path));
+  writeFileSync(path(),'NAS revision');
+  online('first cloud revision');
+  f.db.exec(`CREATE TEMP TRIGGER interrupt_original BEFORE UPDATE OF path ON attachments
+    WHEN NEW.id='AAAA4444' AND NEW.path<>OLD.path BEGIN SELECT RAISE(ABORT,'publication interrupted'); END`);
+  assert.match((await f.run()).detail,/publication interrupted/);
+  assert.equal(readFileSync(path(),'utf8'),'NAS revision');
+  const sibling = String(f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').get(id)?.sibling);
+  assert.ok(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(sibling));
+  f.db.exec('DROP TRIGGER interrupt_original');
+  online('second cloud revision');
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_file_copies WHERE source=?').get(id)?.n,1);
+  assert.equal(f.cloud.files.get(sibling)?.toString(),'NAS revision');
+  assert.equal(readFileSync(path(),'utf8'),'second cloud revision');
+});
+
+test('an account without file access syncs metadata and reports the permission; restoring access downloads the bytes', async t => {
+  const f = fixture(t,true), id = 'AAAA3333', bytes = Buffer.from('online document');
+  f.cloud.setFileAccess(false);
+  f.cloud.save(id,{itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf',
+    md5:createHash('md5').update(bytes).digest('hex')});
+  f.cloud.files.set(id,bytes);
+  const first = await f.first();
+  assert.match(first.detail,/file access/);
+  assert.equal(f.cloud.storageCalls,0);
+  assert.ok(webEntity(f.db,'items',id));
+  f.cloud.setFileAccess(true);
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  const row = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
+  assert.deepEqual(readFileSync(join(f.dir,String(row?.path))),bytes);
+});
+
+test('known NAS-only annotations follow the saved NAS version while remote annotations retain the original key', async t => {
+  const f = fixture(t,true), id='AAAA3333', local='BBBB3333', remote='CCCC3333';
+  const file = (contents: string) => {
+    const bytes = Buffer.from(contents);
+    f.cloud.save(id,{itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf',
+      md5:createHash('md5').update(bytes).digest('hex')});
+    f.cloud.files.set(id,bytes);
+  };
+  file('base');
+  await f.first();
+  const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)?.path);
+  writeFileSync(join(f.dir,path),'NAS edition');
+  const annotation = {itemType:'annotation',annotationType:'highlight',parentItem:id,annotationText:'line'};
+  await f.write({key:local,...annotation});
+  f.cloud.save(remote,annotation);
+  file('cloud edition');
+  const result = await f.run();
+  assert.equal(result.phase,'Up to date',result.detail);
+  const copy = String(f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').get(id)?.sibling);
+  assert.equal(webEntity(f.db,'items',local)?.data.parentItem,copy);
+  assert.equal(f.cloud.items.get(local)?.data.parentItem,copy);
+  assert.equal(f.cloud.items.get(remote)?.data.parentItem,id);
+  assert.equal(webEntity(f.db,'items',remote)?.data.parentItem,id);
+});
+
+test('a metadata counterpart retains local bytes when its original cloud record is absent', async t => {
+  const f = fixture(t,true), id='AAAA3333', copy='BBBB3333', bytes=Buffer.from('local only');
+  await f.first();
+  const meta={itemType:'attachment',linkMode:'imported_file',filename:'data.csv',contentType:'text/csv'};
+  await f.write({key:id,...meta});
+  await f.write({key:copy,...meta});
+  writeFileSync(join(f.dir,'files/data.csv'),bytes);
+  f.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(id,id,'data.csv','text/csv','files/data.csv');
+  f.db.prepare('INSERT INTO zotero_sync_attachment_forks VALUES(?,?)').run(id,copy);
+  await f.write({key:id,deleted:1});
+  await f.restart(false);
+  const result = await f.run();
+  assert.equal(result.phase,'Up to date',result.detail);
+  const row = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(copy);
+  assert.deepEqual(readFileSync(join(f.dir,String(row?.path))),bytes);
+  assert.equal(f.db.prepare('SELECT 1 FROM zotero_sync_attachment_forks').get(),undefined);
+  assert.equal(f.cloud.storageCalls,0);
 });
 
 test('a Desktop library imported after syncing remembers a unique DOI match across later imports and syncs', async (t) => {

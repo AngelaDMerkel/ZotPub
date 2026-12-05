@@ -1,4 +1,4 @@
-import { hasVerifiedFileReceipts, pruneFileConflicts } from './zotero-files.ts';
+import { hasVerifiedFileReceipts, pruneFileConflicts, PreservedFileCopies } from './zotero-files.ts';
 import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
@@ -178,7 +178,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       signal.throwIfAborted();
       const { version } = snapshot;
       const idle = () =>
-        !config!.files && s.approved && settled?.remote === version &&
+        !client.filesEnabled && s.approved && settled?.remote === version &&
         settled.database === databaseVersion() && observed === webVersion(db) &&
         !db.prepare('SELECT 1 FROM zotero_sync_conflicts WHERE choice IS NOT NULL LIMIT 1').get();
       if (!snapshot.remote && idle()) {
@@ -212,7 +212,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         prepareLegacyChildren(db, keys);
         let entries = plan(db, keys, remote, dir);
         if (!s.approved) {
-          const files = config!.files ? estimateTransfers(db, dir, keys, remote, entries) : null;
+          const files = client.filesEnabled ? estimateTransfers(db, dir, keys, remote, entries) : null;
           const mergePrefix = 'http://zotero.org/users/' + client.userID + '/items/';
           const mergeHistory = (d: Data) =>
             d && !d.deleted && !d.parentItem && !['attachment', 'annotation', 'note'].includes(d.itemType) &&
@@ -303,7 +303,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         });
       const saveBase = db.prepare('INSERT OR REPLACE INTO zotero_sync_base VALUES(?,?,?,?)');
       const saveRemote = db.prepare('INSERT OR REPLACE INTO zotero_sync_cache VALUES(?,?,?,?)');
-      const advanceFileVersion = config!.files &&
+      const advanceFileVersion = client.filesEnabled &&
           hasVerifiedFileReceipts(db)
         ? db.prepare(
           "UPDATE zotero_sync_files SET version=? WHERE format='plain' AND key=? AND version=? AND md5=? AND mtime IS ?",
@@ -541,7 +541,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       retryFileCleanup(db, dir);
       await options.afterWrite?.();
       checkLocal();
-      if (config!.files) {
+      const localCopies = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_attachment_forks'").get() &&
+        db.prepare('SELECT 1 FROM zotero_sync_attachment_forks LIMIT 1').get();
+      if (client.filesEnabled || localCopies) {
         await options.files?.(
           client,
           remote,
@@ -557,7 +559,10 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           },
           cloudVersion,
           manual,
-        );
+        ).catch(async error => {
+          if (error instanceof PreservedFileCopies) await options.afterWrite?.();
+          throw error;
+        });
       }
       await options.afterWrite?.();
       const last = new Date().toISOString();
@@ -568,13 +573,15 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       status = {
         ...status,
         phase: issues.length ? 'Review needed' : 'Up to date',
-        detail: issues.length ? issues.length + ' records held. ' + issues[0].conflict : '',
+        detail: [issues.length ? issues.length + ' records held. ' + issues[0].conflict : '',
+          config!.files && !client.filesEnabled ? 'Attachment files need file access on the Zotero key.' : '']
+          .filter(Boolean).join(' '),
         done: 0,
         total: 0,
         last,
       };
       observed = localVersion;
-      if (!config!.files && entries.every((entry) => entry.conflict)) {
+      if (!client.filesEnabled && entries.every((entry) => entry.conflict)) {
         settled = {
           remote: version,
           database: planSnapshot.database,
@@ -626,14 +633,24 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     }, 15000);
     heartbeat.unref();
     retryPending = false;
-    active = execute(confirm, ac.signal, manual).catch((err) => {
-      // A completed rename or import usually needs just one fresh plan. An active
-      // mounted transfer or a continually changing library yields to the next tick.
-      if (err instanceof LocalSyncChange && !ac.signal.aborted && ownsLease() && Date.now() >= nextRun) {
-        return execute(undefined, ac.signal, manual);
+    async function run() {
+      // A concurrent NAS edit and the publication of its version copy can each
+      // require one new metadata snapshot. Bound retries independently.
+      let retryEdit = true, retryCopies = true;
+      for (;;) {
+        try {
+          await execute(confirm, ac.signal, manual);
+          return;
+        } catch (error) {
+          if (ac.signal.aborted || !ownsLease() || Date.now() < nextRun) throw error;
+          if (error instanceof PreservedFileCopies && retryCopies) retryCopies = false;
+          else if (error instanceof LocalSyncChange && retryEdit) retryEdit = false;
+          else throw error;
+          confirm = undefined;
+        }
       }
-      throw err;
-    }).catch((err) => {
+    }
+    active = run().catch((err) => {
       if (ac.signal.aborted) return;
       const localBusy = err instanceof RetryMergeError || err instanceof LocalSyncChange || databaseBusy(err);
       retryPending = true;

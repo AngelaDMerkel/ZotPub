@@ -14,7 +14,7 @@ import { automaticMerges } from './automatic-merge.ts';
 import { mergeItems } from './item-merge.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { webEntity } from './web-read.ts';
-import { browserImport, fixture, python } from './test-support/zotero.ts';
+import { browserImport, fixture, python, savedFile } from './test-support/zotero.ts';
 
 const paper = 'AAAA2222', pdf = 'BBBB2222', annotation = 'CCCC2222';
 const original = 'source.pdf', bytes = Buffer.from('first PDF');
@@ -216,7 +216,7 @@ for (const repeat of [false, true]) {
   );
 }
 
-test('an import publishing different bytes during a download keeps both versions for review', async (t) => {
+test('an import publishing different bytes during a download keeps both versions as attachments', async (t) => {
   const { f, naming } = await namedLibrary(t, true), desktop = fixture(t);
   await addPaper(desktop);
   const copy = desktopCopy(desktop), other = Buffer.from('online version');
@@ -240,10 +240,11 @@ test('an import publishing different bytes during a download keeps both versions
   await f.restart();
   await naming.flush();
   const result = await f.run();
-  assert.match(result.detail, /Different attachment contents/);
-  assert.deepEqual(readFileSync(stored(f).path), bytes);
+  assert.equal(result.phase,'Up to date',result.detail);
+  assert.deepEqual(savedFile(f,pdf).bytes,bytes);
+  assert.deepEqual(readFileSync(stored(f).path),other);
   assert.deepEqual(f.cloud.files.get(pdf), other);
-  assert.equal(f.cloud.bodyUploads, 0);
+  assert.deepEqual(f.cloud.files.get(savedFile(f,pdf).key),bytes);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
 });
 
@@ -373,7 +374,7 @@ test('a merged bibliography downloaded by sync keeps its .bib filename extension
   assert.equal(f.cloud.bodyUploads, 0);
 });
 
-test('disabling file transfers, renaming, then re-enabling after both copies changed holds the contents for review', async (t) => {
+test('disabling file transfers, renaming, then re-enabling after both copies changed preserves both working attachments', async (t) => {
   const { f, naming } = await namedLibrary(t, true);
   await addPaper(f);
   await naming.flush();
@@ -389,25 +390,13 @@ test('disabling file transfers, renaming, then re-enabling after both copies cha
   sameAttachment(f, nas);
   assert.equal(f.cloud.storageCalls, calls);
   await f.restart(true);
-  assert.match((await f.run()).detail, /Different attachment contents/);
-  assert.deepEqual(readFileSync(stored(f).path), nas);
-  assert.deepEqual(f.cloud.files.get(pdf), remote);
-  const [record] = JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'show', 'files', pdf]));
-  python('zotero_sync_review.py', [
-    '--data',
-    f.dir,
-    'resolve',
-    'files',
-    pdf,
-    '--keep',
-    'local',
-    '--revision',
-    record.revision,
-  ]);
+  await success(f);
+  assert.deepEqual(savedFile(f,pdf).bytes,nas);
+  assert.deepEqual(readFileSync(stored(f).path),remote);
   await f.restart();
   await success(f);
-  sameAttachment(f, nas);
-  assert.deepEqual(f.cloud.files.get(pdf), nas);
+  assert.deepEqual(f.cloud.files.get(savedFile(f,pdf).key),nas);
+  assert.deepEqual(f.cloud.files.get(pdf),remote);
 });
 
 test('disabling library sync during download discards the staged file and re-enabling publishes it once', async (t) => {
@@ -608,7 +597,8 @@ test('a browser PDF replacement registered during a cloud download can finish af
   assert.equal((await post({ upload: token }))!.status, 204);
   await f.restart();
   const conflict = await f.run();
-  assert.match(conflict.detail, /Different attachment contents/);
-  assert.deepEqual(readFileSync(stored(f).path), browser);
+  assert.equal(conflict.phase,'Up to date',conflict.detail);
+  assert.deepEqual(savedFile(f,pdf).bytes,browser);
+  assert.deepEqual(readFileSync(stored(f).path),online);
   assert.deepEqual(f.cloud.files.get(pdf), online);
 });

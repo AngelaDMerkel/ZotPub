@@ -6,7 +6,7 @@ export type Fields = Record<string, any>;
 export type RemoteObject = { key: string; version: number; data: Fields; links?: { attachment?: { href?: string } } };
 export type RemoteLibrary = Record<WebKind, Map<string, RemoteObject>>;
 export type Progress = (phase: string, done: number, total: number) => void;
-export type SyncConfig = { apiKey: string; files: boolean };
+export type SyncConfig = { apiKey: string; files: boolean; groupID?: number };
 
 export function syncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig | undefined {
   let apiKey = env.ZOTERO_API_KEY?.trim();
@@ -18,7 +18,8 @@ export function syncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig | u
     }
   }
   if (!apiKey) return;
-  return { apiKey, files: env.ZOTERO_SYNC_ATTACHMENT_FILES?.trim().toLowerCase() === 'true' };
+  const files = env.ZOTERO_SYNC_ATTACHMENT_FILES?.trim().toLowerCase();
+  return { apiKey, files: !files || files === 'true' };
 }
 
 export const validKey = (key: unknown): key is string =>
@@ -66,6 +67,8 @@ export class ZoteroClient {
   readonly fetcher: typeof fetch;
   userID = 0;
   username = '';
+  filesEnabled = false;
+  filesWritable = false;
   waitUntil = 0;
 
   constructor(config: SyncConfig, signal: AbortSignal, fetcher = fetch) {
@@ -123,9 +126,8 @@ export class ZoteroClient {
     ) {
       throw new CloudError(403, 'The key needs personal library, notes and write access.');
     }
-    if (this.config.files && !access.files) {
-      throw new CloudError(403, 'Attachment sync needs file access on the Zotero key.');
-    }
+    this.filesEnabled = this.config.files && !!access.files;
+    this.filesWritable = this.filesEnabled;
     this.userID = data.userID;
     this.username = String(data.username || data.userID);
   }

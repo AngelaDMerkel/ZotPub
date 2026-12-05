@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { currentStamp, existingManagedFile, fileIdentity, fileStamp, isManagedFileReferenced, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
 import { ensureAttachmentOwner, RetryMergeError, transaction } from './library.ts';
+import { initializeFileCopies, planFileCopy } from './zotero-file-copies.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion, setWebFileHash } from './web-versions.ts';
 import { hasPendingFileWrites } from './strict-duplicates.ts';
@@ -39,6 +40,7 @@ import type { LocalRevision } from './zotero-sync.ts';
 const execute = promisify(execFile);
 const snapshotScript = fileURLToPath(new URL('../scripts/sync_snapshot.py', import.meta.url));
 const fileLimit = 1024 ** 3;
+export class PreservedFileCopies extends LocalSyncChange {}
 class PendingBrowserUpload extends RetryMergeError {}
 export { currentStamp } from './managed-files.ts';
 async function openManaged(file: string) {
@@ -94,6 +96,7 @@ function stageSchema(db: DatabaseSync) {
 
 function schema(db: DatabaseSync) {
   stageSchema(db);
+  initializeFileCopies(db);
   db.exec(
     `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER,format TEXT,version INTEGER,archiveMD5 TEXT,archiveRevision INTEGER);
     CREATE TABLE IF NOT EXISTS zotero_sync_digests(key TEXT PRIMARY KEY,stamp TEXT NOT NULL,md5 TEXT NOT NULL,sha TEXT NOT NULL);
@@ -519,6 +522,7 @@ async function download(
   libraryVersion: number,
   replaced: { primary?: string; members?: ReadonlyMap<string, string> },
   inspected?: InspectedFile,
+  options: { beforeReplace?: () => Promise<void>; copy?: ReturnType<typeof planFileCopy> } = {},
 ) {
   const source = inspected?.bodyPath ? { ...inspected, response: new Response() } : inspected?.redirect
     ? { ...inspected, response: inspected.redirect }
@@ -596,6 +600,7 @@ async function download(
       }
       if (compressed) archiveMD5 = hash;
     }
+    if (options.copy && inspected?.sha !== strong) throw new Error('The staged NAS copy failed SHA-256 verification.');
     own(verifiedStamp);
     if (currentStamp(dest) !== verifiedStamp) throw new LocalSyncChange('The staged download changed.');
     const pdf = row.data.contentType === 'application/pdf' || !row.data.contentType && /\.pdf$/i.test(filename);
@@ -620,8 +625,12 @@ async function download(
       try { await handle.sync(); } finally { await handle.close(); }
     }
     syncDirectory(join(dir,'files'));
+    // Both local and incoming bytes have been verified. A conflicted original can
+    // now be changed once its independently editable NAS copy has committed.
+    await options.beforeReplace?.();
     transaction(db, () => {
       verify();
+      options.copy?.create();
       const before = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
       if (!ensureAttachmentOwner(db, String(parent))) {
         throw new Error('Attachment owner changed.');
@@ -637,14 +646,14 @@ async function download(
         .run(
           id,
           parent,
-          compressed && !pdfPart ? filename + '.zip' : filename,
+          compressed && !pdfPart ? (options.copy?.name || filename) + '.zip' : options.copy?.name || filename,
           compressed && !pdfPart ? 'application/zip' : String(row.data.contentType || (pdf ? 'application/pdf' : 'application/octet-stream')),
           pdfPart ?? part,
         );
       if (pkg) {
         db.prepare('INSERT OR REPLACE INTO zotero_sync_snapshot_names VALUES(?,?,?)').run(
           id,
-          filename,
+          options.copy?.name || filename,
           String(row.data.contentType || 'text/html'),
         );
         db.prepare('INSERT OR REPLACE INTO zotero_sync_primary_hashes VALUES(?,?,?,?)').run(
@@ -678,7 +687,8 @@ async function download(
       if (!incoming) db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
         .run(id, verifiedStamp, compressed ? archiveMD5 : row.data.md5, strong!);
       // Keep the raw file and its proof journaled until post-commit cleanup.
-      db.prepare(
+      if (options.copy) options.copy.record(incoming?.tree ?? strong!);
+      else db.prepare(
         'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version,archiveMD5,archiveRevision) VALUES(?,?,?,?,?,?,?,?)',
       ).run(
         row.key,
@@ -795,6 +805,59 @@ export async function recoverSyncParts(db: DatabaseSync, dir: string): Promise<b
   }
 }
 
+async function preserveManagedVersion(db: DatabaseSync, dir: string, client: ZoteroClient, keys: SyncKeys,
+  id: string, revision: LocalRevision, libraryVersion: number, guard: () => void, requested?: string) {
+  const item = currentIndex(db).items.get(id);
+  const stored = db.prepare('SELECT path,name,mime FROM attachments WHERE id=?').get(id);
+  if (!item || !stored) throw new Error('The NAS attachment is unavailable for preservation.');
+  const file = existingManagedFile(dir,String(stored.path)), version = item.version;
+  const bundle = pdfBundle(db,id,dir);
+  const prepared = bundle && await inspectBundle(dir,file,bundle,client.signal);
+  const raw = prepared ? undefined : await digest(db,id,file,client.signal);
+  const sha = prepared?.tree || raw!.sha;
+  const pkg = bundle ? {primaryPath:bundle.primary_path, contentType:stored.mime}
+    : db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?').get(id);
+  const localHash = prepared?.primaryMd5 || (pkg?.primaryPath
+    ? await primaryHash(db,id,file,sha,String(pkg.primaryPath),client.signal,pkg.contentType === 'application/pdf')
+    : raw!.md5);
+  const verify = () => {
+    guard();
+    prepared?.verify();
+    if (objectVersion(db,'items',id) !== version || currentStamp(file) !== (prepared?.primaryStamp || raw!.stamp) ||
+      hasPendingFileWrites(db,[id])) throw new LocalSyncChange('The NAS file changed while preserving its version.');
+  };
+  verify();
+  const logical = db.prepare('SELECT filename FROM zotero_sync_snapshot_names WHERE id=?').get(id);
+  const label = logical?.filename || (pkg?.primaryPath ? basename(String(pkg.primaryPath)) : stored.name);
+  const copy = planFileCopy(db,keys,id,sha,item.data,String(label),requested);
+  const existing = db.prepare('SELECT path FROM attachments WHERE id=?').get(copy.sibling);
+  if (existing) {
+    // An interrupted original download can have an already committed NAS sibling.
+    const path = existingManagedFile(dir,String(existing.path)), saved = pdfBundle(db,copy.sibling,dir);
+    const prior = saved ? (await inspectBundle(dir,path,saved,client.signal)).tree
+      : (await digest(db,copy.sibling,path,client.signal)).sha;
+    if (prior !== (copy.savedSHA || sha)) throw new Error('The saved NAS version has changed. Both attachments were retained.');
+    verify();
+    if (requested) transaction(db, () => { copy.record(prior); revision.published(); });
+    return false;
+  }
+  if (copy.savedSHA) throw new Error('The saved NAS version is unavailable. The original was retained.');
+  const name = pkg?.primaryPath ? basename(String(pkg.primaryPath)) : String(stored.name);
+  let payload: Awaited<ReturnType<typeof bundlePayload>> | undefined;
+  try {
+    if (bundle) payload = await bundlePayload(dir,file,bundle,client.signal);
+    verify();
+    const row = {key:copy.sibling, version:0, data:{...copy.data,md5:localHash,filename:name,
+      contentType:pkg?.contentType || stored.mime,mtime:Number(lstatSync(file).mtimeMs)}};
+    await download(client, db, dir, copy.sibling, row, name, copy.parent, verify, revision.published,
+      pkg?.primaryPath ? String(pkg.primaryPath) : undefined, libraryVersion, {},
+      {compressed:!!pkg?.primaryPath,md5:payload?.md5 || raw!.md5,sha:payload?.sha256 || raw!.sha,bodyPath:payload?.path || file}, {copy});
+    return true;
+  } finally {
+    await payload?.close();
+  }
+}
+
 export function attachmentSync(db: DatabaseSync, dir: string) {
   return async (
     client: ZoteroClient,
@@ -806,13 +869,26 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     libraryVersion: number,
     manual: boolean,
   ) => {
-    if (!client.config.files) return;
     revision.check();
     schema(db);
     const problems = await cleanSyncStages(db, dir, revision.recordReceipt);
     const localItems = currentIndex(db).items;
-    const files = [...remote.items.values()].filter((row) => activeAttachment(remote.items, row.key, held));
-    let quota = false, pendingUploads = 0;
+    const files = client.filesEnabled ? [...remote.items.values()].filter((row) => activeAttachment(remote.items, row.key, held)) : [];
+    let quota = false, pendingUploads = 0, createdCopies = false;
+    const readOnly = client.config.groupID && client.filesWritable === false;
+    for (const fork of db.prepare('SELECT source,sibling FROM zotero_sync_attachment_forks').all()) {
+      if (readOnly) {
+        problems.push('Group file access permits downloads only. The NAS attachment was retained: ' + fork.source);
+        continue;
+      }
+      try {
+        createdCopies = await preserveManagedVersion(db, dir, client, keys, String(fork.source), revision,
+          libraryVersion, revision.check, String(fork.sibling)) || createdCopies;
+      } catch (error) {
+        if (client.signal.aborted || error instanceof LocalSyncChange || error instanceof RetryMergeError) throw error;
+        problems.push(fork.source + ': ' + (error instanceof Error ? error.message : 'Could not preserve local attachment.'));
+      }
+    }
     for (const [i, row] of files.entries()) {
       revision.check();
       const id = keys.local('items', row.key);
@@ -822,6 +898,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
       if (objectVersion(db, 'items', id) !== version) {
         throw new LocalSyncChange('NAS attachment changed while preparing transfers.');
       }
+      // Retain the original until a requested metadata sibling has its own bytes.
+      if (db.prepare('SELECT 1 FROM zotero_sync_attachment_forks WHERE source=?').get(id)) continue;
       let remoteScratch: string | undefined;
       try {
         const stored = db.prepare(
@@ -975,6 +1053,9 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const equalContents = !missingStorage && equalHash &&
           (pkg?.primaryPath ? compressed ? sameArchive || unchanged : !!bundle && !hasCompanions : !compressed || wrapped);
         const expand = equalHash && !pkg?.primaryPath && compressed && !wrapped && !isArchive(previous?.format);
+        const preserveLocal = async () => {
+          createdCopies = await preserveManagedVersion(db, dir, client, keys, id, revision, libraryVersion, verify) || createdCopies;
+        };
         let downloaded = false;
         if (equalContents) {
           if (
@@ -995,27 +1076,12 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             bundle?.kind === 'working' && bundle.members.some(m => !names.has(m.member.normalize('NFC'))));
           const both = !missingStorage && !expand && file && remoteHash &&
             (!previous || (localChanged && remoteChanged) || discardsCompanions);
-          let choice;
-          if (both) {
-            db.prepare(
-              `INSERT INTO zotero_sync_file_conflicts VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET
-              choice=CASE WHEN local=excluded.local AND remote=excluded.remote THEN choice END,local=excluded.local,remote=excluded.remote`,
-            )
-              .run(
-                row.key,
-                info!.sha,
-                remoteHash + '@' + row.version + '/' + (row.data.mtime || 0) +
-                  (remoteArchiveMD5 ? '/' + remoteArchiveMD5 : ''),
-              );
-            choice = db.prepare('SELECT choice FROM zotero_sync_file_conflicts WHERE key=?').get(row.key)
-              ?.choice;
-            if (!choice) {
-              problems.push('Different attachment contents for ' + row.key);
-              continue;
-            }
+          const pull = !missingStorage && (expand || !file || both ||
+            (remoteHash && previous && !localChanged));
+          if (readOnly && (both || !pull)) {
+            problems.push('Group file access permits downloads only. The NAS attachment was retained: ' + row.key);
+            continue;
           }
-          const pull = !missingStorage && (expand || !file || choice === 'remote' ||
-            (!choice && remoteHash && previous && !localChanged));
           if (pull) {
             downloaded = true;
             report('Downloading files', i, files.length);
@@ -1033,6 +1099,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               libraryVersion,
               { primary: info?.stamp, members: prepared && new Map(prepared.members.map(m => [m.path, m.stamp])) },
               storage ?? undefined,
+              {beforeReplace: both ? preserveLocal : undefined},
             );
             recordRole();
           } else {
@@ -1120,6 +1187,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           });
         }
         db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
+        db.prepare('DELETE FROM zotero_sync_local_annotations WHERE source=?').run(id);
       } catch (err) {
         if (err instanceof PendingBrowserUpload) {
           pendingUploads++;
@@ -1127,7 +1195,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         }
         if (
           err instanceof LocalSyncChange || err instanceof RetryMergeError || client.signal.aborted ||
-          err instanceof CloudError && [401, 403, 412, 429].includes(err.status)
+          err instanceof CloudError && [401, 412, 429].includes(err.status)
         ) {
           throw err;
         }
@@ -1144,5 +1212,6 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
     if (problems.length) {
       throw new Error(problems[0] + (problems.length > 1 ? ' (' + problems.length + ' file issues)' : ''));
     }
+    if (createdCopies) throw new PreservedFileCopies('Uploading preserved attachment versions.');
   };
 }

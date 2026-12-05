@@ -32,6 +32,7 @@ function mockZotero() {
   const writes: string[] = [];
   const rejectOnce = new Set<string>(), rejectAlways = new Set<string>();
   const prefix = '--zotero-test\r\n', suffix = '\r\n--zotero-test--\r\n';
+  let fileAccess = true;
   const fetcher = async (input: any, opts: RequestInit = {}) => {
     const url = new URL(input), h = new Headers(opts.headers);
     if (url.hostname === 'storage.example') {
@@ -54,7 +55,7 @@ function mockZotero() {
       return Response.json({
         userID: account,
         username: 'researcher',
-        access: { user: { library: true, notes: true, write: true, files: true } },
+        access: { user: { library: true, notes: true, write: true, files: fileAccess } },
       });
     }
     const [, , user, kind, key, resource] = url.pathname.split('/');
@@ -180,6 +181,7 @@ function mockZotero() {
       items.delete(key);
       version++;
     },
+    setFileAccess: (allowed: boolean) => { fileAccess = allowed; },
     setAccount: (id: number) => {
       account = id;
     },
@@ -275,6 +277,14 @@ export function fixture(t: TestContext, files = false, interval = 86400000, clou
       service = start();
     },
   };
+}
+
+export function savedFile(f: ReturnType<typeof fixture>, source: string) {
+  const copies = f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').all(source);
+  assert.equal(copies.length,1, 'one saved NAS version');
+  const key = String(copies[0].sibling), row = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key);
+  assert.ok(row);
+  return { key, path:join(f.dir,String(row.path)), bytes:readFileSync(join(f.dir,String(row.path))) };
 }
 
 const script = (name: string) => fileURLToPath(new URL('../../scripts/' + name, import.meta.url));
