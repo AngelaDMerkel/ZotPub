@@ -75,6 +75,72 @@ class WorkingPDF(unittest.TestCase):
         self.assertEqual(bundle.migrate(self.db, self.root, errors=errors), 0)
         self.assertEqual(len(errors), 2)
 
+    def test_marked_web_snapshots_convert_verified_files_and_keep_changed_archives(self):
+        self.db.execute('CREATE TABLE zotero_directory_agreements(id TEXT PRIMARY KEY,contents TEXT)')
+        self.db.execute('CREATE TABLE zotero_directory_files(id TEXT PRIMARY KEY,path TEXT,sha256 TEXT)')
+        self.db.execute('CREATE TABLE web_file_hashes(item TEXT PRIMARY KEY,path TEXT,md5 TEXT)')
+        self.db.execute('CREATE TABLE zotero_sync_primary_hashes(key TEXT PRIMARY KEY,sha TEXT,member TEXT,md5 TEXT)')
+        self.db.execute('CREATE TABLE zotero_sync_files(key TEXT PRIMARY KEY,sha TEXT,md5 TEXT)')
+        self.db.execute('CREATE TABLE zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT)')
+        folder = self.files / '2020'
+        folder.mkdir()
+        entries = {'site/pages/article.xhtml': b'<html>old</html>', 'site/css/style.css': b'style{}',
+                   'site/assets/icon.png': bytes(range(128))}
+        primary = next(iter(entries))
+        checks = {name: hashlib.sha256(data).hexdigest() for name, data in entries.items()}
+        agreement = 'snapshot:' + bundle.tree_digest(checks)
+        primary_md5 = hashlib.md5(entries[primary]).hexdigest()
+        def seed(key, mime, member=primary):
+            path = folder / (key + '.zip')
+            with zipfile.ZipFile(path, 'w') as z:
+                for name, data in entries.items():
+                    z.writestr(name, data)
+            rel = path.relative_to(self.root).as_posix()
+            self.db.execute('INSERT INTO attachments VALUES(?,?,?,?)', (key, path.name, 'application/zip', rel))
+            self.db.execute('INSERT INTO zotero_zip_formats VALUES(?,?,?)', (key, member, mime))
+            sha = bundle.digests(path)['sha256']
+            self.db.execute('INSERT INTO zotero_directory_files VALUES(?,?,?)', (key, rel, sha))
+            self.db.execute('INSERT INTO zotero_directory_agreements VALUES(?,?)', (key, agreement))
+            return path, sha
+        original, sha = seed('XHTML', 'application/xhtml+xml')
+        self.db.execute('INSERT INTO zotero_sync_primary_hashes VALUES(?,?,?,?)', ('XHTML', sha, primary, primary_md5))
+        self.db.execute("INSERT INTO zotero_sync_bindings VALUES('items','XHTML','REMOTE22')")
+        self.db.execute('INSERT INTO zotero_sync_files VALUES(?,?,?)', ('REMOTE22', sha, primary_md5))
+        html, _ = seed('HTML', 'text/html')
+        changed, _ = seed('changed-archive', 'text/html')
+        with zipfile.ZipFile(changed, 'a') as z:
+            z.writestr('local.txt', b'added by NAS owner')
+        edited, _ = seed('changed-agreement', 'text/html')
+        self.db.execute("UPDATE zotero_directory_agreements SET contents=? WHERE id='changed-agreement'", ('snapshot:' + 'f'*64,))
+        stale, _ = seed('changed-baseline', 'text/html')
+        self.db.execute('INSERT INTO zotero_sync_files VALUES(?,?,?)', ('changed-baseline', 'e'*64, primary_md5))
+        ambiguous, _ = seed('missing-primary', 'text/html', 'absent.html')
+        ordinary, _ = seed('user-zip', 'application/zip', None)
+        docx, _ = seed('user-docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+        self.db.commit()
+        retained = {p: p.read_bytes() for p in (changed, edited, stale, ambiguous, ordinary, docx)}
+        errors = []
+        self.assertEqual(bundle.migrate(self.db, self.root, errors=errors), 2)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertEqual(retained, {p: p.read_bytes() for p in retained})
+        self.assertFalse(original.exists() or html.exists())
+        mime, name, path = self.db.execute("SELECT mime,name,path FROM attachments WHERE id='XHTML'").fetchone()
+        self.assertEqual((mime, name), ('application/xhtml+xml', 'article.xhtml'))
+        self.assertEqual((self.root / path).read_bytes(), entries[primary])
+        self.assertEqual(self.db.execute("SELECT path,md5 FROM web_file_hashes WHERE item='XHTML'").fetchone(), (path, primary_md5))
+        self.assertEqual(self.db.execute("SELECT sha256 FROM zotero_directory_files WHERE id='XHTML'").fetchone(), (checks[primary],))
+        self.assertEqual(self.db.execute("SELECT contents FROM zotero_directory_agreements WHERE id='XHTML'").fetchone(),
+                         (bundle.file_contents(checks[primary], bundle.archive_signature(primary, checks)),))
+        self.assertEqual(self.db.execute("SELECT sha FROM zotero_sync_files WHERE key='REMOTE22'").fetchone(), (sha,))
+        manifest = bundle.manifest(self.db, 'XHTML')
+        self.assertEqual(manifest['primary_path'], primary)
+        self.assertEqual(manifest['source_sha256'], sha)
+        self.assertEqual({m['member']: (self.root/m['path']).read_bytes() for m in manifest['members']},
+                         {k:v for k,v in entries.items() if k != primary})
+        self.assertEqual(bundle.migrate(self.db, self.root, errors=[]), 0)
+        self.assertEqual(bundle.manifest(self.db, 'XHTML'), manifest)
+        self.assertFalse(list(self.files.glob('.pdf-stage-*')))
+
     def test_empty_package_owns_a_directory_and_discovers_nested_files(self):
         self.seed('EMPTY', {})
         self.assertEqual(bundle.migrate(self.db, self.root), 1)

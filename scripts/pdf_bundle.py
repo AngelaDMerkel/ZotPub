@@ -16,6 +16,7 @@ import sys
 import unicodedata
 import uuid
 import zipfile
+import zlib
 
 import desktop_data as storage
 import pdf_naming
@@ -762,11 +763,17 @@ def materialize(db, root, key, source, primary):
     return result
 
 
+# Only an explicit storage-format receipt identifies a transport package.
+MARKED_ARCHIVES = """FROM attachments a JOIN zotero_zip_formats z USING(id)
+    WHERE lower(a.mime)='application/zip' AND z.primaryPath IS NOT NULL
+      AND trim(lower(substr(z.contentType,1,instr(z.contentType || ';',';')-1)))
+          IN ('application/pdf','text/html','application/xhtml+xml')"""
+
+
 def legacy_keys(db):
     keys = set()
     if pdf_naming.has_table(db, 'zotero_zip_formats'):
-        keys.update(row[0] for row in db.execute("""SELECT z.id FROM zotero_zip_formats z JOIN attachments a USING(id)
-            WHERE lower(z.contentType)='application/pdf' AND z.primaryPath IS NOT NULL AND lower(a.mime)='application/zip'"""))
+        keys.update(row[0] for row in db.execute('SELECT a.id ' + MARKED_ARCHIVES))
     if pdf_naming.has_table(db, 'zotero_pdf_bundles'):
         keys.update(row[0] for row in db.execute('SELECT id FROM zotero_pdf_bundles'))
     return keys
@@ -810,18 +817,80 @@ def clean_archives(db, root):
             db.execute('DELETE FROM web_pending_unlinks WHERE path=?', (relative,))
 
 
-def migrate_primary(db, key, dest, result):
+def file_contents(sha, signature):
+    """Desktop compares a logical package independently of the primary's displayed basename."""
+    if not signature or not signature[1]:
+        return sha
+    directory, members = signature
+    checks = dict(members)
+    checks['\0' + directory] = sha
+    return 'bundle:' + tree_digest(checks)
+
+
+def verify_snapshot_receipts(db, key, archive, result):
+    """Retire a marked legacy ZIP only if its available Desktop and cloud proofs still agree."""
+    source, primary = result['source_sha256'], result['md5']
+    named = re.fullmatch(r'files/import-' + re.escape(key) + r'-([0-9a-f]{64})(?:-[0-9a-f]{32})?', archive)
+    if named and named[1] != source:
+        raise ValueError('Managed snapshot archive checksum changed.')
+    if pdf_naming.has_table(db, 'zotero_sync_primary_hashes'):
+        receipt = db.execute('SELECT sha,member,md5 FROM zotero_sync_primary_hashes WHERE key=?', (key,)).fetchone()
+        if receipt and (receipt[0] != source or nfc(receipt[1]) != nfc(result['primary_path']) or receipt[2] != primary):
+            raise ValueError('Snapshot differs from the stored archive or primary checksum.')
+    if pdf_naming.has_table(db, 'zotero_sync_files'):
+        # Sync receipts use online keys even when a legacy attachment has a different local ID.
+        remote = key
+        for table, local, online in [('zotero_sync_bindings','local','remote'), ('zotero_desktop_keys','source','desktop')]:
+            if pdf_naming.has_table(db, table):
+                row = db.execute(f"SELECT {online} FROM {table} WHERE kind='items' AND {local}=?", (key,)).fetchone()
+                if row:
+                    remote = row[0]
+                    break
+                if db.execute(f"SELECT 1 FROM {table} WHERE kind='items' AND {online}=?", (key,)).fetchone():
+                    remote = None
+        receipt = db.execute('SELECT sha,md5 FROM zotero_sync_files WHERE key=?', (remote,)).fetchone()
+        if receipt and (receipt[0] != source or receipt[1] != primary):
+            raise ValueError('Snapshot differs from the last synced archive.')
+    if pdf_naming.has_table(db, 'web_file_hashes'):
+        receipt = db.execute('SELECT md5 FROM web_file_hashes WHERE item=? AND path=?', (key, archive)).fetchone()
+        if receipt and receipt[0] not in (primary, result['source_md5']):
+            raise ValueError('Snapshot differs from the stored file hash.')
+    if pdf_naming.has_table(db, 'zotero_directory_agreements'):
+        receipt = db.execute('SELECT contents FROM zotero_directory_agreements WHERE id=?', (key,)).fetchone()
+        if receipt and receipt[0].startswith('snapshot:'):
+            if receipt[0] != 'snapshot:' + result['source_tree']:
+                raise ValueError('Snapshot files differ from the last Desktop import.')
+            signature = archive_signature(result['primary_path'], {m['member']: m['sha256'] for m in result['members']})
+            db.execute('UPDATE zotero_directory_agreements SET contents=? WHERE id=?',
+                       (file_contents(result['sha256'], signature), key))
+
+
+def migrate_primary(db, key, dest, result, mime, old_name, snapshot):
     basename = PurePosixPath(result['primary_path']).name
+    logical = None
     if pdf_naming.has_table(db, 'zotero_sync_snapshot_names'):
         logical = db.execute('SELECT filename FROM zotero_sync_snapshot_names WHERE id=?', (key,)).fetchone()
-        if logical and logical[0]:
-            basename = PurePosixPath(storage.safe_name(logical[0])).name
-    db.execute("UPDATE attachments SET name=?,mime='application/pdf',path=? WHERE id=?", (basename, dest, key))
+    for table, column in [('web_file_data','key'), ('items','id')]:
+        if not snapshot or logical and logical[0]:
+            break
+        if pdf_naming.has_table(db, table):
+            # Earlier versions could expose either the container name or a user-specified logical name.
+            logical = db.execute(f"""SELECT data->>'$.filename' FROM {table}
+                WHERE {column}=? AND json_type(data,'$.filename')='text'
+                AND data->>'$.filename' IS NOT ?""", (key, old_name)).fetchone()
+    if logical and logical[0]:
+        basename = PurePosixPath(storage.safe_name(logical[0])).name
+    db.execute('UPDATE attachments SET name=?,mime=?,path=? WHERE id=?', (basename, mime, dest, key))
+    if snapshot and pdf_naming.has_table(db, 'web_file_data') and not (
+            pdf_naming.has_table(db, 'items') and db.execute('SELECT 1 FROM items WHERE id=?', (key,)).fetchone()):
+        # A file-only legacy row displayed the container label as its fallback title.
+        db.execute("""INSERT INTO web_file_data(key,data) VALUES(?,json_object('title',?))
+            ON CONFLICT(key) DO UPDATE SET data=json_insert(data,'$.title',?)""", (key, old_name, old_name))
     for table, column in [('items', 'id'), ('web_file_data', 'key')]:
         if pdf_naming.has_table(db, table):
             bump = ',version=version+1' if table == 'items' else ''
-            db.execute(f"""UPDATE {table} SET data=json_set(data,'$.filename',?,'$.contentType','application/pdf'){bump}
-                WHERE {column}=?""", (basename, key))
+            db.execute(f"""UPDATE {table} SET data=json_set(data,'$.filename',?,'$.contentType',?,'$.md5',?){bump}
+                WHERE {column}=?""", (basename, mime, result['md5'], key))
     if pdf_naming.has_table(db, 'zotero_directory_files'):
         db.execute('UPDATE zotero_directory_files SET path=?,sha256=? WHERE id=?', (dest, result['sha256'], key))
     if pdf_naming.has_table(db, 'web_file_hashes'):
@@ -829,6 +898,10 @@ def migrate_primary(db, key, dest, result):
 
 
 def migrate_one(db, root, key, token):
+    if pdf_naming.has_table(db, 'web_uploads') and db.execute(
+            "SELECT 1 FROM web_uploads WHERE item=? AND phase!='committed' AND expires>=unixepoch()", (key,)).fetchone():
+        # Let the pending file registration finish against its captured path and checksum.
+        return False
     old = db.execute('SELECT primary_path,path,sha256,primary_md5 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
     if old:
         primary, archive, archive_sha, primary_md5 = old
@@ -841,24 +914,27 @@ def migrate_one(db, root, key, token):
     else:
         if not pdf_naming.has_table(db, 'zotero_zip_formats'):
             return False
-        row = db.execute("""SELECT a.path,z.primaryPath FROM attachments a JOIN zotero_zip_formats z USING(id)
-            WHERE a.id=? AND lower(a.mime)='application/zip' AND lower(z.contentType)='application/pdf'""", (key,)).fetchone()
+        row = db.execute('SELECT a.path,z.primaryPath,z.contentType,a.name ' + MARKED_ARCHIVES + ' AND a.id=?',
+                         (key,)).fetchone()
         if not row:
             return False
-        archive, primary = row
+        archive, primary, mime, old_name = row
         archive_sha = primary_md5 = None
         if pdf_naming.has_table(db, 'zotero_directory_files'):
-            receipt = db.execute('SELECT sha256 FROM zotero_directory_files WHERE id=? AND path=?', (key, archive)).fetchone()
+            receipt = db.execute('SELECT sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
             if receipt:
                 archive_sha = receipt[0]
 
-    target = None if old else 'files/import-pdf-' + token + '.pdf'
+    snapshot = not old and mime.partition(';')[0].strip().lower() != 'application/pdf'
+    target = None if old else ('files/import-attachment-' + token if snapshot else 'files/import-pdf-' + token + '.pdf')
     with managed_reader(root, archive) as handle:
         initial = os.fstat(handle.fileno())
         result = install_members(root, key, handle, primary, token=token, primary_target=target)
         if archive_sha and result['source_sha256'] != archive_sha:
-            raise ValueError('Stored PDF bundle checksum changed.')
-        if pdf_naming.has_table(db, 'zotero_sync_primary_hashes'):
+            raise ValueError('Stored attachment archive checksum changed.')
+        if snapshot:
+            verify_snapshot_receipts(db, key, archive, result)
+        elif pdf_naming.has_table(db, 'zotero_sync_primary_hashes'):
             receipt = db.execute('SELECT md5 FROM zotero_sync_primary_hashes WHERE key=? AND sha=? AND member=?',
                                  (key, result['source_sha256'], primary)).fetchone()
             if receipt and receipt[0] != result['md5']:
@@ -866,10 +942,10 @@ def migrate_one(db, root, key, token):
         if primary_md5 and result['md5'] != primary_md5:
             raise ValueError('Archived primary PDF checksum changed.')
         if current_stamp(root, archive) != stamp(initial) or (old and current_stamp(root, raw[0]) != raw_stamp):
-            raise ValueError('PDF files changed during migration.')
+            raise ValueError('Attachment files changed during migration.')
         record(db, key, result)
         if target:
-            migrate_primary(db, key, target, result)
+            migrate_primary(db, key, target, result, mime, old_name, snapshot)
         db.execute('DELETE FROM zotero_pdf_bundles WHERE id=?', (key,))
         if pdf_naming.has_table(db, 'zotero_zip_formats'):
             db.execute('DELETE FROM zotero_zip_formats WHERE id=?', (key,))
@@ -900,7 +976,7 @@ def migrate(db, root, *, only_keys=None, errors=None):
             with pdf_naming.locked(db):
                 converted = migrate_one(db, root, key, token)
             count += int(converted)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile) as exc:
+        except (OSError, EOFError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile, zlib.error) as exc:
             failures.append(f'{key}: {exc}')
         finally:
             try:
@@ -912,7 +988,7 @@ def migrate(db, root, *, only_keys=None, errors=None):
     if errors is not None:
         errors.extend(failures)
     elif failures:
-        raise ValueError('Some PDF archives could not be materialized: ' + ' / '.join(failures[:5]))
+        raise ValueError('Some attachment archives could not be materialized: ' + ' / '.join(failures[:5]))
     return count
 
 
@@ -952,7 +1028,7 @@ def main():
             result = {'migrated': migrate(db, root, errors=errors)}
         if errors:
             print(json.dumps(result))
-            parser.exit(1, 'Some PDF archives could not be materialized: ' + ' / '.join(errors[:5]) + '\n')
+            parser.exit(1, 'Some attachment archives could not be materialized: ' + ' / '.join(errors[:5]) + '\n')
     elif args.web_upload:
         data, key, relative, filename = args.web_upload
         root = Path(data).resolve(strict=True)

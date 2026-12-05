@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import type { IncomingMessage } from 'node:http';
 import { fixture } from './test-support/zotero.ts';
 import { createPdfNaming } from './pdf-naming.ts';
-import { pdfBundle, bundlePayload } from './pdf-bundle.ts';
+import { pdfBundle, bundlePayload, migratePdfBundles } from './pdf-bundle.ts';
 import { retryFileCleanup } from './managed-files.ts';
 import { webEntity } from './web-read.ts';
 import { webUpload, webUploadContent } from './web-upload.ts';
@@ -408,4 +408,56 @@ test('a replaced staging file cannot publish an unrelated file or remove it on e
   await client.register('data.bin',bytes);
   assert.deepEqual(readFileSync(original),bytes);
   assert.deepEqual(readFileSync(staged),bytes);
+});
+
+
+test('migrated and new snapshots accept the same primary replacement and retain their companion paths', async t => {
+  const f = fixture(t), naming = await createPdfNaming(f.db, f.dir);
+  await naming.set(false);
+  const legacy = 'OLDSITE2', fresh = 'NEWSITE2', child = 'ANNOLD22';
+  const primary = 'nested/page.html', first = Buffer.from('<html>one</html>'), filename = 'published.html';
+  const zip = zipBytes({[primary]:first.toString(),'nested/assets/theme.css':'body{}'});
+  const mime = 'text/html';
+  for (const key of [legacy,fresh]) await f.write({
+    key, itemType:'attachment', linkMode:'imported_url', title:'Archived bookmark', filename, contentType:mime
+  });
+  await f.write({key:child,itemType:'annotation',parentItem:legacy,annotationType:'highlight',annotationText:'one',
+    annotationColor:'#ffd400',annotationPageLabel:'1',annotationSortIndex:'00000|000000|00000',
+    annotationPosition:JSON.stringify({pageIndex:0,rects:[[0,0,1,1]]})});
+  const client = attachmentClient(f, fresh, naming.flush);
+  const newFile = await client.register('page.html',zip,first);
+  assert.equal((await newFile()).status,204);
+  const old = 'files/2020/Original snapshot.zip';
+  mkdirSync(join(f.dir,'files/2020'),{recursive:true});
+  writeFileSync(join(f.dir,old),zip);
+  f.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(legacy,legacy,'Original snapshot.zip','application/zip',old);
+  f.db.exec('CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY,primaryPath TEXT,contentType TEXT)');
+  f.db.prepare('INSERT INTO zotero_zip_formats VALUES(?,?,?)').run(legacy,primary,mime);
+  f.db.prepare("UPDATE items SET data=json_set(data,'$.mtime',?) WHERE id=?").run(1712000000123,legacy);
+  await migratePdfBundles(f.dir);
+  await naming.flush();
+  assert.equal(existsSync(join(f.dir,old)),false);
+  assert.equal(webEntity(f.db,'items',legacy)!.data.filename,filename);
+  assert.equal(webEntity(f.db,'items',legacy)!.data.mtime,1712000000123);
+  for (const key of [legacy,fresh]) {
+    const data = pdfBundle(f.db,key)!;
+    assert.equal(data.kind,'working');
+    assert.equal(data.primary_path,primary);
+    const member = data.members[0];
+    const bytes = Buffer.from('<html>replacement page</html>');
+    const updatedName = key === legacy ? filename : 'new snapshot.html';
+    const next = await attachmentClient(f,key,naming.flush).register(updatedName,bytes,bytes,md5(first));
+    assert.equal((await next()).status,204);
+    const item = webEntity(f.db,'items',key)!;
+    assert.equal(item.data.contentType,mime);
+    assert.equal(item.data.filename,updatedName);
+    assert.equal(item.data.title,'Archived bookmark');
+    assert.equal(item.data.md5,md5(bytes));
+    const stored = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)!;
+    assert.deepEqual(readFileSync(join(f.dir,String(stored.path))),bytes);
+    assert.deepEqual(pdfBundle(f.db,key),data);
+    assert.equal(readFileSync(join(f.dir,member.path),'utf8'),'body{}');
+  }
+  assert.equal(webEntity(f.db,'items',child)!.data.parentItem,legacy);
+  assert.equal(webEntity(f.db,'items',child)!.data.annotationText,'one');
 });
