@@ -59,11 +59,11 @@ test('group sync isolates metadata, file URLs, relations, key mappings, read-onl
   const access: boolean[] = [];
   const options = { fetcher: f.fetcher, confirmGroupOnFirstSync: true, files: attachmentSync(db, root),
     onGroupAccess: (permissions: { read: boolean }) => { access.push(permissions.read); } };
-  db.exec('CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY); INSERT INTO zotpub_library_scope VALUES(19)');
+  db.exec("CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY,name TEXT NOT NULL); INSERT INTO zotpub_library_scope VALUES(19,'Research group')");
   const sync = createZoteroSync(db, root, config, options)!;
   t.after(async () => { await sync.close(); db.close(); rmSync(root, { recursive: true, force: true }); });
   const write = async (data: Fields) => {
-    const res = await webWrite(new Request('http://local/users/1/items', { method: 'POST',
+    const res = await webWrite(new Request('http://local/groups/19/items', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify([{ version: webEntity(db, 'items', data.key)?.version || 0, ...data }]),
     }), db, root);
