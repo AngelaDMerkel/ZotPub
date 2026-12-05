@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { groupLibraries } from './group-libraries.ts';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -170,4 +170,87 @@ test('only the paired, approved personal switch starts the registered group work
   await assert.rejects(manager.require(71,'read'),/lacks access/);
   manager.verified([grant],999);
   assert.equal(runtime.zoteroSync?.status.enabled,false);
+});
+
+test('a group-only key enables and confirms its imported group without approving My Library', async t => {
+  const root=mkdtempSync(join(tmpdir(),'zotpub-group-only-')), dir=join(root,'groups','71'), secret='k'.repeat(48);
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  seed(root);
+  mkdirSync(dir,{recursive:true});
+  const db=openLibrary(dir);
+  ensureWebVersions(db);
+  db.exec(scopeTable);
+  db.prepare('INSERT INTO zotpub_library_scope VALUES(71,?)').run('Group 71');
+  db.close();
+  const stub=join(root,'group-only.mjs'), log=join(root,'requests');
+  writeFileSync(log,'');
+  writeFileSync(stub,`import {appendFileSync} from 'node:fs';
+    globalThis.fetch=async (input,init={}) => {
+      const u=new URL(input);
+      appendFileSync(process.env.REQUEST_LOG,(init.method || 'GET')+' '+u.pathname+'\\n');
+      if(u.origin!=='https://api.zotero.org') throw new Error('Unexpected remote endpoint');
+      if(u.pathname==='/keys/current') return Response.json({userID:47,username:'group-user',
+        access:{user:{library:false,notes:false,write:false,files:false},groups:{71:{library:true,write:true}}}});
+      if(u.pathname==='/users/47/groups') return Response.json({71:1});
+      if(u.pathname==='/groups/71') return Response.json({id:71,version:1,data:{id:71,name:'Group 71',
+        members:[47],libraryReading:'members',libraryEditing:'members',fileEditing:'members'}});
+      if(!['/groups/71/items','/groups/71/collections'].includes(u.pathname) || (init.method && init.method!=='GET'))
+        throw new Error('Unexpected remote operation '+u.pathname);
+      const items=u.pathname.endsWith('/items');
+      const data=u.searchParams.get('format')==='versions' ? items?{PAPER222:1}:{} :
+        [{key:'PAPER222',version:1,data:{key:'PAPER222',itemType:'book',title:'Only in the group'}}];
+      return Response.json(data,{headers:{'Last-Modified-Version':'1'}});
+    };`);
+  async function start() {
+    const child=spawn(process.execPath,['--import',stub,fileURLToPath(new URL('./http.ts',import.meta.url))],{
+      env:{...process.env,APP_DATA:root,LIBRARY_TOKEN:secret,PORT:'0',BIND_HOST:'127.0.0.1',APP_ORIGIN:'',
+        ZOTERO_API_KEY:'group-only-fixture',REQUEST_LOG:log},stdio:['ignore','pipe','pipe']});
+    const exited=once(child,'exit');
+    const stop=async()=>{if(child.exitCode===null && !child.killed)child.kill('SIGTERM');await exited;};
+    t.after(stop);
+    const line=await Promise.race([once(child.stdout,'data').then(([msg])=>String(msg)),exited.then(()=>'')]);
+    const port=/port (\d+)/.exec(line)?.[1];
+    assert.ok(port,line);
+    return {stop, request:(path:string,method='GET',body?:unknown)=>fetch('http://127.0.0.1:'+port+path,{method,
+      headers:{authorization:'Bearer '+secret,...(body?{'content-type':'application/json'}:{})},body:body?JSON.stringify(body):undefined})};
+  }
+  let live=await start();
+  const endpoint='/groups/71/api/zotero-sync', groupItem='/zapi/groups/71/items/PAPER222';
+  async function settled() {
+    const deadline=Date.now()+5000;
+    for (;;) {
+      const state=await (await live.request(endpoint)).json();
+      if(!state.busy || Date.now()>=deadline) return state;
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+  }
+  assert.equal((await (await live.request(endpoint)).json()).enabled,false);
+  assert.equal((await live.request(groupItem)).status,404);
+  assert.equal((await live.request(endpoint,'PUT',{enabled:true})).status,200);
+  const first=await settled();
+  assert.equal(first.phase,'Review first sync',first.detail);
+  assert.equal(first.comparison.downloads,1);
+  assert.equal((await live.request(groupItem)).status,404);
+  await live.request(endpoint,'POST',{reviewToken:'unrelated-token'});
+  assert.equal((await settled()).review,true);
+  await live.request(endpoint,'POST',{reviewToken:first.comparison.token});
+  assert.equal((await settled()).phase,'Up to date');
+  assert.equal((await (await live.request(groupItem)).json()).data.title,'Only in the group');
+  await live.stop();
+  live=await start();
+  const restored=await settled();
+  assert.equal(restored.enabled,true);
+  assert.equal(restored.review,false);
+  const personal=await (await live.request('/api/zotero-sync')).json();
+  assert.equal(personal.enabled,false);
+  assert.equal((await live.request('/zapi/users/1/items/PAPER222')).status,404);
+  const catalog=openLibrary(root);
+  const localGroup=openLibrary(dir);
+  try {
+    assert.deepEqual({...catalog.prepare('SELECT account,approved,enabled FROM zotero_sync_state WHERE id=1').get()},
+      {account:null,approved:0,enabled:0});
+    assert.deepEqual({...localGroup.prepare('SELECT account,approved,enabled FROM zotero_sync_state WHERE id=1').get()},
+      {account:47,approved:1,enabled:1});
+  } finally { catalog.close(); localGroup.close(); }
+  assert.doesNotMatch(readFileSync(log,'utf8'),/\/users\/47\/(items|collections)/);
 });

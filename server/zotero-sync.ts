@@ -111,7 +111,7 @@ function saveCache(db: DatabaseSync, before: RemoteLibrary, after: RemoteLibrary
 
 export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConfig | undefined, options: {
   fetcher?: typeof fetch;
-  confirmGroupOnFirstSync?: boolean;
+  confirmGroupOnFirstSync?: boolean | (() => boolean);
   onVerifiedGroups?: (groups: VerifiedGroup[], userID: number) => void | Promise<void>;
   onGroupAccess?: (permissions: GroupPermissions) => void | Promise<void>;
   interval?: number;
@@ -283,7 +283,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
               String(a).localeCompare(String(b)) || String(k).localeCompare(String(j))
             ),
           );
-          const confirmedGroup = !!config!.groupID && options.confirmGroupOnFirstSync === true;
+          const inherited = options.confirmGroupOnFirstSync;
+          const confirmedGroup = !!config!.groupID && (typeof inherited === 'function' ? inherited() : inherited === true);
           if (!confirmedGroup && (!confirm || confirm !== preview?.token || signature !== preview.signature)) {
             checkOwner();
             db.exec('ROLLBACK TO review_only; RELEASE review_only');

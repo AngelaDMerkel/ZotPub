@@ -10,7 +10,7 @@ import { verifyGroupAccess, type GroupPermissions, type SyncConfig, type Verifie
 
 type Access = {userID:number; groups:VerifiedGroup[]};
 type Requirement = keyof GroupPermissions;
-type Entry = { id:number; account:number; name:string; metadata:string; enabled:number; };
+type Entry = { id:number; account:number; name:string; metadata:string; enabled:number; independentAccount:number | null; };
 const lifetime = 30_000;
 const fullAccess = (group?: VerifiedGroup) => !!(group?.permissions.read && group.permissions.write &&
   group.permissions.filesRead && group.permissions.filesWrite);
@@ -24,8 +24,11 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
   db.exec(`CREATE TABLE IF NOT EXISTS zotpub_groups(id INTEGER PRIMARY KEY,name TEXT NOT NULL,
     metadata TEXT NOT NULL DEFAULT '{}',account INTEGER,writable INTEGER NOT NULL DEFAULT 0,file_writable INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS zotpub_group_preferences(id INTEGER PRIMARY KEY REFERENCES zotpub_groups(id) ON DELETE CASCADE,
-      enabled INTEGER NOT NULL);`);
-  const registry = db.prepare(`SELECT g.id,g.account,g.name,g.metadata,coalesce(p.enabled,1) enabled
+      enabled INTEGER NOT NULL,independentAccount INTEGER);`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('zotpub_group_preferences') WHERE name='independentAccount'").get()) {
+    db.exec('ALTER TABLE zotpub_group_preferences ADD COLUMN independentAccount INTEGER');
+  }
+  const registry = db.prepare(`SELECT g.id,g.account,g.name,g.metadata,coalesce(p.enabled,1) enabled,p.independentAccount
     FROM zotpub_groups g LEFT JOIN zotpub_group_preferences p ON p.id=g.id ORDER BY g.name COLLATE NOCASE,g.id`);
   const registered = () => registry.all() as Entry[];
   const opened = new Map<number,LibraryRuntime>(), opening = new Map<number,Promise<LibraryRuntime>>();
@@ -41,10 +44,12 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     if (!row || expires <= Date.now() || row.account !== current.userID || personal?.account && personal.account !== row.account) return;
     return current.groups.find(group => group.id === row.id && group.permissions.read);
   }
-  const canSync = (row: Entry, group?: VerifiedGroup) => {
+  function personalApproval(row: Entry) {
     const personal = paired();
-    return !!(row.enabled && fullAccess(group) && personal?.approved && personal.enabled && personal.account === row.account);
-  };
+    return !!(personal?.approved && personal.enabled && personal.account === row.account);
+  }
+  const canSync = (row: Entry, group?: VerifiedGroup) => !!(row.enabled && fullAccess(group) &&
+    (row.independentAccount === row.account || personalApproval(row)));
   function updateOpened() {
     if (closed) return;
     const rows = new Map(registered().map(row => [row.id,row]));
@@ -88,7 +93,10 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
           groupDB.prepare('UPDATE zotero_sync_state SET enabled=0 WHERE id=1').run();
         }
         const runtime = await libraryRuntime(groupDB,dir,{...config!,groupID:row.id},{
-          fetcher,confirmGroupOnFirstSync:true,
+          fetcher,confirmGroupOnFirstSync:() => {
+            const saved = registered().find(group => group.id === row.id);
+            return !!saved && saved.independentAccount === null && personalApproval(saved);
+          },
           onGroupAccess(permissions) {
             const known = current.groups.find(group => group.id === row.id);
             if (known && current.userID === row.account) {
@@ -139,7 +147,9 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     if (closed) return;
     try {
       updateOpened();
-      if ((paired()?.enabled || streams.size) && registered().length && expires - Date.now() < 10_000) void refresh(true);
+      const rows = registered();
+      if (rows.length && expires - Date.now() < 10_000 &&
+          (paired()?.enabled || streams.size || rows.some(r => r.enabled && r.independentAccount === r.account))) void refresh(true);
     } catch (error) { console.warn('Group library refresh deferred:', (error as Error).message); }
   },5000);
   timer.unref();
@@ -192,8 +202,17 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     enable(id: number, enabled: boolean) {
       const row = registered().find(row => row.id === id);
       if (!fullAccess(access(row))) throw new RequestError(403,permissionDetail);
-      if (!row || enabled && !canSync({...row,enabled:1},access(row))) throw new RequestError(409,'Enable sync for the paired personal library first.');
-      db.prepare('INSERT OR REPLACE INTO zotpub_group_preferences VALUES(?,?)').run(id,Number(enabled));
+      const runtime = opened.get(id);
+      if (!row || !runtime || openedAccounts.get(id) !== row.account) throw new RequestError(409,'Open the verified group library first.');
+      let independent = row.independentAccount;
+      if (enabled && independent !== row.account && !personalApproval(row)) {
+        // Switch the group itself into the existing first-sync review. Clear its
+        // former inherited approval before persisting a standalone enablement.
+        runtime.db.prepare('UPDATE zotero_sync_state SET approved=0 WHERE id=1 AND account=?').run(row.account);
+        independent = row.account;
+      }
+      db.prepare('INSERT OR REPLACE INTO zotpub_group_preferences(id,enabled,independentAccount) VALUES(?,?,?)')
+        .run(id,Number(enabled),independent);
       updateOpened();
     },
     async close() {
