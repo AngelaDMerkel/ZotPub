@@ -33,35 +33,38 @@ test('first-sync review, non-overlapping changes, conflict and account pin survi
   assert.equal(f.cloud.items.get(key)!.data.title, 'Local title');
   await f.write({ key, title: 'A' });
   f.cloud.save(key, { ...f.cloud.items.get(key)!.data, title: 'B' });
-  assert.equal((await f.run()).phase, 'Review needed');
-  assert.equal(webEntity(f.db, 'items', key)!.data.title, 'A');
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(webEntity(f.db, 'items', key)!.data.title, 'B');
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(key)!.copy);
+  assert.equal(webEntity(f.db, 'items', copy)!.data.title, 'A');
+  assert.equal(f.cloud.items.get(copy)!.data.title, 'A');
   assert.equal(f.cloud.items.get(key)!.data.title, 'B');
   f.cloud.setAccount(43);
   assert.match((await f.run()).detail, /different Zotero account/);
 });
 
-test('overlapping sources with different keys withhold duplicate uploads, then sync a native merge and its children', async (t) => {
+test('overlapping sources keep their distinct keys until a merge propagates to both libraries', async (t) => {
   const f = fixture(t), old = 'AAAAAAAA', keep = 'BBBBBBBB', note = 'CCCCCCCC';
   const data = { itemType: 'journalArticle', title: 'Example', DOI: '10.1234/sample' };
   await f.write({ key: old, ...data });
   await f.write({ key: note, itemType: 'note', parentItem: old, note: 'Local notes' });
   f.cloud.save(keep, data);
   const status = await f.first();
-  assert.equal(status.phase, 'Review needed', JSON.stringify(status));
-  assert(!f.cloud.items.has(old));
-  assert(!f.cloud.items.has(note));
+  assert.equal(status.phase, 'Up to date', JSON.stringify(status));
+  assert(f.cloud.items.has(old));
+  assert.equal(f.cloud.items.get(note)!.data.parentItem, old);
   assert(webEntity(f.db, 'items', keep));
   const items = [keep, old].map((key) => ({ key, version: webEntity(f.db, 'items', key)!.version }));
   await mergeItems(f.db, { items }, f.dir);
   assert.equal((await f.run()).phase, 'Up to date');
-  assert(!f.cloud.items.has(old));
+  assert.equal(f.cloud.items.get(old)!.data.deleted, 1);
   assert.equal(f.cloud.items.get(note)!.data.parentItem, keep);
   assert.deepEqual(f.cloud.items.get(keep)!.data.relations['dc:replaces'], [
     'http://zotero.org/users/42/items/' + old,
   ]);
   await f.restart();
   await f.run();
-  assert(!f.cloud.items.has(old));
+  assert.equal(f.cloud.items.get(old)!.data.deleted, 1);
 });
 
 test('metadata-only sync includes attachment records and annotations without touching the file API', async (t) => {
@@ -315,24 +318,49 @@ test('resolving a same-field conflict retains the independent edits from both si
   await f.first();
   await f.write({ key, title: 'NAS title', publisher: 'NAS press' });
   f.cloud.save(key, { ...f.cloud.items.get(key)!.data, title: 'Web title', place: 'Remote city' });
-  assert.equal((await f.run()).phase, 'Review needed');
-  const [report] = JSON.parse(python('zotero_sync_review.py', ['--data', f.dir, 'show', 'items', key]));
-  python('zotero_sync_review.py', [
-    '--data',
-    f.dir,
-    'resolve',
-    'items',
-    key,
-    '--keep',
-    'local',
-    '--revision',
-    report.revision,
-  ]);
   const result = await f.run();
   assert.equal(result.phase, 'Up to date', result.detail);
-  assert.equal(f.cloud.items.get(key)!.data.title, 'NAS title');
-  assert.equal(f.cloud.items.get(key)!.data.publisher, 'NAS press');
-  assert.equal(webEntity(f.db, 'items', key)!.data.place, 'Remote city');
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(key)!.copy);
+  for (const [id, title] of [[key, 'Web title'], [copy, 'NAS title']]) {
+    const online = f.cloud.items.get(id)!.data, local = webEntity(f.db, 'items', id)!.data;
+    assert.equal(online.title, title);
+    assert.equal(local.title, title);
+    assert.equal(online.publisher, 'NAS press');
+    assert.equal(local.place, 'Remote city');
+  }
+  const writes = f.cloud.writes.length;
+  await f.restart();
+  await f.run();
+  assert.equal(f.cloud.writes.length, writes);
+  assert.equal(f.cloud.items.size, 2);
+});
+
+test('two clients preserve both editions across a lost cloud acknowledgment and restart', async t => {
+  const first = fixture(t), second = fixture(t, false, 86400000, first.cloud), key = 'EDITKEY2';
+  await first.write({ key, itemType: 'book', title: 'Original' });
+  await first.first();
+  second.svc.enable(true);
+  await second.svc.settle();
+  await second.run();
+  await first.write({ key, title: 'Field edition', publisher: 'NAS press' });
+  await second.write({ key, title: 'City edition', place: 'Boston' });
+  await second.run();
+  first.onResponse((url, init) => url.pathname.endsWith('/items') && init.method === 'POST', () => {
+    throw new Error('Interrupted after cloud acceptance');
+  });
+  assert.match((await first.run()).detail, /Interrupted/);
+  await first.restart();
+  assert.equal((await first.run()).phase, 'Up to date');
+  assert.equal((await second.run()).phase, 'Up to date');
+  const copy = String(first.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(key)!.copy);
+  for (const client of [first, second]) {
+    const original = webEntity(client.db, 'items', key)!, counterpart = webEntity(client.db, 'items', copy)!;
+    assert.equal(original.data.title, 'City edition');
+    assert.equal(counterpart.data.title, 'Field edition');
+    assert.equal(original.data.publisher, 'NAS press');
+    assert.equal(counterpart.data.place, 'Boston');
+  }
+  assert.equal(first.cloud.items.size, 2);
 });
 
 test('an online merge before first sync cannot resurrect a retired key with unrelated metadata', async (t) => {
@@ -344,8 +372,11 @@ test('an online merge before first sync cannot resurrect a retired key with unre
     relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + old },
   });
   const result = await f.first();
-  assert.equal(result.phase, 'Review needed');
+  assert.equal(result.phase, 'Up to date');
   assert(!f.cloud.items.has(old));
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(old)!.copy);
+  assert.equal(f.cloud.items.get(copy)!.data.title, 'Former title');
+  assert.equal(webEntity(f.db, 'items', old)!.data.deleted, 1);
   assert.equal(webEntity(f.db, 'items', keep)!.data.title, 'New title');
 });
 

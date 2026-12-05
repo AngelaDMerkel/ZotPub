@@ -101,22 +101,20 @@ test('orphan uploads from unsynced trash are deferred until the parent is restor
   await f.run();
   assert.equal(f.cloud.items.get(b)!.data.parentItem, a);
 });
-test('both decisions on a collection deleted online are applied with membership changes', async (t) => {
-  for (const side of ['local', 'remote']) {
-    const f = fixture(t);
-    f.cloud.save(a, { name: 'Shelf' }, f.cloud.collections);
-    f.cloud.save(b, { itemType: 'book', title: 'Book' });
-    await f.first();
-    await f.write({ key: b, collections: [a] });
-    f.cloud.removeCollection(a);
-    assert.equal((await f.run()).phase, 'Review needed');
-    choose(f, 'collections', a, side);
-    const res = await f.run();
-    assert.equal(res.phase, 'Up to date', res.detail);
-    await f.run();
-    assert.equal(f.cloud.collections.has(a), side === 'local');
-    assert.deepEqual(state(f, b).collections, side === 'local' ? [a] : []);
-  }
+test('a membership added during remote collection deletion keeps the collection and its member', async (t) => {
+  const f = fixture(t);
+  f.cloud.save(a, { name: 'Shelf' }, f.cloud.collections);
+  f.cloud.save(b, { itemType: 'book', title: 'Book' });
+  await f.first();
+  await f.write({ key: b, collections: [a] });
+  f.cloud.removeCollection(a);
+  const res = await f.run();
+  assert.equal(res.phase, 'Up to date', res.detail);
+  await f.restart();
+  await f.run();
+  assert(f.cloud.collections.has(a));
+  assert.deepEqual(state(f, b).collections, [a]);
+  assert.deepEqual(f.cloud.items.get(b)!.data.collections, [a]);
 });
 test('a retrieved standalone Connector PDF retains its payload, annotations and online parent', async (t) => {
   const f = fixture(t);
@@ -401,7 +399,7 @@ test('a legacy paired catalog upgrades its foreign relations once and accepts la
   assert.deepEqual(f.cloud.items.get(a)!.data.relations['dc:relation'], [own]);
 });
 
-test('the first comparison distinguishes a matched record, a previous merge, and held duplicate uploads', async (t) => {
+test('the first comparison distinguishes a matched record, a previous merge, and separately keyed possible duplicates', async (t) => {
   const f = fixture(t);
   const source = { itemType: 'journalArticle', title: 'Coast', DOI: '10.1234/example' };
   await f.write({ key: a, ...source });
@@ -471,7 +469,7 @@ test('fresh generated keys avoid the online manifest while earlier Desktop reser
   assert.equal(f.cloud.items.size, 3);
 });
 
-test('ambiguous import receipts keep an edited local reference and child held across downloads and restart', async (t) => {
+test('ambiguous import receipts preserve three distinct references and the child across restarts', async (t) => {
   const f = fixture(t);
   await f.write({ key: a, itemType: 'book', title: 'Red wood' });
   await f.write({ key: d, itemType: 'note', parentItem: a, note: 'Comment' });
@@ -484,20 +482,14 @@ test('ambiguous import receipts keep an edited local reference and child held ac
   await f.svc.settle();
   assert.equal(f.svc.status.comparison!.duplicateReferences, 1);
   for (let i = 0; i < 2; i++) {
-    assert.equal((await f.run()).phase, 'Review needed');
-    assert.equal(f.cloud.items.size, 2);
-    assert(!f.cloud.items.has(a) && !f.cloud.items.has(d));
-    assert.match(
-      String(f.db.prepare('SELECT reason FROM zotero_sync_conflicts WHERE key=?').get(a)!.reason),
-      /BBBB2222, CCCC2222/,
-    );
+    assert.equal((await f.run()).phase, 'Up to date');
+    assert.equal(f.cloud.items.size, 4);
+    assert.equal(f.cloud.items.get(a)!.data.title, 'Red wood');
+    assert.equal(f.cloud.items.get(b)!.data.title, 'Calcium');
+    assert.equal(f.cloud.items.get(c)!.data.title, 'Sodium');
+    assert.equal(f.cloud.items.get(d)!.data.parentItem, a);
     await f.restart();
   }
-  await f.run();
-  await f.run();
-  choose(f, 'items', a, 'local');
-  assert.equal((await f.run()).phase, 'Up to date');
-  assert.equal(f.cloud.items.get(d)!.data.parentItem, a);
 });
 
 test('group highlight keys and foreign personal highlights survive bidirectional note conversion', async (t) => {
@@ -959,29 +951,24 @@ test('a plain remote PDF cannot implicitly discard a local bundle’s companions
   assert.equal(readFileSync(join(f.dir, current), 'utf8'), replacement);
 });
 
-test('ambiguous legacy collection ownership requires a choice and preserves the selected destination', async (t) => {
-  for (const side of ['local', 'remote']) {
-    const f = fixture(t), uri = 'http://zotero.org/users/1/collections/' + b;
-    f.cloud.save(b, { name: 'Matching local key' }, f.cloud.collections);
-    f.cloud.save(a, { name: 'Shelf', relations: { 'owl:sameAs': [uri] } }, f.cloud.collections);
-    await f.first();
-    f.db.prepare("UPDATE web_collection_data SET data=json_set(data,'$.relations',json(?)) WHERE key=?").run(
-      JSON.stringify({ 'owl:sameAs': [uri] }),
-      a,
-    );
-    f.db.exec("DELETE FROM zotero_sync_migrations WHERE name='collection-relation-owners'");
-    await f.restart();
-    const pending = await f.run();
-    assert.equal(pending.phase, 'Review needed', pending.detail);
-    assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [uri]);
-    choose(f, 'collections', a, side);
-    assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
-    const expected = side === 'local' ? uri.replace('/1/', '/42/') : uri;
-    assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [expected]);
-    await f.restart();
-    assert.equal((await f.run()).phase, 'Up to date');
-    assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [expected]);
-  }
+test('ambiguous legacy collection relations retain both account destinations under distinct collection keys', async (t) => {
+const f = fixture(t), uri = 'http://zotero.org/users/1/collections/' + b;
+  f.cloud.save(b, { name: 'Matching local key' }, f.cloud.collections);
+  f.cloud.save(a, { name: 'Shelf', relations: { 'owl:sameAs': [uri] } }, f.cloud.collections);
+  await f.first();
+  f.db.prepare("UPDATE web_collection_data SET data=json_set(data,'$.relations',json(?)) WHERE key=?").run(
+    JSON.stringify({ 'owl:sameAs': [uri] }),
+    a,
+  );
+  f.db.exec("DELETE FROM zotero_sync_migrations WHERE name='collection-relation-owners'");
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  const copy = String(f.db.prepare("SELECT copy FROM zotero_sync_conflict_copies WHERE original=? AND kind='collections'").get(a)!.copy);
+  assert.deepEqual(f.cloud.collections.get(a)!.data.relations['owl:sameAs'], [uri]);
+  assert.deepEqual(f.cloud.collections.get(copy)!.data.relations['owl:sameAs'], [uri.replace('/1/', '/42/')]);
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.collections.size, 3);
 });
 
 async function pairedSnapshot(t: Parameters<typeof fixture>[0]) {
@@ -1117,7 +1104,7 @@ test('a missing archive checksum falls back to bounded byte verification and a c
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
 });
 
-test('first sync holds a live NAS predecessor and its new note while the online predecessor is in Trash', async (t) => {
+test('first sync keeps the online predecessor in Trash and publishes the NAS edition with its new note', async (t) => {
   const f = fixture(t);
   await f.write({ key: a, itemType: 'book', title: 'Original', publisher: 'NAS addition' });
   await f.write({ key: c, itemType: 'note', parentItem: a, note: 'Field notes' });
@@ -1127,16 +1114,12 @@ test('first sync holds a live NAS predecessor and its new note while the online 
     title: 'Survivor',
     relations: { 'dc:replaces': 'http://zotero.org/users/42/items/' + a },
   });
-  assert.equal((await f.first()).phase, 'Review needed');
-  assert(!state(f, a).deleted);
-  assert(!f.cloud.items.has(c));
+  assert.equal((await f.first()).phase, 'Up to date');
+  assert.equal(state(f, a).deleted, 1);
   assert.equal(f.cloud.items.get(a)!.data.publisher, undefined);
-  choose(f, 'items', a, 'remote');
-  await f.run();
-  assert(!f.cloud.items.has(c));
-  await f.write({ key: c, parentItem: b });
-  assert.equal((await f.run()).phase, 'Up to date');
-  assert.equal(f.cloud.items.get(c)!.data.parentItem, b);
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(a)!.copy);
+  assert.equal(f.cloud.items.get(copy)!.data.publisher, 'NAS addition');
+  assert.equal(f.cloud.items.get(c)!.data.parentItem, copy);
 });
 
 test('a locked database defers the background worker and polling recovers after the import commits', async (t) => {
@@ -1181,7 +1164,7 @@ test('an expired worker cannot rewind a new lease holder’s checkpoint, cache o
   assert.equal(f.db.prepare('SELECT choice FROM zotero_sync_conflicts WHERE key=?').get(a)!.choice, 'local');
 });
 
-test('ambiguous citation links hold only their note and editing it resumes sync', async (t) => {
+test('ambiguous citation links retain their literal URIs through sync and a later edit', async (t) => {
   const f = fixture(t);
   const para = (label: string) =>
     '<p><a href="http://zotero.org/users/1/items/' + b + '">' + label + '</a></p>';
@@ -1190,13 +1173,9 @@ test('ambiguous citation links hold only their note and editing it resumes sync'
   new NoteLinks(f.db).save(a, before, [true, false]);
   await f.write({ key: a, note: para('Personal') + para('Personal') });
   await f.write({ key: c, itemType: 'book', title: 'Independent' });
-  assert.equal((await f.first()).phase, 'Review needed');
-  assert(!f.cloud.items.has(a));
+  assert.equal((await f.first()).phase, 'Up to date');
+  assert.equal(f.cloud.items.get(a)!.data.note, para('Personal') + para('Personal'));
   assert.equal(f.cloud.items.get(c)!.data.title, 'Independent');
-  assert.match(
-    String(f.db.prepare('SELECT reason FROM zotero_sync_conflicts WHERE key=?').get(a)!.reason),
-    /Edit the note/,
-  );
   await f.write({ key: a, note: 'Corrected note' });
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.items.get(a)!.data.note, 'Corrected note');
@@ -1295,9 +1274,13 @@ test('a confirmed library applies a clean online merge and protects edits below 
       if (emptied) f.cloud.remove(a);
       else f.cloud.save(a, { ...f.cloud.items.get(a)!.data, deleted: 1 });
       const result = await f.run();
-      assert.equal(result.phase, newNote ? 'Review needed' : 'Up to date', result.detail);
-      assert.equal(Boolean(state(f, a).deleted), !newNote);
-      assert(!f.cloud.items.has(d));
+      assert.equal(result.phase, 'Up to date', result.detail);
+      assert.equal(state(f, a).deleted, 1);
+      if (newNote) {
+        assert.equal(f.cloud.items.get(d)!.data.parentItem, c);
+        const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(a)!.copy);
+        assert.equal(f.cloud.items.get(c)!.data.parentItem, copy);
+      } else assert(!f.cloud.items.has(d));
     }
   }
 });
@@ -1320,12 +1303,15 @@ test('merge review checks companion edits and accepts a previously verified clea
     f.cloud.save(a, { ...f.cloud.items.get(a)!.data, deleted: 1 });
     f.cloud.remove(c);
     const result = await f.run();
-    assert.equal(result.phase, edit ? 'Review needed' : 'Up to date', result.detail);
-    assert.equal(Boolean(state(f, a).deleted), !edit);
+    assert.equal(result.phase, 'Up to date', result.detail);
+    assert.equal(state(f, a).deleted, 1);
+    const receipt = f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(c);
+    assert.equal(!!receipt, edit);
+    if (receipt) assert(f.cloud.items.has(String(receipt.copy)));
   }
 });
 
-test('merge review protects a changed PDF and expires the parent decision when those bytes change again', async (t) => {
+test('an online removal preserves a changed PDF edition across restart', async (t) => {
   const f = fixture(t, true);
   f.cloud.save(a, { itemType: 'book', title: 'Old' });
   f.cloud.save(c, {
@@ -1348,15 +1334,11 @@ test('merge review protects a changed PDF and expires the parent decision when t
   });
   f.cloud.save(a, { ...f.cloud.items.get(a)!.data, deleted: 1 });
   f.cloud.remove(c);
-  assert.equal((await f.run()).phase, 'Review needed');
-  assert(!state(f, a).deleted && !state(f, c).deleted);
-  choose(f, 'items', a, 'remote');
-  writeFileSync(path, 'Newer local bytes');
-  assert.equal((await f.run()).phase, 'Review needed');
-  assert(!state(f, a).deleted && !state(f, c).deleted);
-  assert.equal(readFileSync(path, 'utf8'), 'Newer local bytes');
-  const current = f.db.prepare("SELECT choice FROM zotero_sync_conflicts WHERE kind='items' AND key=?").get(
-    a,
-  );
-  assert.equal(current!.choice, null);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(state(f, a).deleted, 1);
+  const copy = String(f.db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE original=?').get(c)!.copy);
+  assert(f.cloud.items.has(copy));
+  await f.restart();
+  await f.run();
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_conflict_copies WHERE original=?').get(c)!.n, 1);
 });

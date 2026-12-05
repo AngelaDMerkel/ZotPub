@@ -1,4 +1,5 @@
 import { hasVerifiedFileReceipts, pruneFileConflicts } from './zotero-files.ts';
+import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
 import { type Entry, fingerprint, label, plan, recordConflicts } from './zotero-plan.ts';
@@ -72,6 +73,11 @@ function tables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_sync_base(kind TEXT,key TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_cache(kind TEXT,key TEXT,version INTEGER,data TEXT NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_conflicts(kind TEXT,key TEXT,signature TEXT,reason TEXT,local TEXT,remote TEXT,choice TEXT,PRIMARY KEY(kind,key));
+    CREATE TABLE IF NOT EXISTS zotero_sync_conflict_copies(kind TEXT,original TEXT,copy TEXT,signature TEXT,
+      PRIMARY KEY(kind,original,signature),UNIQUE(kind,copy));
+    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,PRIMARY KEY(source,annotation));
     CREATE TABLE IF NOT EXISTS zotero_sync_rejections(kind TEXT,key TEXT,signature TEXT,reason TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_snapshot_names(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,filename TEXT NOT NULL,contentType TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote));
@@ -204,7 +210,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         const keys = new SyncKeys(db, client.userID, remote);
         for (const kind of kinds) migrateRelationOwners(db, keys, kind);
         prepareLegacyChildren(db, keys);
-        const entries = plan(db, keys, remote, dir);
+        let entries = plan(db, keys, remote, dir);
         if (!s.approved) {
           const files = config!.files ? estimateTransfers(db, dir, keys, remote, entries) : null;
           const mergePrefix = 'http://zotero.org/users/' + client.userID + '/items/';
@@ -220,9 +226,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             previousMerges: entries.filter((e) =>
               e.kind === 'items' && (mergeHistory(e.local) || mergeHistory(e.remote))
             ).length,
-            duplicateReferences: entries.filter((e) => e.conflict?.startsWith('Possible duplicate:')).length,
+            duplicateReferences: entries.filter((e) => e.overlap === 'reference').length,
             duplicateFiles: entries.filter((e) =>
-              e.conflict?.startsWith('Possible duplicate attachment:')
+              e.overlap === 'attachment'
             ).length,
           };
           const signature = fingerprint(
@@ -271,6 +277,10 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           delete status.comparison;
         }
         checkOwner();
+        rememberAnnotationEdits(db, keys, entries);
+        // First-sync preview is read-only. Persist both values and their key
+        // reservation together before issuing any version-conditional cloud write.
+        while (preserveCounterparts(db, keys, entries)) entries = plan(db, keys, remote, dir);
         recordConflicts(db, entries);
         return { keys, entries, version: webVersion(db), database: databaseVersion() };
       });

@@ -194,8 +194,8 @@ function mockZotero() {
     },
   };
 }
-export function fixture(t: TestContext, files = false, interval = 86400000) {
-  const dir = mkdtempSync(join(tmpdir(), 'zotpub-sync-')), db = openLibrary(dir), cloud = mockZotero();
+export function fixture(t: TestContext, files = false, interval = 86400000, cloud = mockZotero()) {
+  const dir = mkdtempSync(join(tmpdir(), 'zotpub-sync-')), db = openLibrary(dir);
   const config = { apiKey: 'fixture', files };
   let afterWrite: (() => Promise<void>) | undefined;
   type Hook = {

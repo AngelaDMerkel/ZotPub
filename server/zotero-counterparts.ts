@@ -1,0 +1,104 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { key as newKey } from './library.ts';
+import { collectionWrite, itemWrite } from './library-writer.ts';
+import { currentIndex } from './web-read.ts';
+import { changes, same, type SyncKeys } from './zotero-data.ts';
+import { fingerprint, type Entry } from './zotero-plan.ts';
+
+export function rememberAnnotationEdits(db: DatabaseSync, keys: SyncKeys, entries: Entry[]) {
+  const save = db.prepare('INSERT OR IGNORE INTO zotero_sync_local_annotations VALUES(?,?)');
+  for (const e of entries) {
+    if (e.kind !== 'items' || e.local?.itemType !== 'annotation' || !e.local.parentItem || e.local.deleted) continue;
+    if (!same(e.local, e.remote) && !same(e.local, e.base?.local) && (e.base || !e.remote)) {
+      save.run(keys.local('items', e.local.parentItem), e.id);
+    }
+  }
+}
+
+export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: Entry[]) {
+  const receipt = db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE kind=? AND original=? AND signature=?');
+  const protect = db.prepare('INSERT OR IGNORE INTO zotero_sync_preserved_items VALUES(?)');
+  if (!entries.some(e => e.counterpart)) return false;
+  const index = currentIndex(db);
+  const allocated = new Set<string>();
+  const copies = new Map<string, string>();
+  const work: Entry[] = [];
+  for (const e of entries) {
+    if (!e.counterpart || !e.signature) continue;
+    // A lost cloud acknowledgment can add our accepted independent fields to
+    // the remote snapshot. Identify the edition by the values it preserves.
+    const signature = fingerprint(e.counterpart.side, e.counterpart.data);
+    const known = receipt.get(e.kind, e.id, signature);
+    let copy = known && String(known.copy);
+    if (!copy) {
+      do { copy = newKey(db); } while (keys.remote[e.kind].has(copy) || keys.reverse[e.kind].has(copy) ||
+          allocated.has(copy));
+      db.prepare('INSERT INTO zotero_sync_conflict_copies VALUES(?,?,?,?)').run(e.kind, e.id, copy, signature);
+      allocated.add(copy);
+      work.push(e);
+    }
+    copies.set(e.kind + '/' + e.id, copy);
+  }
+  function depth(e: Entry) {
+    let id: string | undefined = e.id, d = 0;
+    const seen = new Set<string>();
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const parent = index[e.kind].get(id)?.data;
+      id = parent?.parentItem || parent?.parentCollection;
+      d++;
+    }
+    return d;
+  }
+  // A counterparty may have retired the whole tree. Create its local edition
+  // parent-first so that the attachment and annotation stay associated.
+  for (const e of work.sort((a,b) => depth(a) - depth(b))) {
+    const part = e.counterpart!, copy = copies.get(e.kind + '/' + e.id)!;
+    const data = keys.convert(part.data, e.id, false, e.kind);
+    if (part.side === 'local') {
+      if (data.parentItem) data.parentItem = copies.get('items/' + data.parentItem) || data.parentItem;
+      if (data.parentCollection) data.parentCollection = copies.get('collections/' + data.parentCollection) || data.parentCollection;
+    }
+    if (e.kind === 'collections') collectionWrite(db, copy, data, true);
+    else {
+      // Keep local-only fields (including attachment and annotation metadata)
+      // that the Zotero API projection omits. Convert mapped keys back to NAS IDs.
+      const local = part.side === 'local' && e.local && e.source;
+      const fields = local ? { ...local, ...changes(keys.convert(e.local!, e.id, false), data) } : data;
+      for (const field of ['key','version','notes','annotations','attachments','md5','mtime']) delete fields[field];
+      // Related Items exposes the connection between the two independent records.
+      const related = fields.relations?.['dc:relation'];
+      fields.relations = { ...fields.relations, 'dc:relation': [...new Set([
+        ...(Array.isArray(related) ? related : related ? [related] : []), 'http://zotero.org/users/1/items/' + e.id,
+      ])] };
+      itemWrite(db, copy, fields, false, undefined, true);
+      if (local && typeof fields.note === 'string' && fields.note === local.note) {
+        keys.notes.save(copy, fields.note, keys.notes.flags(e.id, fields.note));
+      }
+      protect.run(e.id);
+      protect.run(copy);
+      if (part.side === 'local' && index.files.has(e.id)) {
+        db.prepare('INSERT INTO zotero_sync_attachment_forks(source,sibling) VALUES(?,?)').run(e.id, copy);
+      }
+      if (part.side === 'local') {
+        for (const child of index.children.get(e.id) || []) {
+          const row = index.items.get(child)!.data;
+          if (row.deleted || copies.has('items/' + child)) continue;
+          const childKey = keys.cloud('items', child);
+          const remote = keys.remote.items.get(childKey);
+          const annotation = row.itemType === 'annotation';
+          const localAnnotation = annotation &&
+            db.prepare('SELECT 1 FROM zotero_sync_local_annotations WHERE source=? AND annotation=?').get(e.id, child);
+          // Notes and files created independently online retain their original
+          // parent. Local-only children and annotations on the NAS edition follow
+          // the preserved edition, including when the original has been removed.
+          if (!remote || localAnnotation || ((e.next?.deleted || !e.next) &&
+              !annotation && (remote.data.deleted || remote.data.parentItem === e.key))) {
+            itemWrite(db, child, { parentItem: copy }, false, row, true);
+          }
+        }
+      }
+    }
+  }
+  return work.length > 0;
+}

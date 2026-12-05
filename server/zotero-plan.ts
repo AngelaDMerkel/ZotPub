@@ -26,6 +26,8 @@ export type Entry = {
   base?: Baseline;
   conflict?: string;
   signature?: string;
+  overlap?: 'reference' | 'attachment';
+  counterpart?: { data: Fields; side: 'local' | 'remote' };
 };
 type Objects = Record<WebKind, Map<string, Fields>>;
 
@@ -381,9 +383,10 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         remoteStorage,
         base,
       };
-      if (kind === 'items' && ambiguousNotes.has(id)) {
-        entry.conflict = 'Edit the note to identify ambiguous citation links before syncing';
-        entry.signature = fingerprint(entry.conflict, entry.source?.note, l, r);
+      if (reason?.startsWith('Possible duplicate')) {
+        // Separate keys remain separate records. Only an explicit merge or a
+        // verified import binding can establish common identity.
+        entry.overlap = reason.startsWith('Possible duplicate attachment:') ? 'attachment' : 'reference';
       } else if (reason) {
         entry.signature = kind === 'items' && (retiredWithLocalEdits.has(key) || editedFiles.has(key))
           ? fingerprint(reason, l, r, retiredWithLocalEdits.get(key)?.sort(), editedFiles.get(key))
@@ -397,7 +400,20 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
             : saved.choice === 'local'
             ? l
             : r;
-        } else entry.conflict = reason;
+        } else if (rejection?.signature === fingerprint(l, r, row?.version)) {
+          entry.conflict = reason;
+        } else if (l && r && !l.deleted && !r.deleted) {
+          const sameType = kind === 'collections' || l.itemType === r.itemType;
+          entry.next = sameType ? decide('remote').data : r;
+          entry.counterpart = { data: sameType ? decide('local').data! : l, side: 'local' };
+        } else {
+          // Honor the removal at the acknowledged key. Preserve a concurrently
+          // edited record under an independent key before publishing the tombstone.
+          const localSurvives = l && !l.deleted;
+          entry.next = localSurvives ? r : l;
+          const live = localSurvives ? l : r;
+          if (live && !live.deleted) entry.counterpart = { data: live, side: localSurvives ? 'local' : 'remote' };
+        }
       }
       entries.set(tag, entry);
     }
@@ -446,11 +462,8 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     const choice = db.prepare(
       "SELECT choice FROM zotero_sync_conflicts WHERE kind='collections' AND key=? AND signature=?",
     ).get(key, c.signature)?.choice;
-    if (choice !== 'local' && choice !== 'remote') {
-      c.conflict = reason;
-      continue;
-    }
-    c.next = choice === 'local' ? c.local : c.remote;
+    // Concurrently surviving memberships keep their collection and parentage.
+    c.next = choice === 'local' ? c.local : choice === 'remote' ? c.remote : c.local || c.remote;
     if (c.next) continue;
     if ([...refs.values()].some((e) => e.conflict)) {
       c.conflict = 'Waiting for conflicting collection members';
