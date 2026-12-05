@@ -66,6 +66,35 @@ class LibraryFidelityTest(unittest.TestCase):
                     self.assertIn(mapped[key if trashed in (5, 9) else parent], deleted)
                     self.assertNotIn(mapped[parent if trashed in (5, 9) else key], deleted)
 
+    def test_related_items_keep_foreign_targets_and_respect_a_removed_link_on_replay(self):
+        f = fixtures.DirectoryImport()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        with contextlib.closing(sqlite3.connect(f.input)) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value TEXT);
+                CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT);
+                CREATE TABLE IF NOT EXISTS itemRelations(itemID INTEGER,predicateID INTEGER,object TEXT);
+                INSERT OR REPLACE INTO settings(setting,key,value) VALUES('account','userID','42');
+                INSERT INTO relationPredicates(predicateID,predicate) VALUES(1234,'dc:relation');
+                INSERT INTO itemRelations VALUES(1,1234,'http://zotero.org/users/42/items/CHILD001');
+                INSERT INTO itemRelations VALUES(1,1234,'http://zotero.org/users/1/items/CHILD001');
+            """)
+        next(r for r in f.manifest['files'] if r['path']=='zotero.sqlite')['size'] = f.input.stat().st_size
+        f.resolve()
+        f.run_job('import')
+        out = f.data.parent / 'roundtrip'
+        export_library(f.data, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            targets = [r[0] for r in db.execute('SELECT object FROM itemRelations')]
+            self.assertIn('http://zotero.org/users/1/items/CHILD001', targets)
+            self.assertTrue(any('/users/local/' in target for target in targets))
+        with f.dst:
+            f.dst.execute("UPDATE items SET data=json_remove(data,'$.relations') WHERE id='PAPER001'")
+        f.run_job('import')
+        current = json.loads(f.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()[0])
+        self.assertFalse(current.get('relations'))
+
     def test_group_export_keeps_all_rows_and_relations_in_the_group(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)/'group'

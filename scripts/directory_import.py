@@ -509,7 +509,7 @@ def restore_trash(src, dst, records, collections, owned, inserted, held, aliases
         apply('collection',key,incoming,bool(current.get('deleted')),('collection',key) not in owned,write_collection)
 
 
-def import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, aliases, enrich):
+def import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, aliases, enrich, history):
     """Preserve Desktop-only table values in the corresponding Web API fields."""
     incoming = defaultdict(list)
     scope = duplicates.uri_scope()
@@ -527,10 +527,12 @@ def import_native_fields(src, dst, library, records, collections, owners, redire
                 owner, resource, remote_key = target.groups()
                 own = owner == scope if scope.startswith('groups/') else owner.startswith('users/') and owner[6:] in owners
                 if own:
-                    # The merge-history importer validates local retired keys independently.
                     if kind == 'items' and predicate == 'dc:replaces':
-                        continue
-                    mapped = redirects.get(remote_key, remote_key) if resource == 'items' else remote_key
+                        if remote_key not in history.get(key, ()):
+                            continue
+                        mapped = remote_key
+                    else:
+                        mapped = redirects.get(remote_key, remote_key) if resource == 'items' else remote_key
                     uri = f'http://zotero.org/{scope}/{resource}/{mapped}'
                 elif scope == 'users/1' and owner == 'users/1':
                     uri = uri.replace('://zotero.org/', '://www.zotero.org/')
@@ -1372,7 +1374,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
                 restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
-                import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, file_aliases, enrich)
+                import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, file_aliases, enrich, history)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
                 complete_inventory(dst, report, records, collections, attachments, owned, inserted, held, preserved_deletes, file_aliases)
                 for spec in available.values():
