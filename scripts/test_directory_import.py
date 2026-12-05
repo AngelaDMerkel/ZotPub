@@ -826,6 +826,36 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(row['reason'], 'Kept file edited on NAS')
         self.assertEqual(target.read_bytes(), b'edited on the NAS')
 
+    def test_partial_reimport_loads_only_unregistered_working_manifests_during_migration(self):
+        with zipfile.ZipFile(self.webdav_dir / 'ATTACH02.zip', 'a') as archive:
+            archive.writestr('data/table.csv', b'1,2')
+        self.resolve()
+        self.run_job('import')
+        directories = dict(self.dst.execute('SELECT id,path FROM zotero_pdf_directories'))
+        with self.dst:
+            self.dst.execute("DELETE FROM zotero_pdf_directories WHERE id='ATTACH02'")
+
+        # Only local source files are available on replay. Repair the older PDF registration
+        # even though neither it nor the already registered HTML snapshot is in this batch.
+        self.manifest.update(resolutions={}, allowMissing=True)
+        queries = []
+        migrate = engine.pdf_bundle.migrate
+
+        def trace_migration(db, *args, **kwargs):
+            db.set_trace_callback(queries.append)
+            try:
+                return migrate(db, *args, **kwargs)
+            finally:
+                db.set_trace_callback(None)
+
+        with patch.object(engine.pdf_bundle, 'migrate', trace_migration):
+            report = self.run_job('import')
+        self.assertTrue(report['previouslyImported'])
+        self.assertEqual(dict(self.dst.execute('SELECT id,path FROM zotero_pdf_directories')), directories)
+        self.assertEqual((self.data / directories['ATTACH02'] / 'data/table.csv').read_bytes(), b'1,2')
+        self.assertEqual(sum('FROM zotero_pdf_members WHERE id=' in sql for sql in queries), 1)
+        self.assertFalse(any("'ATTACH03'" in sql for sql in queries))
+
     def test_snapshot_preserves_dot_prefixed_assets_but_skips_os_and_index_caches(self):
         members = {
             'index.html': b'<img src=".assets/chart.png">',

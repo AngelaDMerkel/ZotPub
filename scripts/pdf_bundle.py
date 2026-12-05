@@ -973,7 +973,14 @@ def migrate(db, root, *, only_keys=None, errors=None):
     root = Path(root)
     with pdf_naming.locked(db):
         initialize(db)
-        for key, in db.execute('SELECT id FROM zotero_pdf_working').fetchall():
+        missing_directories = []
+        for key, directory in db.execute('SELECT w.id,d.path FROM zotero_pdf_working w '
+                                         'LEFT JOIN zotero_pdf_directories d USING(id)'):
+            if directory is None:
+                missing_directories.append(key)
+            else:
+                checked_token(directory)
+        for key in missing_directories:
             companion_directory(db, root, key, manifest(db, key)['members'], persist=True)
     failures = []
     recover_stages(db, root, errors=failures)
