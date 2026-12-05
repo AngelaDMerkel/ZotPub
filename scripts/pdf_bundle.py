@@ -24,7 +24,7 @@ def initialize(db):
         path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, primary_md5 TEXT NOT NULL)''')
 
 
-def members(archive, primary):
+def members(archive, primary, *, preserve_names=False):
     primary = unicodedata.normalize('NFC', primary)
     raw = storage.zip_members(archive)
     entries = {unicodedata.normalize('NFC', name): info for name, info in raw.items()}
@@ -32,9 +32,9 @@ def members(archive, primary):
         raise ValueError('PDF bundle contains duplicate names or is missing its primary document.')
     if len(entries) > 100000 or sum(i.file_size for i in entries.values()) > MAX_BYTES:
         raise ValueError('PDF bundle exceeds the import limit.')
-    if problem := storage.portable_path_error(entries):
+    if problem := storage.portable_path_error(raw, case_insensitive=False, windows_names=False):
         raise storage.ImportProblem('PDF bundle ' + problem + '.')
-    return entries
+    return raw if preserve_names else entries
 
 
 def digests(path):

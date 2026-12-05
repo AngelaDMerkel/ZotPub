@@ -104,7 +104,7 @@ test('a cloud PDF bundle with a decomposed member remains verifiable after reope
   const f = fixture(t, true), id = 'ATTACH22', zip = join(f.dir, 'cloud.zip');
   const primary = '%PDF-1.4 cloud primary', member = 'e\u0301/document.pdf';
   execFileSync('python3', ['-c',
-    'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1],"x"); z.writestr(sys.argv[2],sys.argv[3]); z.writestr("companion.txt","verified"); z.close()',
+    'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1],"x"); z.writestr(sys.argv[2],sys.argv[3]); z.writestr("aux.txt","verified"); z.close()',
     zip, member, primary]);
   f.cloud.save(id, {
     itemType: 'attachment', linkMode: 'imported_file', filename: 'document.pdf', contentType: 'application/pdf',
@@ -114,6 +114,7 @@ test('a cloud PDF bundle with a decomposed member remains verifiable after reope
   f.cloud.files.set(id, readFileSync(zip));
   assert.equal((await f.first()).phase, 'Up to date');
   assert.equal(pdfBundle(f.db, id)?.primary_path, member);
+  assert.deepEqual(readFileSync(join(f.dir, pdfBundle(f.db, id)!.path)), readFileSync(zip));
   await f.restart();
   assert.equal((await f.run()).phase, 'Up to date');
   const dbPath = join(f.dir, 'library.sqlite');
@@ -125,7 +126,7 @@ from pdf_bundle import current_signature
 with sqlite3.connect(sys.argv[2]) as db:
     print(json.dumps(current_signature(db, Path(sys.argv[3]), sys.argv[4])))
 `, scripts, dbPath, f.dir, id], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
-  assert.deepEqual(JSON.parse(signature), ['é', [['companion.txt', createHash('sha256').update('verified').digest('hex')]]]);
+  assert.deepEqual(JSON.parse(signature), ['é', [['aux.txt', createHash('sha256').update('verified').digest('hex')]]]);
 });
 
 test('a replacement during cloud publication leaves the managed pair and replacement intact', async t => {

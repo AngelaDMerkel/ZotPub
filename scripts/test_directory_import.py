@@ -1282,8 +1282,7 @@ class DirectoryImport(DesktopLibraryFixture):
         original = package.read_bytes()
         cases = [
             (('data', 'data/observations.csv'), 'paths collide between a file and a directory'),
-            (('assets/notes.txt', 'ASSETS/NOTES.txt'), 'paths collide on a case-insensitive filesystem'),
-            (('AUX.txt',), 'has a nonportable filename'),
+            (('e\u0301/first.txt', 'é/second.txt'), 'paths collide after Unicode normalization'),
         ]
         for members, reason in cases:
             with self.subTest(members=members):
@@ -1298,6 +1297,19 @@ class DirectoryImport(DesktopLibraryFixture):
                 self.assertEqual(package.read_bytes(), expected)
                 self.assertFalse(self.dst.execute('SELECT 1 FROM attachments').fetchone())
                 self.assertFalse(any((self.data / 'files').iterdir()))
+
+    def test_pdf_bundle_import_preserves_valid_names_on_a_case_sensitive_source(self):
+        package = self.webdav_dir / 'ATTACH02.zip'
+        with zipfile.ZipFile(package, 'a') as archive:
+            archive.writestr('aux.txt', 'a valid Zotero companion')
+            archive.writestr('assets/notes.txt', 'lowercase')
+            archive.writestr('ASSETS/NOTES.txt', 'uppercase')
+        self.resolve()
+        self.run_job('import')
+        archive, primary = self.dst.execute("""SELECT b.path,a.path FROM zotero_pdf_bundles b
+            JOIN attachments a USING(id) WHERE a.id='ATTACH02'""").fetchone()
+        self.assertEqual((self.data / archive).read_bytes(), package.read_bytes())
+        self.assertEqual((self.data / primary).read_bytes(), b'%PDF-remote')
 
     def test_archived_pdf_migration_keeps_keys_labels_and_original_zip(self):
         self.manifest['allowMissing'] = True

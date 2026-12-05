@@ -35,25 +35,28 @@ def safe_name(name):
     return name
 
 
-def portable_path_error(names):
-    """Find paths that cannot coexist in a portable Desktop attachment folder."""
+def portable_path_error(names, *, case_insensitive=True, windows_names=True):
+    """Check path topology and the selected destination's filename restrictions."""
     seen = {}
     for name in names:
-        parts = PurePosixPath(unicodedata.normalize('NFC', str(name))).parts
+        parts = PurePosixPath(name).parts
         for index, part in enumerate(parts):
-            if (re.search(r'[<>:"|?*]', part) or part.endswith((' ', '.'))
+            if windows_names and (re.search(r'[<>:"|?*]', part) or part.endswith((' ', '.'))
                     or re.fullmatch(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?: *\..*)?', part, re.I)
                     or len(part.encode()) > 255):
                 return 'has a nonportable filename'
             component = parts[:index + 1]
-            folded = '/'.join(component).casefold()
+            normalized = unicodedata.normalize('NFC', '/'.join(component))
+            key = normalized.casefold() if case_insensitive else normalized
             directory = index + 1 < len(parts)
-            if folded in seen and (not directory or seen[folded] != (component, True)):
-                previous, previous_directory = seen[folded]
+            if key in seen and (not directory or seen[key] != (component, True)):
+                previous, previous_directory = seen[key]
                 if previous == component and previous_directory != directory:
                     return 'paths collide between a file and a directory'
+                if unicodedata.normalize('NFC', '/'.join(previous)) == normalized:
+                    return 'paths collide after Unicode normalization'
                 return 'paths collide on a case-insensitive filesystem'
-            seen[folded] = (component, directory)
+            seen[key] = (component, directory)
     return None
 
 

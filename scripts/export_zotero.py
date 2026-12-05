@@ -178,14 +178,30 @@ def needs_original_layout(archive, entries):
     return False
 
 
-def restore_pdf(output, prefix, package, primary, current, filename):
-    primary = unicodedata.normalize('NFC', primary)
+def case_insensitive_folder(directory):
+    with tempfile.TemporaryDirectory(prefix='.path-probe-', dir=directory) as probe:
+        (Path(probe) / 'Case').touch(exist_ok=False)
+        return (Path(probe) / 'case').exists()
+
+
+def restore_pdf(output, prefix, package, primary, current, filename, warnings, case_insensitive):
     with zipfile.ZipFile(package) as archive:
-        entries = pdf_bundle.members(archive, primary)
+        entries = pdf_bundle.members(archive, primary, preserve_names=True)
+        canonical = unicodedata.normalize('NFC', primary)
+        primary = next(name for name in entries if unicodedata.normalize('NFC', name) == canonical)
         logical = PurePosixPath(primary).with_name(portable_name(filename, PurePosixPath(primary).name))
         # A user rename can match a companion file or directory, even only by case.
-        if portable_path_error(logical if name == primary else name for name in entries):
+        occupied = {unicodedata.normalize('NFC', str(p)).casefold() for name in entries if name != primary
+                    for p in (PurePosixPath(name), *PurePosixPath(name).parents)}
+        if unicodedata.normalize('NFC', str(logical)).casefold() in occupied:
             logical = PurePosixPath(primary)
+        names = [logical if name == primary else name for name in entries]
+        if not output.archive:
+            problem = portable_path_error(names, case_insensitive=case_insensitive, windows_names=os.name == 'nt')
+            if problem:
+                raise ValueError(f'{prefix}: PDF bundle {problem} for this destination.')
+        if problem := portable_path_error(names):
+            warnings.append(f'{prefix}: PDF bundle {problem}. Original companion paths preserved.')
         for name, info in entries.items():
             relative = str(logical) if name == primary else name
             source = current.open('rb') if current and name == primary else archive.open(info)
@@ -278,6 +294,9 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
             shutil.copyfileobj(src, dst)
         warnings = []
         archive_path = staging / 'archive.zip'
+        contains_pdf_bundles = any(file.get('bundle') or (file['zip_format'] and file['zip_format'][1] == 'application/pdf')
+                                   for file in files.values())
+        case_insensitive = not zipped and contains_pdf_bundles and case_insensitive_folder(root)
         with contextlib.ExitStack() as stack:
             archive = None
             if zipped:
@@ -301,12 +320,13 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
                         with package.open('rb') as handle:
                             if digest_stream(handle) != expected:
                                 raise ValueError(f'{key}: stored PDF bundle checksum changed.')
-                        stored[key] = restore_pdf(output, prefix, package, primary, file['pinned'], name)
+                        stored[key] = restore_pdf(output, prefix, package, primary, file['pinned'], name, warnings, case_insensitive)
                         continue
                     if file['zip_format']:
                         primary, mime = file['zip_format']
                         if primary and mime == 'application/pdf':
-                            stored[key] = restore_pdf(output, prefix, file['pinned'], primary, None, PurePosixPath(primary).name)
+                            stored[key] = restore_pdf(output, prefix, file['pinned'], primary, None,
+                                                      PurePosixPath(primary).name, warnings, case_insensitive)
                             continue
                         if primary:
                             snapshot = restore_snapshot(output, prefix, file, primary, mime, warnings)

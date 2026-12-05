@@ -128,6 +128,38 @@ class DesktopExportTest(unittest.TestCase):
                 self.assertEqual(primary.read_bytes(), stored)
                 self.assertEqual(companion.read_bytes(), archived)
 
+    def test_pdf_bundle_desktop_zip_preserves_names_with_a_portability_warning(self):
+        primary = self.nas / 'files/2024/forest.pdf'
+        stored = primary.read_bytes()
+        companion = self.nas / 'files/bundle.zip'
+        with zipfile.ZipFile(companion, 'w') as archive:
+            archive.writestr('forest.pdf', stored)
+            archive.writestr('assets/readme.txt', b'lowercase')
+            archive.writestr('ASSETS/README.txt', b'uppercase')
+            archive.writestr('aux.txt', b'valid Zotero companion')
+        archived = companion.read_bytes()
+        with contextlib.closing(sqlite3.connect(self.nas / 'library.sqlite')) as db, db:
+            pdf_bundle.initialize(db)
+            db.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
+                       ('FILEABCD', 'forest.pdf', 'files/bundle.zip', hashlib.sha256(archived).hexdigest(),
+                        hashlib.md5(stored).hexdigest()))
+        output = self.root / 'Desktop.zip'
+        self.assertIn('Original companion paths preserved', export_library(self.nas, output, zipped=True)[3][0])
+        with zipfile.ZipFile(output) as export:
+            prefix = 'Zotero/storage/FILEABCD/'
+            self.assertEqual(export.read(prefix + 'forest.pdf'), stored)
+            self.assertEqual(export.read(prefix + 'assets/readme.txt'), b'lowercase')
+            self.assertEqual(export.read(prefix + 'ASSETS/README.txt'), b'uppercase')
+            self.assertEqual(export.read(prefix + 'aux.txt'), b'valid Zotero companion')
+            self.assertIn(b'Original companion paths preserved', export.read('Zotero/export-report.txt'))
+        folder = self.root / 'Desktop'
+        with patch('export_zotero.case_insensitive_folder', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'paths collide on a case-insensitive filesystem'):
+                export_library(self.nas, folder)
+        self.assertFalse(folder.exists())
+        self.assertEqual(companion.read_bytes(), archived)
+        self.assertEqual(primary.read_bytes(), stored)
+
     def test_zip_reports_missing_bytes_and_excludes_nas_files(self):
         (self.nas/'files/2024/forest.pdf').unlink()
         (self.nas/'files/private-untracked').write_text('unused')
