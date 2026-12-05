@@ -901,7 +901,7 @@ test('an unverifiable interrupted directory stays journaled while independent fi
   f.db.prepare('INSERT INTO zotero_sync_bundle_stages VALUES(?)').run(stage);
   const logged = t.mock.method(console, 'warn', () => {});
   assert.equal(await recoverSyncParts(f.db, f.dir), true);
-  assert.match(String(logged.mock.calls[0].arguments[0]), /Unverified PDF staging directory/);
+  assert.match(String(logged.mock.calls[0].arguments[0]), /Unverified attachment staging directory/);
   logged.mock.restore();
   const bytes = Buffer.from('%PDF-1.7 independent attachment');
   f.cloud.files.set(a, bytes);
@@ -909,7 +909,7 @@ test('an unverifiable interrupted directory stays journaled while independent fi
     itemType: 'attachment', filename: 'independent.pdf', linkMode: 'imported_file', contentType: 'application/pdf',
     md5: createHash('md5').update(bytes).digest('hex'), mtime: 100,
   });
-  assert.match((await f.run()).detail, /Unverified PDF staging directory/);
+  assert.match((await f.run()).detail, /Unverified attachment staging directory/);
   const saved = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a);
   assert.deepEqual(readFileSync(join(f.dir, String(saved!.path))), bytes);
   assert.ok(f.db.prepare('SELECT path FROM zotero_sync_bundle_stages WHERE path=?').get(stage));

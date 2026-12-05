@@ -134,7 +134,7 @@ export async function discardBundleStage(root: string, stage: string) {
   } catch (error) {
     const failure = error as { code?: number; stderr?: string };
     // The worker leaves an unverified directory intact for the administrator.
-    if (failure.code === 3) return failure.stderr?.trim() || 'Unverified PDF staging directory for ' + stage;
+    if (failure.code === 3) return failure.stderr?.trim() || 'Unverified attachment staging directory for ' + stage;
     throw error;
   }
 }
