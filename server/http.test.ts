@@ -161,6 +161,16 @@ test('HTTP authenticates Connector saves and protects browser writes across cont
     assert.equal(Number(head.headers.get('content-length')), bytes.length);
     assert.ok(bytes.includes(Buffer.from('Zotero/zotero.sqlite')));
     assert.ok(bytes.includes(payload));
+    // Leave one ZIP unclaimed; a completed Content-Length download must free
+    // the other slot even for a browser that closes its socket immediately.
+    for (let round = 0; round < 3; round++) {
+      const fresh = await httpPost(desktop, basic, {}, live.origin);
+      assert.equal(fresh.status, 201);
+      const body = await fetch(live.origin + (await fresh.json()).url, {
+        headers: { ...headers, connection: 'close' },
+      });
+      assert.equal((await body.arrayBuffer()).byteLength, Number(body.headers.get('content-length')));
+    }
     // Leave the second completed ZIP unclaimed when stopping during the next preparation.
     assert.equal((await fetch(live.origin + (await next.json()).url, { method: 'HEAD', headers })).status, 200);
 
