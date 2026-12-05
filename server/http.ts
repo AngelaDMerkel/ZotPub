@@ -1,4 +1,4 @@
-import { bundlePayload, migratePdfBundles, pdfBundle } from './pdf-bundle.ts';
+import { bundlePayload, migratePdfBundles } from './pdf-bundle.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
@@ -22,7 +22,7 @@ import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
 import { createPdfNaming } from './pdf-naming.ts';
-import { retryFileCleanup, existingManagedFile } from './managed-files.ts';
+import { currentStamp, existingManagedFile, fileStamp, retryFileCleanup } from './managed-files.ts';
 import { changeFeed } from './changes.ts';
 import { createDesktopExports } from './desktop-export.ts';
 import { createDirectoryImports } from './directory-import.ts';
@@ -128,18 +128,20 @@ async function translateCitationFile(req: IncomingMessage, res: ServerResponse) 
 const pdfReader = archivedPdfReader();
 function openAttachment(id: string) {
   const hasArchives = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get();
-  const lookup = hasArchives
-    ? db.prepare(`SELECT a.name,a.mime,a.path,z.primaryPath AS pdfMember FROM attachments a
-        LEFT JOIN zotero_zip_formats z ON z.id=a.id AND z.contentType='application/pdf'
-          AND a.mime='application/zip' WHERE a.id=?`)
-    : db.prepare('SELECT name,mime,path FROM attachments WHERE id=?');
+  const lookup = db.prepare(`SELECT a.name,a.mime,a.path,b.path AS bundle_path,b.sha256,b.primary_md5,
+    b.primary_path, ${hasArchives ? 'z.primaryPath' : 'NULL'} AS pdfMember
+    FROM attachments a LEFT JOIN zotero_pdf_bundles b ON b.id=a.id
+    ${hasArchives ? `LEFT JOIN zotero_zip_formats z ON z.id=a.id AND z.contentType='application/pdf'
+      AND a.mime='application/zip'` : ''} WHERE a.id=?`);
   for (let attempt = 0; attempt < 2; attempt++) {
     const row = lookup.get(id);
     if (!row) throw new RequestError(404, 'Attachment not found.');
     try {
       const path = existingManagedFile(dataDir, String(row.path));
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      return { fd, row, path };
+      if (lookup.get(id)?.path === row.path) return { fd, row, path };
+      closeSync(fd);
+      if (attempt === 1) throw new RequestError(409, 'Attachment moved. Retry the download.');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       // The naming worker can publish a new DB path between lookup and open.
@@ -153,17 +155,32 @@ function openAttachment(id: string) {
 async function attachment(req: IncomingMessage, res: ServerResponse, id: string, archive: boolean) {
   const { fd: stored, row, path } = openAttachment(id);
   let fd = stored;
-  const bundle = archive ? pdfBundle(db, id) : undefined;
-  if (bundle) {
+  if (archive && row.bundle_path) {
     // The reader uses the managed plain PDF. An explicit archive download also
     // includes the companions, even after a browser or filesystem PDF edit.
+    const original = fileStamp(fstatSync(stored, { bigint: true }));
     closeSync(stored);
-    const prepared = await bundlePayload(dataDir, path, bundle);
+    const client = new AbortController();
+    const abort = () => client.abort();
+    res.once('close', abort);
     try {
-      fd = openSync(prepared.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try { prepared.verify(); } catch (error) { closeSync(fd); throw error; }
+      const bundle = { path: String(row.bundle_path), sha256: String(row.sha256),
+        primary_path: String(row.primary_path), primary_md5: String(row.primary_md5) };
+      const prepared = await bundlePayload(dataDir, path, bundle, client.signal);
+      try {
+        prepared.verify();
+        const owner = db.prepare(`SELECT a.path,b.path AS archive FROM attachments a
+          JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.id=?`).get(id);
+        if (currentStamp(path) !== original || owner?.path !== row.path || owner.archive !== bundle.path) {
+          throw new RequestError(409, 'Attachment changed. Retry the download.');
+        }
+        fd = openSync(prepared.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        try { prepared.verify(); } catch (error) { closeSync(fd); throw error; }
+      } finally {
+        await prepared.close();
+      }
     } finally {
-      await prepared.close();
+      res.off('close', abort);
     }
     row.mime = 'application/zip';
     row.name += '.zip';
