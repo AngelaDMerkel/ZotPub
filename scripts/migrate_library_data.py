@@ -48,12 +48,31 @@ def checksum(path):
     return digest.digest()
 
 
-def catalog_counts(root, expected_group=None):
+def read_catalog(root):
     # immutable is safe only for a stopped database with no pending WAL.
     wal = root / 'library.sqlite-wal'
     immutable = '&immutable=1' if not wal.exists() or wal.stat().st_size == 0 else ''
     uri = (root / 'library.sqlite').as_uri() + '?mode=ro' + immutable
-    with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+    return sqlite3.connect(uri, uri=True)
+
+
+def verify_registered_groups(db, root):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='zotpub_groups'").fetchone():
+        return
+    for group, account in db.execute('SELECT id,account FROM zotpub_groups'):
+        if type(group) is not int or group < 1:
+            raise ValueError('Invalid group ID in the personal catalog.')
+        group_root = root / 'groups' / str(group)
+        if not (group_root / 'library.sqlite').is_file():
+            raise ValueError(f'Registered group {group} is missing its catalog. Check the mount or restore the group before migration.')
+        with contextlib.closing(read_catalog(group_root)) as group_db:
+            marked = group_db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='zotpub_group_account'").fetchone()
+            if marked and group_db.execute('SELECT account FROM zotpub_group_account').fetchall() != [(account,)]:
+                raise ValueError(f'Registered group {group} has a different account identity. Check the source library.')
+
+
+def catalog_counts(root, expected_group=None):
+    with contextlib.closing(read_catalog(root)) as db:
         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',) or db.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('The SQLite catalog failed its integrity check.')
         marked = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='zotpub_library_scope'").fetchone()
@@ -63,8 +82,13 @@ def catalog_counts(root, expected_group=None):
                 raise ValueError('Group catalog identity differs from its library directory.')
         elif expected_group is not None:
             raise ValueError('Group database has no verified group identity.')
-        return {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-                for table in ('items', 'attachments', 'collections', 'memberships')}
+        if expected_group is None:
+            verify_registered_groups(db, root)
+        counts = {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+                  for table in ('items', 'attachments', 'collections', 'memberships')}
+        if counts['attachments'] and not (root / 'files').is_dir():
+            raise ValueError(f'The managed files directory is missing at {root}. Check the mount or restore it before migration.')
+        return counts
 
 
 def migrate(source, destination):
