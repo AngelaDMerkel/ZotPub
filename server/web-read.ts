@@ -211,7 +211,7 @@ type LibraryIndex = ReturnType<typeof indexLibrary>;
 const cache = new WeakMap<DatabaseSync, { version: number; changes: number; index: LibraryIndex }>();
 // A Python import may commit between any two SELECTs on this connection.
 // Hold a WAL read snapshot from the version lookup through the last row.
-function withLibrarySnapshot<T>(db: DatabaseSync, read: () => T): T {
+export function withLibrarySnapshot<T>(db: DatabaseSync, read: () => T): T {
   ensureWebVersions(db);
   if (db.isTransaction) return read();
   db.exec('BEGIN');

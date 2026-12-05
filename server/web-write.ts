@@ -7,7 +7,7 @@ import { currentIndex, syncMappedTitle, webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
 
 type Data = Record<string, unknown>;
-class WriteError extends Error {
+export class WriteError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
@@ -189,7 +189,9 @@ export function itemWrite(
   }
   if (data.itemType === 'annotation' && !parent) reject(400, 'An annotation requires a parent attachment');
   if (fileOnly && (parent || null) !== (file!.item_id === key ? null : file!.item_id)) {
-    if (!fromSync) reject(400, 'Changing a stored file’s parent requires an attachment move');
+    if (!fromSync && (original.parentItem || null) !== parent) {
+      reject(400, 'Changing a stored file’s parent requires an attachment move');
+    }
     if (parent && !ensureAttachmentOwner(db, String(parent))) reject(409, 'The destination note could not be identified.');
     if (!parent) {
       db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(data), new Date().toISOString());

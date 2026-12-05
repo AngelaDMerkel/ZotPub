@@ -2,6 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { currentIndex, withLibrarySnapshot } from './web-read.ts';
+import { itemWrite, WriteError } from './web-write.ts';
+import { ensureWebVersions } from './web-versions.ts';
 
 export class RequestError extends Error {
   status: number;
@@ -160,28 +163,65 @@ export function listItems(db: DatabaseSync, query: URLSearchParams) {
 }
 
 export function readItem(db: DatabaseSync, id: string) {
-  const row = db.prepare('SELECT id,data,version,updated FROM items WHERE id=?').get(id);
-  if (!row) throw new RequestError(404, 'Item no longer exists.');
-  return {
-    id: String(row.id),
-    version: Number(row.version),
-    updated: String(row.updated),
-    data: JSON.parse(String(row.data)),
-    collections: db.prepare('SELECT collection_id FROM memberships WHERE item_id=?').all(id).map((r) =>
-      r.collection_id
-    ),
-    attachments: db.prepare('SELECT id,name,mime FROM attachments WHERE item_id=? ORDER BY name').all(id),
-  };
+  return withLibrarySnapshot(db, () => {
+    const index = currentIndex(db);
+    const item = index.items.get(id);
+    if (!item) throw new RequestError(404, 'Item no longer exists.');
+    const row = db.prepare('SELECT data,version FROM items WHERE id=?').get(id);
+    return {
+      id,
+      // Old callers pass the local row version on edits. Files can change
+      // independently of that row, and embedded children inherit their version.
+      version: row && !index.files.has(id) ? Number(row.version) : item.version,
+      updated: item.updated,
+      data: { ...(row ? JSON.parse(String(row.data)) : {}), ...item.data },
+      collections: item.data.collections || [],
+      attachments: (index.children.get(id) || []).flatMap(key => {
+        const file = index.files.get(key);
+        return file ? [{ id: file.id, name: file.name, mime: file.mime }] : [];
+      }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+    };
+  });
 }
 
 export function saveItem(db: DatabaseSync, input: JsonObject, id?: string) {
+  // Initialize the version schema outside the write transaction.
+  ensureWebVersions(db);
   return transaction(db, () => {
     const current = id ? readItem(db, id) : undefined;
     if (current && input.version !== current.version) {
       throw new RequestError(409, 'This item changed in another session. Reopen it before saving.');
     }
-    const patch = object(input.data);
-    const data = { ...(current?.data || {}), ...patch };
+    const patch = { ...object(input.data) };
+    if (current) {
+      for (const field of ['notes', 'annotations']) {
+        if (!(field in patch)) continue;
+        if (JSON.stringify(patch[field]) !== JSON.stringify(current.data[field])) {
+          throw new RequestError(400, 'Edit child notes and annotations through their item keys.');
+        }
+        delete patch[field];
+      }
+      const itemType = patch.itemType ?? current.data.itemType;
+      if (['attachment', 'note', 'annotation'].includes(String(itemType)) ||
+          ['attachment', 'note', 'annotation'].includes(String(current.data.itemType))) {
+        if (input.collections !== undefined) patch.collections = collectionIDs(db, input.collections);
+        if (Array.isArray(patch.tags)) {
+          patch.tags = patch.tags.map(tag => typeof tag === 'string' ? { tag } : tag);
+        } else if (!('tags' in patch) && Array.isArray(current.data.tags)) {
+          // Earlier records can contain string tags. Use the read projection when editing a child.
+          patch.tags = current.data.tags;
+        }
+        try {
+          itemWrite(db, current.id, patch, false, current.data);
+        } catch (error) {
+          if (error instanceof WriteError) throw new RequestError(error.status, error.message);
+          throw error;
+        }
+        return readItem(db, current.id);
+      }
+    }
+    const raw = current && storedItemData(db, current.id);
+    const data = { ...raw, ...patch };
     if (typeof data.parentItem === 'string' && data.parentItem && current?.data.parentItem !== data.parentItem &&
         db.prepare("SELECT 1 FROM items WHERE id=? AND data->>'$.deleted'").get(data.parentItem)) {
       throw new RequestError(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
