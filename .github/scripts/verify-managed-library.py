@@ -100,12 +100,46 @@ with tempfile.TemporaryDirectory() as tmp:
     primary.write_bytes(updated)
     updated_companion = b'updated companion on the NAS'
     companion_path.write_bytes(updated_companion)
+    added = companion_path.parent / 'notes.txt'
+    added.write_bytes(b'new working companion')
+    working.add(added)
     with zipfile.ZipFile(io.BytesIO(request('GET', '/files/FILEA234/archive'))) as archive:
-        assert archive.read('article/paper.pdf') == updated
+        assert archive.read('article/' + primary.name) == updated
         assert archive.read('data/results.csv') == updated_companion
+        assert archive.read('data/notes.txt') == added.read_bytes()
     download = request('POST', '/api/desktop-exports', {})
     with zipfile.ZipFile(io.BytesIO(request('GET', download['url']))) as archive:
         assert archive.read('Zotero/storage/FILEA234/article/' + primary.name) == updated
         assert archive.read('Zotero/storage/FILEA234/data/results.csv') == updated_companion
+        assert archive.read('Zotero/storage/FILEA234/data/notes.txt') == added.read_bytes()
     assert {p for p in files_dir.rglob('*') if p.is_file()} == working
+    added.unlink()
+    partial = request('POST', '/api/desktop-exports', {})
+    assert partial['missing'] >= 1
+    with zipfile.ZipFile(io.BytesIO(request('GET', partial['url']))) as archive:
+        assert b'data/notes.txt' in archive.read('Zotero/export-report.txt')
+        assert archive.read('Zotero/storage/FILEA234/data/results.csv') == updated_companion
+        assert archive.read('Zotero/storage/FILEA234/article/' + primary.name) == updated
+    # Repeat the ordinary PDF case that previously failed at its original import checksum.
+    plain_db = Path(tmp) / 'plain.sqlite'
+    plain_db.write_bytes(gzip.decompress(Path('/app/scripts/desktop-template.sqlite.gz').read_bytes()))
+    with sqlite3.connect(plain_db) as db:
+        db.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key) SELECT 1,itemTypeID,1,'PLAIN234' FROM itemTypes WHERE typeName='attachment'")
+        db.execute("INSERT INTO itemAttachments(itemID,linkMode,contentType,path) VALUES(1,0,'application/pdf','storage:standalone.pdf')")
+    db.close()
+    inputs = {'zotero.sqlite': plain_db.read_bytes(), 'storage/PLAIN234/standalone.pdf': b'%PDF-1.4 baseline'}
+    import_folder(inputs)
+    inputs['storage/PLAIN234/standalone.pdf'] = b'%PDF-1.4 corrected on Desktop'
+    assert import_folder(inputs)['missing'] == 0
+    assert request('GET', '/files/PLAIN234') == b'%PDF-1.4 corrected on Desktop'
+    with sqlite3.connect('file:/data/library.sqlite?mode=ro', uri=True) as catalog:
+        managed, = catalog.execute("SELECT path FROM attachments WHERE id='PLAIN234'").fetchone()
+    catalog.close()
+    (Path('/data') / managed).write_bytes(b'%PDF-1.4 local edit')
+    assert import_folder(inputs)['missing'] == 0
+    assert request('GET', '/files/PLAIN234') == b'%PDF-1.4 local edit'
+    inputs['storage/PLAIN234/standalone.pdf'] = b'%PDF-1.4 incoming edit'
+    assert import_folder(inputs)['missing'] == 0
+    assert request('GET', '/files/PLAIN234') == b'%PDF-1.4 local edit'
+
 print('Verified one working copy per attachment file, stable annotation, replay and export after edits to PDF and companion.')

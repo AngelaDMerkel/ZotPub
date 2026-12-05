@@ -24,7 +24,9 @@ Select two or more references of the same item type and click the **Merge Source
 
 ### Sync with zotero.org
 
-ZotPub can sync a personal library with zotero.org from the NAS. Configure a dedicated Zotero API key, enable **Sync with zotero.org** in Settings, and review the account and counts before the first transfer. References, collections, notes, annotations, and attachment records sync by default. A local merge syncs the surviving reference, child links, replacement history and the retired reference’s Trash state. ZotPub transfers file contents only when you set `ZOTERO_SYNC_ATTACHMENT_FILES=true` in `.env`. [Setup, duplicate handling, and conflict review](DEPLOY.md#sync-with-zoteroorg)
+Enable **Sync with zotero.org** in Settings after configuring a dedicated key. The existing first-sync review identifies the account. Stored files sync automatically when the key permits file access. Independent edits combine. Competing versions are preserved as ordinary library records or attachments that you can inspect in the Web Library. A NAS merge syncs its surviving reference, children, replacement history and Trash state.
+
+A Desktop group library imports only when its Zotero group ID matches a current membership and the configured key can read and write both its records and files. Each accepted group has its own local catalog, files and sync history. Its records go to that same group on zotero.org. The existing import report identifies skipped groups. [Sync and group permissions](DEPLOY.md#sync-with-zoteroorg)
 
 ### File Renaming
 
@@ -46,10 +48,17 @@ services:
     image: ghcr.io/angeladmerkel/zotpub-library:latest
     restart: unless-stopped
     env_file: .env
+    environment:
+      APP_DATA: /data
+    command: ["node", "server/http.ts", "--require-library-directory"]
     ports:
       - "51234:8080"
     volumes:
-      - library-data:/data
+      - type: bind
+        source: "${LIBRARY_DATA:?Set your NAS library directory}"
+        target: /data
+        bind:
+          create_host_path: false
     networks: [default, import-service]
 
   translation:
@@ -61,15 +70,16 @@ networks:
   import-service:
     internal: true
 
-volumes:
-  library-data:
 ```
 
 ### `.env`
 
+Set `LIBRARY_DATA` to your existing ZotPub data directory. To start a new library, create an empty directory on your NAS and place an empty file named `.zotpub-new-library` inside it. For an existing named volume, follow [the migration instructions](DEPLOY.md#moving-an-existing-named-volume-to-a-bind-mount).
+
 Generate a token with `openssl rand -hex 32` and paste it after `LIBRARY_TOKEN=`.
 
 ```dotenv
+LIBRARY_DATA=/absolute/path/to/your/library
 LIBRARY_TOKEN=
 
 # Optional browser login
@@ -78,7 +88,6 @@ LIBRARY_TOKEN=
 
 # Optional zotero.org sync
 # ZOTERO_API_KEY=
-ZOTERO_SYNC_ATTACHMENT_FILES=false
 ```
 
 ### Optional Compose settings
@@ -91,10 +100,10 @@ The [release Compose file](compose.yaml) supports these overrides in `.env`.
 | `LIBRARY_PASSWORD` | Value of `LIBRARY_TOKEN` | Browser sign-in password. |
 | `ZOTERO_API_KEY` | Empty | Dedicated personal-library key used by the NAS sync worker. |
 | `ZOTERO_API_KEY_FILE` | Empty | Container path to a mounted secret containing the key. |
-| `ZOTERO_SYNC_ATTACHMENT_FILES` | `false` | Set to `true` to upload and download stored attachment files through Zotero Storage. |
+| `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | An existing explicit `false` keeps metadata-only sync. Otherwise ZotPub uses the file permissions granted to the key. |
 | `LIBRARY_PORT` | `51234` | Host port. Set `0` for a free port and find it with `docker compose port library 8080`. |
 | `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set `127.0.0.1` for host-only access. |
-| `LIBRARY_DATA` | `library-data` | Use an existing host directory for the database and attachments. |
+| `LIBRARY_DATA` | Required | Existing NAS directory holding the library database and files. |
 | `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match ownership when using a host directory. |
 | `APP_ORIGIN` | Empty | Base address users open, including the scheme and any port. [Tailscale HTTP setup](DEPLOY.md#http-with-tailscale-serve) · [HTTPS setup](DEPLOY.md#remote-access-over-https) |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Maximum size in GiB and file count per library import. |
