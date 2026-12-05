@@ -143,8 +143,8 @@ function indexLibrary(db: DatabaseSync) {
   }
   for (
     const row of db.prepare(
-      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash,b.id AS bundleID FROM attachments a
-       LEFT JOIN zotero_pdf_bundles b ON b.id=a.id
+      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash,coalesce(w.id,b.id) AS bundleID FROM attachments a
+       LEFT JOIN zotero_pdf_bundles b ON b.id=a.id LEFT JOIN zotero_pdf_working w ON w.id=a.id
        LEFT JOIN web_file_data o ON o.key=a.id LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path`,
     ).iterate()
   ) {

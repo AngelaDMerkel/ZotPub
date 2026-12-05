@@ -1,5 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { constants, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { RetryMergeError } from './library.ts';
@@ -10,16 +12,47 @@ import { existingManagedFile, fileStamp } from './managed-files.ts';
 type DigestPass = Map<string, { stamp: string; hash: string }>;
 export type FileDigests = { previous: DigestPass; current: DigestPass };
 
-type FileRow = { id: string; path: string; owner: string; archive: string | null; archiveHash: string | null; member: string | null };
+type Member = { name: string; path: string };
+type FileRow = {
+  id: string;
+  path: string;
+  owner: string;
+  primary: string | null;
+  legacyHash: string | null;
+  members: Member[];
+};
 type PinnedFile = { absolute: string; stamp: string };
-type Candidate = FileRow & PinnedFile & { companion?: PinnedFile };
+type Candidate = FileRow & PinnedFile & {
+  pinned: (Member & PinnedFile)[];
+  memberStamps?: Map<string, string>;
+};
 
 function filesFor(db: DatabaseSync, keys: string[]): FileRow[] {
-  // Order by selected source (keeper first), then by original attachment order.
-  return db.prepare(`SELECT a.id,a.path,a.owner,b.path AS archive,b.sha256 AS archiveHash,b.primary_path AS member
-    FROM json_each(?) s JOIN web_attachment_owners a ON a.owner=s.value JOIN attachments stored ON stored.id=a.id
-    LEFT JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.deleted=0 ORDER BY s.key,stored.rowid`)
-    .all(JSON.stringify(keys)) as FileRow[];
+  // One snapshot covers each source, its attachments, and all registered companion paths.
+  const rows = db.prepare(`SELECT a.id,a.path,a.owner,coalesce(w.primary_path,b.primary_path) AS primaryMember,
+    w.id AS workingID,b.path AS legacyPath,b.sha256 AS legacyHash,m.member,m.path AS memberPath
+    FROM json_each(?) s JOIN web_attachment_owners a ON a.owner=s.value
+    JOIN attachments stored ON stored.id=a.id
+    LEFT JOIN zotero_pdf_working w ON w.id=a.id LEFT JOIN zotero_pdf_members m ON m.id=w.id
+    LEFT JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.deleted=0
+    ORDER BY s.key,stored.rowid,m.member`).iterate(JSON.stringify(keys));
+  const files = new Map<string, FileRow>();
+  for (const r of rows) {
+    if (r.workingID !== null && r.legacyPath !== null) changed();
+    const id = String(r.id);
+    let file = files.get(id);
+    if (!file) {
+      file = {
+        id, path: String(r.path), owner: String(r.owner),
+        primary: r.primaryMember === null ? null : String(r.primaryMember),
+        legacyHash: r.legacyHash === null ? null : String(r.legacyHash), members: [],
+      };
+      if (r.legacyPath !== null) file.members.push({ name: '', path: String(r.legacyPath) });
+      files.set(id, file);
+    }
+    if (r.member !== null) file.members.push({ name: String(r.member), path: String(r.memberPath) });
+  }
+  return [...files.values()];
 }
 
 function changed(): never {
@@ -54,12 +87,14 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
       const absolute = existingManagedFile(root, row.path);
       const info = statSync(absolute, { bigint: true });
       const group = sizes.get(info.size) || [];
-      let companion;
-      if (row.archive) {
-        const path = existingManagedFile(root, row.archive);
-        companion = { absolute: path, stamp: fileStamp(statSync(path, { bigint: true })) };
-      }
-      group.push({ ...row, absolute, stamp: fileStamp(info), companion });
+      const pinned = row.members.map(member => {
+        const absolute = existingManagedFile(root, member.path);
+        return { ...member, absolute, stamp: fileStamp(statSync(absolute, { bigint: true })) };
+      });
+      group.push({
+        ...row, absolute, stamp: fileStamp(info), pinned,
+        memberStamps: row.primary === null ? undefined : new Map(pinned.map(m => [m.path, m.stamp])),
+      });
       sizes.set(info.size, group);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
@@ -81,13 +116,18 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
     if (candidates.length < 2) continue;
     const byHash = new Map<string, Candidate[]>();
     for (const file of candidates) {
-      // Equal primary PDFs may belong to different multi-file attachments.
-      // Only coalesce a bundle when both its bytes and its verified original archive agree.
-      let hash = await verifiedHash(file);
-      if (file.companion) {
-        const secondary = await verifiedHash(file.companion);
-        if (secondary !== file.archiveHash) continue;
-        hash += '/' + secondary + '/' + file.member;
+      // A matching primary is insufficient. Compare the exact logical paths and the
+      // current bytes of every companion. ZIP encoding and physical placement are irrelevant.
+      const primaryHash = await verifiedHash(file);
+      let hash = primaryHash;
+      if (file.legacyHash !== null) {
+        const archiveHash = await verifiedHash(file.pinned[0]);
+        if (archiveHash !== file.legacyHash) continue;
+        hash = JSON.stringify(['legacy', file.primary, primaryHash, archiveHash]);
+      } else if (file.primary !== null) {
+        const members = [];
+        for (const member of file.pinned) members.push([member.name, await verifiedHash(member)]);
+        hash = JSON.stringify(['working', posix.dirname(file.primary), primaryHash, members]);
       }
       const group = byHash.get(hash) || [];
       group.push(file);
@@ -98,20 +138,15 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
   return {
     duplicates,
     verify() {
-      const current = filesFor(db, keys);
-      if (
-        current.length !== rows.length ||
-        current.some((r, i) => r.id !== rows[i].id || r.path !== rows[i].path || r.owner !== rows[i].owner ||
-          r.archive !== rows[i].archive || r.archiveHash !== rows[i].archiveHash || r.member !== rows[i].member)
-      ) changed();
+      if (!isDeepStrictEqual(filesFor(db, keys), rows)) changed();
       for (const group of sizes.values()) {
         for (const file of group) {
           try {
             const absolute = existingManagedFile(root, file.path);
             if (fileStamp(statSync(absolute, { bigint: true })) !== file.stamp) changed();
-            if (file.archive && file.companion) {
-              const archive = existingManagedFile(root, file.archive);
-              if (fileStamp(statSync(archive, { bigint: true })) !== file.companion.stamp) changed();
+            for (const member of file.pinned) {
+              const path = existingManagedFile(root, member.path);
+              if (fileStamp(statSync(path, { bigint: true })) !== member.stamp) changed();
             }
           } catch (err) {
             if ((err as NodeJS.ErrnoException).code === 'ENOENT') changed();

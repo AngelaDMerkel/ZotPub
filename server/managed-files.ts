@@ -1,5 +1,5 @@
-import { closeSync, constants, fsyncSync, openSync, lstatSync, realpathSync, unlinkSync, type BigIntStats } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, fsyncSync, openSync, lstatSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { RequestError, RetryMergeError, transaction } from './library.ts';
 
@@ -38,6 +38,10 @@ export function currentStamp(file: string) {
 }
 
 function matchesIdentity(info: BigIntStats, receipt: string) {
+  // Python records the portable POSIX fields when it retires a verified migration source.
+  if (receipt.startsWith('stat1:')) {
+    return receipt === ['stat1', info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+  }
   return receipt === fileIdentity(info) || receipt === fileStamp(info);
 }
 
@@ -60,6 +64,25 @@ export function queueFileRemoval(db: DatabaseSync, root: string, relative: strin
   );
 }
 
+export function isManagedFileReferenced(db: DatabaseSync, relative: string) {
+  return !!db.prepare(`SELECT 1 FROM attachments WHERE path=?
+    UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?
+    UNION ALL SELECT 1 FROM zotero_pdf_members WHERE path=? LIMIT 1`).get(relative, relative, relative);
+}
+
+function pruneCompanionDirectories(root: string, relative: string) {
+  if (!relative.startsWith('files/companions/')) return;
+  const base = join(realpathSync(root), 'files', 'companions');
+  for (let dir = dirname(join(realpathSync(root), relative)); dir.startsWith(base + sep); dir = dirname(dir)) {
+    try {
+      if (realpathSync(dir) !== dir) return;
+      rmdirSync(dir); // Only remove an empty directory. A user's other files stay in place.
+    } catch {
+      return;
+    }
+  }
+}
+
 /** Metadata removal commits first. A busy or inaccessible file stays queued for retry. */
 export function cleanDeletedFiles(db: DatabaseSync, root: string) {
   if (!db.prepare('SELECT 1 FROM web_pending_unlinks LIMIT 1').get()) return;
@@ -70,10 +93,13 @@ export function cleanDeletedFiles(db: DatabaseSync, root: string) {
       ).all()
     ) {
       const path = String(row.path);
-      if (row.identity && !db.prepare('SELECT 1 FROM attachments WHERE path=? UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?').get(path,path)) {
+      if (row.identity && !isManagedFileReferenced(db, path)) {
         try {
           const file = existingManagedFile(root, path);
-          if (matchesIdentity(lstatSync(file, { bigint: true }), String(row.identity))) unlinkSync(file);
+          if (matchesIdentity(lstatSync(file, { bigint: true }), String(row.identity))) {
+            unlinkSync(file);
+            pruneCompanionDirectories(root, path);
+          }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof RequestError)) {
             continue;

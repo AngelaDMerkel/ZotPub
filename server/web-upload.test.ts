@@ -11,7 +11,7 @@ import { webEntity } from './web-read.ts';
 import { webUpload, webUploadContent } from './web-upload.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -187,8 +187,9 @@ test('local PDF upload validates capability, integrity, ownership, versions and 
   }
 });
 
-for (const bundled of [false, true]) {
-  test('browser replacement preserves ' + (bundled ? 'an imported PDF and its companions' : 'a Connector PDF and its metadata'), async t => {
+for (const format of ['plain', 'legacy', 'working']) {
+  const bundled = format !== 'plain';
+  test('browser replacement preserves attachment metadata and companions, format ' + format, async t => {
     const f = fixture(t, false), naming = await createPdfNaming(f.db, f.dir);
     const parent = 'PAPER222', id = 'ATTACH22';
     const prior = Buffer.from('%PDF-source'), edited = Buffer.from('%PDF-edited');
@@ -202,12 +203,19 @@ for (const bundled of [false, true]) {
       bundled ? 'application/pdf' : 'application/octet-stream', priorPath);
     const archive = 'files/original.zip', member = 'document/original.pdf';
     if (bundled) {
-      execFileSync('python3', ['-c', `import sys,zipfile
+      if (format === 'working') {
+        mkdirSync(join(f.dir, 'files/companions/ATTACH22/data'), { recursive: true });
+        writeFileSync(join(f.dir, 'files/companions/ATTACH22/data/supplement.csv'), '1,2,3');
+        f.db.prepare('INSERT INTO zotero_pdf_working VALUES(?,?,?,?,?)').run(id, member, '', '', '');
+        f.db.prepare('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)').run(id, 'data/supplement.csv', 'files/companions/ATTACH22/data/supplement.csv', digest(Buffer.from('1,2,3'),'sha256'));
+      } else {
+        execFileSync('python3', ['-c', `import sys,zipfile
 with zipfile.ZipFile(sys.argv[1],'w') as z:
     z.write(sys.argv[2],sys.argv[3])
     z.writestr('data/supplement.csv',b'1,2,3')`, join(f.dir, archive), join(f.dir, priorPath), member]);
-      f.db.prepare('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)')
-        .run(id, member, archive, digest(readFileSync(join(f.dir, archive)), 'sha256'), digest(prior));
+        f.db.prepare('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)')
+          .run(id, member, archive, digest(readFileSync(join(f.dir, archive)), 'sha256'), digest(prior));
+      }
       f.db.exec('CREATE TABLE zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)');
       f.db.prepare('INSERT INTO zotero_directory_files VALUES(?,?,?)').run(id, priorPath, digest(prior, 'sha256'));
     } else {
@@ -229,7 +237,8 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
     assert.deepEqual(readFileSync(join(f.dir, String(path))), edited);
     if (bundled) {
       const bundle = pdfBundle(f.db, id)!;
-      assert.equal(bundle.path, archive);
+      assert.equal(bundle.kind, format);
+      if (bundle.kind === 'legacy') assert.equal(bundle.path, archive);
       const result = await bundlePayload(f.dir, join(f.dir, String(path)), bundle);
       try {
         const entries = execFileSync('python3', ['-c', `import json,sys,zipfile

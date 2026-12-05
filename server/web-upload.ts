@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { currentStamp, existingManagedFile, fileStamp, queueFileRemoval, syncDirectory } from './managed-files.ts';
+import { isManagedFileReferenced, currentStamp, existingManagedFile, fileStamp, queueFileRemoval, syncDirectory } from './managed-files.ts';
 import { ensureAttachmentOwner, RequestError, transaction } from './library.ts';
 import { currentIndex } from './web-read.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
@@ -90,7 +90,7 @@ function cleanup(db: DatabaseSync, dataDir: string) {
     if (active.has(String(row.token))) continue;
     if (row.phase === 'ready' && row.ready_stamp) {
       const path = pathFor(dataDir, String(row.path));
-      const registered = db.prepare('SELECT 1 FROM attachments WHERE path=? UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?').get(row.path, row.path);
+      const registered = isManagedFileReferenced(db, String(row.path));
       if (!registered && currentStamp(path) === row.ready_stamp) discard(path);
     }
     db.prepare('DELETE FROM web_uploads WHERE token=?').run(row.token);

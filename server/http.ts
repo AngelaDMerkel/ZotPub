@@ -1,4 +1,5 @@
-import { bundlePayload, migratePdfBundles } from './pdf-bundle.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { bundlePayload, migratePdfBundles, pdfBundle } from './pdf-bundle.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
@@ -55,13 +56,11 @@ const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN
 const events = changeFeed(db);
 retryFileCleanup(db, dataDir);
 const naming = await createPdfNaming(db, dataDir);
-// Older verified archives remain readable even if a missing file prevents an upgrade.
-if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get() &&
-    db.prepare("SELECT 1 FROM zotero_zip_formats WHERE lower(contentType)='application/pdf' AND primaryPath IS NOT NULL LIMIT 1").get()) {
-  try { await migratePdfBundles(dataDir); }
-  catch (error) { console.warn('PDF bundle migration pending:', (error as Error).message.slice(0, 400)); }
-  await naming.flush();
-}
+// Also recover any interrupted staging or pending unlinks from the previous start.
+try { await migratePdfBundles(dataDir); }
+catch (error) { console.warn('PDF bundle migration pending:', (error as Error).message.slice(0, 400)); }
+retryFileCleanup(db, dataDir);
+await naming.flush();
 const autoMerge = automaticMerges(db, dataDir, async () => {
   retryFileCleanup(db, dataDir);
   await naming.flush();
@@ -128,9 +127,8 @@ async function translateCitationFile(req: IncomingMessage, res: ServerResponse) 
 const pdfReader = archivedPdfReader();
 function openAttachment(id: string) {
   const hasArchives = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get();
-  const lookup = db.prepare(`SELECT a.name,a.mime,a.path,b.path AS bundle_path,b.sha256,b.primary_md5,
-    b.primary_path, ${hasArchives ? 'z.primaryPath' : 'NULL'} AS pdfMember
-    FROM attachments a LEFT JOIN zotero_pdf_bundles b ON b.id=a.id
+  const lookup = db.prepare(`SELECT a.name,a.mime,a.path, ${hasArchives ? 'z.primaryPath' : 'NULL'} AS pdfMember
+    FROM attachments a
     ${hasArchives ? `LEFT JOIN zotero_zip_formats z ON z.id=a.id AND z.contentType='application/pdf'
       AND a.mime='application/zip'` : ''} WHERE a.id=?`);
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -155,7 +153,8 @@ function openAttachment(id: string) {
 async function attachment(req: IncomingMessage, res: ServerResponse, id: string, archive: boolean) {
   const { fd: stored, row, path } = openAttachment(id);
   let fd = stored;
-  if (archive && row.bundle_path) {
+  const bundle = archive ? pdfBundle(db, id) : undefined;
+  if (bundle) {
     // The reader uses the managed plain PDF. An explicit archive download also
     // includes the companions, even after a browser or filesystem PDF edit.
     const original = fileStamp(fstatSync(stored, { bigint: true }));
@@ -164,14 +163,12 @@ async function attachment(req: IncomingMessage, res: ServerResponse, id: string,
     const abort = () => client.abort();
     res.once('close', abort);
     try {
-      const bundle = { path: String(row.bundle_path), sha256: String(row.sha256),
-        primary_path: String(row.primary_path), primary_md5: String(row.primary_md5) };
       const prepared = await bundlePayload(dataDir, path, bundle, client.signal);
       try {
         prepared.verify();
-        const owner = db.prepare(`SELECT a.path,b.path AS archive FROM attachments a
-          JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.id=?`).get(id);
-        if (currentStamp(path) !== original || owner?.path !== row.path || owner.archive !== bundle.path) {
+        const owner = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
+        const current = pdfBundle(db, id);
+        if (currentStamp(path) !== original || owner?.path !== row.path || !isDeepStrictEqual(current, bundle)) {
           throw new RequestError(409, 'Attachment changed. Retry the download.');
         }
         fd = openSync(prepared.path, constants.O_RDONLY | constants.O_NOFOLLOW);

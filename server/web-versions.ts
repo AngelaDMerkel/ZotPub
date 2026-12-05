@@ -27,6 +27,12 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
       primary_path TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,primary_md5 TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_pdf_working(
+      id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primary_path TEXT NOT NULL,
+      source_sha256 TEXT NOT NULL,source_md5 TEXT NOT NULL,source_tree TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_pdf_members(
+      id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE,member TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,PRIMARY KEY(id,member));
     CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
     CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);
@@ -61,6 +67,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     trigger('web_file_data', op, mark('items', 'new.key'));
     trigger('web_file_hashes', op, mark('items', 'new.item'));
     trigger('zotero_pdf_bundles', op, mark('items', 'new.id'));
+    trigger('zotero_pdf_working', op, mark('items', 'new.id'));
   }
   trigger('items', 'delete', remove('items', 'old.id'));
   trigger('collections', 'delete', remove('collections', 'old.id'));
