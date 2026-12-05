@@ -180,16 +180,34 @@ test('the EPUB download basename is preserved separately from the translator tit
   assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), 'EPUB bytes');
 });
 
-test('a generic supplementary document keeps its URL basename and the translator title', async t => {
+test('capture retains filenames, media types and primary hashes across attachment retries', async t => {
   const { db, post, upload, dir, close } = fixture();
   t.after(close);
   await post('saveItems', { sessionID: 'supp', items: [{ id: 'ref', itemType: 'book', title: 'Book' }] });
-  const metadata = { id: 'appendix', parentItemID: 'ref', url: 'https://example.org/Supplement%20B.docx?download', title: 'Appendix' };
-  assert.equal((await upload('saveAttachment', 'supp', metadata, 'office document', 'application/octet-stream')).status, 201);
-  const stored = db.prepare('SELECT * FROM attachments').get()!;
-  assert.equal(stored.name, 'Supplement B.docx');
-  assert.equal(webEntity(db, 'items', String(stored.id))?.data.title, 'Appendix');
-  assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), 'office document');
+  const cases = [
+    ['Tables.DOCX', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['Slides.PpTx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    ['Figure.PNG', 'image/png'], ['Audio.MP3', 'audio/mpeg'],
+    ['Data.unknown-format', 'application/x-research'], ['README', 'application/octet-stream'],
+    ['Résumé.DOCX', 'application/octet-stream', '=?UTF-8?Q?R=C3=A9sum=C3=A9.DOCX?='],
+    ['Protocol.HTM', 'text/html'], ['Supplement.docx', 'application/octet-stream', '../unsafe'],
+  ];
+  for (const [name, mime, filename] of cases) {
+    const url = filename?.startsWith('=?') ? 'https://example.org/download.php?id=1' :
+      'https://example.org/' + encodeURIComponent(name) + '?download';
+    const meta = { id: name, parentItemID: 'ref', url, title: 'Appendix', filename };
+    const bytes = 'Contents of ' + name;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal((await upload('saveAttachment', 'supp', meta, bytes, mime)).status, 201);
+    }
+    const stored = db.prepare('SELECT * FROM attachments WHERE name=?').get(name);
+    assert.ok(stored, name);
+    const item = webEntity(db, 'items', String(stored.id))!.data;
+    assert.deepEqual([item.filename, item.title, item.contentType, item.md5],
+      [name, 'Appendix', mime, createHash('md5').update(bytes).digest('hex')]);
+    assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), bytes);
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, cases.length);
 });
 
 test('startup repairs older capture children while retaining reserved keys and prior session fingerprints', async t => {
@@ -243,7 +261,8 @@ test('webpage snapshot and standalone PDF saves use stable session keys', async 
   const snapshot = { ...page, snapshotContent: '<!DOCTYPE html><title>Captured</title>' };
   assert.equal((await post('saveSingleFile', snapshot)).status, 201);
   assert.equal((await post('saveSingleFile', snapshot)).status, 201);
-  const file = db.prepare('SELECT mime,path FROM attachments').get()!;
+  const file = db.prepare('SELECT name,mime,path FROM attachments').get()!;
+  assert.equal(file.name, 'Page.html');
   assert.equal(file.mime, 'text/html');
   assert.equal(readFileSync(join(dir, file.path as string), 'utf8'), snapshot.snapshotContent);
   const meta = { url: 'https://example.org/study.pdf', title: 'Study' };

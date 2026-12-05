@@ -419,7 +419,8 @@ function saveItem(db: DatabaseSync, session: Session, source: string | null, dat
       if (link) saveLinkedAttachment(db, link, key, captured, entries);
       else if (source && isObject(attachment) && attachment.id && attachment.snapshot !== false) {
         const identity = attachmentIdentity(source, String(attachment.id));
-        const name = sourceFilename({url:String(attachment.url || ''), title:String(attachment.title || '')});
+        const name = sourceFilename({ url: String(attachment.url || ''), title: String(attachment.title || ''),
+          filename: basename(attachment.filename) });
         db.prepare('INSERT OR IGNORE INTO connector_file_candidates VALUES(?,?,?,?,?,?)').run(
           session.id, key, identity, name, String(attachment.mimeType || ''), Number(attachment.isPrimary === true));
       }
@@ -614,16 +615,19 @@ function updateSession(db: DatabaseSync, data: Fields) {
   });
 }
 
-function decodedTitle(raw: unknown) {
+function decodedHeader(raw: unknown) {
   if (typeof raw !== 'string') return '';
-  const decoded = raw.replace(/^=\?UTF-8\?Q\?(.+)\?=$/i, (_, content: string) => {
+  return raw.replace(/^=\?UTF-8\?Q\?(.+)\?=$/i, (_, content: string) => {
     const bytes = content.replace(/_/g, ' ').replace(
       /=([A-F\d]{2})/gi,
       (_, hex) => String.fromCharCode(parseInt(hex, 16)),
     );
     return Buffer.from(bytes, 'latin1').toString('utf8');
   });
-  return decoded.replace(/[\x00-\x1f\x7f/\\]/g, ' ').trim().slice(0, 250);
+}
+
+function decodedTitle(raw: unknown) {
+  return decodedHeader(raw).replace(/[\x00-\x1f\x7f/\\]/g, ' ').trim().slice(0, 250);
 }
 
 type Upload = {
@@ -634,20 +638,22 @@ type Upload = {
   title: string;
   mime: string;
   bytes: Uint8Array;
+  filename?: string;
 };
-function sourceFilename(file: Pick<Upload, 'url' | 'title'>, extension = '') {
+function basename(value: unknown) {
+  return typeof value === 'string' && value && value !== '.' && value !== '..' &&
+    !/[/\\\x00-\x1f\x7f]/.test(value) && !/^[a-z]:/i.test(value) && Buffer.byteLength(value) <= 255 ? value : undefined;
+}
+function sourceFilename(file: Pick<Upload, 'url' | 'title' | 'filename'>, extension = '') {
+  if (file.filename) return file.filename;
+  const hasExtension = (value: string) => extension === '.html' ? /\.x?html?$/i.test(value) :
+    value.toLowerCase().endsWith(extension);
   try {
-    const original = decodeURIComponent(new URL(file.url).pathname.split('/').pop() || '');
-    const basename = decodedTitle(original);
-    if (original === basename && basename) {
-      if (extension && basename.toLowerCase().endsWith(extension)) return basename;
-      if (!extension && /[^.]\.[a-z0-9]{1,16}$/i.test(basename) && !/\.(?:cgi|php|aspx?|jsp|do|action)$/i.test(basename)) {
-        return basename;
-      }
-    }
+    const name = basename(decodeURIComponent(new URL(file.url).pathname.split('/').pop() || ''));
+    if (name && hasExtension(name) && !/\.(?:cgi|php|aspx?|jsp|do|action)$/i.test(name)) return name;
   } catch { /* Some translators supply a title without a file URL. */ }
-  const title = file.title || 'Attachment';
-  return title.toLowerCase().endsWith(extension) ? title : title + extension;
+  const title = basename(file.title) || 'Attachment';
+  return hasExtension(title) ? title : title + extension;
 }
 function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
   if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
@@ -655,7 +661,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
   const digest = hash(file.bytes);
   const identity = attachmentIdentity(file.parent, file.source);
   const suffix =
-    ({ 'application/pdf': '.pdf', 'application/epub+zip': '.epub', 'text/html': '.html' } as Record<
+    ({ 'application/pdf': '.pdf', 'application/epub+zip': '.epub', 'text/html': '.html', 'application/xhtml+xml': '.xhtml' } as Record<
       string,
       string
     >)[file.mime] ?? '';
@@ -707,16 +713,14 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         closeSync(fd);
       }
       syncDirectory(join(dataDir, 'files'));
-      const filename = file.mime === 'text/html' ? name : sourceFilename(file, suffix);
+      const filename = sourceFilename(file, suffix);
       db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
       const metadata = {
         itemType: 'attachment', linkMode: 'imported_file', filename, title: name, contentType: file.mime,
         ...(standalone ? {} : { parentItem: owner }),
       };
       itemWrite(db, id, metadata, false, undefined);
-      if (file.mime === 'application/pdf') {
-        setWebFileHash(db, id, path, createHash('md5').update(file.bytes).digest('hex'));
-      }
+      setWebFileHash(db, id, path, createHash('md5').update(file.bytes).digest('hex'));
       db.prepare('INSERT INTO connector_uploads(session_id,source,digest,attachment_id) VALUES(?,?,?,?)').run(
         file.session,
         identity,
@@ -759,6 +763,7 @@ async function binary(req: Request, db: DatabaseSync, dataDir: string, standalon
     url,
     mime,
     title: decodedTitle(meta.title),
+    filename: basename(decodedHeader(meta.filename)),
     bytes,
   }, standalone);
 }
@@ -777,6 +782,7 @@ function singleFile(db: DatabaseSync, dir: string, data: Fields) {
     url,
     mime: 'text/html',
     title: decodedTitle(data.title) || 'Snapshot',
+    filename: basename(data.filename),
     bytes: Buffer.from(data.snapshotContent),
   }, false);
 }
