@@ -57,9 +57,9 @@ async function snapshot(
   file: string,
   name: string,
   signal: AbortSignal,
-  pdf = false,
+  keepAllMembers = false,
 ): Promise<{ primary: string; md5: string }> {
-  const result = await execute('python3', [snapshotScript, ...(pdf ? ['--pdf'] : []), file, name], {
+  const result = await execute('python3', [snapshotScript, ...(keepAllMembers ? ['--pdf'] : []), file, name], {
     signal,
     env: { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1' },
   });
@@ -78,6 +78,10 @@ function fileName(value: unknown) {
     ? value
     : null;
 }
+function isSnapshot(contentType: unknown, filename: string) {
+  return contentType === 'text/html' || contentType === 'application/xhtml+xml' || /\.(?:x?html?|xht)$/i.test(filename);
+}
+
 export function hasVerifiedFileReceipts(db: DatabaseSync) {
   return db.prepare(
     "SELECT count(*) AS n FROM pragma_table_info('zotero_sync_files') WHERE name IN ('format','version')",
@@ -224,12 +228,12 @@ async function primaryHash(
   sha: string,
   member: string,
   signal: AbortSignal,
-  pdf: boolean,
+  keepAllMembers: boolean,
 ) {
   const cached = db.prepare('SELECT md5 FROM zotero_sync_primary_hashes WHERE key=? AND sha=? AND member=?')
     .get(id, sha, member);
   if (cached) return String(cached.md5);
-  const result = await snapshot(file, member, signal, pdf);
+  const result = await snapshot(file, member, signal, keepAllMembers);
   db.prepare('INSERT OR REPLACE INTO zotero_sync_primary_hashes VALUES(?,?,?,?)').run(
     id,
     sha,
@@ -522,7 +526,7 @@ async function download(
   libraryVersion: number,
   replaced: { primary?: string; members?: ReadonlyMap<string, string> },
   inspected?: InspectedFile,
-  options: { beforeReplace?: () => Promise<void>; copy?: ReturnType<typeof planFileCopy> } = {},
+  options: { beforeReplace?: () => Promise<void>; copy?: ReturnType<typeof planFileCopy>; working?: boolean } = {},
 ) {
   const source = inspected?.bodyPath ? { ...inspected, response: new Response() } : inspected?.redirect
     ? { ...inspected, response: inspected.redirect }
@@ -561,7 +565,12 @@ async function download(
       done(null, chunk);
     },
   });
-  let pdfPart: string | undefined, stage: string | undefined, extracted: ExtractedBundle | undefined;
+  const snapshotFile = isSnapshot(row.data.contentType, filename);
+  const pdf = row.data.contentType === 'application/pdf' || !row.data.contentType && /\.pdf$/i.test(filename);
+  const contentType = String(row.data.contentType || (pdf ? 'application/pdf' : snapshotFile ? 'text/html' : 'application/octet-stream'));
+  // Keep native snapshot ZIPs intact. A web upload may already own editable HTML and companions.
+  const working = options.working || !snapshotFile;
+  let primaryPart: string | undefined, stage: string | undefined, extracted: ExtractedBundle | undefined;
   let incoming: Awaited<ReturnType<typeof inspectBundle>> | undefined;
   try {
     const own = (identity: string) => db.prepare('UPDATE zotero_sync_part_owners SET identity=? WHERE path=?').run(identity, part);
@@ -585,12 +594,11 @@ async function download(
         await out.close();
       }
       if (compressed) {
-        const document = !['text/html', 'application/xhtml+xml'].includes(row.data.contentType) && !/\.x?html?$/i.test(filename);
         try {
-          pkg = await snapshot(dest, filename, client.signal, document);
+          pkg = await snapshot(dest, filename, client.signal, working);
         } catch (error) {
           if (!priorMember || priorMember === filename || client.signal.aborted) throw error;
-          pkg = await snapshot(dest, priorMember, client.signal, document);
+          pkg = await snapshot(dest, priorMember, client.signal, working);
         }
       }
       const hash = md5.digest('hex');
@@ -603,24 +611,22 @@ async function download(
     if (options.copy && inspected?.sha !== strong) throw new Error('The staged NAS copy failed SHA-256 verification.');
     own(verifiedStamp);
     if (currentStamp(dest) !== verifiedStamp) throw new LocalSyncChange('The staged download changed.');
-    const pdf = row.data.contentType === 'application/pdf' || !row.data.contentType && /\.pdf$/i.test(filename);
-    const snapshotFile = ['text/html', 'application/xhtml+xml'].includes(row.data.contentType) || /\.x?html?$/i.test(filename);
-    if (pkg && !snapshotFile) {
+    if (pkg && working) {
       const token = randomUUID();
-      pdfPart = pdf ? 'files/import-pdf-' + token + '.pdf' : 'files/import-attachment-' + token;
+      primaryPart = pdf ? 'files/import-pdf-' + token + '.pdf' : 'files/import-attachment-' + token;
       stage = 'files/companions/' + token;
       transaction(db, () => {
         verify();
         db.prepare('INSERT INTO zotero_sync_bundle_stages VALUES(?)').run(stage!);
       });
-      extracted = await extractBundle(dest, pkg.primary, join(realpathSync(dir), pdfPart), dir, id, stage, client.signal);
-      incoming = await inspectBundle(dir, join(dir, pdfPart), { ...extracted, directory: undefined, kind: 'working', id }, client.signal);
+      extracted = await extractBundle(dest, pkg.primary, join(realpathSync(dir), primaryPart), dir, id, stage, client.signal);
+      incoming = await inspectBundle(dir, join(dir, primaryPart), { ...extracted, directory: undefined, kind: 'working', id }, client.signal);
       if (extracted.source_sha256 !== strong || extracted.source_md5 !== archiveMD5 ||
           incoming.tree !== extracted.source_tree || incoming.primaryMd5 !== row.data.md5) {
-        throw new Error('Extracted PDF bundle checksum mismatch.');
+        throw new Error('Extracted attachment checksum mismatch.');
       }
     }
-    for (const path of pdfPart ? [part,pdfPart] : [part]) {
+    for (const path of primaryPart ? [part,primaryPart] : [part]) {
       const handle = await openManaged(join(dir,path));
       try { await handle.sync(); } finally { await handle.close(); }
     }
@@ -646,15 +652,15 @@ async function download(
         .run(
           id,
           parent,
-          compressed && !pdfPart ? (options.copy?.name || filename) + '.zip' : options.copy?.name || filename,
-          compressed && !pdfPart ? 'application/zip' : String(row.data.contentType || (pdf ? 'application/pdf' : 'application/octet-stream')),
-          pdfPart ?? part,
+          compressed && !primaryPart ? (options.copy?.name || filename) + '.zip' : options.copy?.name || filename,
+          compressed && !primaryPart ? 'application/zip' : contentType,
+          primaryPart ?? part,
         );
       if (pkg) {
         db.prepare('INSERT OR REPLACE INTO zotero_sync_snapshot_names VALUES(?,?,?)').run(
           id,
           options.copy?.name || filename,
-          String(row.data.contentType || 'text/html'),
+          contentType,
         );
         db.prepare('INSERT OR REPLACE INTO zotero_sync_primary_hashes VALUES(?,?,?,?)').run(
           id,
@@ -672,16 +678,15 @@ async function download(
           db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
         } else {
           db.prepare('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)').run(
-            id, pkg.primary, String(row.data.contentType || 'text/html'),
+            id, pkg.primary, contentType,
           );
         }
       } else {
         db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
         db.prepare('DELETE FROM zotero_sync_snapshot_names WHERE id=?').run(id);
       }
-      if (pdfPart || !compressed && row.data.contentType === 'application/pdf') {
-        setWebFileHash(db, id, pdfPart ?? part, row.data.md5);
-      } else db.prepare('DELETE FROM web_file_hashes WHERE item=?').run(id);
+      // Zotero's item MD5 identifies the primary document, including in a snapshot ZIP.
+      setWebFileHash(db, id, primaryPart ?? part, row.data.md5);
       if (currentStamp(dest) !== verifiedStamp) throw new LocalSyncChange('The staged download changed.');
       incoming?.verify();
       if (!incoming) db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
@@ -712,13 +717,13 @@ async function download(
     if (partWarning || stageWarning) throw new Error([partWarning, stageWarning].filter(Boolean).join(' '));
   }
   retryFileCleanup(db, dir);
-  if (extracted && pdfPart && incoming) {
+  if (extracted && primaryPart && incoming) {
     // Dropping the staging hardlinks changes ctimes. Verify the bytes once more
     // before caching these stamps for future cloud deletion/first-review checks.
     if (extracted.pendingPlacement) {
       await placeCompanions(dir, id);
     }
-    const verified = await inspectBundle(dir, join(dir, pdfPart), pdfBundle(db, id, dir)!, client.signal);
+    const verified = await inspectBundle(dir, join(dir, primaryPart), pdfBundle(db, id, dir)!, client.signal);
     db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
       .run(id, verified.stamp, verified.primaryMd5, verified.tree);
   }
@@ -818,7 +823,7 @@ async function preserveManagedVersion(db: DatabaseSync, dir: string, client: Zot
   const pkg = bundle ? {primaryPath:bundle.primary_path, contentType:stored.mime}
     : db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?').get(id);
   const localHash = prepared?.primaryMd5 || (pkg?.primaryPath
-    ? await primaryHash(db,id,file,sha,String(pkg.primaryPath),client.signal,pkg.contentType === 'application/pdf')
+    ? await primaryHash(db,id,file,sha,String(pkg.primaryPath),client.signal,!isSnapshot(pkg.contentType, String(pkg.primaryPath)))
     : raw!.md5);
   const verify = () => {
     guard();
@@ -851,7 +856,7 @@ async function preserveManagedVersion(db: DatabaseSync, dir: string, client: Zot
       contentType:pkg?.contentType || stored.mime,mtime:Number(lstatSync(file).mtimeMs)}};
     await download(client, db, dir, copy.sibling, row, name, copy.parent, verify, revision.published,
       pkg?.primaryPath ? String(pkg.primaryPath) : undefined, libraryVersion, {},
-      {compressed:!!pkg?.primaryPath,md5:payload?.md5 || raw!.md5,sha:payload?.sha256 || raw!.sha,bodyPath:payload?.path || file}, {copy});
+      {compressed:!!pkg?.primaryPath,md5:payload?.md5 || raw!.md5,sha:payload?.sha256 || raw!.sha,bodyPath:payload?.path || file}, {copy, working: !!bundle});
     return true;
   } finally {
     await payload?.close();
@@ -922,7 +927,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         };
         if (stored) recordRole();
         const bundle = pdfBundle(db, id, dir);
-        if (bundle && !file) throw new Error('The primary PDF is missing for ' + id);
+        if (bundle && !file) throw new Error('The primary attachment file is missing for ' + id);
         const cached = bundle && db.prepare('SELECT stamp,md5,sha FROM zotero_sync_digests WHERE key=?').get(id) as BundleDigest | undefined;
         const prepared = bundle && file ? await inspectBundle(dir, file, bundle, client.signal, cached) : undefined;
         const info = file && prepared
@@ -939,7 +944,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           continue;
         }
         const localHash = prepared ? prepared.primaryMd5 : file && pkg?.primaryPath
-          ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal, pkg.contentType === 'application/pdf')
+          ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal, !isSnapshot(pkg.contentType, String(pkg.primaryPath)))
           : info?.md5;
         const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
           ? row.data.md5
@@ -983,8 +988,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const equalHash = !!localHash && localHash === remoteHash;
         const archive = !!pkg?.primaryPath || isArchive(previous?.format);
         const pdf = row.data.contentType === 'application/pdf' || /\.pdf$/i.test(filename);
-        const ordinary = !pkg?.primaryPath && (!pdf || !!file) && !/\.(?:x?html?|xht)$/i.test(filename) &&
-          !['text/html', 'application/xhtml+xml'].includes(row.data.contentType);
+        const ordinary = !pkg?.primaryPath && (!pdf || !!file) && !isSnapshot(row.data.contentType, filename);
 
         // A storage registration advances the library revision even if the primary
         // file metadata is identical. A manual check also revalidates the archive.
@@ -1099,7 +1103,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               libraryVersion,
               { primary: info?.stamp, members: prepared && new Map(prepared.members.map(m => [m.path, m.stamp])) },
               storage ?? undefined,
-              {beforeReplace: both ? preserveLocal : undefined},
+              {beforeReplace: both ? preserveLocal : undefined, working: !!bundle},
             );
             recordRole();
           } else {
@@ -1129,7 +1133,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
                 source = join(temp, 'upload.zip');
                 const packaged = await execute('python3', [
                   snapshotScript,
-                  ...(pkg.contentType === 'application/pdf' ? ['--pdf'] : []),
+                  ...(!isSnapshot(pkg.contentType, String(pkg.primaryPath)) ? ['--pdf'] : []),
                   payload?.path ?? file!,
                   String(pkg.primaryPath),
                   filename,
@@ -1177,12 +1181,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             verify();
           }
         }
-        const verifiedPdfHash = bundle ? prepared?.primaryMd5 : !pkg?.primaryPath ? info?.md5 : null;
-        if (!downloaded && stored && verifiedPdfHash && stored.knownHash !== verifiedPdfHash &&
-            entity.data.contentType === 'application/pdf') {
+        if (!downloaded && stored && localHash && stored.knownHash !== localHash) {
           transaction(db, () => {
             verify();
-            setWebFileHash(db, id, String(stored.path), verifiedPdfHash);
+            setWebFileHash(db, id, String(stored.path), localHash);
             revision.published();
           });
         }

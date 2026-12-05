@@ -187,6 +187,121 @@ test('single-document storage ZIPs reconcile CSV and EPUB edits with ordinary NA
   assert.equal(readFileSync(path(book), 'utf8'), 'second EPUB');
 });
 
+function transportZip(entries: Record<string, Buffer>) {
+  const encoded = Object.fromEntries(Object.entries(entries).map(([name, bytes]) => [name, bytes.toString('base64')]));
+  return execFileSync('python3', ['-c', [
+    'import base64, io, json, sys, zipfile',
+    'out = io.BytesIO()',
+    'with zipfile.ZipFile(out, "w") as z:',
+    '    for name, data in json.load(sys.stdin).items(): z.writestr(zipfile.ZipInfo(name), base64.b64decode(data))',
+    'sys.stdout.buffer.write(out.getvalue())',
+  ].join('\n')], { input: JSON.stringify(encoded) });
+}
+
+function unpackTransport(bytes: Buffer): Record<string, string> {
+  return JSON.parse(execFileSync('python3', ['-c', [
+    'import base64, io, json, sys, zipfile',
+    'with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:',
+    '    print(json.dumps({name: base64.b64encode(z.read(name)).decode() for name in z.namelist()}))',
+  ].join('\n')], { input: bytes, encoding: 'utf8' }));
+}
+
+test('plain, individually wrapped and multi-file transfers retain documents, media and unknown formats', async t => {
+  const f = fixture(t, true);
+  const cases = [
+    ['AAAA2222', 'Résumé.DOCX', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['BBBB2222', 'Deck.PpTx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    ['CCCC2222', 'Figure.PNG', 'image/png'], ['DDDD2222', 'Audio.MP3', 'audio/mpeg'],
+    ['EEEE2222', 'Field.raw-format', 'application/x-lab'], ['FFFF2222', 'README', 'application/octet-stream'],
+  ];
+  const hash = (bytes: Buffer) => createHash('md5').update(bytes).digest('hex');
+  function document(name: string, revision: number) {
+    // Office files are ZIP containers even when the storage transport is uncompressed.
+    if (/\.(docx|pptx)$/i.test(name)) {
+      const part = name.endsWith('DOCX') ? 'word/document.xml' : 'ppt/presentation.xml';
+      return transportZip({ '[Content_Types].xml': Buffer.from('<Types/>'), [part]: Buffer.from('<data>' + revision + '</data>') });
+    }
+    return Buffer.concat([Buffer.from([0, revision, 0xff]), Buffer.from(name)]);
+  }
+  function publish(id: string, name: string, mime: string, primary: Buffer, transport?: Buffer) {
+    f.cloud.save(id, { itemType: 'attachment', linkMode: 'imported_file', contentType: mime, filename: name, md5: hash(primary) });
+    f.cloud.files.set(id, transport || primary);
+    if (transport) f.cloud.compressed.add(id);
+    else f.cloud.compressed.delete(id);
+  }
+  function path(id: string) {
+    return join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)!.path));
+  }
+  const initial = new Map(cases.map(([id, name]) => [id, document(name, 1)]));
+  for (const [id, name, mime] of cases) publish(id, name, mime, initial.get(id)!);
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  for (const [id, name, mime] of cases) {
+    assert.deepEqual(readFileSync(path(id)), initial.get(id));
+    const item = webEntity(f.db, 'items', id)!.data;
+    assert.deepEqual([item.filename, item.contentType, item.md5], [name, mime, hash(initial.get(id)!)]);
+    const bytes = document(name, 2);
+    publish(id, name, mime, bytes, transportZip({ [name]: bytes }));
+  }
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const edited = new Map(cases.map(([id, name]) => [id, document(name, 3)]));
+  for (const [id, name] of cases) {
+    assert.equal(f.db.prepare('SELECT format FROM zotero_sync_files WHERE key=?').get(id)?.format, 'wrapped');
+    assert.deepEqual(readFileSync(path(id)), document(name, 2));
+    writeFileSync(path(id), edited.get(id)!);
+  }
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const companions = { 'Figures/A.dat': Buffer.from([0, 0xff]), 'figures/a.dat': Buffer.from([0xff, 0]) };
+  for (const [id, name, mime] of cases) {
+    assert.deepEqual(f.cloud.files.get(id), edited.get(id));
+    assert.equal(f.cloud.compressed.has(id), false);
+    publish(id, name, mime, edited.get(id)!, transportZip({ ['nested/' + name]: edited.get(id)!, ...companions }));
+  }
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  const updated = new Map(cases.map(([id, name]) => [id, document(name, 4)]));
+  for (const [id] of cases) {
+    assert.deepEqual(readFileSync(path(id)), edited.get(id));
+    const members = f.db.prepare('SELECT member,path FROM zotero_pdf_members WHERE id=? ORDER BY member').all(id);
+    assert.deepEqual(members.map(m => m.member), Object.keys(companions));
+    for (const m of members) {
+      assert.deepEqual(readFileSync(join(f.dir, String(m.path))), companions[m.member as keyof typeof companions]);
+    }
+    writeFileSync(join(f.dir, String(members[0].path)), 'edited companion');
+    writeFileSync(path(id), updated.get(id)!);
+  }
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  for (const [id, name, mime] of cases) {
+    const item = f.cloud.items.get(id)!.data;
+    assert.deepEqual([item.filename, item.contentType, item.md5], [name, mime, hash(updated.get(id)!)]);
+    assert.deepEqual(unpackTransport(f.cloud.files.get(id)!), {
+      ['nested/' + name]: updated.get(id)!.toString('base64'),
+      'Figures/A.dat': Buffer.from('edited companion').toString('base64'), 'figures/a.dat': companions['figures/a.dat'].toString('base64'),
+    });
+  }
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_file_copies').get()?.n, 0);
+});
+
+test('older packaged documents keep their original companions when their cloud filename changes', async t => {
+  const f = fixture(t, true), key = 'AAAA2222', name = 'Résumé.DOCX', primary = 'nested/Café.DOCX'.normalize('NFD');
+  const mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const bytes = Buffer.from('primary'), companion = Buffer.from('saved user data');
+  const zip = transportZip({ [primary]: bytes, '.zotero-reader-data': companion });
+  await f.write({ key, itemType: 'attachment', linkMode: 'imported_file', filename: name, contentType: mime });
+  writeFileSync(join(f.dir, 'files/original.zip'), zip);
+  f.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(key, key, name + '.zip', 'application/zip', 'files/original.zip');
+  f.db.exec('CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY,primaryPath TEXT,contentType TEXT)');
+  f.db.prepare('INSERT INTO zotero_zip_formats VALUES(?,?,?)').run(key, primary.normalize('NFC'), mime);
+  f.db.prepare('INSERT INTO zotero_sync_snapshot_names VALUES(?,?,?)').run(key, name, mime);
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  const online = f.cloud.items.get(key)!.data;
+  assert.deepEqual([online.filename, online.contentType], [name, mime]);
+  assert.deepEqual(unpackTransport(f.cloud.files.get(key)!), {
+    ['nested/' + name]: bytes.toString('base64'), '.zotero-reader-data': companion.toString('base64'),
+  });
+  assert.deepEqual(readFileSync(join(f.dir, 'files/original.zip')), zip);
+});
+
 test('a partially populated incoming PDF package preserves the complete NAS version as a sibling', async t => {
   const f = fixture(t, true), id = 'FFFF2222', path = join(f.dir,'incoming.zip');
   const metadata = {itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf',
@@ -602,6 +717,7 @@ test('snapshot downloads verify the primary document and retain changes to the o
     f.db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(key)!.primaryPath,
     'index.html',
   );
+  assert.equal(webEntity(f.db, 'items', key)!.data.md5, md5);
   zip(path, 'changed second member');
   const second = await f.run();
   assert.equal(second.phase, 'Up to date', second.detail);
