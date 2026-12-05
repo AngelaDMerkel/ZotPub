@@ -195,7 +195,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
         for (const child of children) {
           const previous = child?.note;
           if (child && links.redirect(child, redirects, child.key || String(row.key))) {
-            if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, true);
+            if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, child.key || null);
             changed = true;
           }
           if (child?.key && redirectRelated(child, child.key, replacements, survivors)) changed = true;
