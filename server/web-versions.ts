@@ -1,15 +1,22 @@
 import type { DatabaseSync } from 'node:sqlite';
 
+import { readFileSync } from 'node:fs';
+
+const writerSchema = readFileSync(new URL('./library-writer.sql', import.meta.url), 'utf8');
+
 export type WebKind = 'items' | 'collections';
 const initialized = new WeakSet<DatabaseSync>();
 
 export function ensureWebVersions(db: DatabaseSync) {
   if (initialized.has(db)) return;
   db.exec(`
+    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS web_clock(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, batch INTEGER);
     INSERT OR IGNORE INTO web_clock VALUES(1,1,NULL);
     CREATE TABLE IF NOT EXISTS web_versions(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS web_deleted(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
+    CREATE INDEX IF NOT EXISTS web_embedded_hosts ON items(id)
+      WHERE json_type(data,'$.notes')='array' OR json_type(data,'$.annotations')='array';
     CREATE INDEX IF NOT EXISTS web_item_versions_since ON web_versions(version,key) WHERE kind='items';
     CREATE INDEX IF NOT EXISTS web_item_deletions_since ON web_deleted(version,key) WHERE kind='items';
     CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
@@ -25,6 +32,16 @@ export function ensureWebVersions(db: DatabaseSync) {
         coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0) AS deleted
       FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id;
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+      primary_path TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,primary_md5 TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_pdf_working(
+      id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primary_path TEXT NOT NULL,
+      source_sha256 TEXT NOT NULL,source_md5 TEXT NOT NULL,source_tree TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_pdf_members(
+      id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE,member TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,PRIMARY KEY(id,member));
+    CREATE TABLE IF NOT EXISTS zotero_pdf_directories(
+      id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
     CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);
@@ -58,6 +75,8 @@ export function ensureWebVersions(db: DatabaseSync) {
     trigger('web_collection_data', op, mark('collections', 'new.key'));
     trigger('web_file_data', op, mark('items', 'new.key'));
     trigger('web_file_hashes', op, mark('items', 'new.item'));
+    trigger('zotero_pdf_bundles', op, mark('items', 'new.id'));
+    trigger('zotero_pdf_working', op, mark('items', 'new.id'));
   }
   trigger('items', 'delete', remove('items', 'old.id'));
   trigger('collections', 'delete', remove('collections', 'old.id'));
@@ -77,6 +96,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     'delete',
     mark('items', 'old.item_id', 'EXISTS(SELECT 1 FROM items WHERE id=old.item_id)'),
   );
+  db.exec(writerSchema);
   initialized.add(db);
 }
 

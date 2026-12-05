@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openLibrary, transaction } from './library.ts';
@@ -57,4 +57,31 @@ test('a failed post-commit cleanup leaves the receipt for retry', (t) => {
   db.exec('DROP TRIGGER fail_cleanup');
   retryFileCleanup(db, root);
   assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()?.n, 0);
+});
+
+test('a retired archive is removed only for its recorded revision and after all member references are gone', t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-migrated-unlink-')), db = openLibrary(root);
+  t.after(() => { db.close(); rmSync(root, {recursive: true, force: true}); });
+  ensureWebVersions(db);
+  const queue = (path: string) => {
+    const stat = lstatSync(join(root,path), {bigint: true});
+    const portable = ['stat1', stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+    db.prepare('INSERT INTO web_pending_unlinks VALUES(?)').run(path);
+    db.prepare('INSERT INTO web_unlink_identities VALUES(?,?)').run(path, portable);
+  };
+  const retired = 'files/old.zip', replaced = 'files/renamed.zip', shared = 'files/registered-file';
+  for (const path of [retired, replaced, shared]) {
+    writeFileSync(join(root,path),'old file');
+    queue(path);
+  }
+  renameSync(join(root,replaced), join(root,'original'));
+  writeFileSync(join(root,replaced), 'new occupant');
+  db.exec(`INSERT INTO items(id,data,updated) VALUES('A','{}','2026');
+    INSERT INTO attachments VALUES('B','A','paper.pdf','application/pdf','files/paper.pdf');
+    INSERT INTO zotero_pdf_working VALUES('B','paper.pdf','','','');
+    INSERT INTO zotero_pdf_members VALUES('B','dataset', 'files/registered-file','')`);
+  cleanDeletedFiles(db,root);
+  assert.equal(existsSync(join(root,retired)),false);
+  assert.equal(readFileSync(join(root,replaced),'utf8'),'new occupant');
+  assert.equal(readFileSync(join(root,shared),'utf8'),'old file');
 });

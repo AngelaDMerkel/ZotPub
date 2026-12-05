@@ -1,7 +1,7 @@
 """Exercise the native catalog, both NAS item representations, and attached file packaging."""
-import argparse
 import contextlib
 import gzip
+import hashlib
 import errno
 import os
 import re
@@ -16,11 +16,11 @@ from urllib.parse import quote, unquote
 import zipfile
 
 from desktop_export_data import desktop_keys, multipart_date
-from export_zotero import TEMPLATE, export_library, publish_zip
+from export_zotero import TEMPLATE, export_library, publish_zip, rename_new
 import directory_import
-import import_zotero
-from import_zotero import record_zip_format
-from test_import_zotero import TARGET
+import pdf_bundle
+from desktop_data import record_zip_format
+from desktop_test_fixture import TARGET
 
 
 def seed(root):
@@ -104,6 +104,81 @@ class DesktopExportTest(unittest.TestCase):
             self.assertTrue(db.execute('SELECT object FROM itemRelations').fetchone()[0].endswith('/items/BKABCD89'))
         with self.assertRaisesRegex(ValueError,'already exists'):
             export_library(self.nas, out)
+
+    def test_unrepresentable_pdf_bundle_cannot_publish_a_desktop_export(self):
+        primary = self.nas / 'files/2024/forest.pdf'
+        stored = primary.read_bytes()
+        companion = self.nas / 'files/bundle.zip'
+        with zipfile.ZipFile(companion, 'w') as archive:
+            archive.writestr('forest.pdf', stored)
+            archive.writestr('assets', b'a file')
+            archive.writestr('assets/readme.txt', b'a different file')
+        archived = companion.read_bytes()
+        with contextlib.closing(sqlite3.connect(self.nas / 'library.sqlite')) as db, db:
+            pdf_bundle.initialize(db)
+            db.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
+                       ('FILEABCD', 'forest.pdf', 'files/bundle.zip', hashlib.sha256(archived).hexdigest(),
+                        hashlib.md5(stored).hexdigest()))
+        for zipped, name in [(False, 'Desktop'), (True, 'Desktop.zip')]:
+            with self.subTest(zipped=zipped):
+                output = self.root / name
+                with self.assertRaisesRegex(ValueError, 'paths collide between a file and a directory'):
+                    export_library(self.nas, output, zipped=zipped)
+                self.assertFalse(output.exists())
+                self.assertEqual(primary.read_bytes(), stored)
+                self.assertEqual(companion.read_bytes(), archived)
+
+    def stage_working_pdf(self, members):
+        primary = self.nas / 'files/2024/forest.pdf'
+        package = self.root / 'source.zip'
+        with zipfile.ZipFile(package, 'w') as archive:
+            archive.writestr('forest.pdf', primary.read_bytes())
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        with contextlib.closing(sqlite3.connect(self.nas / 'library.sqlite')) as db:
+            with db:
+                pdf_bundle.initialize(db)
+                db.execute('BEGIN IMMEDIATE')
+                pdf_bundle.materialize(db, self.nas, 'FILEABCD', package, 'forest.pdf')
+            pdf_bundle.recover_stages(db, self.nas)
+            return dict(db.execute("SELECT member,path FROM zotero_pdf_members WHERE id='FILEABCD'"))
+
+    def test_pdf_bundle_desktop_zip_preserves_names_with_a_portability_warning(self):
+        members = {'assets/readme.txt': b'lowercase', 'ASSETS/README.txt': b'uppercase',
+                   'aux.txt': b'valid Zotero companion', 'figures/e\u0301.png': b'decomposed name'}
+        paths = self.stage_working_pdf(members)
+        primary = self.nas / 'files/2024/forest.pdf'
+        primary.write_bytes(b'%PDF-edited')
+        members['aux.txt'] = b'edited companion'
+        (self.nas / paths['aux.txt']).write_bytes(members['aux.txt'])
+        output = self.root / 'Desktop.zip'
+        self.assertIn('Original companion paths preserved', export_library(self.nas, output, zipped=True)[3][0])
+        with zipfile.ZipFile(output) as export:
+            prefix = 'Zotero/storage/FILEABCD/'
+            self.assertEqual({name[len(prefix):]: export.read(name) for name in export.namelist() if name.startswith(prefix)},
+                             {'forest.pdf': b'%PDF-edited', **members})
+            self.assertIn(b'Original companion paths preserved', export.read('Zotero/export-report.txt'))
+        folder = self.root / 'Desktop'
+        with patch('export_zotero.case_insensitive_folder', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'paths collide on a case-insensitive filesystem'):
+                export_library(self.nas, folder)
+        self.assertFalse(folder.exists())
+        self.assertEqual(primary.read_bytes(), b'%PDF-edited')
+        self.assertEqual((self.nas / paths['aux.txt']).read_bytes(), b'edited companion')
+        self.assertEqual({f.relative_to(self.nas).as_posix() for f in (self.nas / 'files').rglob('*') if f.is_file()},
+                         {'files/2024/forest.pdf', 'files/image', 'files/snapshot', *paths.values()})
+
+    def test_missing_companion_reports_an_incomplete_export_with_available_files(self):
+        paths = self.stage_working_pdf({'support.txt': b'companion'})
+        (self.nas / paths['support.txt']).unlink()
+        output = self.root / 'Desktop.zip'
+        warnings = export_library(self.nas, output, zipped=True)[3]
+        self.assertIn('FILEABCD: attachment companion unavailable (support.txt)', warnings)
+        with zipfile.ZipFile(output) as archive:
+            self.assertIn('FILEABCD: attachment companion unavailable (support.txt)',
+                          archive.read('Zotero/export-report.txt').decode())
+            self.assertIn('Zotero/storage/FILEABCD/forest.pdf', archive.namelist())
+            self.assertIn('Zotero/storage/IMAGEABC/leaf.png', archive.namelist())
 
     def test_zip_reports_missing_bytes_and_excludes_nas_files(self):
         (self.nas/'files/2024/forest.pdf').unlink()
@@ -394,7 +469,7 @@ class DesktopExportTest(unittest.TestCase):
                 JOIN fieldsCombined USING(fieldID) WHERE key='CASEKEEP' AND fieldName='dateDecided'""").fetchone()
             self.assertEqual(chosen, dates[1][1])
 
-    def test_both_importers_preserve_edits_to_individual_native_date_fields(self):
+    def test_web_import_preserves_edits_to_individual_native_date_fields(self):
         source = self.root / 'source'
         source.mkdir()
         original = source / 'zotero.sqlite'
@@ -406,37 +481,32 @@ class DesktopExportTest(unittest.TestCase):
             for field, value in [('filingDate', filing), ('issueDate', issued)]:
                 value_id = db.execute('INSERT INTO itemDataValues(value) VALUES(?)', (value,)).lastrowid
                 db.execute('INSERT INTO itemData SELECT 1,fieldID,? FROM fields WHERE fieldName=?', (value_id,field))
-        for mode in ('mounted', 'browser'):
-            with self.subTest(mode=mode):
-                nas = self.root/mode
-                nas.mkdir()
-                with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
-                    db.executescript(TARGET)
-                def import_source():
-                    if mode == 'mounted':
-                        return import_zotero.run(argparse.Namespace(source=source, data=nas, webdav_dir=None,
-                                                                   webdav_url=None, max_file_mib=4))
-                    return directory_import.execute('import', source, nas, {
-                        'files': [{'path':'zotero.sqlite','size':original.stat().st_size}], 'resolutions': {}})
+        nas = self.root/'browser'
+        nas.mkdir()
+        with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+            db.executescript(TARGET)
+        def import_source():
+            return directory_import.execute('import', source, nas, {
+                'files': [{'path':'zotero.sqlite','size':original.stat().st_size}], 'resolutions': {}})
 
+        import_source()
+        for i, text in enumerate(('2024-03-15 (online first)', '2024-03-15 March 15, 2024')):
+            with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db, db:
+                db.execute("""UPDATE items SET data=json_set(data,'$.filingDate',?),version=version+1
+                    WHERE id='PATENTAB'""", (text,))
+                if i == 1:
+                    db.execute('DROP TABLE zotero_source_dates')  # upgrade a previously edited library
+            if i == 1:
                 import_source()
-                for i, text in enumerate(('2024-03-15 (online first)', '2024-03-15 March 15, 2024')):
-                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db, db:
-                        db.execute("""UPDATE items SET data=json_set(data,'$.filingDate',?),version=version+1
-                            WHERE id='PATENTAB'""", (text,))
-                        if i == 1:
-                            db.execute('DROP TABLE zotero_source_dates')  # upgrade a previously edited library
-                    if i == 1:
-                        import_source()
-                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
-                        baseline = db.execute("SELECT fields FROM zotero_source_dates WHERE id='PATENTAB'").fetchone()
-                        self.assertEqual(json.loads(baseline[0]), {'filingDate':filing, 'issueDate':issued})
-                    out = self.root/f'{mode}-{i}'
-                    export_library(nas,out)
-                    with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
-                        dates = dict(db.execute("""SELECT fieldName,value FROM itemData JOIN itemDataValues USING(valueID)
-                            JOIN fieldsCombined USING(fieldID) WHERE fieldName IN ('issueDate','filingDate')"""))
-                    self.assertEqual(dates, {'filingDate':'2024-03-15 '+text,'issueDate':issued})
+            with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+                baseline = db.execute("SELECT fields FROM zotero_source_dates WHERE id='PATENTAB'").fetchone()
+                self.assertEqual(json.loads(baseline[0]), {'filingDate':filing, 'issueDate':issued})
+            out = self.root/f'export-{i}'
+            export_library(nas,out)
+            with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+                dates = dict(db.execute("""SELECT fieldName,value FROM itemData JOIN itemDataValues USING(valueID)
+                    JOIN fieldsCombined USING(fieldID) WHERE fieldName IN ('issueDate','filingDate')"""))
+            self.assertEqual(dates, {'filingDate':'2024-03-15 '+text,'issueDate':issued})
 
     def test_edited_date_on_a_legacy_import_is_exported_as_entered(self):
         text = '2024-03-15 (online first)'
@@ -483,6 +553,91 @@ class DesktopExportTest(unittest.TestCase):
         stored = '2024-03-15 March 15, 2024'
         self.assertEqual(multipart_date(stored, original=stored), stored)
         self.assertEqual(multipart_date(stored), '2024-03-15 ' + stored)
+
+    def test_directory_created_during_export_is_preserved(self):
+        out = self.root / 'Desktop'
+        def concurrent_directory(source, destination):
+            destination.mkdir()
+            identity = destination.stat()
+            try:
+                rename_new(source, destination)
+            finally:
+                self.assertTrue(os.path.samestat(identity, destination.stat()))
+
+        with patch('export_zotero.rename_new', side_effect=concurrent_directory):
+            with self.assertRaises(FileExistsError):
+                export_library(self.nas, out)
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_overlapping_exports_use_independent_snapshots(self):
+        from export_zotero import Output
+        add = Output.add
+        pdf = self.nas / 'files/2024/forest.pdf'
+        original = pdf.read_bytes()
+        second = self.root / 'second'
+
+        def overlap(output, relative, source):
+            if relative.endswith('/forest.pdf'):
+                with patch.object(Output, 'add', add):
+                    export_library(self.nas, second)
+                pdf.write_bytes(b'edited after both snapshots')
+            add(output, relative, source)
+
+        first = self.root / 'first.zip'
+        with patch.object(Output, 'add', overlap), self.assertRaisesRegex(ValueError, 'FILEABCD: attachment changed'):
+            export_library(self.nas, first, zipped=True)
+        self.assertFalse(first.exists())
+        self.assertEqual((second / 'storage/FILEABCD/forest.pdf').read_bytes(), original)
+
+    def test_companion_added_during_stream_is_included_on_retry(self):
+        from export_zotero import Output
+        paths = self.stage_working_pdf({'support.txt': b'companion'})
+        new = (self.nas / paths['support.txt']).with_name('added.txt')
+        out = self.root / 'Desktop.zip'
+        original = Output.add
+        def add_companion(output, relative, source):
+            original(output, relative, source)
+            if not new.exists():
+                new.write_bytes(b'new working file')
+        with patch.object(Output, 'add', add_companion), self.assertRaisesRegex(ValueError, 'membership changed'):
+            export_library(self.nas, out, zipped=True)
+        self.assertFalse(out.exists())
+        export_library(self.nas, out, zipped=True)
+        with zipfile.ZipFile(out) as archive:
+            self.assertEqual(archive.read('Zotero/storage/FILEABCD/added.txt'), b'new working file')
+
+    def test_metadata_change_before_publication_prevents_export(self):
+        from export_zotero import Output
+        add = Output.add
+        def edit_item(output, relative, source):
+            add(output, relative, source)
+            if relative.endswith('/forest.pdf'):
+                with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:
+                    db.execute("UPDATE items SET data=json_set(data,'$.title','Concurrent edit') WHERE id='PAPERABC'")
+        out = self.root/'retry.zip'
+        with patch.object(Output, 'add', edit_item), self.assertRaisesRegex(ValueError, 'Library records'):
+            export_library(self.nas, out, zipped=True)
+        self.assertFalse(out.exists())
+
+    def test_in_place_edit_during_export_aborts_before_publication(self):
+        import shutil
+        original_copy = shutil.copyfileobj
+        pdf = self.nas / 'files/2024/forest.pdf'
+
+        def edit_while_copying(reader, writer, **kwargs):
+            if os.path.samestat(os.fstat(reader.fileno()), pdf.stat()):
+                before = pdf.stat()
+                pdf.write_bytes(b'X' * before.st_size)
+                os.utime(pdf, ns=(before.st_atime_ns, before.st_mtime_ns))
+            original_copy(reader, writer, **kwargs)
+
+        for zipped in (False, True):
+            out = self.root / ('export.zip' if zipped else 'Desktop')
+            with self.subTest(zipped=zipped), patch('export_zotero.shutil.copyfileobj', edit_while_copying):
+                with self.assertRaisesRegex(ValueError, 'FILEABCD: attachment changed'):
+                    export_library(self.nas, out, zipped=zipped)
+                self.assertFalse(out.exists())
+                self.assertFalse(list(self.nas.glob('.desktop-pins-*')))
 
     def test_zip_is_private_and_no_clobber_on_a_no_link_destination(self):
         out = self.root/'complete.zip'

@@ -5,17 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RequestError } from './library.ts';
-import { fileIdentity } from './managed-files.ts';
+import { fileStamp } from './managed-files.ts';
 
 const script = fileURLToPath(new URL('../scripts/sync_snapshot.py', import.meta.url));
 function stamp(fd: number) {
-  const stat = fstatSync(fd, { bigint: true });
-  return fileIdentity(stat) + ':' + stat.ctimeNs;
+  return fileStamp(fstatSync(fd, { bigint: true }));
 }
 
-// Keep one private, decompressed PDF for range reads. Callers receive independent
+// Keep one private, decompressed archive member for range reads. Callers receive independent
 // descriptors, so replacing the cache cannot interrupt a response in progress.
-export function archivedPdfReader() {
+export function archivedMemberReader() {
   let cached: { directory: string; path: string; identity: string; member: string } | undefined;
   let queue: Promise<void> = Promise.resolve();
   function clear() {
@@ -26,21 +25,21 @@ export function archivedPdfReader() {
     const identity = stamp(fd);
     if (cached?.identity === identity && cached.member === member) return openSync(cached.path, 'r');
     clear();
-    const directory = mkdtempSync(join(tmpdir(), 'zotpub-pdf-'));
-    const path = join(directory, 'document.pdf');
+    const directory = mkdtempSync(join(tmpdir(), 'zotpub-member-'));
+    const path = join(directory, 'member');
     try {
       const out = openSync(path, 'wx', 0o600);
       try {
-        const child = spawn('python3', [script, '--read-pdf', member], {
+        const child = spawn('python3', [script, '--read-member', member], {
           stdio: ['ignore', 'ignore', 'ignore', fd, out],
           env: { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1' },
         });
         const [code] = await once(child, 'close');
-        if (code !== 0) throw new RequestError(422, 'The primary PDF could not be read from its archive.');
+        if (code !== 0) throw new RequestError(422, 'Archive member missing or unreadable.');
       } finally {
         closeSync(out);
       }
-      if (identity !== stamp(fd)) throw new RequestError(409, 'The attachment changed. Reopen the PDF.');
+      if (identity !== stamp(fd)) throw new RequestError(409, 'The attachment changed. Retry the download.');
       const result = openSync(path, 'r');
       cached = { directory, path, identity, member };
       return result;

@@ -1,5 +1,7 @@
+import { localLibrary, libraryRoute, apiPrefix, filePrefix, libraryPage, type LocalLibrary } from './library-scope.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
+import { basename } from 'node:path';
 import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
 
@@ -8,16 +10,8 @@ import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
 export { schema };
 
 type Fields = Record<string, any>;
-type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string; pdfMember?: string };
+type FileInfo = { id: string; item_id: string; name: string; mime: string; path: string; archiveMember?: string; archiveType?: string; workingPrimary?: string; hasBundle?: boolean };
 type Entity = { key: string; version: number; data: Fields; updated: string };
-const library = {
-  type: 'user',
-  id: 1,
-  name: 'My Library',
-  links: { alternate: { href: '/library', type: 'text/html' } },
-};
-const base = '/zapi/users/1';
-const href = (kind: string, key: string) => base + '/' + kind + '/' + encodeURIComponent(key);
 const self = (h: string) => ({ href: h, type: 'application/json' });
 const collator = new Intl.Collator('en', { sensitivity: 'base', numeric: true });
 const keyString = (value: unknown) => typeof value === 'string' && value.length > 0;
@@ -134,21 +128,26 @@ function indexLibrary(db: DatabaseSync) {
     data.dateModified = updated;
     items.set(key, { key, data, version, updated });
   }
-  const pdfMembers = new Map<string, string>();
+  const archived = new Map<string, { member: string; type: string }>();
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()) {
-    const members = db.prepare("SELECT id,primaryPath FROM zotero_zip_formats WHERE primaryPath IS NOT NULL AND contentType='application/pdf'");
-    for (const z of members.iterate()) {
-      pdfMembers.set(String(z.id), String(z.primaryPath));
+    for (const row of db.prepare('SELECT id,primaryPath,contentType FROM zotero_zip_formats WHERE primaryPath IS NOT NULL').iterate()) {
+      archived.set(String(row.id), {member: String(row.primaryPath), type: String(row.contentType || 'application/octet-stream')});
     }
   }
   for (
     const row of db.prepare(
-      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash FROM attachments a
+      `SELECT a.*,o.data AS overlay,h.md5 AS storedHash,coalesce(w.id,b.id) AS bundleID,w.primary_path AS workingPrimary FROM attachments a
+       LEFT JOIN zotero_pdf_bundles b ON b.id=a.id LEFT JOIN zotero_pdf_working w ON w.id=a.id
        LEFT JOIN web_file_data o ON o.key=a.id LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path`,
     ).iterate()
   ) {
     const file = row as unknown as FileInfo;
-    if (file.mime === 'application/zip') file.pdfMember = pdfMembers.get(file.id);
+    file.hasBundle = !!row.bundleID;
+    const archive = file.mime === 'application/zip' && archived.get(file.id);
+    if (archive) {
+      file.archiveMember = archive.member;
+      file.archiveType = archive.type;
+    }
     files.set(file.id, file);
     const existing = items.get(file.id);
     const parent = items.get(file.item_id);
@@ -165,7 +164,10 @@ function indexLibrary(db: DatabaseSync) {
       ...existing?.data,
       ...JSON.parse(String(row.overlay || '{}')),
     };
-    if (file.pdfMember) data.contentType = 'application/pdf';
+    if (file.archiveMember) {
+      data.contentType = file.archiveType;
+      if (data.filename === file.name) data.filename = basename(file.archiveMember);
+    }
     if (row.storedHash) {
       if (data.md5 !== row.storedHash) delete data.mtime;
       data.md5 = String(row.storedHash);
@@ -209,14 +211,29 @@ function indexLibrary(db: DatabaseSync) {
 
 type LibraryIndex = ReturnType<typeof indexLibrary>;
 const cache = new WeakMap<DatabaseSync, { version: number; changes: number; index: LibraryIndex }>();
+// A Python import may commit between any two SELECTs on this connection.
+// Hold a WAL read snapshot from the version lookup through the last row.
+export function withLibrarySnapshot<T>(db: DatabaseSync, read: () => T): T {
+  ensureWebVersions(db);
+  if (db.isTransaction) return read();
+  db.exec('BEGIN');
+  try {
+    return read();
+  } finally {
+    db.exec('ROLLBACK'); // Read-only. Release the snapshot on success or error.
+  }
+}
+
 export function currentIndex(db: DatabaseSync): LibraryIndex {
-  const version = webVersion(db);
-  const changes = Number(db.prepare('SELECT total_changes() AS n').get()!.n);
-  const previous = cache.get(db);
-  if (previous && previous.version === version && previous.changes === changes) return previous.index;
-  const index = indexLibrary(db);
-  cache.set(db, { version, changes, index });
-  return index;
+  return withLibrarySnapshot(db, () => {
+    const version = webVersion(db);
+    const changes = Number(db.prepare('SELECT total_changes() AS n').get()!.n);
+    const previous = cache.get(db);
+    if (previous && previous.version === version && previous.changes === changes) return previous.index;
+    const index = indexLibrary(db);
+    cache.set(db, { version, changes, index });
+    return index;
+  });
 }
 
 function fileSize(dataDir: string | undefined, file: FileInfo) {
@@ -226,12 +243,15 @@ function fileSize(dataDir: string | undefined, file: FileInfo) {
   } catch { /* A disconnected/missing attachment still has independently usable metadata. */ }
 }
 
-function envelope(index: LibraryIndex, kind: WebKind, record: Entity, dataDir?: string) {
+function envelope(index: LibraryIndex, kind: WebKind, record: Entity, scope: LocalLibrary, dataDir?: string) {
   const { key, version } = record;
+  const href = (kind: string, key: string) => '/zapi' + apiPrefix(scope) + '/' + kind + '/' + encodeURIComponent(key);
+  const page = libraryPage(scope);
+  const library = { ...scope, links: { alternate: { href: page, type: 'text/html' } } };
   const data: Fields = { ...record.data, key, version };
   const links: Fields = {
     self: self(href(kind, key)),
-    alternate: { href: '/library/' + kind + '/' + key, type: 'text/html' },
+    alternate: { href: page + '/' + kind + '/' + key, type: 'text/html' },
   };
   const meta: Fields = {};
   if (kind === 'collections') {
@@ -249,19 +269,26 @@ function envelope(index: LibraryIndex, kind: WebKind, record: Entity, dataDir?: 
     const file = index.files.get(key);
     if (file) {
       links.enclosure = {
-        href: '/files/' + encodeURIComponent(key) + (file.pdfMember ? '/archive' : ''),
-        type: file.mime,
-        length: fileSize(dataDir, file),
-        title: file.name,
+        href: filePrefix(scope) + encodeURIComponent(key) + (file.archiveMember || file.hasBundle ? '/archive' : ''),
+        type: file.hasBundle ? 'application/zip' : file.mime,
+        ...(file.hasBundle ? {} : { length: fileSize(dataDir, file) }),
+        title: file.hasBundle ? file.name + '.zip' : file.name,
       };
     }
-    const candidates = childKeys.map((k) => index.files.get(k)).filter((f): f is FileInfo => Boolean(f));
-    const best = candidates.find((f) => f.pdfMember || f.mime === 'application/pdf') || candidates[0];
+    // Match the Data Server's order: PDF, then matching parent URL, then oldest.
+    const candidates = childKeys.map(k => index.items.get(k)!).filter(child =>
+      index.files.has(child.key) && ['imported_file', 'imported_url'].includes(child.data.linkMode));
+    const rank = (child: Entity) => (child.data.contentType === 'application/pdf' ? 2 : 0)
+      + Number(Boolean(data.url && child.data.url === data.url));
+    candidates.sort((a, b) => rank(b) - rank(a) ||
+      String(a.data.dateAdded || a.updated).localeCompare(String(b.data.dateAdded || b.updated)));
+    const best = candidates[0];
     if (best) {
+      const stored = index.files.get(best.key)!;
       links.attachment = {
-        ...self(href('items', best.id)),
-        attachmentType: best.pdfMember ? 'application/pdf' : best.mime,
-        ...(best.pdfMember ? {} : { attachmentSize: fileSize(dataDir, best) }),
+        ...self(href('items', best.key)),
+        attachmentType: best.data.contentType,
+        ...(stored.archiveMember || stored.hasBundle ? {} : { attachmentSize: fileSize(dataDir, stored) }),
       };
     }
   }
@@ -271,7 +298,7 @@ function envelope(index: LibraryIndex, kind: WebKind, record: Entity, dataDir?: 
 /** The canonical v3 object for GET and for individual successes in a bulk write response. */
 export function webEntity(db: DatabaseSync, kind: WebKind, key: string) {
   const index = currentIndex(db), record = index[kind].get(key);
-  return record ? envelope(index, kind, record) : null;
+  return record ? envelope(index, kind, record, localLibrary(db)) : null;
 }
 
 const types = { itemTypes: 'itemType', itemFields: 'field' };
@@ -314,15 +341,16 @@ function ordered(items: Entity[], sort: string, direction: string) {
     return direction === 'desc' ? -cmp : cmp;
   });
 }
-const libraryPath = /^\/users\/1(?:\/|$)/;
+
 
 function read(req: Request, db: DatabaseSync, dataDir: string): Response | undefined {
   if (!['GET', 'HEAD'].includes(req.method)) return;
   const url = new URL(req.url),
     path = url.pathname.replace(/^\/zapi(?=\/)/, '').replace(/\/$/, ''),
     params = url.searchParams;
+  const scoped = libraryRoute(db, path);
   if (
-    !libraryPath.test(path) &&
+    scoped === undefined &&
     !/^\/(keys(?:\/[^/]+)?|items\/new|itemTypes|itemFields|itemTypeFields|itemTypeCreatorTypes|creatorFields)$/
       .test(path)
   ) return;
@@ -346,7 +374,7 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
     );
     return value ? response(value, revision) : error(400, 'Unknown item type.');
   }
-  if (!libraryPath.test(path)) {
+  if (scoped === undefined) {
     const route = path.slice(1),
       type = params.get('itemType') || '',
       t = Object.hasOwn(schema.itemTypes, type) ? schema.itemTypes[type] : undefined;
@@ -366,7 +394,7 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
     const translations = key === 'itemTypes' ? schema.labels.itemTypes : schema.labels.fields;
     return response(labels(Object.keys(translations), types[key], translations), revision);
   }
-  const route = path.slice('/users/1'.length).split('/').filter(Boolean);
+  const route = scoped.split('/').filter(Boolean);
   const since = Number(params.get('since') || 0);
   if (!Number.isSafeInteger(since) || since < 0) return error(400, 'Invalid since version.');
   if (route[0] === 'groups' || route[0] === 'searches') return response([], revision, 0);
@@ -406,12 +434,13 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   if (route[0] === 'items' && route[2] === 'file') {
     const item = route[1], stored = index.files.get(item);
     if (!stored) return error(404, 'Attachment file not found.');
-    const file = '/files/' + encodeURIComponent(item);
-    if (route.slice(3).join('/') === 'view/url') return response(file, revision, undefined, 200, true);
-    if (route.length === 3 || route.slice(3).join('/') === 'view') {
-      const location = route.length === 3 && stored.pdfMember ? file + '/archive' : file;
-      return new Response(null, { status: 302, headers: { Location: location } });
+    let view = filePrefix(localLibrary(db)) + encodeURIComponent(item);
+    const primary = stored.archiveMember || stored.workingPrimary;
+    if (primary && index.items.get(item)?.data.contentType === 'text/html') {
+      view += '/snapshot/' + primary.split('/').map(encodeURIComponent).join('/');
     }
+    if (route.slice(3).join('/') === 'view/url') return response(view, revision, undefined, 200, true);
+    if (route.slice(3).join('/') === 'view') return new Response(null, { status: 302, headers: { Location: view } });
     return error(404, 'Unknown file endpoint.');
   }
   const paging = page(params);
@@ -439,7 +468,7 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   if (single) {
     const entity = index[resource].get(scope);
     if (!entity) return error(404, 'Object not found.');
-    const result = envelope(index, resource, entity, dataDir);
+    const result = envelope(index, resource, entity, localLibrary(db), dataDir);
     return response(result, entity.version);
   }
   if (segments.length > 1 && segments[1] === 'children') {
@@ -515,7 +544,7 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   if (format === 'keys') {
     return response(selected.map((r) => r.key).join('\n'), revision, source.length, 200, true);
   }
-  return response(selected.map((r) => envelope(index, resource, r, dataDir)), revision, source.length);
+  return response(selected.map((r) => envelope(index, resource, r, localLibrary(db), dataDir)), revision, source.length);
 }
 
 /** Read-only Zotero v3 subset for the self-hosted stock Web Library. */
@@ -524,7 +553,7 @@ export async function webRead(
   db: DatabaseSync,
   dataDir: string,
 ): Promise<Response | undefined> {
-  const result = read(req, db, dataDir);
+  const result = withLibrarySnapshot(db, () => read(req, db, dataDir));
   if (!result) return;
   const version = Number(result.headers.get('Last-Modified-Version'));
   const since = req.headers.get('If-Modified-Since-Version');

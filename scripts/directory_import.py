@@ -17,11 +17,14 @@ import tempfile
 import unicodedata
 import zipfile
 
-import import_zotero as shared
+import desktop_data as shared
 import import_duplicates as duplicates
 import pdf_naming
+import pdf_bundle
+import import_scratch
 
-MAX_BYTES = 1024**3
+WRITER_SCHEMA = (Path(__file__).resolve().parents[1] / 'server' / 'library-writer.sql').read_text()
+MAX_BYTES = pdf_bundle.MAX_BYTES
 MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
 ANNOTATION_TYPES = {1: 'highlight', 2: 'note', 3: 'image', 4: 'ink', 5: 'underline', 6: 'text'}
 
@@ -108,9 +111,8 @@ def item_graph(src, library):
             if id_ in ancestors or id_ not in records:
                 raise Problem('invalid', 'Invalid parent relationship in the source database.')
             row = records[id_]
-            active[id_] = not row['trashed'] and (
-                row['parentID'] is None or live(row['parentID'], ancestors | {id_})
-            )
+            parent_active = row['parentID'] is None or live(row['parentID'], ancestors | {id_})
+            active[id_] = parent_active and not row['trashed']
         return active[id_]
 
     titles = dict(
@@ -123,8 +125,7 @@ def item_graph(src, library):
     )
     result = {}
     for id_, row in records.items():
-        if not live(id_, set()):
-            continue
+        row['inTrash'] = not live(id_, set())
         key = shared.key_of(row['key'])
         if key in result or not row['itemType']:
             raise Problem('invalid', 'Invalid or duplicate item key in the source.')
@@ -135,13 +136,6 @@ def item_graph(src, library):
 
 
 def collection_graph(src, library):
-    deleted = (
-        {r[0] for r in src.execute('SELECT collectionID FROM deletedCollections')}
-        if src.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections'"
-        ).fetchone()
-        else set()
-    )
     children = defaultdict(list)
     for row in src.execute(
         'SELECT collectionID,parentCollectionID,key,collectionName FROM collections WHERE libraryID=?',
@@ -152,11 +146,13 @@ def collection_graph(src, library):
     result = {}
     while todo:
         parent, row = todo.pop()
-        if row['collectionID'] in deleted:
-            continue
         key = shared.key_of(row['key'])
+        if key in result:
+            raise Problem('invalid', 'Duplicate collection identity in the source library.')
         result[key] = (row['collectionName'], parent)
         todo.extend((key, child) for child in children[row['collectionID']])
+    if len(result) != sum(len(group) for group in children.values()):
+        raise Problem('invalid', 'A source collection has a missing or cyclic parent.')
     return result
 
 
@@ -170,24 +166,21 @@ def link_name(path):
 
 
 def is_snapshot(name, mime):
-    return mime in ('text/html', 'application/xhtml+xml') or name.lower().endswith(
+    return mime.partition(';')[0].strip().lower() in ('text/html', 'application/xhtml+xml') or name.lower().endswith(
         ('.html', '.htm', '.xhtml')
     )
 
 
-def plan(src, files, resolutions):
+def plan(src, files, resolutions, library=None, prefix='', contested=()):
     if not isinstance(resolutions, dict):
         raise Problem('invalid', 'Invalid attachment replacement list.')
-    libraries = src.execute('SELECT libraryID,type FROM libraries').fetchall()
-    if any(r['type'] == 'group' for r in libraries):
-        raise Problem(
-            'groups', 'Group libraries need a separate destination. Choose a personal library to continue.'
-        )
-    users = [r['libraryID'] for r in libraries if r['type'] == 'user']
-    if len(users) != 1:
-        raise Problem('invalid', 'No unique personal library was found.')
-    records = item_graph(src, users[0])
-    collections = collection_graph(src, users[0])
+    if library is None:
+        users = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchall()
+        if len(users) != 1:
+            raise Problem('invalid', 'No unique personal library was found.')
+        library = users[0][0]
+    records = item_graph(src, library)
+    collections = collection_graph(src, library)
     counts = dict(
         collections=len(collections), references=0, notes=0, documents=0, embeddedImages=0, annotations=0
     )
@@ -219,16 +212,19 @@ def plan(src, files, resolutions):
         relative = unicodedata.normalize('NFC', relative)
         name = PurePosixPath(relative).name
         mime = row['contentType'] or mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        media = mime.partition(';')[0].strip().lower()
+        if media == 'application/pdf' or (media == 'application/octet-stream' and name.lower().endswith('.pdf')):
+            mime = 'application/pdf'
         expected = 'storage/' + key + '/' + relative
         kind = 'linked' if mode == 2 else 'webdav'
         spec = dict(name=name, relative=relative, mime=mime, key=key)
-        if mode != 2 and expected in files:
-            paths = sorted(contents[key]) if is_snapshot(name, mime) else [expected]
+        if mode != 2 and expected in files and key not in contested:
+            paths = sorted(set(contents[key]) | {expected})
             needed.update({p: files[p] for p in paths})
             spec.update(source='stored', path=expected, parts=paths)
         elif key in resolutions:
             resolution = resolutions[key]
-            staged = 'resolutions/' + key + ('.file' if kind == 'linked' else '.zip')
+            staged = 'resolutions/' + prefix + key + ('.file' if kind == 'linked' else '.zip')
             if (
                 resolution.get('path') != staged
                 or resolution.get('kind') != kind
@@ -260,7 +256,8 @@ def plan(src, files, resolutions):
         records,
         collections,
         attachments,
-        dict(counts=counts, needed=[dict(path=p, size=n) for p, n in needed.items()], missing=missing),
+        dict(counts=counts, needed=[dict(path=p, size=n) for p, n in needed.items()], missing=missing,
+             excludedLibraries=[]),
     )
 
 
@@ -296,7 +293,7 @@ def annotation_fields(src, id_):
 
 
 def item_metadata(src, row, file):
-    data = shared.metadata(src, row, False, include_children=False)
+    data = shared.metadata(src, row)
     if row['parent']:
         data['parentItem'] = row['parent']
     if row['itemType'] == 'annotation':
@@ -319,41 +316,54 @@ def copy_and_hash(reader, writer):
     return digest.hexdigest()
 
 
-def pack_snapshot(entries, opener, writer):
-    # Hash each member as it is copied, then independently read back the resulting ZIP.
-    if len(entries) > 100000:
-        raise Problem('invalid', 'A snapshot contains too many files.')
-    return shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES, record_hashes=True)
-
-
-def write_payload(root, spec, handle):
+def write_payload(root, spec, path):
     key, name, mime = spec['key'], spec['name'], spec['mime']
     main = shared.confined(root, spec['path'])
-    if spec['source'] == 'stored' and is_snapshot(name, mime) and len(spec['parts']) > 1:
-        entries = {p[len('storage/' + key + '/') :]: shared.confined(root, p) for p in spec['parts']}
-        if sum(p.stat().st_size for p in entries.values()) > MAX_BYTES:
-            raise Problem('invalid', 'Snapshot exceeds the 1 GiB import limit.')
-        hashes = pack_snapshot(entries, lambda p: p.open('rb'), handle)
-        return name + '.zip', 'application/zip', hashes
-    if spec['source'] == 'webdav':
-        with zipfile.ZipFile(main) as archive:
-            raw_members = shared.zip_members(archive)
-            members = {unicodedata.normalize('NFC', n): info for n, info in raw_members.items()}
-            if len(members) != len(raw_members):
-                raise Problem('invalid', 'Archive contains duplicate normalized names.')
-            if spec['relative'] not in members:
+    with contextlib.ExitStack() as stack:
+        entries = {}
+        if spec['source'] == 'stored':
+            entries = {p[len('storage/' + key + '/') :]: shared.confined(root, p) for p in spec['parts']}
+            opener = lambda p: p.open('rb')
+            total = sum(p.stat().st_size for p in entries.values())
+        elif spec['source'] == 'webdav':
+            archive = stack.enter_context(zipfile.ZipFile(main))
+            try:
+                entries = pdf_bundle.members(archive, spec['relative'], preserve_names=True)
+            except pdf_bundle.MissingPrimary as exc:
+                raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.') from exc
+            if is_snapshot(name, mime):
+                entries = {n: info for n, info in entries.items() if not shared.snapshot_cache(PurePosixPath(n).parts)}
+            primary = next((n for n in entries if unicodedata.normalize('NFC', n) == spec['relative']), None)
+            if primary is None:
                 raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
-            if is_snapshot(name, mime) and len(members) > 1:
-                if sum(info.file_size for info in members.values()) > MAX_BYTES:
-                    raise Problem('invalid', 'Snapshot exceeds the 1 GiB import limit.')
-                hashes = pack_snapshot(members, archive.open, handle)
-                return name + '.zip', 'application/zip', hashes
-            with archive.open(members[spec['relative']]) as reader:
-                digest = copy_and_hash(reader, handle)
-    else:
-        with main.open('rb') as reader:
-            digest = copy_and_hash(reader, handle)
-    return name, mime, digest
+            spec['relative'] = primary
+            opener = archive.open
+            total = sum(info.file_size for info in entries.values())
+
+        if len(entries) > 1 or (mime == 'application/pdf' and spec['source'] == 'webdav'):
+            if total > MAX_BYTES or len(entries) > 100000:
+                raise Problem('invalid', 'Attachment bundle exceeds the import limit.')
+            package = path.with_suffix('.zip')
+            if spec['source'] == 'webdav' and not is_snapshot(name, mime):
+                with main.open('rb') as reader, package.open('xb') as dest:
+                    shared.bounded_copy(reader, dest, MAX_BYTES)
+                checks = pdf_bundle.split(package, spec['relative'], path)
+            else:
+                # A snapshot may include Zotero index files. Package the actual
+                # webpage assets and keep names relative to the original entry page.
+                with package.open('xb') as dest:
+                    expected = shared.snapshot_zip(dict(sorted(entries.items())), opener, dest, MAX_BYTES, escape_marker=True)
+                checks = pdf_bundle.split(package, spec['relative'], path)
+                if checks != {unicodedata.normalize('NFC', n): sha for n, sha in expected.items()}:
+                    raise Problem('verification', 'Attachment bundle contents differ for ' + key + '.')
+            spec.update(bundleTemp=package, bundleSHA=digest_file(package),
+                        bundleSignature=pdf_bundle.archive_signature(spec['relative'], checks))
+            if is_snapshot(name, mime):
+                spec['snapshotMembers'] = {n: checks[unicodedata.normalize('NFC', n)] for n in entries}
+            return name, mime, checks[unicodedata.normalize('NFC', spec['relative'])]
+        source = opener(entries[spec['relative']]) if entries else main.open('rb')
+        with source as reader, path.open('xb') as dest:
+            return name, mime, copy_and_hash(reader, dest)
 
 
 def prepare_files(root, attachments, records, needed, temp):
@@ -363,26 +373,17 @@ def prepare_files(root, attachments, records, needed, temp):
             raise Problem('unresolved', 'Transfer incomplete: ' + part['path'])
     for key, spec in attachments.items():
         path = temp / key
-        with path.open('xb') as handle:
-            name, mime, original = write_payload(root, spec, handle)
+        name, mime, original = write_payload(root, spec, path)
         # A Zotero sync hash, when available for a recovered individual file, authenticates the choice.
         expected = records[key]['storageHash']
         if (
             spec['source'] != 'stored'
-            and mime != 'application/zip'
+            and (mime != 'application/zip' or isinstance(original, str))
             and expected
             and re.fullmatch('[a-fA-F0-9]{32}', expected)
         ):
             if digest_file(path, 'md5') != expected.lower():
                 raise Problem('verification', 'Replacement checksum differs from Zotero for ' + key + '.')
-        if isinstance(original, dict):
-            spec['snapshotMembers'] = original
-            with zipfile.ZipFile(path) as packed:
-                if shared.member_digests(shared.zip_members(packed), packed.open) != original:
-                    raise Problem('verification', 'Snapshot contents differ for ' + key + '.')
-            original = digest_file(path)
-        if name != spec['name'] or mime != spec['mime']:
-            spec['sourceFormat'] = {'filename': spec['name'], 'contentType': spec['mime']}
         spec.update(name=name, mime=mime, sha256=original, temp=path)
 
 
@@ -407,6 +408,7 @@ def check_data(kind, data):
 
 
 def ensure_tracking(db):
+    pdf_bundle.initialize(db)
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_imported(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))'
     )
@@ -414,6 +416,9 @@ def ensure_tracking(db):
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
     )
+    # Keep the Desktop agreement independent of cloud transfers and Web Library replacements.
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_agreements(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, contents TEXT NOT NULL)""")
 
 
 def migrate_embedded(db, data_by_key, owned):
@@ -439,8 +444,8 @@ def migrate_embedded(db, data_by_key, owned):
                 data[field] = retained
         if changed:
             db.execute(
-                'UPDATE items SET data=?,version=version+1 WHERE id=?',
-                (json.dumps(data, ensure_ascii=False), owner),
+                'INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)',
+                (owner, json.dumps(data, ensure_ascii=False)),
             )
     return old
 
@@ -452,8 +457,56 @@ def imported_collections(dst, collections, owned):
         if dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
             raise Problem('verification', 'A NAS collection already uses source key ' + key + '.')
         if not parent or dst.execute('SELECT 1 FROM collections WHERE id=?', (parent,)).fetchone():
-            dst.execute('INSERT INTO collections(id,name,parent_id) VALUES(?,?,?)', (key, name, parent))
+            dst.execute('INSERT INTO library_collection_write VALUES(?,?,?,1)', (key, name, parent))
         shared.mark(dst, 'collection', key)
+
+
+def restore_trash(src, dst, records, collections, owned, inserted, held, aliases, matches, library):
+    """Sync only explicit Trash flags, leaving descendants attached to their original parent."""
+    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_trash(
+        kind TEXT NOT NULL,id TEXT NOT NULL,deleted INTEGER NOT NULL,PRIMARY KEY(kind,id))""")
+    dst.execute("""CREATE TABLE IF NOT EXISTS web_collection_data(
+        key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))""")
+    deleted_collections = set()
+    if pdf_naming.has_table(src, 'deletedCollections'):
+        deleted_collections = {key for key, in src.execute("""SELECT c.key FROM collections c
+            JOIN deletedCollections USING(collectionID) WHERE c.libraryID=?""", (library,))}
+    def apply(kind, key, incoming, local, fresh, write):
+        previous = dst.execute('SELECT deleted FROM zotero_directory_trash WHERE kind=? AND id=?', (kind,key)).fetchone()
+        if incoming != local and (fresh or (previous is not None and bool(previous[0]) == local)):
+            write()
+        dst.execute("""INSERT INTO zotero_directory_trash VALUES(?,?,?) ON CONFLICT(kind,id)
+            DO UPDATE SET deleted=excluded.deleted WHERE deleted!=excluded.deleted""", (kind,key,int(incoming)))
+
+    for key, row in records.items():
+        if key in held or key in aliases or key in matches and matches[key].get('target') != key:
+            continue
+        stored = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        if not stored:
+            continue
+        current = json.loads(stored[0])
+        incoming = bool(row['trashed'])
+        def write_item():
+            if incoming:
+                current['deleted'] = 1
+            else:
+                current.pop('deleted', None)
+            dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key,json.dumps(current)))
+        apply('item',key,incoming,bool(current.get('deleted')),key in inserted,write_item)
+    for key in collections:
+        if not dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
+            continue
+        stored = dst.execute('SELECT data FROM web_collection_data WHERE key=?', (key,)).fetchone()
+        current = json.loads(stored[0]) if stored else {}
+        incoming = key in deleted_collections
+        def write_collection():
+            if incoming:
+                current['deleted'] = 1
+            else:
+                current.pop('deleted', None)
+            dst.execute("""INSERT INTO web_collection_data VALUES(?,?) ON CONFLICT(key)
+                DO UPDATE SET data=excluded.data""", (key,json.dumps(current)))
+        apply('collection',key,incoming,bool(current.get('deleted')),('collection',key) not in owned,write_collection)
 
 
 def check_review(matches, reviewed):
@@ -480,7 +533,17 @@ def held_records(records, reasons):
     return held
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners):
+def protect_retired_sources(db, records, matches, held, aliases):
+    # Desktop Trash can contain the predecessor of an active record with another
+    # source key. Preserve the already selected NAS survivor and its children.
+    live_targets = {m['target'] for m in matches.values() if m['target']}
+    for key, row in records.items():
+        if row['inTrash'] and (key in live_targets or key in aliases and aliases[key] != key):
+            held[key] = 'Trashed source already represented by a surviving NAS record'
+    return held_records(records, held)
+
+
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
@@ -540,7 +603,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         parent_data = (
             dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone() if parent else None
         )
-        parent_removed = parent and ((not parent_data and parent not in known_files) or (parent_data and json.loads(parent_data[0]).get('deleted')))
+        parent_removed = parent and ((not parent_data and parent not in known_files) or (parent_data and json.loads(parent_data[0]).get('deleted')
+                                     and not records.get(parent, {}).get('inTrash')))
         legacy_child = bool(
             parent and parent == records[key]['parent'] and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
         )
@@ -549,11 +613,12 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
             if original['itemType'] == 'attachment' and existing.get('itemType') != 'attachment':
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.recover_note_accounts(dst, key, source_note, existing.get('note'), owners, redirects)
-            if duplicates.rewrite_stored_note(dst, existing, redirects, key):
-                dst.execute('UPDATE items SET data=?,version=version+1 WHERE id=?', (json.dumps(existing, ensure_ascii=False),key))
+            changed = duplicates.rewrite_stored_note(dst, existing, redirects, key)
             if redirected_annotation and existing.get('itemType') == 'annotation' and existing.get('parentItem') == records[key]['parent']:
                 existing['parentItem'] = parent
-                dst.execute("UPDATE items SET data=json_set(data,'$.parentItem',?),version=version+1 WHERE id=?", (parent,key))
+                changed = True
+            if changed:
+                dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key, json.dumps(existing, ensure_ascii=False)))
             same_child = (parent and existing.get('parentItem') == parent and existing.get('itemType') == original['itemType'])
             if ('item', key) not in owned:
                 # Older versions promote edited child notes on first edit.
@@ -606,7 +671,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
                 dst.execute('DELETE FROM web_file_data WHERE key=?', (key,))
             duplicates.recover_note_accounts(dst, key, source_note, value.get('note'), owners, redirects)
         dst.execute(
-            'INSERT INTO items(id,data,updated) VALUES(?,?,?)',
+            'INSERT INTO library_item_write VALUES(?,?,?,1,NULL)',
             (key, json.dumps(value, ensure_ascii=False), value['dateModified']),
         )
         if ('item', key) not in owned:
@@ -626,7 +691,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         collection,
         item,
     ) in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
-        JOIN items i USING(itemID)"""):
+        JOIN items i USING(itemID) WHERE i.libraryID=c.libraryID AND c.libraryID=?""", (library,)):
         if item in held or collection not in collections:
             continue
         if item in inserted:
@@ -659,7 +724,44 @@ def audit(report, category, key, status, **details):
     report['records'].append(dict(kind=category, key=key, status=status, **details))
 
 
-def verify_note_rows(dst, data_by_key, inserted, report, held):
+def complete_inventory(db, report, records, collections, attachments, owned, inserted, held, retired, aliases):
+    """Add catalog and member outcomes to the existing detailed import report."""
+    rows = report['records']
+    documented = {(r['kind'], r['key']) for r in rows if 'key' in r}
+    file_results = {r['key']: r for r in rows if r['kind'] == 'files'}
+    stored_collections = {key for key, in db.execute('SELECT id FROM collections')}
+    for key, (name, parent) in collections.items():
+        status = 'already present' if ('collection', key) in owned else 'imported'
+        if key not in stored_collections:
+            status = 'excluded'
+        rows.append(dict(kind='collection', key=key, parent=parent, name=name, status=status,
+                         reason='Preserved local deletion' if status == 'excluded' else ''))
+    for key, row in records.items():
+        kind = {'note':'notes', 'annotation':'annotations', 'attachment':'attachment'}.get(row['itemType'], 'reference')
+        if (kind, key) not in documented and not (kind == 'attachment' and key in file_results):
+            reason = held.get(key)
+            if key in retired:
+                reason = 'Preserved local deletion'
+            target = aliases.get(key, key)
+            if key in inserted:
+                status = 'imported'
+            elif reason:
+                status = 'excluded'
+            else:
+                status = 'already present'
+            rows.append(dict(kind=kind, key=key, name=row['title'], parent=row['parent'],
+                             status=status, targetKey=target, reason=reason or ''))
+        if key not in file_results:
+            continue
+        spec = attachments[key]
+        members = spec.get('snapshotMembers') or dict(spec.get('bundleSignature', (None, []))[1])
+        result = file_results[key]
+        for name, digest in sorted(members.items()):
+            rows.append(dict(kind='attachment member', key=key, parent=key, name=name, status=result['status'],
+                             sourceSHA256=digest, reason=result.get('reason', '')))
+
+
+def verify_note_rows(dst, records, data_by_key, inserted, report, held):
     for key, source in data_by_key.items():
         kind = source['itemType']
         if kind not in ('note', 'annotation'):
@@ -669,11 +771,15 @@ def verify_note_rows(dst, data_by_key, inserted, report, held):
             continue
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         dest = json.loads(row[0]) if row else {}
-        same = bool(row and not dest.get('deleted') and check_data(kind, source) == check_data(kind, dest))
+        same = (row is not None and bool(dest.get('deleted')) == bool(records[key]['trashed'])
+                and check_data(kind, source) == check_data(kind, dest))
         parent = source.get('parentItem')
         if same and parent:
             parent_row = dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone()
-            same = (not json.loads(parent_row[0]).get('deleted') if parent_row else bool(dst.execute('SELECT 1 FROM attachments WHERE id=?', (parent,)).fetchone()))
+            if parent_row:
+                same = not json.loads(parent_row[0]).get('deleted') or records[key]['inTrash']
+            else:
+                same = bool(dst.execute('SELECT 1 FROM attachments WHERE id=?', (parent,)).fetchone())
         if key in inserted and not same:
             raise Problem('verification', 'Note or annotation verification failed for ' + key + '.')
         audit(
@@ -693,38 +799,26 @@ def managed_digest(dst, root, key, relative, *, missing_ok=False):
         if missing_ok and not dest.exists():
             return None
         raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
-    actual = digest_file(dest)
-    initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
-    # Both importers use content-addressed filenames, including legacy imports with no receipt.
-    legacy_hash = re.fullmatch(
-        'files/import-' + re.escape(key) + '-([0-9a-f]{64})(?:-[0-9a-f]{32})?', relative
-    )
-    if (initial and relative == initial[0] and actual != initial[1]) or (
-        legacy_hash and actual != legacy_hash[1]
-    ):
-        raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
-    if pdf_naming.has_table(dst, 'web_file_hashes'):
-        uploaded = dst.execute(
-            'SELECT md5 FROM web_file_hashes WHERE item=? AND path=?', (key, relative)
-        ).fetchone()
-        if uploaded and digest_file(dest, 'md5') != uploaded[0]:
-            raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
-    return actual
+    with pdf_bundle.managed_reader(root, relative) as reader:
+        return shared.digest_stream(reader)
 
 
-def install_file(dst, root, key, spec, data, created, rename_pdfs):
-    relative = shared.publish_import_file(root / 'files', spec['temp'], key, spec['sha256'])
-    created.append(root / relative)
-    parent = data.get('parentItem') or key
-    dst.execute(
-        'INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)',
-        (key, parent, spec['name'], spec['mime'], relative),
-    )
-    if spec['mime'].lower() == 'application/pdf':
-        pdf_naming.queue_import(dst, key, rename_pdfs)
+def publish_verified(dst, root, key, spec, created):
+    relative = shared.publish_import_file(root, spec['temp'], key, spec['sha256'], created)
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')
+    return relative, actual
+
+
+def install_file(dst, root, key, spec, data, created, rename_pdfs):
+    relative, actual = publish_verified(dst, root, key, spec, created)
+    parent = data.get('parentItem') or key
+    dst.execute(
+        'INSERT INTO library_file_write VALUES(?,?,?,?,?,1)',
+        (key, parent, spec['name'], spec['mime'], relative),
+    )
+    pdf_naming.queue_import(dst, key, rename_pdfs)
     # Restoring a multi-file snapshot can turn a pending HTML placeholder into a managed ZIP.
     changed = {
         field: value
@@ -736,9 +830,146 @@ def install_file(dst, root, key, spec, data, created, rename_pdfs):
     if changed:
         data.update(changed)
         dst.execute(
-            'UPDATE items SET data=?,version=version+1 WHERE id=?',
-            (json.dumps(data, ensure_ascii=False), key),
+            'INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)',
+            (key, json.dumps(data, ensure_ascii=False)),
         )
+    return relative, actual
+
+
+def compatible_bundle(dst, root, key, spec):
+    if 'bundleTemp' not in spec:
+        return True
+    file = dst.execute('SELECT mime FROM attachments WHERE id=?', (key,)).fetchone()
+    if file and file[0].lower() != spec['mime'].lower():
+        return False
+    current = pdf_bundle.current_signature(dst, root, key)
+    # A verified plain PDF can acquire the companions missing from older imports.
+    return current is None or current == spec['bundleSignature']
+
+
+def retain_bundle(dst, root, key, spec):
+    if 'bundleTemp' not in spec or spec.get('matchedLegacyArchive'):
+        return
+    current = pdf_bundle.current_signature(dst, root, key)
+    if current is not None:
+        if current != spec['bundleSignature']:
+            raise Problem('verification', 'Merged sources contain different companions for ' + key + '.')
+        return
+    if digest_file(spec['bundleTemp']) != spec['bundleSHA']:
+        raise Problem('verification', 'Attachment bundle checksum verification failed for ' + key + '.')
+    pdf_bundle.materialize(dst, root, key, spec['bundleTemp'], spec['relative'])
+    # A plain PDF imported by an earlier version may already occupy a name used
+    # by a recovered companion. Let the naming worker reserve a safe primary basename.
+    name, = dst.execute('SELECT name FROM attachments WHERE id=?', (key,)).fetchone()
+    companions = (member for member, _ in spec['bundleSignature'][1])
+    # A move planned before the companions arrived must also choose a new collision-safe target.
+    dst.execute('UPDATE pdf_naming_moves SET enabled=-1 WHERE id=?', (key,))
+    if pdf_naming.fold(name) in pdf_bundle.sibling_names(companions, spec['relative']):
+        dst.execute('INSERT OR IGNORE INTO pdf_naming_originals VALUES(?,?)', (key, spec['name']))
+        dst.execute('INSERT OR IGNORE INTO pdf_naming_queue(id,enabled) SELECT ?,enabled FROM pdf_naming_settings', (key,))
+    # An upgrade of an existing plain PDF changes what sync and export can transfer.
+    dst.execute('UPDATE attachments SET path=path WHERE id=?', (key,))
+
+
+def incoming_contents(spec):
+    return pdf_bundle.file_contents(spec['sha256'], spec.get('bundleSignature'))
+
+
+def working_stamps(db, root, key, relative):
+    paths = [relative]
+    paths.extend(entry['path'] for entry in pdf_bundle.discover_companions(db, root, key, persist=False))
+    return {path: pdf_bundle.current_stamp(root, path) for path in paths}
+
+
+def compare_import_file(db, root, key, target, relative, spec):
+    """Only an established Desktop attachment can authorize a replacement."""
+    actual = managed_digest(db, root, target, relative, missing_ok=True)
+    if actual is None:
+        return 'Managed file is missing for ' + target
+    current = pdf_bundle.current_signature(db, root, target)
+    incoming = incoming_contents(spec)
+    local = pdf_bundle.file_contents(actual, current)
+    path = shared.confined(root, relative)
+    if 'snapshotMembers' in spec and current is None and actual != spec['sha256'] and zipfile.is_zipfile(path):
+        if shared.file_matches(path, actual, spec, MAX_BYTES):
+            # A pre-marker snapshot can still match byte-for-byte by member.
+            # Keep the original representation until its own integrity is established.
+            spec['matchedLegacyArchive'] = True
+            local = incoming
+        else:
+            return 'Review required: existing archive differs from the incoming snapshot'
+    row = db.execute('SELECT contents FROM zotero_directory_agreements WHERE id=?', (target,)).fetchone()
+    base = row[0] if row and key == target else None
+    owned = key == target and db.execute(
+        "SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
+    if not base and owned:
+        legacy = db.execute('SELECT sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
+        if not legacy:
+            named = re.fullmatch(r'files/import-' + re.escape(key) + r'-([0-9a-f]{64})(?:-[0-9a-f]{32})?', relative)
+            if named:
+                legacy = (named[1],)
+        if legacy:
+            package = pdf_bundle.manifest(db, key)
+            old_signature = pdf_bundle.archive_signature(package['primary_path'],
+                {entry['member']: entry['sha256'] for entry in package['members']}) if package else None
+            base = pdf_bundle.file_contents(legacy[0], old_signature)
+            if 'snapshotMembers' in spec and current is None and legacy[0] == actual:
+                base = local
+    spec['fileComparison'] = dict(baseline=base, local=local, incoming=incoming,
+                                  sourceSHA256=spec['sha256'], destinationSHA256=actual)
+    if local == incoming:
+        if current is None and 'bundleTemp' in spec and not spec.get('matchedLegacyArchive') and not compatible_bundle(db, root, target, spec):
+            return 'Source file format differs from attachment ' + target
+        spec['verifiedFile'] = (relative, shared.managed_stamp(root, relative), actual)
+        return None
+    # Older imports/merged sources sometimes have only the primary. Matching bytes
+    # can safely acquire newly available companions when there is no agreement.
+    if base is None and current is None and spec.get('bundleSignature') and actual == spec['sha256']:
+        if compatible_bundle(db, root, target, spec):
+            spec['verifiedFile'] = (relative, shared.managed_stamp(root, relative), actual)
+            return None
+    if not owned or base is None:
+        return 'Source file could not be verified against attachment ' + target
+    expected_members = dict(current[1]) if current else {}
+    incoming_members = dict(spec.get('bundleSignature', ('', ()))[1])
+    if incoming == base:
+        spec['fileHold'] = 'Kept file edited on NAS'
+    elif local != base:
+        spec['fileHold'] = 'Review required: both NAS and Desktop changed this attachment'
+    elif expected_members.keys() - incoming_members.keys():
+        spec['fileHold'] = 'Review required: incoming file omits existing companions'
+    else:
+        spec['replaceFile'] = True
+    return None
+
+
+def replace_import_file(db, root, key, old, spec, created, rename_pdfs):
+    stamps = spec['workingStamps']
+    if working_stamps(db, root, key, old) != stamps:
+        raise Problem('verification', 'Attachment changed during import: ' + key)
+    actual = spec['fileComparison']['destinationSHA256']
+    relative = old
+    if actual != spec['sha256']:
+        relative, actual = publish_verified(db, root, key, spec, created)
+    for path, expected in stamps.items():
+        if path == relative:
+            continue
+        with pdf_naming.parent_fd(root, path) as (fd, name):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if pdf_bundle.stamp(info) != expected:
+                raise Problem('verification', 'Attachment changed during import: ' + key)
+            pdf_bundle.queue_archive(db, path, info)
+    if pdf_bundle.manifest(db, key):
+        pdf_bundle.discover_companions(db, root, key, persist=True)
+        db.execute('DELETE FROM zotero_pdf_working WHERE id=?', (key,))
+    db.execute('UPDATE attachments SET path=? WHERE id=?', (relative, key))
+    pdf_naming.queue_import(db, key, rename_pdfs)
+    if relative != old and pdf_naming.has_table(db, 'web_file_hashes'):
+        with pdf_bundle.managed_reader(root, relative) as reader:
+            md5 = shared.digest_stream(reader, 'md5')
+        db.execute('INSERT OR REPLACE INTO web_file_hashes VALUES(?,?,?)', (key, relative, md5))
+    if pdf_naming.has_table(db, 'zotero_zip_formats'):
+        db.execute('DELETE FROM zotero_zip_formats WHERE id=?', (key,))
     return relative, actual
 
 
@@ -751,6 +982,8 @@ def match_import_files(dst, root, available, records, matches, aliases):
     if pdf_naming.has_table(dst, 'web_deleted'):
         reserved.update(r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
     staged = {}
+    claimed = {aliases.get(k, k): spec.get('bundleSignature') for k, spec in available.items()
+               if spec.get('verifiedFile')}
     copies = duplicates.FileCopies(dst, owners, lambda relative: shared.confined(root, relative))
     for key in sorted(available, key=lambda k: records[k]['parent'] in matches):
         original = records[key]['parent']
@@ -765,14 +998,26 @@ def match_import_files(dst, root, available, records, matches, aliases):
         elif dst.execute("SELECT 1 FROM zotero_imported WHERE kind='item' AND id=?", (key,)).fetchone():
             continue
         spec = available[key]
-        identity = (parent, spec['sha256'])
+        signature = spec.get('bundleSignature')
+        identity = (parent, spec['sha256'], signature)
         target = staged.get(identity)
-        if not target and (existing := copies.find(parent, spec['temp'].stat().st_size, spec['sha256'])):
-            target = existing[0]
+        if not target:
+            upgrade = None
+            for candidate, _path, _stamp in copies.matching(parent, spec['temp'].stat().st_size, spec['sha256']):
+                if candidate in claimed and claimed[candidate] != signature:
+                    continue
+                current = pdf_bundle.current_signature(dst, root, candidate)
+                if current == signature:
+                    target = candidate
+                    break
+                if current is None and signature and not upgrade and compatible_bundle(dst, root, candidate, spec):
+                    upgrade = candidate
+            target = target or upgrade
+            if target:
+                claimed[target] = signature
         if target:
             aliases[key] = target
-        else:
-            staged[identity] = key
+        staged[identity] = target or key
 
 
 def remember_verified_format(dst, key, spec):
@@ -787,8 +1032,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     retired = {}
     for key in sorted(files, key=lambda k: k in file_aliases):
         spec = files[key]
-        if key in held and key not in missing:
-            audit(report, 'files', key, 'preserved', name=spec['name'], reason=held[key])
+        file_hold = held.get(key) or spec.get('fileHold')
+        if file_hold and key not in missing:
+            audit(report, 'files', key, 'preserved', name=spec['name'], reason=file_hold,
+                  **spec.get('fileComparison', {}))
             continue
         target = file_aliases.get(key, key)
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (target,)).fetchone()
@@ -830,6 +1077,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                         or dst.execute('SELECT 1 FROM attachments WHERE id=?', (key,)).fetchone()):
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.remember_file(dst, key, target, placeholder, data_by_key[key], redirects=redirects, owners=owners)
+            retain_bundle(dst, root, target, spec)
             remember_verified_format(dst, target, spec)
             retired[key] = target
             if row:
@@ -852,7 +1100,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             )
             continue
         if not current:
-            if data.get('deleted') or data.get('itemType') != 'attachment':
+            if (data.get('deleted') and not records[key]['trashed']) or data.get('itemType') != 'attachment':
                 audit(
                     report,
                     'files',
@@ -864,6 +1112,9 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 )
                 continue
             relative, actual = install_file(dst, root, key, spec, data, created, rename_pdfs)
+        elif (spec.get('replaceFile') and current[0] == (source_parent or key)
+              and not data.get('deleted') and data.get('parentItem') == source_parent):
+            relative, actual = replace_import_file(dst, root, key, relative, spec, created, rename_pdfs)
         identical = bool(verified) or shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES)
         details = {}
         if identical and actual != spec['sha256']:
@@ -871,11 +1122,15 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         same = (
             identical
             and (not current or current[0] == (source_parent or key))
-            and not data.get('deleted')
+            and (not data.get('deleted') or records[key]['trashed'])
             and data.get('parentItem') == source_parent
         )
         if same:
+            retain_bundle(dst, root, key, spec)
             remember_verified_format(dst, key, spec)
+            dst.execute('INSERT OR REPLACE INTO zotero_directory_agreements VALUES(?,?)', (key, incoming_contents(spec)))
+            if not current or spec.get('replaceFile'):
+                dst.execute('INSERT OR REPLACE INTO zotero_directory_files VALUES(?,?,?)', (key, relative, actual))
         if same and enrich:
             duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects, owners=owners)
         audit(
@@ -894,7 +1149,12 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     duplicates.route_stored_file_links(dst, retired, note_scope)
 
 
-def execute(command, source, data, manifest):
+def execute(command, source, data, manifest, *, group_access=None, reviewed_groups=None, scratch=None):
+    import directory_import_groups
+    return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups, scratch)
+
+
+def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None, scratch=None, private_group=False):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
     duplicate_mode = manifest.get('duplicateMode')
@@ -917,19 +1177,23 @@ def execute(command, source, data, manifest):
         contextlib.closing(sqlite3.connect(target.as_uri() + '?mode=' + mode, uri=True, timeout=30)) as dst,
     ):
         dst.execute('PRAGMA foreign_keys=ON')
+        if command == 'import':
+            # Install the same connection-local mutation commands used by the HTTP server
+            # before beginning any transaction (executescript can commit a pending one).
+            dst.executescript(WRITER_SCHEMA)
         dst.execute('BEGIN')
-        records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
+        records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}), library,
+                                                        f'g{group}.' if group else '', contested)
         report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
         duplicate_mode, enabled = duplicates.policy(dst, duplicate_mode, enabled)
         enrich = enabled is True and duplicate_mode == 'fill-missing'
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
-                if not row['parent'] and row['itemType'] not in duplicates.CHILD_TYPES}
-        library, = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchone()
-        owners = duplicates.desktop_owners(src)
-        history = duplicates.desktop_replacements(src, library, owners)
+                if not row['parent'] and not row['inTrash'] and row['itemType'] not in duplicates.CHILD_TYPES}
+        owners = set() if group else duplicates.desktop_owners(src)
+        history = duplicates.desktop_replacements(src, library, owners, group=group)
         for key, retired in history.items():
             if key in refs:
-                duplicates.include_history(refs[key], retired - records.keys())
+                duplicates.include_history(refs[key], {old for old in retired if old not in records or records[old]['inTrash']})
         matches = duplicates.MatchIndex(dst, enabled).plan(refs, history=history)
         held = held_records(records, {key: match['holdReason'] for key, match in matches.items() if not match['target']})
         if held:
@@ -944,18 +1208,31 @@ def execute(command, source, data, manifest):
         if report['missing'] and manifest.get('allowMissing') is not True:
             raise Problem('unresolved', 'Locate all missing files before importing.')
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
-        report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=[])
+        report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
+        with (import_scratch.workspace(output, '.import-', scratch) as temp,
+              import_scratch.Publications(None if private_group else scratch, data, temp, group) as created):
             available = {key: spec for key, spec in attachments.items() if 'source' in spec and key not in held}
             prepare_files(source, available, records, report['needed'], Path(temp))
             data_by_key = dict(refs)
             data_by_key.update({k: item_metadata(src, row, attachments.get(k)) for k, row in records.items() if k not in refs})
-            created = []
             pdf_naming.initialize(dst)
+            aliases = duplicates.attachment_redirects(dst)
+            upgrade_warnings = []
+            pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available}, errors=upgrade_warnings)
+            upgrade_issues = {message.split(':',1)[0]: message for message in upgrade_warnings}
+            for key in available:
+                if aliases.get(key,key) in upgrade_issues:
+                    held[key] = upgrade_issues[aliases.get(key,key)]
+            for warning in upgrade_warnings:
+                report['records'].append(dict(kind='migration', name=warning.split(':',1)[0],
+                                              status='preserved', reason=warning))
             dst.execute('BEGIN IMMEDIATE')
             try:
+                versioned = pdf_naming.has_table(dst, 'web_clock')
+                if versioned:
+                    dst.execute('UPDATE web_clock SET batch=version+1 WHERE id=1')
                 index = duplicates.MatchIndex(dst, enabled)
                 current = index.plan(refs, history=history)
                 check_review(current, matches)
@@ -964,37 +1241,83 @@ def execute(command, source, data, manifest):
                 file_aliases = duplicates.attachment_redirects(dst)
                 paths = duplicates.managed_paths(dst)
                 for key in attachments.keys() & (file_aliases.keys() | paths.keys()):
+                    if key in held:
+                        continue
                     target = file_aliases.get(key, key)
                     path = paths.get(target)
+                    if path is None and key == target and records[key]['trashed']:
+                        # An exact replay may verify the same imported file in Trash.
+                        # Other incoming keys must never reuse its bytes.
+                        prior = dst.execute("""SELECT a.path FROM attachments a JOIN zotero_imported z
+                            ON z.id=a.id AND z.kind='attachment' WHERE a.id=?""", (key,)).fetchone()
+                        if prior:
+                            path = prior[0]
                     spec = available.get(key)
                     reason = 'Source file could not be verified against attachment ' + target
                     if path and spec:
-                        stamp = shared.managed_stamp(data, path)
-                        actual = managed_digest(dst, data, target, path, missing_ok=True)
-                        if shared.file_matches(shared.confined(data, path), actual, spec, MAX_BYTES):
-                            spec['verifiedFile'] = (path, stamp, actual)
-                            continue
+                        try:
+                            stamps = working_stamps(dst, data, target, path)
+                            reason = compare_import_file(dst, data, key, target, path, spec)
+                            if working_stamps(dst, data, target, path) != stamps:
+                                reason = 'Attachment changed during import: ' + target
+                            if not reason:
+                                spec['workingStamps'] = stamps
+                                continue
+                        except FileNotFoundError:
+                            reason = 'Managed attachment file is missing for ' + target
                     held[key] = reason
                     file_aliases.pop(key, None)
-                held = held_records(records, held)
+                # A file hold leaves the attachment identity intact. Only an annotation
+                # anchored to a different primary needs to wait alongside the bytes.
+                for key, row in records.items():
+                    parent = available.get(row['parent'], {})
+                    if row['itemType'] == 'annotation' and parent.get('fileHold'):
+                        check = parent['fileComparison']
+                        if check['sourceSHA256'] != check['destinationSHA256']:
+                            held[key] = 'Annotation held because the Desktop and NAS documents have different contents'
+                held = protect_retired_sources(dst, records, matches, held, file_aliases)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
                 redirects = index.redirects(matches, file_aliases, owners)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
-                verify_note_rows(dst, data_by_key, inserted, report, held)
+                restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
+                verify_note_rows(dst, records, data_by_key, inserted, report, held)
+                complete_inventory(dst, report, records, collections, attachments, owned, inserted, held, preserved_deletes, file_aliases)
+                for spec in available.values():
+                    if spec.get('replaceFile') and any(
+                        pdf_bundle.current_stamp(data, path) != stamp for path, stamp in spec['workingStamps'].items()
+                    ):
+                        raise Problem('verification', 'Attachment changed during import: ' + spec['key'])
+                if versioned:
+                    dst.execute('UPDATE web_clock SET batch=NULL WHERE id=1')
+                if before_commit:
+                    before_commit()
                 dst.commit()
             except BaseException:
-                # Remove files exclusively created by this attempt before releasing its DB write lock.
-                for path in created:
-                    path.unlink(missing_ok=True)
-                dst.rollback()
+                # A NAS editor can replace or edit a published file before the transaction commits.
+                try:
+                    for relative, published in created:
+                        with pdf_naming.parent_fd(data, relative) as (fd, name):
+                            current = pdf_naming.entry(fd, name)
+                            if current and pdf_bundle.stamp(current) == pdf_bundle.stamp(published):
+                                os.unlink(name, dir_fd=fd)
+                                os.fsync(fd)
+                finally:
+                    dst.rollback()
+                created.rolled_back = True
                 raise
+            finally:
+                pdf_bundle.recover_stages(dst, data)
+        pdf_bundle.clean_archives(dst, data)
+        for key, spec in available.items():
+            if 'bundleTemp' in spec and key not in held and not spec.get('fileHold'):
+                pdf_bundle.place_companions(dst, data, file_aliases.get(key, key))
         shared.finish_pdf_naming(dst, data, attachments, {match['target'] for match in matches.values()})
         return report
 
@@ -1004,10 +1327,15 @@ def main():
     parser.add_argument('command', choices=('scan', 'import'))
     for name in ('source', 'data', 'manifest', 'report'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--group-channel', action='store_true')
     args = parser.parse_args()
     try:
         manifest = json.loads(args.manifest.read_text())
-        result = execute(args.command, args.source, args.data, manifest)
+        from directory_import_groups import request_access
+        reviewed = manifest.get('reviewedGroups') if args.group_channel else None
+        result = execute(args.command, args.source, args.data, manifest,
+                         group_access=request_access if args.group_channel else None, reviewed_groups=reviewed,
+                         scratch=Path(os.environ['ZOTPUB_IMPORT_SCRATCH']) if 'ZOTPUB_IMPORT_SCRATCH' in os.environ else None)
     except Problem as exc:
         output_json(args.report, dict(error=str(exc), code=exc.code))
         return 1
@@ -1033,6 +1361,7 @@ def main():
     output_json(args.report, result)
     if args.command == 'import':
         summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing', 'duplicateResults')}
+        summary['excludedLibraries'] = result.get('excludedLibraries', [])
         output_json(Path(str(args.report) + '.summary.json'), summary)
     return 0
 

@@ -2,9 +2,9 @@ import type { TestContext } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { openLibrary } from '../library.ts';
 import { webWrite } from '../web-write.ts';
@@ -13,7 +13,7 @@ import { createZoteroSync } from '../zotero-sync.ts';
 import { attachmentSync } from '../zotero-files.ts';
 import { type Fields } from '../zotero-client.ts';
 
-function mockZotero() {
+export function mockZotero() {
   const items = new Map<string, Fields>(),
     collections = new Map<string, Fields>(),
     files = new Map<string, Buffer>();
@@ -32,6 +32,7 @@ function mockZotero() {
   const writes: string[] = [];
   const rejectOnce = new Set<string>(), rejectAlways = new Set<string>();
   const prefix = '--zotero-test\r\n', suffix = '\r\n--zotero-test--\r\n';
+  let fileAccess = true;
   const fetcher = async (input: any, opts: RequestInit = {}) => {
     const url = new URL(input), h = new Headers(opts.headers);
     if (url.hostname === 'storage.example') {
@@ -54,7 +55,7 @@ function mockZotero() {
       return Response.json({
         userID: account,
         username: 'researcher',
-        access: { user: { library: true, notes: true, write: true, files: true } },
+        access: { user: { library: true, notes: true, write: true, files: fileAccess } },
       });
     }
     const [, , user, kind, key, resource] = url.pathname.split('/');
@@ -180,6 +181,7 @@ function mockZotero() {
       items.delete(key);
       version++;
     },
+    setFileAccess: (allowed: boolean) => { fileAccess = allowed; },
     setAccount: (id: number) => {
       account = id;
     },
@@ -194,8 +196,8 @@ function mockZotero() {
     },
   };
 }
-export function fixture(t: TestContext, files = false, interval = 86400000) {
-  const dir = mkdtempSync(join(tmpdir(), 'zotpub-sync-')), db = openLibrary(dir), cloud = mockZotero();
+export function fixture(t: TestContext, files = false, interval = 86400000, cloud = mockZotero()) {
+  const dir = mkdtempSync(join(tmpdir(), 'zotpub-sync-')), db = openLibrary(dir);
   const config = { apiKey: 'fixture', files };
   let afterWrite: (() => Promise<void>) | undefined;
   type Hook = {
@@ -277,10 +279,50 @@ export function fixture(t: TestContext, files = false, interval = 86400000) {
   };
 }
 
+export function savedFile(f: ReturnType<typeof fixture>, source: string) {
+  const copies = f.db.prepare('SELECT sibling FROM zotero_sync_file_copies WHERE source=?').all(source);
+  assert.equal(copies.length,1, 'one saved NAS version');
+  const key = String(copies[0].sibling), row = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key);
+  assert.ok(row);
+  return { key, path:join(f.dir,String(row.path)), bytes:readFileSync(join(f.dir,String(row.path))) };
+}
+
 const script = (name: string) => fileURLToPath(new URL('../../scripts/' + name, import.meta.url));
 export function python(name: string, args: string[]) {
   return execFileSync('python3', [script(name), ...args], {
     encoding: 'utf8',
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
   });
+}
+
+export async function browserImport(
+  f: ReturnType<typeof fixture>,
+  source: string,
+  renameSourceFiles: boolean,
+  deduplicateImports: boolean,
+  afterScan?: () => Promise<void>,
+) {
+  const manifest = join(f.dir, 'manifest.json'), report = join(f.dir, 'report.json');
+  const files = readdirSync(source, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map(
+    (e) => {
+      const path = join(e.parentPath, e.name);
+      return { path: relative(source, path), size: statSync(path).size };
+    },
+  );
+  const options = { files, resolutions: {}, allowMissing: true, renameSourceFiles, deduplicateImports };
+  writeFileSync(manifest, JSON.stringify(options));
+  const args = ['--data', f.dir, '--source', source, '--manifest', manifest, '--report', report];
+  python('directory_import.py', ['scan', ...args]);
+  const reviewed = JSON.parse(readFileSync(report, 'utf8')).duplicates;
+  if (afterScan) await afterScan();
+  writeFileSync(
+    manifest,
+    JSON.stringify({
+      ...options,
+      duplicateReview: Object.fromEntries(
+        reviewed.map((r: any) => [r.key, { target: r.target, fields: Object.keys(r.fields) }]),
+      ),
+    }),
+  );
+  python('directory_import.py', ['import', ...args]);
 }

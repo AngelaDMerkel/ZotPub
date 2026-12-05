@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { connector } from './connector.ts';
+import { connector, initializeConnector } from './connector.ts';
+import { webEntity } from './web-read.ts';
+import { ensureWebVersions } from './web-versions.ts';
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'nas-connector-test-'));
@@ -24,11 +27,11 @@ function fixture() {
       dir,
     );
   }
-  function upload(action: string, id: string, metadata: unknown, body: string) {
+  function upload(action: string, id: string, metadata: unknown, body: string, mime = 'application/pdf') {
     return connector(
       new Request('http://nas/connector/' + action + '?sessionID=' + id, {
         method: 'POST',
-        headers: { 'X-Metadata': JSON.stringify(metadata), 'Content-Type': 'application/pdf' },
+        headers: { 'X-Metadata': JSON.stringify(metadata), 'Content-Type': mime },
         body,
       }),
       db,
@@ -81,18 +84,21 @@ test('Connector saves citations, target changes and browser-supplied bytes exact
   };
   assert.equal((await post('updateSession', changed)).status, 200);
   assert.equal((await post('updateSession', changed)).status, 200);
-  const noteKey = db.prepare("SELECT json_extract(data,'$.notes[0].key') AS key FROM items").get()?.key;
+  const parent = String(db.prepare("SELECT item_id FROM connector_items WHERE source='source1'").get()?.item_id);
+  const noteKey = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()?.note_key);
   assert.match(String(noteKey), /^[A-Z0-9]{8}$/);
-  assert.equal(db.prepare('SELECT version FROM items').get()?.version, 2);
+  assert.equal(db.prepare('SELECT version FROM items WHERE id=?').get(parent)?.version, 2);
   assert.equal(db.prepare('SELECT collection_id FROM memberships').get()?.collection_id, 'BBBBBBBB');
   assert.equal((await (await post('getSelectedCollection', {})).json()).id, 'CBBBBBBBB');
   assert.equal((await post('updateSession', { ...changed, note: 'Edited observation' })).status, 200);
-  assert.equal(db.prepare("SELECT json_extract(data,'$.notes[0].key') AS key FROM items").get()?.key, noteKey);
+  assert.equal(db.prepare('SELECT note_key FROM connector_promoted_notes').get()?.note_key, noteKey);
+  assert.equal(webEntity(db, 'items', noteKey)?.data.note, 'Edited observation');
   assert.equal((await post('updateSession', { ...changed, target: 'L1', tags: [], note: '' })).status, 200);
   assert.equal(db.prepare('SELECT count(*) AS n FROM memberships').get()?.n, 0);
-  const item = JSON.parse(db.prepare('SELECT data FROM items').get()!.data as string);
+  const item = JSON.parse(db.prepare('SELECT data FROM items WHERE id=?').get(parent)!.data as string);
   assert.deepEqual(item.tags, [{ tag: 'bird' }]);
-  assert.deepEqual(item.notes, []);
+  assert.equal('notes' in item, false);
+  assert.equal(webEntity(db, 'items', noteKey)?.data.deleted, 1);
   const metadata = {
     id: 'att1',
     parentItemID: 'source1',
@@ -111,6 +117,7 @@ test('Connector saves citations, target changes and browser-supplied bytes exact
     'Café PDF',
   );
   assert.equal(readFileSync(join(dir, stored.path as string), 'utf8'), pdf);
+  assert.equal(webEntity(db, 'items', String(stored.id))?.data.md5, createHash('md5').update(pdf).digest('hex'));
   assert.equal((await upload('saveAttachment', 'missing', metadata, pdf)).status, 400);
   assert.equal(
     (await upload('saveAttachment', 'sess-1', { ...metadata, parentItemID: 'missing' }, pdf)).status,
@@ -118,6 +125,131 @@ test('Connector saves citations, target changes and browser-supplied bytes exact
   );
   assert.equal((await post('updateSession', { ...changed, target: 'Cunknown' })).status, 400);
   assert.equal(db.prepare('SELECT count(*) AS n FROM memberships').get()?.n, 0);
+});
+
+test('browser capture stores translator notes and link-only attachments as independent children', async t => {
+  const { db, post, upload, dir, close } = fixture();
+  t.after(close);
+  const link = { id: 'link', parentItem: 'ref', title: 'Supplement', snapshot: false, mimeType: 'application/pdf', url: 'https://example.org/supplement' };
+  const save = { sessionID: 'capture', items: [{
+    id: 'ref', itemType: 'book', title: 'Reference',
+    notes: ['Plain note', { note: '<p>Tagged note</p>', tags: [{ tag: 'research', type: 1 }] }],
+    attachments: [link, { id: 'file', title: 'File', url: 'https://example.org/file.pdf' }],
+  }] };
+  assert.equal((await post('saveItems', save)).status, 201);
+  const owner = String(db.prepare('SELECT item_id FROM connector_items').get()?.item_id);
+  const childKeys = () => db.prepare("SELECT id FROM items WHERE data->>'$.parentItem'=? ORDER BY rowid").all(owner)
+    .map(row => String(row.id));
+  const keys = childKeys();
+  assert.equal(keys.length, 3);
+  assert.equal((await post('saveItems', save)).status, 201);
+  assert.deepEqual(childKeys(), keys);
+  assert.equal(webEntity(db, 'items', keys[0])?.data.note, 'Plain note');
+  const tagged = webEntity(db, 'items', keys[1])?.data;
+  assert.equal(tagged?.note, '<p>Tagged note</p>');
+  assert.deepEqual(tagged?.tags, [{ tag: 'research', type: 1 }]);
+  const attachment = webEntity(db, 'items', keys[2]);
+  assert.deepEqual(
+    [attachment?.data.linkMode, attachment?.data.title, attachment?.data.contentType, attachment?.data.url],
+    ['linked_url', 'Supplement', 'application/pdf', link.url],
+  );
+  assert.equal(attachment?.links.enclosure, undefined);
+  assert.equal(Object.hasOwn(JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get(owner)?.data)), 'attachments'), false);
+  const binary = { ...link, parentItemID: 'ref' };
+  assert.equal((await upload('saveAttachment', 'capture', binary, '%PDF-1.7')).status, 201);
+  assert.equal((await upload('saveAttachment', 'capture', binary, '%PDF-1.7')).status, 201);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, 0);
+  const real = { ...binary, id: 'file', url: save.items[0].attachments[1].url };
+  assert.equal((await upload('saveAttachment', 'capture', real, '%PDF-1.7')).status, 201);
+  const stored = db.prepare('SELECT * FROM attachments').get()!;
+  assert.equal(stored.item_id, owner);
+  assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), '%PDF-1.7');
+  assert.equal((await post('updateSession', { sessionID: 'capture', target: 'CAAAAAAAA' })).status, 200);
+  assert.deepEqual(db.prepare('SELECT item_id FROM memberships').all().map(row => row.item_id), [owner]);
+});
+
+test('the EPUB download basename is preserved separately from the translator title', async t => {
+  const { db, post, upload, dir, close } = fixture();
+  t.after(close);
+  await post('saveItems', { sessionID: 'ebook', items: [{ id: 'ref', itemType: 'book', title: 'Book' }] });
+  const metadata = { id: 'supplement', parentItemID: 'ref', url: 'https://example.org/Supplement%20B.EPUB?download', title: 'Full Text' };
+  assert.equal((await upload('saveAttachment', 'ebook', metadata, 'EPUB bytes', 'application/epub+zip')).status, 201);
+  const stored = db.prepare('SELECT * FROM attachments').get()!;
+  assert.equal(stored.name, 'Supplement B.EPUB');
+  assert.equal(webEntity(db, 'items', String(stored.id))?.data.title, 'Full Text');
+  assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), 'EPUB bytes');
+});
+
+test('capture retains filenames, media types and primary hashes across attachment retries', async t => {
+  const { db, post, upload, dir, close } = fixture();
+  t.after(close);
+  await post('saveItems', { sessionID: 'supp', items: [{ id: 'ref', itemType: 'book', title: 'Book' }] });
+  const cases = [
+    ['Tables.DOCX', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['Slides.PpTx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    ['Figure.PNG', 'image/png'], ['Audio.MP3', 'audio/mpeg'],
+    ['Data.unknown-format', 'application/x-research'], ['README', 'application/octet-stream'],
+    ['Résumé.DOCX', 'application/octet-stream', '=?UTF-8?Q?R=C3=A9sum=C3=A9.DOCX?='],
+    ['Protocol.HTM', 'text/html'], ['Supplement.docx', 'application/octet-stream', '../unsafe'],
+  ];
+  for (const [name, mime, filename] of cases) {
+    const url = filename?.startsWith('=?') ? 'https://example.org/download.php?id=1' :
+      'https://example.org/' + encodeURIComponent(name) + '?download';
+    const meta = { id: name, parentItemID: 'ref', url, title: 'Appendix', filename };
+    const bytes = 'Contents of ' + name;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal((await upload('saveAttachment', 'supp', meta, bytes, mime)).status, 201);
+    }
+    const stored = db.prepare('SELECT * FROM attachments WHERE name=?').get(name);
+    assert.ok(stored, name);
+    const item = webEntity(db, 'items', String(stored.id))!.data;
+    assert.deepEqual([item.filename, item.title, item.contentType, item.md5],
+      [name, 'Appendix', mime, createHash('md5').update(bytes).digest('hex')]);
+    assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), bytes);
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, cases.length);
+});
+
+test('startup repairs older capture children while retaining reserved keys and prior session fingerprints', async t => {
+  const { db, post, upload, close } = fixture();
+  t.after(close);
+  const old = { itemType: 'book', title: 'Older capture', notes: [
+    'Unkeyed translator note', { key: 'STABLE01', note: 'Existing note' }, { key: 'POPUP001', note: 'Old popup draft' },
+  ], attachments: [
+    { id: 'link', parentItem: 'ref', snapshot: false, url: 'https://example.org/related' },
+    { id: 'invalid', snapshot: false }, { id: 'snap', snapshot: true, url: 'https://example.org/snapshot' },
+  ] };
+  const fingerprint = createHash('sha256').update(JSON.stringify(['items', [{ source: 'ref', item: old }]])).digest('hex');
+  db.exec(`
+    CREATE TABLE connector_sessions (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, target TEXT NOT NULL,
+      tags TEXT NOT NULL DEFAULT '[]', note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT (unixepoch()));
+    CREATE TABLE connector_items (
+      session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
+      item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, added_tags TEXT NOT NULL DEFAULT '[]',
+      added_note TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id,source));
+    CREATE TABLE zotero_desktop_keys (kind TEXT,source TEXT,desktop TEXT NOT NULL,PRIMARY KEY(kind,source),UNIQUE(kind,desktop));
+    INSERT INTO zotero_desktop_keys VALUES('items','OLDPAPER/note/0','RESERVED');
+  `);
+  db.prepare("INSERT INTO items VALUES('OLDPAPER',?,'2026-01-01T00:00:00.000Z',1)").run(JSON.stringify(old));
+  db.prepare("INSERT INTO connector_sessions(id,fingerprint,target,note) VALUES('old',?,'L1','Old popup draft')").run(fingerprint);
+  db.exec("INSERT INTO connector_items(session_id,source,item_id,added_note) VALUES('old','ref','OLDPAPER','Old popup draft')");
+  initializeConnector(db);
+  const reservation = db.prepare("SELECT source FROM zotero_desktop_keys WHERE desktop='RESERVED'").get();
+  const adopted = String(reservation?.source);
+  assert.match(adopted, /^[A-Z0-9]{8}$/);
+  assert.equal(webEntity(db, 'items', adopted)?.data.note, 'Unkeyed translator note');
+  assert.equal(webEntity(db, 'items', 'STABLE01')?.data.note, 'Existing note');
+  const raw = JSON.parse(String(db.prepare("SELECT data FROM items WHERE id='OLDPAPER'").get()?.data));
+  assert.deepEqual(raw.attachments.map((attachment: { id: string }) => attachment.id), ['invalid', 'snap']);
+  const linked = db.prepare("SELECT id FROM items WHERE data->>'$.linkMode'='linked_url'").get();
+  assert.equal(webEntity(db, 'items', String(linked?.id))?.data.parentItem, 'OLDPAPER');
+  assert.equal((await post('saveItems', { sessionID: 'old', items: [{ id: 'ref', ...old }] })).status, 201);
+  assert.equal((await upload('saveAttachment', 'old', { id: 'link', parentItemID: 'ref' }, '%PDF')).status, 201);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, 0);
+  assert.equal((await post('updateSession', { sessionID: 'old', target: 'L1', note: 'Changed old draft' })).status, 200);
+  assert.ok(db.prepare("SELECT 1 FROM items WHERE id='POPUP001'").get());
+  assert.equal(webEntity(db, 'items', 'POPUP001')?.data.note, 'Changed old draft');
+  assert.equal(webEntity(db, 'items', 'STABLE01')?.data.note, 'Existing note');
 });
 
 test('webpage snapshot and standalone PDF saves use stable session keys', async (t) => {
@@ -129,7 +261,8 @@ test('webpage snapshot and standalone PDF saves use stable session keys', async 
   const snapshot = { ...page, snapshotContent: '<!DOCTYPE html><title>Captured</title>' };
   assert.equal((await post('saveSingleFile', snapshot)).status, 201);
   assert.equal((await post('saveSingleFile', snapshot)).status, 201);
-  const file = db.prepare('SELECT mime,path FROM attachments').get()!;
+  const file = db.prepare('SELECT name,mime,path FROM attachments').get()!;
+  assert.equal(file.name, 'Page.html');
   assert.equal(file.mime, 'text/html');
   assert.equal(readFileSync(join(dir, file.path as string), 'utf8'), snapshot.snapshotContent);
   const meta = { url: 'https://example.org/study.pdf', title: 'Study' };
@@ -163,7 +296,7 @@ test('citation import preserves translated fields, parent links, collection sele
     assert.equal(options.body, body);
     assert.deepEqual(options.headers, { 'Content-Type': 'text/plain' });
     return Response.json([
-      { key: 'TEMPKEY1', itemType: 'journalArticle', title: 'Birds', DOI: '10.1234/birds' },
+      { key: 'TEMPKEY1', itemType: 'journalArticle', title: 'Birds', DOI: '10.1234/birds', notes: ['Inline note'] },
       { parentItem: 'TEMPKEY1', itemType: 'note', note: '<p>Field note</p>' },
       { key: 'TEMPKEY2', itemType: 'book', title: 'Habitats' },
     ]);
@@ -177,8 +310,9 @@ test('citation import preserves translated fields, parent links, collection sele
   assert.deepEqual(await (await send(body)).json(), receipt);
   assert.equal((await send(body + 'different')).status, 409);
   assert.equal(translate.mock.callCount(), calls);
-  assert.equal(f.db.prepare('SELECT count(*) AS n FROM items').get()?.n, 3);
-  assert.equal(f.db.prepare("SELECT json_extract(data,'$.parentItem') AS parent FROM items WHERE json_extract(data,'$.itemType')='note'").get()?.parent, receipt[0].id);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM items').get()?.n, 4);
+  assert.deepEqual(f.db.prepare("SELECT data->>'$.note' AS note FROM items WHERE data->>'$.parentItem'=? ORDER BY rowid")
+    .all(receipt[0].id).map(row => row.note), ['Inline note', '<p>Field note</p>']);
   assert.equal(JSON.parse(String(f.db.prepare('SELECT data FROM items WHERE id=?').get(receipt[0].id)?.data)).DOI, '10.1234/birds');
   assert.equal((await f.post('updateSession', { sessionID: 'import-1', target: 'CAAAAAAAA' })).status, 200);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM memberships').get()?.n, 2);
@@ -268,4 +402,30 @@ test('upstream translation server imports bibliography files through the connect
       assert.equal(link.url, 'https://example.org/article.pdf');
     }
   }
+});
+
+test('the Connector drops trashed destinations, including nested collections and in-flight imports', async t => {
+  const f = fixture();
+  t.after(f.close);
+  ensureWebVersions(f.db);
+  await f.post('saveItems', { sessionID: 'one', items: [{ id: '1', itemType: 'book', title: 'First' }] });
+  await f.post('updateSession', { sessionID: 'one', target: 'CBBBBBBBB' });
+  const translate = t.mock.method(globalThis, 'fetch', async () => {
+    f.db.exec(`INSERT INTO web_collection_data VALUES('AAAAAAAA','{"deleted":1}')`);
+    return Response.json([{ key: 'BOOK', itemType: 'book', title: 'Deferred' }]);
+  });
+  const response = await connector(new Request('http://local/connector/import?session=deferred', {
+    method: 'POST', body: 'sample',
+  }), f.db, f.dir);
+  translate.mock.restore();
+  assert.equal(response.status, 409);
+  assert.equal(f.db.prepare("SELECT 1 FROM connector_sessions WHERE id='deferred'").get(), undefined);
+  const selected = await (await f.post('getSelectedCollection', {})).json();
+  assert.equal(selected.id, null);
+  assert.deepEqual(selected.targets.map((v: { id: string }) => v.id), ['L1', 'CZZZZZZZZ']);
+  assert.equal((await f.post('updateSession', { sessionID: 'one', target: 'CBBBBBBBB' })).status, 400);
+  await f.post('saveItems', { sessionID: 'two', items: [{ id: '2', itemType: 'book', title: 'Second' }] });
+  assert.equal(f.db.prepare("SELECT target FROM connector_sessions WHERE id='two'").get()?.target, 'L1');
+  f.db.exec("DELETE FROM web_collection_data WHERE key='AAAAAAAA'");
+  assert.equal((await (await f.post('getSelectedCollection', {})).json()).id, 'CBBBBBBBB');
 });

@@ -1,0 +1,43 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { changeFeed } from './changes.ts';
+import { retryFileCleanup } from './managed-files.ts';
+import { createPdfNaming } from './pdf-naming.ts';
+import { migratePdfBundles } from './pdf-bundle.ts';
+import { automaticMerges } from './automatic-merge.ts';
+import { createDesktopExports } from './desktop-export.ts';
+import { attachmentSync, recoverSyncParts } from './zotero-files.ts';
+import { createZoteroSync } from './zotero-sync.ts';
+import type { SyncConfig } from './zotero-client.ts';
+
+export async function libraryRuntime(db: DatabaseSync, root: string, config: SyncConfig | undefined,
+  options: NonNullable<Parameters<typeof createZoteroSync>[3]> = {}, canMerge = () => true) {
+  let stopped = false, timer: NodeJS.Timeout | undefined, recovery: Promise<void> | undefined;
+  async function recover() {
+    try { if (await recoverSyncParts(db,root)) return; }
+    catch (error) { console.warn('Staged transfer recovery pending:', (error as Error).message.slice(0,400)); }
+    if (!stopped) {
+      timer = setTimeout(() => { recovery = recover(); },60_000);
+      timer.unref();
+    }
+  }
+  retryFileCleanup(db,root);
+  await recover();
+  const naming = await createPdfNaming(db,root);
+  try { await migratePdfBundles(root); }
+  catch (error) { console.warn('Working file migration pending:',(error as Error).message.slice(0,400)); }
+  const flush = async () => { retryFileCleanup(db,root); await naming.flush(); };
+  await flush();
+  const exports = await createDesktopExports(root,config?.groupID ? '/groups/' + config.groupID + '/api/desktop-exports' : undefined);
+  const events = changeFeed(db);
+  const merge = automaticMerges(db,root,flush,3000,canMerge);
+  const sync = createZoteroSync(db,root,config,{...options, files:attachmentSync(db,root),afterWrite:flush});
+  return { db,dataDir:root,naming,events,desktopExports:exports,zoteroSync:sync,
+    async close() {
+      stopped = true;
+      clearTimeout(timer);
+      events.close();
+      await Promise.all([exports.close(), merge.close(), sync?.close(),recovery]);
+    },
+  };
+}
+export type LibraryRuntime = Awaited<ReturnType<typeof libraryRuntime>>;

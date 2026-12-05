@@ -19,7 +19,7 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
   const store = useStore();
   const allowed = useSelector(state => {
     const { libraryKey, isTrash, itemKeys: keys } = state.current;
-    if (libraryKey !== state.config.defaultLibraryKey || isTrash || keys.length < 2 || keys.length > 100 ||
+    if (!(libraryKey === state.config.defaultLibraryKey || /^g[1-9]\d*$/.test(libraryKey)) || isTrash || keys.length < 2 || keys.length > 100 ||
         state.config.libraries.find(library => library.key === libraryKey)?.isReadOnly) return false;
     const items = state.libraries[libraryKey]?.dataObjects;
     return keys.every(key => {
@@ -41,7 +41,7 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
       direction: sortColumn?.sort?.toLowerCase() || 'asc',
     };
     dispatch(toggleModal(MERGE_ITEMS, true, {
-      keys: queryOrder ? keys : listed, queryOrder, inDuplicates: state.current.isDuplicates,
+      libraryKey: state.current.libraryKey, keys: queryOrder ? keys : listed, queryOrder, inDuplicates: state.current.isDuplicates,
     }));
   }
 
@@ -63,9 +63,8 @@ function fieldOptions(records, field) {
   return values;
 }
 
-function MergeReview({ keys, queryOrder, inDuplicates, close }) {
+function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
   const dispatch = useDispatch();
-  const libraryKey = useSelector(state => state.current.libraryKey);
   const compact = useSelector(state => state.device.isTouchOrSmall);
   const { itemTypeFields, mappings } = useSelector(state => state.meta);
   const [records, setRecords] = useState([]);
@@ -84,7 +83,7 @@ function MergeReview({ keys, queryOrder, inDuplicates, close }) {
       setRecords([]);
       setChoices({});
       try {
-        const result = await request('/zapi/users/1/items?' + params, 'GET', controller.signal);
+        const result = await request('/zapi/users/1/items?' + params, 'GET', controller.signal, undefined, undefined, libraryKey);
         const byKey = new Map(result.map(({ data }) => [data.key, data]));
         const selected = keys.map(key => byKey.get(key));
         if (!selected.every(item => isRegularItem(item) && !item.parentItem && item.itemType === selected[0]?.itemType)) {
@@ -97,7 +96,7 @@ function MergeReview({ keys, queryOrder, inDuplicates, close }) {
     }
     load();
     return () => controller.abort();
-  }, [keys, queryOrder, attempt]);
+  }, [keys, queryOrder, attempt, libraryKey]);
 
   const ordered = [...records.filter(record => record.key === keep), ...records.filter(record => record.key !== keep)];
   const type = ordered[0]?.itemType;
@@ -129,7 +128,7 @@ function MergeReview({ keys, queryOrder, inDuplicates, close }) {
       const result = await request('/api/items/merge', 'POST', undefined, {
         items: ordered.map(({ key, version }) => ({ key, version })), fields: choices,
         ...(inDuplicates && { preserveAttachmentMetadata: true }),
-      });
+      }, undefined, libraryKey);
       dispatch(remoteLibraryUpdate(libraryKey, result.version));
       dispatch(triggerSelectMode(false));
       if (inDuplicates) dispatch({ type: 'NAS_REFRESH_DUPLICATES' });
@@ -190,5 +189,5 @@ function MergeReview({ keys, queryOrder, inDuplicates, close }) {
 export default function MergeDialog() {
   const dispatch = useDispatch();
   const modal = useSelector(state => state.modal);
-  return modal.id === MERGE_ITEMS && <MergeReview keys={modal.keys} queryOrder={modal.queryOrder} inDuplicates={modal.inDuplicates} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
+  return modal.id === MERGE_ITEMS && <MergeReview libraryKey={modal.libraryKey} keys={modal.keys} queryOrder={modal.queryOrder} inDuplicates={modal.inDuplicates} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
 }

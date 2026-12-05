@@ -45,7 +45,7 @@
  	const apiKey = useSelector(state => state.config.apiKey);
  	const streamingApiUrl = useSelector(state => state.config.streamingApiUrl);
 +	const nasChangesUrl = useSelector(state => state.config.nasChangesUrl);
-+	const defaultLibraryKey = useSelector(state => state.config.defaultLibraryKey);
++	const selectedLibraryKey = useSelector(state => state.current.libraryKey || state.config.defaultLibraryKey);
  	const externalLibraries = useSelector(state => state.config.libraries).filter(l => l.isExternal);
  	const ws = useRef(null);
  	const isTearDown = useRef(false);
@@ -54,18 +54,18 @@
  		}
  	}, []);
 +	useEffect(() => {
-+		if (!nasChangesUrl || !defaultLibraryKey) return;
-+		const url = new URL(nasChangesUrl, window.location.origin);
++		if (!nasChangesUrl || !/^(?:u1|g[1-9]\d*)$/.test(selectedLibraryKey)) return;
++		const url = new URL(selectedLibraryKey[0] === 'g' ? '/groups/' + selectedLibraryKey.slice(1) + nasChangesUrl : nasChangesUrl, window.location.origin);
 +		if (url.origin !== window.location.origin) return;
 +		const changes = new EventSource(url);
 +		changes.onmessage = event => {
 +			const version = Number(event.data);
 +			if (Number.isSafeInteger(version) && version > 0) {
-+				dispatch(remoteLibraryUpdate(defaultLibraryKey, version));
++				dispatch(remoteLibraryUpdate(selectedLibraryKey, version));
 +			}
 +		};
 +		return () => changes.close();
-+	}, [nasChangesUrl, defaultLibraryKey, dispatch]);
++	}, [nasChangesUrl, selectedLibraryKey, dispatch]);
  	return null;
  }
  
@@ -101,3 +101,83 @@
  
  (async () => {
      const citeprocJSPath = join(ROOT, 'src', 'static', 'js', 'citeproc.js');
+--- a/src/js/component/reader.jsx
++++ b/src/js/component/reader.jsx
+@@ -37,6 +37,7 @@
+ 	'text/html': 'scrollYPercent'
+ };
+ 
++import { snapshotReaderData } from '../common/nas-snapshot-reader';
+ import DiffWorker from 'web-worker:../diff.worker';
+ 
+ const cloneData = (data) => typeof structuredClone === 'function' ? structuredClone(data) : data.slice(0);
+@@ -319,6 +320,7 @@
+ 			type: READER_CONTENT_TYPES[attachmentItem.contentType],
+ 			data: {
+ 				buf: new Uint8Array(cloneData(state.data)),
++				...snapshotReaderData(attachmentItem.contentType, url, iframeRef.current.contentDocument),
+ 				baseURI: new URL('/', window.location).toString()
+ 			},
+ 			annotations: [...processedAnnotations, ...state.importedAnnotations],
+@@ -384,7 +386,7 @@
+ 		annotations, attachmentItem, attachmentKey, colorScheme, currentUserSlug, darkTheme, dispatch,
+ 		getProcessedAnnotations, handleChangeViewState, handleResizeSidebar, handleToggleSidebar, isGroup,
+ 		isReadOnly, isReaderSidebarOpen, lightTheme, location, locationValue, readerSidebarWidth, state.data,
+-		state.importedAnnotations, state.viewState, customThemes
++		state.importedAnnotations, state.viewState, customThemes, url
+ 	]);
+ 
+ 	const handleOnBeforeUnload = useCallback(() => {
+--- a/src/js/common/mime.js
++++ b/src/js/common/mime.js
+@@ -74,4 +74,20 @@
+ 	return '';
+ };
+ 
+-export { extensionLookup, sniffForMIMEType };
++// File.type may be empty for files the operating system does not recognize.
++// A supplied format distinguishes ZIP-based documents and legacy Office files
++// whose containers share magic bytes.
++const attachmentMIMEType = ({ file, fileName, contentType }) => {
++	if (contentType && contentType !== 'application/octet-stream') return contentType;
++	const extension = fileName?.split('.').pop().toLowerCase();
++	const byExtension = {
++		epub: 'application/epub+zip', pdf: 'application/pdf', html: 'text/html', htm: 'text/html',
++		docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
++		xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
++		pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
++	};
++	return (fileName?.includes('.') && Object.hasOwn(byExtension, extension) && byExtension[extension])
++		|| sniffForMIMEType(file) || 'application/octet-stream';
++};
++
++export { attachmentMIMEType, extensionLookup, sniffForMIMEType };
+--- a/src/js/actions/items-write.js
++++ b/src/js/actions/items-write.js
+@@ -9,7 +9,7 @@
+ import { getFilesData } from '../common/event';
+ import { getToggledTags, TOGGLE_TOGGLE } from '../common/tags';
+ import { parseDescriptiveString } from '../common/format';
+-import { sniffForMIMEType } from '../common/mime';
++import { attachmentMIMEType } from '../common/mime';
+ import { READER_CONTENT_TYPES } from '../constants/reader';
+ 
+ import {
+@@ -1792,7 +1792,7 @@
+ 			const attachmentItems = filesData.map(fd => ({
+ 				...attachmentTemplate,
+ 				collections: collection ? [collection] : [],
+-				contentType: sniffForMIMEType(fd.file) || fd.contentType,
++				contentType: attachmentMIMEType(fd),
+ 				filename: fd.fileName,
+ 				parentItem: parentItem || false,
+ 				title: fd.fileName,
+@@ -1869,7 +1869,7 @@
+ const updateAttachment = (attachmentKey, fd, libraryKey) => {
+ 	return async (dispatch) => {
+ 		const patch = {
+-			contentType: sniffForMIMEType(fd.file) || fd.contentType,
++			contentType: attachmentMIMEType(fd),
+ 			filename: fd.fileName,
+ 			title: fd.fileName,
+ 		};

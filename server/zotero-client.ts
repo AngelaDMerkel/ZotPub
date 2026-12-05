@@ -3,10 +3,26 @@ import { readFileSync } from 'node:fs';
 import type { WebKind } from './web-versions.ts';
 
 export type Fields = Record<string, any>;
-export type RemoteObject = { key: string; version: number; data: Fields };
+export type RemoteObject = { key: string; version: number; data: Fields; links?: { attachment?: { href?: string } } };
 export type RemoteLibrary = Record<WebKind, Map<string, RemoteObject>>;
 export type Progress = (phase: string, done: number, total: number) => void;
-export type SyncConfig = { apiKey: string; files: boolean };
+export type SyncConfig = { apiKey: string; files: boolean; groupID?: number; groupMode?: 'read-only' | 'two-way' };
+export type GroupPermissions = { read: boolean; write: boolean; filesRead: boolean; filesWrite: boolean };
+export type VerifiedGroup = { id: number; name: string; version: number; permissions: GroupPermissions };
+export const noGroupAccess = (): GroupPermissions => ({ read: false, write: false, filesRead: false, filesWrite: false });
+
+/** Group key grants and the user's live group role independently restrict access. */
+export function groupPermissions(access: Fields | undefined, group: Fields, userID: number): GroupPermissions {
+  const role = (list: unknown) => Array.isArray(list) && list.includes(userID);
+  const admin = group.owner === userID || role(group.admins);
+  const member = admin || role(group.members);
+  const grant = access?.groups?.[group.id] ?? access?.groups?.all;
+  const read = !!(userID > 0 && member && grant?.library === true && group.libraryReading !== 'none');
+  const write = read && grant?.write === true && (admin || group.libraryEditing === 'members');
+  const filesRead = read && ['members','admins'].includes(group.fileEditing) && grant?.files !== false;
+  const filesWrite = write && filesRead && (admin || group.fileEditing === 'members');
+  return { read, write, filesRead, filesWrite };
+}
 
 export function syncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig | undefined {
   let apiKey = env.ZOTERO_API_KEY?.trim();
@@ -18,7 +34,7 @@ export function syncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig | u
     }
   }
   if (!apiKey) return;
-  return { apiKey, files: env.ZOTERO_SYNC_ATTACHMENT_FILES?.trim().toLowerCase() === 'true' };
+  return { apiKey, files: !['false', '0', 'off', 'no'].includes(env.ZOTERO_SYNC_ATTACHMENT_FILES?.trim().toLowerCase() || '') };
 }
 
 export const validKey = (key: unknown): key is string =>
@@ -42,29 +58,68 @@ export function revision(response: Response) {
   return Number(value);
 }
 
+function withCreatorNameFields(record: Fields) {
+  if (!Array.isArray(record.creators)) return record;
+  return {
+    ...record,
+    creators: record.creators.map((creator: Fields) => {
+      // Zotero requires both name fields in two-field mode, even for a mononym.
+      if (!creator || typeof creator !== 'object' || 'name' in creator) return creator;
+      if (typeof creator.lastName === 'string' && !('firstName' in creator)) {
+        return { ...creator, firstName: '' };
+      }
+      if (typeof creator.firstName === 'string' && !('lastName' in creator)) {
+        return { ...creator, lastName: '' };
+      }
+      return creator;
+    }),
+  };
+}
+
 export class ZoteroClient {
   readonly config: SyncConfig;
   readonly signal: AbortSignal;
   readonly fetcher: typeof fetch;
   userID = 0;
   username = '';
+  filesEnabled = false;
+  filesWritable = false;
+  groupPermissions = noGroupAccess();
+  private access: Fields | undefined;
   waitUntil = 0;
 
   constructor(config: SyncConfig, signal: AbortSignal, fetcher = fetch) {
-    this.config = config;
+    if (config.groupID !== undefined && (!Number.isSafeInteger(config.groupID) || config.groupID < 1)) {
+      throw new Error('A positive Zotero group ID is required.');
+    }
+    this.config = { ...config };
     this.signal = signal;
     this.fetcher = fetcher;
   }
 
   async request(path: string, init: RequestInit = {}, allowRedirect = false) {
+    const scope = this.config.groupID ? '/groups/' + this.config.groupID : '/users/' + this.userID;
+    const url = new URL('https://api.zotero.org' + scope + path);
+    if (!this.userID || !url.pathname.startsWith(scope + '/') || !/^\/(items|collections)(?:[/?]|$)/.test(path)) {
+      throw new Error('Invalid Zotero library request.');
+    }
+    const file = /^\/items\/[^/?]+\/file(?:[?]|$)/.test(path);
+    const write = !['GET', 'HEAD'].includes(init.method || 'GET');
+    if (this.config.groupID && (!this.groupPermissions.read || (write && !this.groupPermissions.write) ||
+        (file && !(write ? this.filesWritable : this.filesEnabled)))) {
+      throw new CloudError(403, 'This Zotero group does not grant the requested library or file access.');
+    }
+    return this.apiRequest(url.pathname + url.search, init, allowRedirect);
+  }
+
+  private async apiRequest(path: string, init: RequestInit = {}, allowRedirect = false) {
     if (this.waitUntil > Date.now()) {
       await delay(this.waitUntil - Date.now(), undefined, { signal: this.signal });
     }
     const headers = new Headers(init.headers);
     headers.set('Zotero-API-Key', this.config.apiKey);
     headers.set('Zotero-API-Version', '3');
-    const prefix = path === '/keys/current' ? '' : '/users/' + this.userID;
-    const res = await this.fetcher('https://api.zotero.org' + prefix + path, {
+    const res = await this.fetcher('https://api.zotero.org' + path, {
       ...init,
       headers,
       redirect: 'manual',
@@ -96,20 +151,71 @@ export class ZoteroClient {
     );
   }
 
-  async identify() {
-    const data = await (await this.request('/keys/current')).json();
-    const access = data.access?.user;
-    if (
-      !Number.isSafeInteger(data.userID) || data.userID < 1 || !access?.library || !access.write ||
-      !access.notes
-    ) {
-      throw new CloudError(403, 'The key needs personal library, notes and write access.');
+  async identifyAccount(expectedAccount?: number) {
+    this.groupPermissions = noGroupAccess();
+    this.filesEnabled = this.filesWritable = false;
+    const data = await (await this.apiRequest('/keys/current')).json();
+    if (!Number.isSafeInteger(data.userID) || data.userID < 1) throw new CloudError(403, 'Invalid Zotero account.');
+    if (expectedAccount && data.userID !== expectedAccount) {
+      throw new CloudError(403, 'The key belongs to a different Zotero account. Restore the paired account key.');
     }
-    if (this.config.files && !access.files) {
-      throw new CloudError(403, 'Attachment sync needs file access on the Zotero key.');
-    }
+    this.access = data.access;
     this.userID = data.userID;
     this.username = String(data.username || data.userID);
+  }
+
+  async identify(expectedAccount?: number) {
+    await this.identifyAccount(expectedAccount);
+    await this.verifyLibrary();
+  }
+
+  async verifyLibrary() {
+    const id = this.config.groupID;
+    if (id !== undefined) {
+      const grant = this.access?.groups?.[id] ?? this.access?.groups?.all;
+      if (grant?.library !== true) throw new CloudError(403, 'The Zotero key has no access to this group.');
+      const group = await this.readGroup(id);
+      this.groupPermissions = group.permissions;
+      if (!this.groupPermissions.read) throw new CloudError(403, 'The paired account no longer has access to this group.');
+      if (this.config.groupMode === 'read-only') {
+        this.groupPermissions = { ...this.groupPermissions, write: false, filesWrite: false };
+      }
+      this.filesEnabled = this.config.files && this.groupPermissions.filesRead;
+      this.filesWritable = this.config.files && this.groupPermissions.filesWrite;
+      return;
+    }
+    const personal = this.access?.user;
+    if (personal?.library !== true || personal.write !== true || personal.notes !== true) {
+      throw new CloudError(403, 'The key needs personal library, notes and write access.');
+    }
+    this.filesWritable = this.filesEnabled = this.config.files && personal.files === true;
+  }
+
+  private async readGroup(id: number) {
+    const row = await (await this.apiRequest('/groups/' + id)).json();
+    if (row?.id !== id || row.data?.id !== id || typeof row.data.name !== 'string' || !Number.isSafeInteger(row.version)) {
+      throw new Error('Zotero returned invalid group metadata.');
+    }
+    return { id, name: row.data.name, version: row.version, permissions: groupPermissions(this.access, row.data, this.userID) };
+  }
+
+  async verifiedGroups(): Promise<VerifiedGroup[]> {
+    if (!this.userID || this.config.groupID) throw new Error('Identify the paired account before discovering groups.');
+    if (!Object.values(this.access?.groups || {}).some(grant => (grant as Fields)?.library === true)) return [];
+    const versions = await (await this.apiRequest('/users/' + this.userID + '/groups?format=versions')).json();
+    if (!versions || typeof versions !== 'object' || Array.isArray(versions)) throw new Error('Invalid Zotero group inventory.');
+    const groups = [];
+    for (const key of Object.keys(versions)) {
+      const id = Number(key), grant = this.access?.groups?.[key] ?? this.access?.groups?.all;
+      if (!Number.isSafeInteger(id) || id < 1 || String(id) !== key || grant?.library !== true) continue;
+      try {
+        const group = await this.readGroup(id);
+        if (group.permissions.read) groups.push(group);
+      } catch (error) {
+        if (!(error instanceof CloudError) || ![403,404].includes(error.status)) throw error;
+      }
+    }
+    return groups;
   }
 
   // Read an internally consistent manifest, including Trash. A missing key in a
@@ -193,7 +299,7 @@ export class ZoteroClient {
         'If-Unmodified-Since-Version': String(version),
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(kind === 'items' ? payload.map(withCreatorNameFields) : payload),
     });
     const result = await res.json(), rows = new Map<string, RemoteObject>();
     const libraryVersion = revision(res);
@@ -234,4 +340,10 @@ export class ZoteroClient {
     if (failure) throw failure;
     return { rows, version: libraryVersion };
   }
+}
+
+export async function verifyGroupAccess(config: SyncConfig, signal: AbortSignal, fetcher = fetch) {
+  const client = new ZoteroClient({ apiKey: config.apiKey, files: config.files }, signal, fetcher);
+  await client.identifyAccount();
+  return { userID: client.userID, groups: await client.verifiedGroups() };
 }

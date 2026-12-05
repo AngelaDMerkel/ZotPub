@@ -1,6 +1,9 @@
 """Match incoming bibliographic references to the single-user NAS library."""
 
 from bisect import bisect_left
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
@@ -14,7 +17,26 @@ from pdf_naming import has_table, queue_owner_files
 CHILD_TYPES = {'note', 'attachment', 'annotation'}
 MODES = ('skip', 'fill-missing')
 SCHEMA = json.loads((Path(__file__).resolve().parents[1] / 'server' / 'web-schema.json').read_text())['itemTypes']
-ITEM_URI = re.compile(r'https?://zotero\.org/users/1/items/([A-Za-z0-9_-]+)$')
+_group = ContextVar('desktop_import_group', default=None)
+
+
+@contextmanager
+def group_scope(group):
+    previous = _group.set(group)
+    try:
+        yield
+    finally:
+        _group.reset(previous)
+
+
+def uri_scope():
+    return 'groups/' + str(_group.get()) if _group.get() else 'users/1'
+
+
+@lru_cache(maxsize=64)
+def scoped_uri(scope):
+    return re.compile(r'https?://zotero\.org/' + re.escape(scope) + r'/items/([A-Za-z0-9_-]+)$')
+
 
 
 def doi(value):
@@ -122,9 +144,12 @@ def add_collection(db, source, target, collection):
         "SELECT 1 FROM zotero_import_values WHERE source=? AND field='collections' AND value=?", (source, collection)
     ).fetchone():
         return False
-    cursor = db.execute('INSERT OR IGNORE INTO memberships SELECT ?,id FROM collections WHERE id=?', (target, collection))
+    added = db.execute('''SELECT 1 FROM collections WHERE id=? AND NOT EXISTS
+        (SELECT 1 FROM memberships WHERE item_id=? AND collection_id=?)''', (collection, target, collection)).fetchone()
+    if added:
+        db.execute('INSERT INTO library_membership_write VALUES(?,?)', (target, collection))
     remember(db, source, 'collections', [collection])
-    return cursor.rowcount > 0
+    return bool(added)
 
 
 def field_preview(value):
@@ -143,7 +168,7 @@ def desktop_owners(src):
     return owners or {'1'}
 
 
-def desktop_replacements(src, library, owners):
+def desktop_replacements(src, library, owners, *, group=None):
     """Read personal-library replacement keys in the Desktop schema."""
     history = defaultdict(set)
     if not has_table(src, 'itemRelations'):
@@ -152,10 +177,15 @@ def desktop_replacements(src, library, owners):
     for key, uri in src.execute("""SELECT i.key,r.object FROM itemRelations r JOIN items i USING(itemID)
         JOIN relationPredicates p USING(predicateID) WHERE p.predicate='dc:replaces' AND i.libraryID=?
         AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
-        match = re.fullmatch(r'https?://zotero\.org/users/(local/[A-Za-z0-9]+|[0-9]+)/items/([A-Z0-9]{8})', uri)
-        if match and match[1] in owners and match[2] != key:
-            history[key].add(match[2])
-            retired_keys.add(match[2])
+        if group:
+            match = re.fullmatch(r'https?://zotero\.org/groups/' + str(group) + r'/items/([A-Z0-9]{8})', uri)
+            prior = match[1] if match else None
+        else:
+            match = re.fullmatch(r'https?://zotero\.org/users/(local/[A-Za-z0-9]+|[0-9]+)/items/([A-Z0-9]{8})', uri)
+            prior = match[2] if match and match[1] in owners else None
+        if prior and prior != key:
+            history[key].add(prior)
+            retired_keys.add(prior)
     if retired_keys:
         # A restored note or file can still be a valid link destination in this snapshot.
         live = {key for key, in src.execute("""SELECT key FROM items WHERE libraryID=?
@@ -168,7 +198,7 @@ def desktop_replacements(src, library, owners):
 
 def include_history(data, keys):
     if keys:
-        data['relations'] = {'dc:replaces': ['http://zotero.org/users/1/items/' + k for k in sorted(keys)]}
+        data['relations'] = {'dc:replaces': ['http://zotero.org/' + uri_scope() + '/items/' + k for k in sorted(keys)]}
 
 
 class MatchIndex:
@@ -196,7 +226,7 @@ class MatchIndex:
                 self.dois[kind, identifier].add(key)
             urls = json.loads(replaced) if replaced else []
             for url in urls if isinstance(urls, list) else [urls]:
-                match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+                match = scoped_uri(uri_scope()).fullmatch(url) if isinstance(url, str) else None
                 if match:
                     self.replaced[match[1]].add(key)
         if has_table(db, 'web_deleted'):
@@ -228,7 +258,7 @@ class MatchIndex:
         # Desktop citation URIs identify their source account. Keep other libraries' links intact.
         return note_redirects(targets, owners)
 
-    def plan(self, references, *, details=True, history=None):
+    def plan(self, references, *, history=None):
         self.desktop = {}
         self.incoming = defaultdict(set)
         self.deleted_predecessors = set()
@@ -270,9 +300,9 @@ class MatchIndex:
                 identifier = doi(data.get('DOI'))
                 if identifier and self.refs.get(target) == kind and self.ref_doi.get(target, identifier) == identifier:
                     self.dois[kind, identifier].add(target)
-        return {k: match for k, data in references.items() if (match := self.match(k, data, details=details))}
+        return {k: match for k, data in references.items() if (match := self.match(k, data))}
 
-    def match(self, key, incoming, *, details=True):
+    def match(self, key, incoming):
         kind = incoming['itemType']
         if kind in CHILD_TYPES or incoming.get('parentItem'):
             return None
@@ -316,12 +346,10 @@ class MatchIndex:
         elif self.refs[target] == kind or reason in ('previous', 'merge') or (
             reason == 'key' and key in self.tracked
         ):
-            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0]) if details else {}
+            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
         else:
             return None
         baseline = key in self.legacy
-        if not details:
-            return dict(key=key, target=target, reason=reason, baseline=baseline)
         fields = {} if baseline else metadata_delta(self.db, incoming, local, key, target, self.enabled)
         return dict(key=key, target=target, reason=reason, title=local.get('title') or target,
                     incomingTitle=incoming.get('title') or key, baseline=baseline,
@@ -349,7 +377,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     key, target = match['key'], match['target']
     retired = []
     for uri in incoming.get('relations', {}).get('dc:replaces', []):
-        old = ITEM_URI.fullmatch(uri)[1]
+        old = scoped_uri(uri_scope()).fullmatch(uri)[1]
         if old != target and not db.execute('SELECT 1 FROM items WHERE id=? UNION ALL SELECT 1 FROM attachments WHERE id=?',
                                             (old, old)).fetchone():
             retired.append(old)
@@ -391,8 +419,8 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
         title = SCHEMA.get(data['itemType'], {}).get('titleField')
         if title in fields:
             data['title'] = fields[title]
-        db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?',
-                   (encode_merged(data, 'reference'), now, target))
+        db.execute('INSERT INTO library_item_write VALUES(?,?,?,0,NULL)',
+                   (target, encode_merged(data, 'reference'), now))
         if fields.keys() & {'title', 'date', 'creators', title}:
             queue_owner_files(db, target)
     if enrich and data.get('itemType') == incoming['itemType']:
@@ -412,7 +440,7 @@ def attachment_redirects(db):
         relations = json.loads(raw) if raw else {}
         urls = relations.get('dc:replaces', []) if isinstance(relations, dict) else []
         for url in urls if isinstance(urls, list) else [urls]:
-            match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+            match = scoped_uri(uri_scope()).fullmatch(url) if isinstance(url, str) else None
             if match:
                 targets[match[1]].add(key)
     occupied = 'SELECT 1 FROM items WHERE id=? UNION ALL SELECT 1 FROM attachments WHERE id=? LIMIT 1'
@@ -433,22 +461,34 @@ _NOTE_ITEM = re.compile(
     r'(?P<key>[a-z0-9_-]+)', re.I)
 
 
+@lru_cache(maxsize=64)
+def note_pattern(group):
+    if group is None:
+        return _NOTE_ITEM
+    # Explicit group URIs belong to this group only. Personal and other group links are external.
+    prefix = r'(?:https?://zotero\.org|zotero://(?:select|open-pdf))/groups/' + str(group) + '/items/'
+    encoded = r'(?:https?%3a%2f%2fzotero\.org|zotero%3a%2f%2f(?:select|open-pdf))%2fgroups%2f' + str(group) + '%2fitems%2f'
+    return re.compile('(' + prefix + '|' + encoded + r')(?P<key>[a-z0-9_-]+)', re.I)
+
+
 def note_redirects(targets, owners=('1',)):
     qualified = {(owner, key): target for owner in owners for key, target in targets.items()}
     return {**targets, **qualified}
 
 
 def link_owner(match):
+    if _group.get() is not None:
+        return None
     owner = match['user'] or match['encoded_user']
     return re.sub('%2f', '/', owner, flags=re.I) if owner else None
 
 
 def note_keys(note, owners=('1',)):
-    return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
+    return (m['key'] for m in note_pattern(_group.get()).finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
 
 
 def qualified_links(note):
-    return (m for m in _NOTE_ITEM.finditer(note or '') if link_owner(m) is not None)
+    return (m for m in note_pattern(_group.get()).finditer(note or '') if link_owner(m) is not None)
 
 
 def link_id(match):
@@ -547,7 +587,7 @@ def save_note_flags(db, key, note, flags):
 
 
 def note_account_receipts(note, owners):
-    for match in _NOTE_ITEM.finditer(note or ''):
+    for match in note_pattern(_group.get()).finditer(note or ''):
         owner = link_owner(match)
         if owner and ((owner == '1' and owner not in owners) or (owner != '1' and owner in owners)):
             yield owner + '/' + match['key']
@@ -578,7 +618,7 @@ def stored_note_targets(src, dst, library, owners, key, note, targets):
     links = {}
     original = None
     flags = iter(note_flags(dst, key, note)) if stored_order(dst, key) else None
-    for match in _NOTE_ITEM.finditer(note or ''):
+    for match in note_pattern(_group.get()).finditer(note or ''):
         item = match['key']
         owner = link_owner(match)
         local = next(flags) if flags is not None and owner is not None else None
@@ -630,7 +670,7 @@ def rewrite_note(data, redirects, flags=None):
             start, end = match.span('user' if match['user'] else 'encoded_user')
             prefix = prefix[:start-match.start()] + '1' + prefix[end-match.start():]
         return prefix + target
-    rewritten = _NOTE_ITEM.sub(replace, original)
+    rewritten = note_pattern(_group.get()).sub(replace, original)
     if rewritten == original:
         return False
     data['note'] = rewritten
@@ -646,19 +686,27 @@ def rewrite_stored_note(db, data, redirects, owner, *, embedded=False):
     if flags is not None:
         save_note_flags(db, key, data['note'], flags)
     if (embedded or data.get('itemType') == 'note') and has_table(db, 'connector_items'):
+        keyed = any(r[1] == 'added_note_key' for r in db.execute('PRAGMA table_info(connector_items)'))
         if has_table(db, 'connector_promoted_notes'):
             binding = 'c.item_id=? AND n.session_id IS NULL' if embedded else 'n.note_key=?'
+            params = [owner]
+            if keyed and embedded:
+                binding += ' AND (c.added_note_key IS NULL OR c.added_note_key=?)'
+                params.append(data.get('key'))
+            elif keyed:
+                binding = '(CASE WHEN n.session_id IS NULL THEN c.added_note_key ELSE n.note_key END)=?'
             receipt = db.execute(f"""SELECT c.session_id,c.source FROM connector_items c
                 LEFT JOIN connector_promoted_notes n USING(session_id,source)
-                WHERE {binding} AND c.added_note=?""", (owner, original)).fetchone()
+                WHERE {binding} AND c.added_note=?""", (*params, original)).fetchone()
         else:
             receipt = db.execute('SELECT session_id,source FROM connector_items WHERE item_id=? AND added_note=?',
                                  (owner, original)).fetchone() if embedded else None
         if receipt:
             db.execute('UPDATE connector_items SET added_note=? WHERE session_id=? AND source=?',
                        (data['note'], *receipt))
-            db.execute('UPDATE connector_sessions SET note=? WHERE id=? AND note=?',
-                       (data['note'], receipt[0], original))
+            if not keyed:  # Older services use a single value for the client draft and the stored note.
+                db.execute('UPDATE connector_sessions SET note=? WHERE id=? AND note=?',
+                           (data['note'], receipt[0], original))
     return True
 
 
@@ -676,9 +724,9 @@ class FileCopies:
         if parent in self.owners:
             self.by_owner[parent].append((key, relative))
 
-    def find(self, parent, size, sha256):
+    def matching(self, parent, size, sha256):
         if parent not in self.owners:
-            return None
+            return
         version = self.db.execute('PRAGMA data_version').fetchone()[0]
         if self.version != version:
             self.by_owner.clear()
@@ -715,10 +763,9 @@ class FileCopies:
                         raise ValueError('An attachment changed during comparison. Retry the import.')
                     self.hashes[stamp] = digest.hexdigest()
                 if self.hashes[stamp] == sha256:
-                    return key, relative, stamp[1:]
+                    yield key, relative, stamp[1:]
             except FileNotFoundError:
                 continue
-        return None
 
 
 def attachment_note_receipt(note, flags):
@@ -785,36 +832,13 @@ def add_file_metadata(db, key, data, incoming, redirects, addition, stored_flags
         data['tags'] = tags
 
 
-def source_note_seen(db, key, note, owners):
-    flags = [link_owner(m) in owners for m in qualified_links(note)]
-    receipts = {scalar_receipt('note', note), attachment_note_receipt(note, flags)}
-    return not receipts.isdisjoint(previous(db, key, 'attachment-note'))
-
-
-def pending_file_metadata(db, key, target, incoming, owners):
-    note = incoming.get('note')
-    if note and not source_note_seen(db, key, note, owners):
-        return True
-    tags = {identity('tags', tag) for tag in incoming.get('tags', [])}
-    if tags - {v.casefold() for v in previous(db, key, 'tags')}:
-        return True
-    scalars = previous(db, key, 'scalars')
-    missing = [f for f in ('url','accessDate','rights') if incoming.get(f) and scalar_receipt(f, incoming[f]) not in scalars]
-    if missing:
-        row = db.execute("""SELECT i.data,f.data FROM attachments a LEFT JOIN items i ON i.id=a.id
-            LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?""", (target,)).fetchone()
-        local = {k: v for raw in row or () for k, v in json.loads(raw or '{}').items()}
-        return any(not local.get(f) or local[f] == incoming[f] for f in missing)
-    return False
-
-
 def baseline_file(db, key, incoming, redirects, owners):
     flags = [link_owner(m) in owners for m in qualified_links(incoming.get('note'))]
     add_file_metadata(db, key, {}, incoming, redirects, flags, [])
     remember(db, key, 'attachment-baseline', ['1'])
 
 
-def remember_file(db, key, target, *contributions, redirects=None, initial_copy=False, owners=frozenset({'1'})):
+def remember_file(db, key, target, *contributions, redirects=None, owners=frozenset({'1'})):
     """Keep the survivor's identity and record replacement provenance for later snapshots."""
     if key == target:
         tracked = db.execute("SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
@@ -829,7 +853,7 @@ def remember_file(db, key, target, *contributions, redirects=None, initial_copy=
     data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
     original = dict(data)
     relations = dict(data.get('relations') or {})
-    provenance = {'dc:replaces': 'http://zotero.org/users/1/items/' + key} if key != target else {}
+    provenance = {'dc:replaces': 'http://zotero.org/' + uri_scope() + '/items/' + key} if key != target else {}
     for contribution in (*contributions, {'relations': provenance}):
         for name, urls in (contribution or {}).get('relations', {}).items():
             prior = relations.get(name, [])
@@ -855,20 +879,16 @@ def remember_file(db, key, target, *contributions, redirects=None, initial_copy=
         remember(db, target, 'note-accounts', previous(db, key, 'note-accounts'))
     if data.get('note') != original.get('note'):
         save_note_flags(db, target, data['note'], flags)
-    if initial_copy:
-        source = contributions[-1]
-        data.update(dateAdded=source['dateAdded'], dateModified=source['dateModified'])
     if data != original:
-        if not initial_copy:
-            data['dateModified'] = modification_time()
+        data['dateModified'] = modification_time()
         if row:
             data['dateAdded'] = data.get('dateAdded') or row[1]
         encoded = encode_merged(data, 'attachment')
         if row:
-            db.execute('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?', (encoded,data['dateModified'],target))
+            db.execute('INSERT INTO library_item_write VALUES(?,?,?,0,NULL)', (target, encoded, data['dateModified']))
             db.execute('DELETE FROM web_file_data WHERE key=?', (target,))
         else:
-            db.execute('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data', (target,encoded))
+            db.execute('INSERT INTO library_file_metadata_write VALUES(?,?)', (target, encoded))
     db.execute("INSERT OR IGNORE INTO zotero_imported VALUES('attachment',?)", (key,))
 
 
@@ -880,14 +900,14 @@ def redirect_related(data, owner, redirects, survivors):
     original = related if isinstance(related, list) else [related]
     urls = []
     for url in original:
-        match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+        match = scoped_uri(uri_scope()).fullmatch(url) if isinstance(url, str) else None
         if match and match[1] == owner and owner in survivors:
             continue
         if match and match[1] in redirects:
             target = redirects[match[1]]
             if target == owner:
                 continue
-            url = 'http://zotero.org/users/1/items/' + target
+            url = 'http://zotero.org/' + uri_scope() + '/items/' + target
         if url not in urls:
             urls.append(url)
     if urls == original:

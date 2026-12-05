@@ -1,3 +1,4 @@
+import { apiPrefix, localLibrary } from './library-scope.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
@@ -6,6 +7,7 @@ import { NoteLinks } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { attachmentConflict, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
+import { queueBundleRemoval } from './pdf-bundle.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
@@ -13,7 +15,7 @@ import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts'
 
 type Data = Record<string, any>;
 type Source = { key: string; data: Data; updated: string };
-const canonical = (key: string) => 'http://zotero.org/users/1/items/' + key;
+const canonical = (db: DatabaseSync, key: string) => 'http://zotero.org' + apiPrefix(localLibrary(db)) + '/items/' + key;
 
 function readSources(db: DatabaseSync, input: unknown): Source[] {
   if (!Array.isArray(input) || input.length < 2 || input.length > 100) {
@@ -40,7 +42,7 @@ function readSources(db: DatabaseSync, input: unknown): Source[] {
   });
 }
 
-function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
+function combineMetadata(db: DatabaseSync, sources: Source[], choices: Record<string, unknown>) {
   const [keep] = sources;
   const type = keep.data.itemType;
   if (sources.some(source => source.data.itemType !== type)) {
@@ -78,7 +80,7 @@ function combineMetadata(sources: Source[], choices: Record<string, unknown>) {
   }
 
   if (titleField !== 'title') data.title = data[titleField];
-  Object.assign(data, combineTagsAndRelations(sources));
+  Object.assign(data, combineTagsAndRelations(db, sources));
   if (sources.some(source => source.data.inPublications)) data.inPublications = true;
   return { data, dates };
 }
@@ -102,7 +104,7 @@ function saveMergedDates(db: DatabaseSync, keep: Source, dates: Map<string, Sour
     .run(keep.key, JSON.stringify(baseline));
 }
 
-function combineTagsAndRelations(sources: Source[]) {
+function combineTagsAndRelations(db: DatabaseSync, sources: Source[]) {
   const tags = new Map<string, Data>();
   const relations = new Map<string, Set<string>>();
   for (const source of sources) {
@@ -118,7 +120,7 @@ function combineTagsAndRelations(sources: Source[]) {
     }
   }
   const replaces = relations.get('dc:replaces') || new Set<string>();
-  for (const source of sources.slice(1)) replaces.add(canonical(source.key));
+  for (const source of sources.slice(1)) replaces.add(canonical(db, source.key));
   relations.set('dc:replaces', replaces);
   return {
     tags: [...tags.values()],
@@ -156,11 +158,11 @@ function promoteChildren(db: DatabaseSync, source: Source, keep: string) {
 
 // Zotero stores Related links on both items. Only rewrite canonical links in
 // this personal library. Replacement history and external URIs retain their meaning.
-function redirectRelated(data: Data, owner: string, replacements: Map<string, string>, survivors: Set<string>) {
+function redirectRelated(db: DatabaseSync, data: Data, owner: string, replacements: Map<string, string>, survivors: Set<string>) {
   const related = data.relations?.['dc:relation'];
   if (!related) return false;
   const urls = Array.isArray(related) ? related : [related];
-  const self = canonical(owner), secureSelf = self.replace('http:', 'https:');
+  const self = canonical(db, owner), secureSelf = self.replace('http:', 'https:');
   if (!urls.some(url => replacements.has(url) || (survivors.has(owner) && (url === self || url === secureSelf)))) return false;
   const next = [...new Set(urls.map(url => replacements.get(url) ?? url))]
     .filter(url => url !== self && url !== secureSelf);
@@ -173,8 +175,8 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
   const replacements = new Map<string, string>();
   const survivors = new Set(redirects.values());
   for (const [from, to] of redirects) {
-    replacements.set(canonical(from), canonical(to));
-    replacements.set(canonical(from).replace('http:', 'https:'), canonical(to));
+    replacements.set(canonical(db, from), canonical(db, to));
+    replacements.set(canonical(db, from).replace('http:', 'https:'), canonical(db, to));
   }
   for (const [table, id] of [['items', 'id'], ['web_file_data', 'key']]) {
     const update = db.prepare(table === 'items'
@@ -184,7 +186,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
     const rows = db.prepare(`SELECT ${id} AS key,data,${updated} AS updated FROM ${table} WHERE instr(data,'"dc:relation"')>0 OR instr(data,'"note"')>0 ORDER BY rowid`).iterate();
     for (const row of rows) {
       const data = JSON.parse(String(row.data));
-      let changed = redirectRelated(data, String(row.key), replacements, survivors);
+      let changed = redirectRelated(db, data, String(row.key), replacements, survivors);
       const originalNote = data.note;
       if (links.redirect(data, redirects, String(row.key))) {
         if (table === 'items' && data.itemType === 'note') rewriteConnectorNote(db, String(row.key), originalNote, data.note);
@@ -195,10 +197,10 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
         for (const child of children) {
           const previous = child?.note;
           if (child && links.redirect(child, redirects, child.key || String(row.key))) {
-            if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, true);
+            if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, child.key || null);
             changed = true;
           }
-          if (child?.key && redirectRelated(child, child.key, replacements, survivors)) changed = true;
+          if (child?.key && redirectRelated(db, child, child.key, replacements, survivors)) changed = true;
         }
       }
       if (changed) {
@@ -264,11 +266,14 @@ function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, n
   return [encodeMergedItem(data, previousBytes), updated];
 }
 
-function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: string; path: string; identity: string }[], now: string, links: NoteLinks) {
+function mergeAttachmentCopies(
+  db: DatabaseSync, root: string, files: { id: string; path: string; stamp: string; memberStamps?: ReadonlyMap<string, string> }[],
+  now: string, links: NoteLinks,
+) {
   const copies = attachmentCopies(db, files, now);
   const [keep, ...others] = copies;
   for (const copy of copies) promoteChildren(db, copy, keep.key);
-  Object.assign(keep.data, combineTagsAndRelations(copies));
+  Object.assign(keep.data, combineTagsAndRelations(db, copies));
   const notes: string[] = [], flags: (boolean | null)[] = [];
   const seen = new Set<string>();
   for (const copy of copies) {
@@ -310,7 +315,8 @@ function mergeAttachmentCopies(db: DatabaseSync, root: string, files: { id: stri
     db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
   }
   for (const file of files.slice(1)) {
-    queueFileRemoval(db, root, file.path, file.identity);
+    queueBundleRemoval(db, root, file.id, file.memberStamps);
+    queueFileRemoval(db, root, file.path, file.stamp);
     db.prepare('DELETE FROM attachments WHERE id=?').run(file.id);
     db.prepare('DELETE FROM items WHERE id=?').run(file.id);
   }
@@ -326,7 +332,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
   const sources = readSources(db, input.items);
   // The first source is the record the user chose to keep.
   const [keep, ...others] = sources;
-  const { data, dates } = combineMetadata(sources, object(input.fields ?? {}));
+  const { data, dates } = combineMetadata(db, sources, object(input.fields ?? {}));
   const compare = mode !== 'manual' ? compareStrictFiles : compareMergeFiles;
   const files = await compare(db, dataDir, sources.map(source => source.key), undefined, cache);
   return transaction(db, () => {

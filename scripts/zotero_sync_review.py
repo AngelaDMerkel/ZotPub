@@ -1,4 +1,4 @@
-"""Inspect and resolve pending Zotero sync conflicts in the library volume."""
+"""Inspect and resolve pending item and collection sync conflicts."""
 import argparse
 import contextlib
 import json
@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, default=Path(os.environ.get('APP_DATA', '/data')))
     parser.add_argument('action', choices=['list', 'show', 'resolve'], nargs='?', default='list')
-    parser.add_argument('kind', choices=['items', 'collections', 'files'], nargs='?')
+    parser.add_argument('kind', choices=['items', 'collections'], nargs='?')
     parser.add_argument('key', nargs='?')
     parser.add_argument('--keep', choices=['local', 'remote'])
     parser.add_argument('--revision', help='Review revision printed by show')
@@ -28,15 +28,11 @@ def main():
         if args.action == 'resolve':
             db.execute('BEGIN IMMEDIATE')
         rows = []
-        for kind in ([args.kind] if args.kind else ['items', 'collections', 'files']):
-            files = kind == 'files'
-            table = 'zotero_sync_file_conflicts' if files else 'zotero_sync_conflicts'
-            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone():
-                continue
-            sql = ("SELECT key,local || '/' || remote AS signature,'File contents differ' AS reason,local,remote,choice "
-                   "FROM zotero_sync_file_conflicts WHERE 1" if files else
-                   'SELECT * FROM zotero_sync_conflicts WHERE kind=?')
-            params = [] if files else [kind]
+        has_conflict_table = db.execute("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_conflicts'").fetchone()
+        kinds = [args.kind] if args.kind else ['items', 'collections']
+        for kind in (kinds if has_conflict_table else []):
+            sql = 'SELECT * FROM zotero_sync_conflicts WHERE kind=?'
+            params = [kind]
             if args.key:
                 sql += ' AND key=?'
                 params.append(args.key)
@@ -49,14 +45,13 @@ def main():
                         parser.error(row['reason'])
                     if row['reason'].startswith('Waiting for '):
                         parser.error('Resolve the parent first.')
-                    where = 'key=?' if files else 'key=? AND kind=?'
-                    values = [args.keep, args.key] + ([] if files else [kind])
-                    db.execute(f'UPDATE {table} SET choice=? WHERE {where}', values)
+                    db.execute('UPDATE zotero_sync_conflicts SET choice=? WHERE key=? AND kind=?',
+                               (args.keep, args.key, kind))
                     row['choice'] = args.keep
                 output = dict(kind=kind, key=r['key'], reason=r['reason'], choice=row['choice'])
                 if args.action == 'show':
-                    output.update(revision=r['signature'], local=r['local'] if files else json.loads(r['local']),
-                                  remote=r['remote'] if files else json.loads(r['remote']))
+                    output.update(revision=r['signature'], local=json.loads(r['local']),
+                                  remote=json.loads(r['remote']))
                 rows.append(output)
         if args.action != 'list' and not rows:
             parser.error('No pending conflict for that key.')

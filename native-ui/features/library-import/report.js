@@ -40,9 +40,9 @@ export function reportCSV(report) {
     '',
   ]);
   // Missing attachments have their own rows below, including their source reference.
-  const missingByKey = new Set((report.missing || []).map((file) => file.key));
+  const missingByKey = new Set((report.missing || []).map((file) => JSON.stringify([file.groupID,file.key])));
   for (const record of report.records || []) {
-    if (record.status === 'missing' && missingByKey.has(record.key)) continue;
+    if (record.status === 'missing' && missingByKey.has(JSON.stringify([record.groupID,record.key]))) continue;
     rows.push([
       record.kind,
       record.key,
@@ -54,7 +54,7 @@ export function reportCSV(report) {
       '',
       record.sourceSHA256,
       record.destinationSHA256,
-      record.reason,
+      [record.libraryName,record.reason].filter(Boolean).join(' — '),
     ]);
   }
   for (const file of report.missing || []) {
@@ -69,7 +69,7 @@ export function reportCSV(report) {
       '',
       '',
       '',
-      [file.kind, file.item || file.parentTitle].filter(Boolean).join(' — '),
+      [file.libraryName,file.kind, file.item || file.parentTitle].filter(Boolean).join(' — '),
     ]);
   }
   return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';

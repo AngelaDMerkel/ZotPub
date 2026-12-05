@@ -8,61 +8,136 @@ concurrency:
   group: weekly-containers
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  weekly-release:
-    runs-on: ubuntu-latest
+  check:
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-      packages: write
       pull-requests: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      revision: ${{ steps.check.outputs.revision }}
     steps:
-      # Reruns repeat this checkout and the merge check under the same concurrency lock.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           fetch-depth: 0
-
       - name: Check main for unreleased merges
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/check-weekly-release.sh
 
-      - name: Build the images and package the connector
-        if: steps.check.outputs.publish == 'true'
-        shell: bash
+  verify:
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      ARCH: ${{ matrix.arch }}
+      DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
+      REVISION: ${{ needs.check.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build the service images
         run: |
           prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
-          library="$prefix-library:latest"
-          connector="$prefix-connector:latest"
-          translation="$prefix-translation:latest"
+          library="$prefix-library:$REVISION-$ARCH"
+          translation="$prefix-translation:$REVISION-$ARCH"
           labels=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
                   --label "org.opencontainers.image.revision=$REVISION")
           docker buildx create --driver docker-container --use
-          docker buildx build "${labels[@]}" --load --tag "$library" .
-          docker buildx build "${labels[@]}" --load --tag "$translation" ./translation
-          docker buildx build "${labels[@]}" --tag "$connector" --output type=docker \
-            --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
+          docker buildx build --platform "$DOCKER_DEFAULT_PLATFORM" --provenance=false "${labels[@]}" --load -t "$library" .
+          docker buildx build --platform "$DOCKER_DEFAULT_PLATFORM" --provenance=false "${labels[@]}" --load -t "$translation" ./translation
+          echo "LIBRARY_IMAGE=$library" >> "$GITHUB_ENV"
+          echo "TRANSLATION_IMAGE=$translation" >> "$GITHUB_ENV"
+      - name: Verify release images and run regression suites
+        run: bash .github/scripts/verify-release.sh
+      - name: Save the tested images
+        run: docker image save "$LIBRARY_IMAGE" "$TRANSLATION_IMAGE" | gzip -1 > "$RUNNER_TEMP/images.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: service-images-${{ matrix.arch }}
+          path: ${{ runner.temp }}/images.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
 
+  publish:
+    needs: [check, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      REVISION: ${{ needs.check.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check whether a later run already released this revision
+        id: confirm
+        run: bash .github/scripts/check-weekly-release.sh confirm
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.confirm.outputs.publish == 'true'
+        with:
+          pattern: service-images-*
+          path: ${{ runner.temp }}/service-images
+
+      - name: Load verified images and package the Chrome connector
+        if: steps.confirm.outputs.publish == 'true'
+        run: |
+          for arch in amd64 arm64; do
+            docker load --input "$RUNNER_TEMP/service-images/service-images-$arch/images.tar.gz"
+          done
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          connector="$prefix-connector:$REVISION"
+          docker buildx create --driver docker-container --use
+          docker buildx build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" --tag "$connector" --output type=docker \
+            --output "type=local,dest=$RUNNER_TEMP/connector" ./connector
           cd "$RUNNER_TEMP/connector"
           jq -e '.manifest_version == 3' manifest.json
           test -s nas-translators/index.json
           test ! -e nas-endpoint.json
           zip -qr "$RUNNER_TEMP/zotero-connector.zip" .
-          echo "LIBRARY_IMAGE=$library" >> "$GITHUB_ENV"
-          echo "TRANSLATION_IMAGE=$translation" >> "$GITHUB_ENV"
-          echo "CONNECTOR_IMAGE=$connector" >> "$GITHUB_ENV"
 
       - name: Publish images, Compose file, and Chrome connector
-        if: steps.check.outputs.publish == 'true'
+        if: steps.confirm.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$TRANSLATION_IMAGE"
-          docker push "$LIBRARY_IMAGE"
-          docker push "$CONNECTOR_IMAGE"
-          sed "s|ghcr.io/angeladmerkel/zotpub-|ghcr.io/${GITHUB_REPOSITORY,,}-|g" compose.yaml > "$RUNNER_TEMP/compose.yaml"
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          connector="$prefix-connector:$REVISION"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$connector"
+          bash .github/scripts/publish-service-images.sh "$prefix" "$REVISION" "$RUNNER_TEMP/compose.yaml"
+          docker tag "$connector" "$prefix-connector:latest"
+          docker push "$prefix-connector:latest"
           gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/zotero-connector.zip" \
             --target "$REVISION" --title "latest" --latest \
             --notes "Download compose.yaml and follow the [Docker Compose instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/README.md#docker-compose). For Chrome, download zotero-connector.zip and follow the [Connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."

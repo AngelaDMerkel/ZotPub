@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote
 
 from directory_import import ANNOTATION_TYPES
 from import_duplicates import qualified_links, link_id, ownership_flags
-from pdf_naming import clean_component
+from pdf_naming import clean_filename
 
 ALPHABET = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ'
 ANNOTATIONS = {value: key for key, value in ANNOTATION_TYPES.items()}
@@ -41,12 +41,22 @@ def desktop_keys(keys, prior=None):
     return result
 
 
-def reserve_desktop_keys(db, items, collections):
+def group_identity(db):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='zotpub_library_scope'").fetchone():
+        rows = db.execute('SELECT groupID,name FROM zotpub_library_scope').fetchall()
+        if len(rows) != 1 or not isinstance(rows[0][0], int) or rows[0][0] < 1:
+            raise ValueError('Invalid group library identity.')
+        return tuple(rows[0])
+    return None
+
+
+def reserve_desktop_keys(db, items, collections, group=None):
     retired = set()
     for item in items.values():
         urls = (item.get('relations') or {}).get('dc:replaces', [])
         for uri in [urls] if isinstance(urls, str) else urls:
-            match = re.fullmatch(r'https?://zotero\.org/users/1/items/([A-Za-z0-9_-]+)', uri)
+            owner = f'groups/{group[0]}' if group else 'users/1'
+            match = re.fullmatch(r'https?://zotero\.org/' + owner + r'/items/([A-Za-z0-9_-]+)', uri)
             if match:
                 retired.add(match[1])
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_desktop_keys(
@@ -61,15 +71,16 @@ def reserve_desktop_keys(db, items, collections):
     return maps
 
 
-def add_related_item(data, key):
+def add_related_item(data, key, group):
     relations = dict(data.get('relations') or {})
     data['relations'] = relations
     related = relations.get('dc:relation') or []
-    uri = f'http://zotero.org/users/1/items/{key}'
+    owner = f'groups/{group[0]}' if group else 'users/1'
+    uri = f'http://zotero.org/{owner}/items/{key}'
     relations['dc:relation'] = ([related] if isinstance(related, str) else related) + [uri]
 
 
-def read_records(src):
+def read_records(src, group=None):
     tables = {r[0] for r in src.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
 
     def overlay(table):
@@ -151,8 +162,8 @@ def read_records(src):
                 attachment = items[attachment_key]
                 data['parentItem'] = attachment.get('parentItem')
                 data['deleted'] = bool(data.get('deleted') or attachment.get('deleted'))
-                add_related_item(data, attachment_key)
-                add_related_item(attachment, note_key)
+                add_related_item(data, attachment_key, group)
+                add_related_item(attachment, note_key, group)
     extras = overlay('web_collection_data')
     collections = {key: {**extras.get(key, {}), 'name': name, 'parent': parent}
                    for key, name, parent in src.execute('SELECT id,name,parent_id FROM collections')}
@@ -252,8 +263,15 @@ class NoteAttributes(HTMLParser):
 
 
 class DesktopLibrary:
-    def __init__(self, db, items, collections, warnings, aliases, key_maps, source_dates=None, note_accounts=None):
+    def __init__(self, db, items, collections, warnings, aliases, key_maps, source_dates=None, note_accounts=None, group=None):
         self.db = db
+        self.group = group
+        self.library_id = 1
+        if group:
+            self.library_id = db.execute("""INSERT INTO libraries(type,editable,filesEditable)
+                VALUES('group',1,1)""").lastrowid
+            db.execute("INSERT INTO groups(groupID,libraryID,name,description,version) VALUES(?,?,?,'',0)",
+                       (group[0],self.library_id,group[1]))
         self.items = items
         self.collections = collections
         self.replaced_keys = key_maps['items']
@@ -281,6 +299,12 @@ class DesktopLibrary:
             WHERE f.fieldName='date'""")}
 
     def uri(self, uri, local=None, *, replaced=False):
+        if self.group:
+            match = re.fullmatch(r'(https?://zotero\.org/groups/(\d+)/(items|collections)/)([^/]+)', uri)
+            if not match or int(match[2]) != self.group[0]:
+                return uri
+            keys = self.collection_keys if match[3] == 'collections' else self.replaced_keys if replaced else self.item_keys
+            return match[1] + keys.get(match[4], match[4])
         match = re.fullmatch(r'https?://zotero\.org/users/(\d+|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
         if match:
             owner, kind, key = match.groups()
@@ -330,7 +354,11 @@ class DesktopLibrary:
                 if m.start() >= start:
                     occurrence_flags[link_id(m)].append(flag)
             if name == 'href':
-                link = re.fullmatch(r'(zotero://(?:select|open-pdf)/library/items/)([\w.-]+)([?#].*)?', raw)
+                local_path = f'groups/{self.group[0]}' if self.group else 'library'
+                link = re.fullmatch(r'(zotero://(?:select|open-pdf)/' + local_path + r'/items/)([\w.-]+)([?#].*)?', raw)
+                if self.group and not link:
+                    path, separator, suffix = raw.partition('#')
+                    return self.uri(path) + separator + suffix
                 if not link:
                     item = next(qualified_links(raw), None)
                     if not item or item.start() or (raw[item.end():] and raw[item.end()] not in '?#'):
@@ -366,8 +394,8 @@ class DesktopLibrary:
 
     def primary_rows(self):
         for key, data in self.collections.items():
-            self.cids[key] = self.db.execute('INSERT INTO collections(collectionName,libraryID,key) VALUES(?,1,?)',
-                                             (data['name'], self.collection_keys[key])).lastrowid
+            self.cids[key] = self.db.execute('INSERT INTO collections(collectionName,libraryID,key) VALUES(?,?,?)',
+                                             (data['name'], self.library_id, self.collection_keys[key])).lastrowid
         for key, data in self.collections.items():
             id_ = self.cids[key]
             if data['parent']:
@@ -381,7 +409,7 @@ class DesktopLibrary:
                 raise ValueError(f'{key}: unsupported Desktop item type {kind}')
             modified = timestamp(data.get('dateModified'))
             self.ids[key] = self.db.execute('''INSERT INTO items(itemTypeID,libraryID,key,dateAdded,dateModified,clientDateModified)
-                VALUES(?,1,?,?,?,?)''', (self.types[kind], self.item_keys[key], timestamp(data.get('dateAdded')), modified, modified)).lastrowid
+                VALUES(?,?,?,?,?,?)''', (self.types[kind], self.library_id, self.item_keys[key], timestamp(data.get('dateAdded')), modified, modified)).lastrowid
 
         self.ids.update({alias: self.ids[key] for alias, key in self.aliases_to_payload.items()})
 
@@ -452,7 +480,7 @@ class DesktopLibrary:
                 path = data.get('path')
                 self.warnings.append(f'{key}: externally linked file, {path or "path unavailable"}')
             elif mode != 'linked_url':
-                filename = clean_component(data.get('filename')) or self.item_keys[key]
+                filename = clean_filename(data.get('filename')) or self.item_keys[key]
                 path = 'storage:' + filename
                 self.warnings.append(f'{key}: file unavailable on the NAS, {filename}')
             charset = self.db.execute('SELECT charsetID FROM charsets WHERE charset=? COLLATE NOCASE', (data.get('charset'),)).fetchone()
@@ -492,5 +520,5 @@ class DesktopLibrary:
             if name.startswith(prefix):
                 key = name[len(prefix):]
                 name = prefix + self.item_keys.get(key, key)
-            self.db.execute('INSERT OR REPLACE INTO syncedSettings(setting,libraryID,value) VALUES(?,1,?)', (name, json.dumps(value, ensure_ascii=False)))
+            self.db.execute('INSERT OR REPLACE INTO syncedSettings(setting,libraryID,value) VALUES(?,?,?)', (name, self.library_id, json.dumps(value, ensure_ascii=False)))
         self.db.execute("INSERT INTO settings VALUES('search','normalizeBackfill',1)")

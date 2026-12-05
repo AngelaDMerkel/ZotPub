@@ -1,3 +1,4 @@
+import { bindGroup } from './library-scope.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, rmSync, writeFileSync } from 'node:fs';
@@ -245,13 +246,10 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   const files = db.prepare('SELECT id,path,name FROM attachments ORDER BY id').all();
   assert.equal(files.length, 4);
   const storage = Object.fromEntries(files.map((row) => [String(row.id), String(row.path)]));
-  assert.equal(storage.KEEP, 'files/2024/Chen - 2024 - Field guide.pdf');
+  assert.equal(storage.KEEP, 'files/2024/Chen - 2024 - Field guide [mine].pdf');
   assert.equal(storage.EPUB, 'files/2024/Chen - 2024 - Field guide.epub');
-  assert.notEqual(storage.SUP1, storage.SUP2);
-  assert.deepEqual([storage.SUP1, storage.SUP2].sort().map((p) => p.replace(/SUP[12]/, 'key')), [
-    'files/2024/appendix [key].pdf',
-    'files/2024/appendix.pdf',
-  ]);
+  assert.equal(storage.SUP1, 'files/2024/Chen - 2024 - Field guide [SUP1].pdf');
+  assert.equal(storage.SUP2, 'files/2024/Chen - 2024 - Field guide [SUP2].pdf');
   for (const [key, bytes] of Object.entries({ KEEP: 'same', SUP1: 'aaaa', SUP2: 'bbbb', EPUB: 'epub' })) {
     assert.equal(readFileSync(join(dir, storage[key]), 'utf8'), bytes);
     assert.equal(item(key).filename, storage[key].split('/').pop());
@@ -281,10 +279,10 @@ test('with naming disabled, identical copies still combine and missing files are
   await mergeItems(db, { items: selection('A', 'B') }, dir);
   cleanDeletedFiles(db, dir);
   await naming.flush();
-  assert.equal(db.prepare("SELECT path FROM attachments WHERE id='KEEP'").get()?.path, 'files/KEEP');
+  assert.equal(db.prepare("SELECT path FROM attachments WHERE id='KEEP'").get()?.path, 'files/Undated/KEEP.epub');
   assert.equal(item('MISSING').parentItem, 'A');
   assert.equal(webEntity(db, 'items', 'COPY'), null);
-  assert.equal(readFileSync(join(dir, 'files', 'KEEP'), 'utf8'), 'identical');
+  assert.equal(readFileSync(join(dir, 'files', 'Undated', 'KEEP.epub'), 'utf8'), 'identical');
 });
 
 test('an attachment modified during hashing cancels the merge before deleting any copy', async (t) => {
@@ -409,19 +407,28 @@ test('connector session edits its promoted note on the surviving record', async 
   );
   const source = String(db.prepare('SELECT id FROM items').get()!.id);
   const edit = (note: string) => send('updateSession', { sessionID: 'notes', target: 'L1', note });
-  await edit('zotero://select/library/items/' + source);
+  const original = 'zotero://select/library/items/' + source;
+  db.prepare("UPDATE items SET data=json_set(data,'$.notes',json(?)) WHERE id=?")
+    .run(JSON.stringify([{ key: 'OLDNOTE1', note: original }]), source);
+  db.prepare("UPDATE connector_items SET added_note=?,added_note_key='OLDNOTE1' WHERE session_id='notes'").run(original);
+  db.prepare("UPDATE connector_sessions SET note=? WHERE id='notes'").run(original);
   await send('saveItems', { sessionID: 'other', items: [{ id: '2', itemType: 'book', title: 'Other' }] });
   const other = String(db.prepare("SELECT item_id FROM connector_items WHERE session_id='other'").get()!.item_id);
   const editOther = (note: string) => send('updateSession', { sessionID: 'other', target: 'L1', note });
-  await editOther('zotero://select/library/items/' + source);
+  await editOther(original);
+  const otherNote = String(db.prepare("SELECT note_key FROM connector_promoted_notes WHERE session_id='other'").get()?.note_key);
   add('KEEP', { itemType: 'book', title: 'Keep' });
   await mergeItems(db, { items: selection('KEEP', source) }, dir);
-  const key = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
+  const key = String(db.prepare("SELECT note_key FROM connector_promoted_notes WHERE session_id='notes'").get()!.note_key);
+  assert.equal(key, 'OLDNOTE1');
   assert.equal(item(key).note, 'zotero://select/library/items/KEEP');
+  await send('updateSession', { sessionID: 'notes', target: 'L1', tags: ['research'], note: original });
+  assert.equal(item(key).note, 'zotero://select/library/items/KEEP');
+  assert.equal(item(otherNote).note, 'zotero://select/library/items/KEEP');
   await editOther('Edited unrelated note');
   assert.deepEqual(item(other).notes, undefined);
-  const raw = JSON.parse(String(db.prepare('SELECT data FROM items WHERE id=?').get(other)?.data));
-  assert.deepEqual(raw.notes.map((n: { note: string }) => n.note), ['Edited unrelated note']);
+  assert.equal(item(otherNote).parentItem, other);
+  assert.equal(item(otherNote).note, 'Edited unrelated note');
   await edit('Second');
   assert.equal(item(key).note, 'Second');
   assert.equal(item(key).parentItem, 'KEEP');
@@ -429,7 +436,7 @@ test('connector session edits its promoted note on the surviving record', async 
   await edit('');
   assert.equal(item(key).deleted, 1);
   await edit('Third');
-  const next = String(db.prepare('SELECT note_key FROM connector_promoted_notes').get()!.note_key);
+  const next = String(db.prepare("SELECT note_key FROM connector_promoted_notes WHERE session_id='notes'").get()!.note_key);
   assert.equal(item(next).note, 'Third');
 });
 
@@ -925,4 +932,47 @@ test('transient file comparison failures retry when the filesystem recovers with
     while (!item('B').deleted && Date.now()<deadline) await delay(10);
     assert.equal(item('B').deleted,1);
   } finally { await worker.close(); }
+});
+
+test('automatic selection keeps the oldest record and skips intentionally distinct sync versions', async t => {
+  const { db, dir, add } = fixture(t);
+  add('A', { ...article, dateAdded: '2024-04-01T00:00:00Z' });
+  add('Z', { ...article, dateAdded: '2019-05-01T00:00:00Z' });
+  const first = await previewDuplicates(db, dir);
+  assert.deepEqual(first.eligible[0].items.map(i => i.key), ['Z', 'A']);
+  db.prepare('INSERT INTO zotero_sync_preserved_items VALUES(?)').run('Z');
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  await assert.rejects(mergeItems(db, { items: first.eligible[0].items }, dir, 'strict'), /distinct sync versions/);
+});
+
+test('group merge rewrites only same-group relations and note links', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  db.exec("CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY,name TEXT); INSERT INTO zotpub_library_scope VALUES(42,'Group')");
+  bindGroup(db,42,'Group');
+  const group = 'http://zotero.org/groups/42/items/';
+  const personal = 'http://zotero.org/users/1/items/DONOR';
+  add('KEEP', { itemType: 'book', title: 'Group source' });
+  add('DONOR', { itemType: 'book', title: 'Alternate' });
+  add('NOTE', { itemType: 'note', parentItem: 'DONOR', note: group+'DONOR '+personal+' zotero://select/groups/42/items/DONOR' });
+  await mergeItems(db, { items: selection('KEEP','DONOR') }, dir);
+  assert.equal(item('KEEP').relations['dc:replaces'], group+'DONOR');
+  assert.equal(item('NOTE').note, group+'KEEP '+personal+' zotero://select/groups/42/items/KEEP');
+  assert.equal(webEntity(db,'items','KEEP')!.library.type,'group');
+  assert.match(webEntity(db,'items','KEEP')!.links.self.href,/groups\/42\/items\/KEEP$/);
+});
+
+test('same-library relationships keep version copies distinct on a client without local conflict receipts', async t => {
+  const {db,dir,add,selection} = fixture(t);
+  const relation = (key: string) => ({ 'dc:relation': 'http://zotero.org/users/1/items/' + key });
+  add('ONE', article);
+  add('TWO', { ...article, relations: relation('ONE') });
+  assert.equal((await previewDuplicates(db,dir)).eligible.length,0);
+  for (const [key,parent] of [['FILE1','ONE'],['FILE2','TWO']]) {
+    add(key, {itemType:'attachment',linkMode:'imported_file',contentType:'application/pdf',parentItem:parent,
+      ...(key === 'FILE2' && {relations:relation('FILE1')})});
+    writeFileSync(join(dir,'files',key),'identical contents');
+    db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(key,parent,'paper.pdf','application/pdf','files/'+key);
+  }
+  await mergeItems(db,{items:selection('ONE','TWO')},dir);
+  assert.deepEqual(db.prepare('SELECT id FROM attachments ORDER BY id').all().map(r=>r.id),['FILE1','FILE2']);
 });

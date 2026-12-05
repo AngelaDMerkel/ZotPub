@@ -7,7 +7,7 @@ import { webVersion } from './web-versions.ts';
 
 // Watch the database clock so Connector captures, browser edits and external imports share
 // a workflow. Filesystem failures and upload expiry can also clear without a library write.
-export function automaticMerges(db: DatabaseSync, dir: string, finish: () => Promise<void>, interval = 3000) {
+export function automaticMerges(db: DatabaseSync, dir: string, finish: () => Promise<void>, interval = 3000, canWrite = () => true) {
   let observed = -1, scanned = -1, stopped = false, running: Promise<void> | undefined;
   let retryAt = 0, backoff = interval;
   let previous: FileDigests['previous'] = new Map();
@@ -17,7 +17,7 @@ export function automaticMerges(db: DatabaseSync, dir: string, finish: () => Pro
     const digests: FileDigests = { previous, current: new Map() };
     let retry = false;
     for (const pair of strictCandidates(db).eligible) {
-      if (stopped || !automaticMergeEnabled(db)) break;
+      if (stopped || !canWrite() || !automaticMergeEnabled(db)) break;
       try {
         await mergeItems(db, { items: pair.items }, dir, 'automatic', digests);
         await finish();
@@ -41,6 +41,7 @@ export function automaticMerges(db: DatabaseSync, dir: string, finish: () => Pro
   function tick() {
     if (stopped || running) return;
     try {
+      if (!canWrite()) return;
       if (!automaticMergeEnabled(db)) { scanned = -1; retryAt = 0; backoff = interval; return; }
       const revision = webVersion(db);
       if (revision !== observed) { observed = revision; return; }

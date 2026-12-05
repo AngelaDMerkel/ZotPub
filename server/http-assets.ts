@@ -25,9 +25,13 @@ const mime: Record<string, string> = {
   '.csl': 'application/xml',
 };
 const basePolicy =
-  "default-src 'self'; connect-src 'self' blob:; img-src 'self' blob: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
-export function webPolicy(inline: string[] = []) {
-  return basePolicy + "; script-src 'self' 'wasm-unsafe-eval' " + inline.join(' ');
+  "default-src 'self'; connect-src 'self' blob:; img-src 'self' blob: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; form-action 'self'; frame-ancestors 'self'";
+export function webPolicy(inline: string[] = [], reader = false) {
+  // The reader sets a same-origin base for bundled resources and evaluates its
+  // packaged Dark Reader module in the snapshot frame. That frame's own CSP
+  // excludes script sources, including inline scripts from the attachment.
+  return basePolicy + "; base-uri " + (reader ? "'self'" : "'none'") +
+    "; script-src 'self' 'wasm-unsafe-eval' " + (reader ? "'unsafe-eval' " : '') + inline.join(' ');
 }
 const htmlPolicies = new Map<string, string>();
 export async function staticAsset(res: ServerResponse, method: string, publicDir: string, path: string) {
@@ -48,7 +52,7 @@ export async function staticAsset(res: ServerResponse, method: string, publicDir
       const inline = Array.from(html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi))
         .filter(([, attributes, code]) => !/\bsrc\s*=/i.test(attributes) && code.trim())
         .map(([, , code]) => "'sha256-" + createHash('sha256').update(code).digest('base64') + "'");
-      htmlPolicies.set(file, webPolicy(inline));
+      htmlPolicies.set(file, webPolicy(inline, file === resolve(publicDir, 'static/web-library/reader/reader.html')));
     }
     res.setHeader('Content-Security-Policy', htmlPolicies.get(file)!);
   }

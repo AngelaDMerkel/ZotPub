@@ -1,43 +1,57 @@
 """Inspect the primary document in a Zotero Storage snapshot without extracting it."""
+import base64
 import copy
+import contextlib
 import hashlib
 import shutil
 import json
 import os
 import sys
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
-from import_zotero import safe_name, zip_members
+from desktop_data import safe_name
+from pdf_bundle import members, new_output, nfc, primary_name, sibling_names
 
 
-def primary_digest(path, filename):
+def primary_digest(path, filename, *, single_output=None):
     with zipfile.ZipFile(path) as archive:
-        entries = zip_members(archive)
-        matches = [key for key in entries if key == filename]
+        entries = members(archive, preserve_names=True, transfer_only=True)
+        filename = nfc(filename)
+        matches = [key for key in entries if nfc(key) == filename]
         if not matches:
-            matches = [key for key in entries if PurePosixPath(key).name == filename]
+            matches = [key for key in entries if nfc(PurePosixPath(key).name) == filename]
         if len(matches) != 1 or entries[matches[0]].file_size > 1024**3:
             raise ValueError('Snapshot primary file is missing, ambiguous or too large.')
         digest = hashlib.md5()
-        with archive.open(entries[matches[0]]) as primary:
+        single = single_output is not None and len(entries) == 1
+        with (archive.open(entries[matches[0]]) as primary,
+              new_output(Path(single_output)) if single else contextlib.nullcontext() as output):
             for chunk in iter(lambda: primary.read(256 * 1024), b''):
                 digest.update(chunk)
-        return {'primary': matches[0], 'md5': digest.hexdigest()}
+                if output:
+                    output.write(chunk)
+        result = {'primary': matches[0], 'md5': digest.hexdigest()}
+        if single_output is not None:
+            result['single'] = single
+        return result
 
 
 def renamed_archive(source, primary, filename, destination):
     if PurePosixPath(safe_name(filename)).name != filename:
         raise ValueError('Invalid snapshot filename.')
     with zipfile.ZipFile(source) as archive:
-        entries = zip_members(archive)
+        entries = members(archive, primary, preserve_names=True, transfer_only=True)
+        primary = primary_name(entries, primary)
         renamed = str(PurePosixPath(primary).with_name(filename))
-        if primary not in entries or renamed in entries or sum(i.file_size for i in entries.values()) > 1024**3:
+        if (nfc(filename).casefold() in sibling_names(entries, primary)
+                or sum(i.file_size for i in entries.values()) > 1024**3):
             raise ValueError('The snapshot cannot be packaged with this filename.')
-        with zipfile.ZipFile(destination, 'x', compression=zipfile.ZIP_DEFLATED) as out:
+        with new_output(Path(destination)) as writer, zipfile.ZipFile(writer, 'w', compression=zipfile.ZIP_DEFLATED) as out:
             for name, info in entries.items():
                 entry = copy.copy(info)
-                entry.filename = renamed if name == primary else name
+                if name == primary:
+                    entry.filename = base64.b64encode(renamed.encode()).decode() + '%ZB64' if renamed.endswith('%ZB64') else renamed
                 with archive.open(info) as reader, out.open(entry, 'w') as writer:
                     shutil.copyfileobj(reader, writer, length=256 * 1024)
     def digest(algorithm):
@@ -47,16 +61,20 @@ def renamed_archive(source, primary, filename, destination):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '--read-pdf':
+    args = sys.argv[1:]
+    if args[:1] == ['--pdf']:  # Accepted by earlier sync workers.
+        args = args[1:]
+    if len(args) == 2 and args[0] == '--read-member':
         # Both descriptors are pinned by the HTTP server. No archive member is
         # used as a destination path.
         with os.fdopen(3, 'rb') as source, os.fdopen(4, 'wb') as output, zipfile.ZipFile(source) as archive:
-            entry = zip_members(archive)[sys.argv[2]]
-            if entry.file_size > 1024**3:
-                raise ValueError('PDF exceeds the 1 GiB reader limit.')
-            with archive.open(entry) as reader:
+            member = args[1]
+            entries = members(archive, member, preserve_names=True, transfer_only=True)
+            with archive.open(entries[primary_name(entries, member)]) as reader:
                 shutil.copyfileobj(reader, output, length=256 * 1024)
-    elif len(sys.argv) == 5:
-        print(json.dumps(renamed_archive(*sys.argv[1:])))
+    elif len(args) == 4 and args[0] == '--single':
+        print(json.dumps(primary_digest(args[1], args[2], single_output=args[3])))
+    elif len(args) == 4:
+        print(json.dumps(renamed_archive(*args)))
     else:
-        print(json.dumps(primary_digest(sys.argv[1], sys.argv[2])))
+        print(json.dumps(primary_digest(*args)))

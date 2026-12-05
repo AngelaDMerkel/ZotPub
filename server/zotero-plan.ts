@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
+import { MissingCompanionError, bundleFiles, pdfBundle } from './pdf-bundle.ts';
 import { existingManagedFile } from './managed-files.ts';
 import { currentStamp } from './zotero-files.ts';
 import { currentIndex, schema } from './web-read.ts';
@@ -25,6 +26,8 @@ export type Entry = {
   base?: Baseline;
   conflict?: string;
   signature?: string;
+  overlap?: 'reference' | 'attachment';
+  counterpart?: { data: Fields; side: 'local' | 'remote' };
 };
 type Objects = Record<WebKind, Map<string, Fields>>;
 
@@ -130,7 +133,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
                 ...new Set(
                   [].concat(
                     raw.relations?.['dc:relation'] || [],
-                    'http://zotero.org/users/1/items/' + wrappers.get(raw.parentItem),
+                    keys.itemPrefix(false) + wrappers.get(raw.parentItem),
                   ),
                 ),
               ],
@@ -150,7 +153,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       const data = project(kind, keys.convert(raw, id, true, kind, () => ambiguousNotes.add(id)));
       local[kind].set(keys.cloud(kind, id), data);
       for (const uri of data.relations?.['dc:replaces'] || []) {
-        const prefix = 'http://zotero.org/users/' + keys.user + '/items/';
+        const prefix = keys.itemPrefix(true);
         if (typeof uri === 'string' && uri.replace('https://', 'http://').startsWith(prefix)) {
           retired.add(uri.split('/').pop()!);
         }
@@ -170,7 +173,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     for (const value of Array.isArray(replaced) ? replaced : replaced ? [replaced] : []) {
       if (
         typeof value === 'string' &&
-        value.replace('https://', 'http://').startsWith('http://zotero.org/users/' + keys.user + '/items/')
+        value.replace('https://', 'http://').startsWith(keys.itemPrefix(true))
       ) cloudRetired.add(value.split('/').pop()!);
     }
     if (
@@ -195,11 +198,13 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
   const retiredWithLocalEdits = new Map<string, string[]>();
   const editedFiles = new Map<string, string>();
   const acknowledged =
-    cloudRetired.size && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_files'").get()
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_files'").get()
       ? db.prepare(
-        'SELECT f.sha,d.stamp,d.sha AS hashed FROM zotero_sync_files f LEFT JOIN zotero_sync_digests d ON d.key=? WHERE f.key=?',
+        'SELECT f.*,d.stamp,d.sha AS hashed FROM zotero_sync_files f LEFT JOIN zotero_sync_digests d ON d.key=? WHERE f.key=?',
       )
       : undefined;
+  const recordedTitle = db.prepare(`SELECT coalesce(f.data->>'$.title',i.data->>'$.title') AS title
+    FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?`);
   function retiredAncestors(key: string, parent: (k: string) => string | undefined) {
     const roots: string[] = [], seen = new Set<string>();
     let ancestor: string | undefined = key;
@@ -211,12 +216,25 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     return roots;
   }
   for (const [key, data] of local.items) {
-    if (!cloudRetired.size) break;
     if (data.deleted) continue;
-    const modified = !same(data, bases.get(label('items', key))?.local);
+    const base = bases.get(label('items', key));
+    const online = remote.items.get(key);
+    const removedFile = data.itemType === 'attachment' && base?.remote && !base.remote.deleted &&
+      (!online || online.data.deleted) && acknowledged;
+    if (!cloudRetired.size && !removedFile) continue;
+    // Materializing downloaded bytes gives an untitled attachment a filename
+    // as its display title. That display fallback is not a local edit that
+    // should fork an attachment immediately after Zotero deleted it.
+    if (removedFile && !base?.local?.title && !base?.remote?.title) {
+      const id = keys.local('items', key);
+      if (data.title && data.title === index.files.get(id)?.name && recordedTitle.get(id)?.title == null) {
+        delete data.title;
+      }
+    }
+    const modified = !same(data, base?.local);
     if (!modified && data.itemType !== 'attachment') continue;
     const roots = retiredAncestors(key, (k) => local.items.get(k)?.parentItem);
-    if (!roots.length) continue;
+    if (!roots.length && !removedFile) continue;
     if (data.itemType === 'attachment') {
       const id = keys.local('items', key), file = index.files.get(id), online = remote.items.get(key);
       if (
@@ -227,12 +245,17 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       ) {
         const receipt = acknowledged?.get(id, key);
         try {
-          const stamp = currentStamp(existingManagedFile(dir, file.path));
+          const primary = existingManagedFile(dir, file.path), bundle = pdfBundle(db, id, dir);
+          const stamp = bundle ? bundleFiles(dir, primary, bundle).stamp : currentStamp(primary);
           if (stamp && (receipt?.stamp !== stamp || receipt?.hashed !== receipt?.sha)) {
             editedFiles.set(key, stamp);
           }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') editedFiles.set(key, 'unverified');
+          // Loss of a local directory entry provides no evidence of an edit
+          // that could supersede an explicit deletion from Zotero.
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof MissingCompanionError)) {
+            editedFiles.set(key, 'unverified');
+          }
         }
       }
     }
@@ -352,7 +375,14 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         reason = 'This key was merged online: reconcile it with the surviving reference';
       }
       if (kind === 'items' && l && !l.deleted && editedFiles.has(key) && (!r || r.deleted)) {
-        reason = 'Review the NAS file before applying its online removal after a merge';
+        reason = 'The NAS file changed during an online removal';
+      }
+      if (kind === 'items' && (!l || l.deleted) && r?.itemType === 'attachment' && !r.deleted && base?.remote && !base.remote.deleted) {
+        const prior = acknowledged?.get(id, key);
+        if (prior && row?.data.md5 && (row.data.md5 !== prior.md5 ||
+            (prior.format !== 'plain' && prior.version !== row.version))) {
+          reason = 'The online file changed during a NAS removal';
+        }
       }
       if (kind === 'items' && !l && r?.deleted && retired.has(key)) {
         decision.data = null;
@@ -379,9 +409,10 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         remoteStorage,
         base,
       };
-      if (kind === 'items' && ambiguousNotes.has(id)) {
-        entry.conflict = 'Edit the note to identify ambiguous citation links before syncing';
-        entry.signature = fingerprint(entry.conflict, entry.source?.note, l, r);
+      if (reason?.startsWith('Possible duplicate')) {
+        // Separate keys remain separate records. Only an explicit merge or a
+        // verified import binding can establish common identity.
+        entry.overlap = reason.startsWith('Possible duplicate attachment:') ? 'attachment' : 'reference';
       } else if (reason) {
         entry.signature = kind === 'items' && (retiredWithLocalEdits.has(key) || editedFiles.has(key))
           ? fingerprint(reason, l, r, retiredWithLocalEdits.get(key)?.sort(), editedFiles.get(key))
@@ -395,7 +426,20 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
             : saved.choice === 'local'
             ? l
             : r;
-        } else entry.conflict = reason;
+        } else if (rejection?.signature === fingerprint(l, r, row?.version)) {
+          entry.conflict = reason;
+        } else if (l && r && !l.deleted && !r.deleted) {
+          const sameType = kind === 'collections' || l.itemType === r.itemType;
+          entry.next = sameType ? decide('remote').data : r;
+          entry.counterpart = { data: sameType ? decide('local').data! : l, side: 'local' };
+        } else {
+          // Honor the removal at the acknowledged key. Preserve a concurrently
+          // edited record under an independent key before publishing the tombstone.
+          const localSurvives = l && !l.deleted;
+          entry.next = localSurvives ? r : l;
+          const live = localSurvives ? l : r;
+          if (live && !live.deleted) entry.counterpart = { data: live, side: localSurvives ? 'local' : 'remote' };
+        }
       }
       entries.set(tag, entry);
     }
@@ -444,11 +488,8 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     const choice = db.prepare(
       "SELECT choice FROM zotero_sync_conflicts WHERE kind='collections' AND key=? AND signature=?",
     ).get(key, c.signature)?.choice;
-    if (choice !== 'local' && choice !== 'remote') {
-      c.conflict = reason;
-      continue;
-    }
-    c.next = choice === 'local' ? c.local : c.remote;
+    // Concurrently surviving memberships keep their collection and parentage.
+    c.next = choice === 'local' ? c.local : choice === 'remote' ? c.remote : c.local || c.remote;
     if (c.next) continue;
     if ([...refs.values()].some((e) => e.conflict)) {
       c.conflict = 'Waiting for conflicting collection members';

@@ -10,12 +10,11 @@ import { RequestError } from './library.ts';
 
 const run = promisify(execFile);
 const worker = fileURLToPath(new URL('../scripts/export_zotero.py', import.meta.url));
-const endpoint = '/api/desktop-exports';
 const prefix = '.zotpub-desktop-export-';
 const lifetime = 15 * 60_000;
 
-export async function createDesktopExports(root: string) {
-  const ready = new Map<string, { directory: string; timer: NodeJS.Timeout; readers: number; retired: boolean }>();
+export async function createDesktopExports(root: string, endpoint = '/api/desktop-exports') {
+  const ready = new Map<string, { directory: string; timer: NodeJS.Timeout; readers: number; claimed: boolean; retired: boolean }>();
   let closing = false;
   let preparing: AbortController | undefined;
   // The single library service owns these private job directories. A restart invalidates its download URLs.
@@ -39,7 +38,15 @@ export async function createDesktopExports(root: string) {
       if (closing) throw new RequestError(503, 'The library service is shutting down.');
       if (path === endpoint && req.method === 'POST') {
         if (preparing) throw new RequestError(409, 'Another export is being prepared. Try again when it finishes.');
-        if (ready.size >= 2) throw new RequestError(429, 'Download an existing export or wait for it to expire.');
+        // A response with Content-Length can reach the client before its final
+        // filesystem close. Finished responses already released their reservation.
+        const outstanding = [...ready.entries()].filter(([, job]) => !job.retired);
+        if (outstanding.length >= 2) {
+          const abandoned = outstanding.find(([, job]) => job.claimed && !job.readers);
+          if (!abandoned) throw new RequestError(429, 'Download an existing export or wait for it to expire.');
+          // An interrupted GET can retry until another export needs its slot.
+          void discard(abandoned[0]).catch(console.error);
+        }
         const controller = new AbortController();
         preparing = controller;
         const cancel = () => controller.abort();
@@ -49,13 +56,13 @@ export async function createDesktopExports(root: string) {
         try {
           directory = await mkdtemp(join(root, prefix));
           const { stdout } = await run('python3', [worker, '--data', root, '--output', join(directory, 'archive.zip'),
-            '--zip', '--json', '--work-dir', directory], { signal: controller.signal, maxBuffer: 16384 });
+            '--zip', '--json'], { signal: controller.signal, maxBuffer: 16384 });
           controller.signal.throwIfAborted();
           const { missing } = JSON.parse(stdout);
           const id = randomUUID();
           const timer = setTimeout(() => { discard(id).catch(console.error); }, lifetime);
           timer.unref();
-          ready.set(id, { directory, timer, readers: 0, retired: false });
+          ready.set(id, { directory, timer, readers: 0, claimed: false, retired: false });
           directory = undefined;
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ url: endpoint + '/' + id, missing }));
@@ -84,9 +91,14 @@ export async function createDesktopExports(root: string) {
         try {
           res.setHeader('Content-Type', 'application/zip');
           res.setHeader('Content-Disposition', 'attachment; filename="Zotero Desktop.zip"');
-          res.setHeader('Content-Length', (await file.stat()).size);
+          const size = (await file.stat()).size;
+          res.setHeader('Content-Length', size);
           if (req.method === 'HEAD') return res.end();
-          await pipeline(file.createReadStream(), res);
+          job.claimed = true;
+          res.once('finish', () => { job.retired = true; });
+          // Stop at the advertised last byte without a second filesystem read
+          // for EOF. Clients can close immediately after receiving that byte.
+          await pipeline(file.createReadStream({ end: size - 1 }), res);
           job.retired = true;
         } finally {
           await file.close();

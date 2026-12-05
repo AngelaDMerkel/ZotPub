@@ -1,4 +1,5 @@
-import { hasVerifiedFileReceipts, pruneFileConflicts } from './zotero-files.ts';
+import { activeAttachment, hasVerifiedFileReceipts, PreservedFileCopies } from './zotero-files.ts';
+import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
 import { type Entry, fingerprint, label, plan, recordConflicts } from './zotero-plan.ts';
@@ -6,13 +7,19 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { RequestError, RetryMergeError, transaction } from './library.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
-import { collectionWrite, itemWrite, removeObject } from './web-write.ts';
+import { collectionWrite, itemWrite } from './library-writer.ts';
+import { removeObject } from './web-write.ts';
 import { type WebKind, webVersion } from './web-versions.ts';
-import { retryFileCleanup } from './managed-files.ts';
+import { existingManagedFile, retryFileCleanup } from './managed-files.ts';
+import { currentIndex } from './web-read.ts';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { changes, type Data, kinds, LocalSyncChange, project, same, SyncKeys } from './zotero-data.ts';
 import {
   CloudError,
   type Fields,
+  type VerifiedGroup,
+  type GroupPermissions,
+  noGroupAccess,
   type RemoteLibrary,
   type RemoteObject,
   type SyncConfig,
@@ -56,6 +63,27 @@ type FileSync = (
   libraryVersion: number,
   manual: boolean,
 ) => Promise<void>;
+/** A metadata-only library can still report an unavailable file on a requested check. */
+async function missingFileNotice(db: DatabaseSync, root: string, signal: AbortSignal) {
+  const items = currentIndex(db).items;
+  const paths = db.prepare(`SELECT id,path FROM attachments
+    UNION ALL SELECT id,path FROM zotero_pdf_members
+    UNION ALL SELECT id,path FROM zotero_pdf_bundles`).all();
+  for (const [index, row] of paths.entries()) {
+    if (index && index % 128 === 0) await yieldToRequests(undefined, { signal });
+    if (!activeAttachment(items, String(row.id))) continue;
+    try {
+      existingManagedFile(root, String(row.path));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return `File missing for ${row.id} at ${row.path}. File sync is unavailable. Check the bind mount and restore the missing file from your NAS backup.`;
+      }
+      return `Cannot read ${row.path} for ${row.id}. Check the NAS mount and its permissions.`;
+    }
+  }
+  return '';
+}
+
 const encode = JSON.stringify;
 function databaseBusy(error: unknown) {
   const code = Number((error as { errcode?: number })?.errcode) & 255;
@@ -71,6 +99,11 @@ function tables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_sync_base(kind TEXT,key TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_cache(kind TEXT,key TEXT,version INTEGER,data TEXT NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_conflicts(kind TEXT,key TEXT,signature TEXT,reason TEXT,local TEXT,remote TEXT,choice TEXT,PRIMARY KEY(kind,key));
+    CREATE TABLE IF NOT EXISTS zotero_sync_conflict_copies(kind TEXT,original TEXT,copy TEXT,signature TEXT,
+      PRIMARY KEY(kind,original,signature),UNIQUE(kind,copy));
+    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,PRIMARY KEY(source,annotation));
     CREATE TABLE IF NOT EXISTS zotero_sync_rejections(kind TEXT,key TEXT,signature TEXT,reason TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_snapshot_names(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,filename TEXT NOT NULL,contentType TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote));
@@ -101,13 +134,36 @@ function saveCache(db: DatabaseSync, before: RemoteLibrary, after: RemoteLibrary
 
 export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConfig | undefined, options: {
   fetcher?: typeof fetch;
+  confirmGroupOnFirstSync?: boolean | (() => boolean);
+  onVerifiedGroups?: (groups: VerifiedGroup[], userID: number) => void | Promise<void>;
+  onGroupAccess?: (permissions: GroupPermissions) => void | Promise<void>;
   interval?: number;
   files?: FileSync;
   afterWrite?: () => Promise<void>;
 } = {}) {
   if (!config) return;
+  if (config.groupID !== undefined && (!Number.isSafeInteger(config.groupID) || config.groupID < 1)) {
+    throw new Error('A positive Zotero group ID is required.');
+  }
+  const marked = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotpub_library_scope'").get();
+  const identities = marked ? db.prepare('SELECT groupID FROM zotpub_library_scope').all() : [];
+  if (marked && (identities.length !== 1 || identities[0].groupID !== config.groupID) ||
+      config.groupID !== undefined && !marked) {
+    throw new Error('The library directory belongs to a different Zotero sync scope.');
+  }
   tables(db);
   const state = () => db.prepare('SELECT * FROM zotero_sync_state WHERE id=1').get()!;
+  // A copied database or a misrouted service must never publish another
+  // library's pending edits using an already approved sync identity.
+  const scope = config.groupID === undefined ? 'personal' : 'groups/' + config.groupID;
+  db.exec('CREATE TABLE IF NOT EXISTS zotero_sync_scope(id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL)');
+  transaction(db, () => {
+    const saved = db.prepare('SELECT scope FROM zotero_sync_scope WHERE id=1').get();
+    if (saved && saved.scope !== scope || !saved && config.groupID !== undefined && state().approved) {
+      throw new Error('The saved library is paired to a different Zotero sync scope.');
+    }
+    db.prepare('INSERT OR IGNORE INTO zotero_sync_scope VALUES(1,?)').run(scope);
+  });
   const initial = state(), worker = randomUUID();
   const ownsLease = () =>
     db.prepare('SELECT owner FROM zotero_sync_lease WHERE id=1 AND expires>unixepoch()').get()?.owner ===
@@ -128,7 +184,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     nextRun = 0,
     retryPending = false,
     observed = -1;
-  let settled: { remote: number; database: number; phase: string; detail: string } | undefined;
+  let settled: { remote: number; readOnly: boolean; database: number; phase: string; detail: string } | undefined;
+  let unavailableFile = '';
   const databaseVersion = () => Number(db.prepare('PRAGMA data_version').get()!.data_version);
   let preview: { token: string; signature: string } | undefined;
   const report = (phase: string, done: number, total: number) => {
@@ -143,11 +200,27 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     try {
       report('Checking for changes', 0, 0);
       checkMountedImport(dir);
-      await client.identify();
       const s = state();
-      if (s.account && s.account !== client.userID) {
-        throw new Error('The key belongs to a different Zotero account. Restore the paired account key.');
+      try {
+        await client.identifyAccount(Number(s.account) || undefined);
+        checkOwner();
+        if (!config!.groupID && options.onVerifiedGroups) {
+          // Group discovery cannot prevent a verified personal account from syncing.
+          let groups: VerifiedGroup[] = [];
+          try { groups = await client.verifiedGroups(); } catch (error) {
+            if (signal.aborted) throw error;
+          }
+          checkOwner();
+          await options.onVerifiedGroups(groups, client.userID);
+        }
+      } catch (error) {
+        if (!config!.groupID && options.onVerifiedGroups) await options.onVerifiedGroups([], Number(s.account) || client.userID);
+        throw error;
       }
+      await client.verifyLibrary();
+      checkOwner();
+      if (config!.groupID) await options.onGroupAccess?.(client.groupPermissions);
+      const readOnly = !!config!.groupID && !client.groupPermissions.write;
       const owner = db.prepare('SELECT user FROM zotero_sync_cache_owner WHERE id=1').get();
       if (owner?.user !== client.userID) {
         transaction(db, () => {
@@ -170,9 +243,14 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       );
       signal.throwIfAborted();
       const { version } = snapshot;
+      async function fileNotice(phase: string, detail: string) {
+        if (client.filesEnabled) unavailableFile = '';
+        else if (manual || unavailableFile) unavailableFile = await missingFileNotice(db, dir, signal);
+        return unavailableFile ? { phase:'Review needed', detail:[unavailableFile, detail].filter(Boolean).join(' ') } : {phase, detail};
+      }
       const idle = () =>
-        !config!.files && s.approved && settled?.remote === version &&
-        settled.database === databaseVersion() && observed === webVersion(db) &&
+        !client.filesEnabled && s.approved && settled?.remote === version &&
+        settled.readOnly === readOnly && settled.database === databaseVersion() && observed === webVersion(db) &&
         !db.prepare('SELECT 1 FROM zotero_sync_conflicts WHERE choice IS NOT NULL LIMIT 1').get();
       if (!snapshot.remote && idle()) {
         retryFileCleanup(db, dir);
@@ -187,7 +265,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           return true;
         });
         if (done) {
-          status = { ...status, phase: settled!.phase, detail: settled!.detail, done: 0, total: 0, last };
+          status = { ...status, ...await fileNotice(settled!.phase, settled!.detail), done: 0, total: 0, last };
           return;
         }
       }
@@ -200,13 +278,13 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         db.prepare('INSERT OR REPLACE INTO zotero_sync_checkpoint VALUES(?,?)').run(client.userID, version);
         const initialVersion = webVersion(db);
         if (!s.approved) db.exec('SAVEPOINT review_only');
-        const keys = new SyncKeys(db, client.userID, remote);
-        for (const kind of kinds) migrateRelationOwners(db, keys, kind);
+        const keys = new SyncKeys(db, client.userID, remote, config!.groupID);
+        if (!config!.groupID) for (const kind of kinds) migrateRelationOwners(db, keys, kind);
         prepareLegacyChildren(db, keys);
-        const entries = plan(db, keys, remote, dir);
+        let entries = plan(db, keys, remote, dir);
         if (!s.approved) {
-          const files = config!.files ? estimateTransfers(db, dir, keys, remote, entries) : null;
-          const mergePrefix = 'http://zotero.org/users/' + client.userID + '/items/';
+          const files = client.filesEnabled ? estimateTransfers(db, dir, keys, remote, entries) : null;
+          const mergePrefix = keys.itemPrefix(true);
           const mergeHistory = (d: Data) =>
             d && !d.deleted && !d.parentItem && !['attachment', 'annotation', 'note'].includes(d.itemType) &&
             (d.relations?.['dc:replaces'] || []).some((v: string) =>
@@ -219,9 +297,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             previousMerges: entries.filter((e) =>
               e.kind === 'items' && (mergeHistory(e.local) || mergeHistory(e.remote))
             ).length,
-            duplicateReferences: entries.filter((e) => e.conflict?.startsWith('Possible duplicate:')).length,
+            duplicateReferences: entries.filter((e) => e.overlap === 'reference').length,
             duplicateFiles: entries.filter((e) =>
-              e.conflict?.startsWith('Possible duplicate attachment:')
+              e.overlap === 'attachment'
             ).length,
           };
           const signature = fingerprint(
@@ -234,7 +312,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
               String(a).localeCompare(String(b)) || String(k).localeCompare(String(j))
             ),
           );
-          if (!confirm || confirm !== preview?.token || signature !== preview.signature) {
+          const inherited = options.confirmGroupOnFirstSync;
+          const confirmedGroup = !!config!.groupID && (typeof inherited === 'function' ? inherited() : inherited === true);
+          if (!confirmedGroup && (!confirm || confirm !== preview?.token || signature !== preview.signature)) {
             checkOwner();
             db.exec('ROLLBACK TO review_only; RELEASE review_only');
             if (preview?.signature !== signature) preview = { signature, token: randomUUID() };
@@ -270,6 +350,22 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           delete status.comparison;
         }
         checkOwner();
+        if (readOnly) {
+          for (const e of entries) {
+            if (!same(e.local, e.base?.local ?? null) && !same(e.local, e.remote)) {
+              e.conflict = 'Local changes retained in this read-only Zotero group.';
+            } else {
+              e.next = e.remote;
+              e.counterpart = undefined;
+              e.localStorage = e.remoteStorage = undefined;
+            }
+          }
+        } else {
+          rememberAnnotationEdits(db, keys, entries);
+          // First-sync preview is read-only. Persist both values and their key
+          // reservation before issuing any version-conditional cloud write.
+          while (preserveCounterparts(db, keys, entries)) entries = plan(db, keys, remote, dir);
+        }
         recordConflicts(db, entries);
         return { keys, entries, version: webVersion(db), database: databaseVersion() };
       });
@@ -292,11 +388,14 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         });
       const saveBase = db.prepare('INSERT OR REPLACE INTO zotero_sync_base VALUES(?,?,?,?)');
       const saveRemote = db.prepare('INSERT OR REPLACE INTO zotero_sync_cache VALUES(?,?,?,?)');
-      const advanceFileVersion = config!.files &&
-          hasVerifiedFileReceipts(db)
-        ? db.prepare(
-          "UPDATE zotero_sync_files SET version=? WHERE format='plain' AND key=? AND version=? AND md5=? AND mtime IS ?",
-        )
+      const receiptsWithArchiveHash = client.filesEnabled && db.prepare(
+        "SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='archiveMD5'",
+      ).get();
+      const verifiedFormat = receiptsWithArchiveHash
+        ? "(format='plain' OR (format IN ('archive','working','wrapped') AND length(archiveMD5)=32 AND archiveMD5 NOT GLOB '*[^0-9a-f]*'))"
+        : "format='plain'";
+      const advanceFileVersion = client.filesEnabled && hasVerifiedFileReceipts(db)
+        ? db.prepare(`UPDATE zotero_sync_files SET version=? WHERE key=? AND version=? AND md5=? AND mtime IS ? AND ${verifiedFormat}`)
         : undefined;
       // An online ACK belongs to the snapshot that was sent. Persist it for every accepted
       // batch member before testing whether an import/rename invalidated the remaining NAS work.
@@ -479,12 +578,12 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
                   const fileData = { ...JSON.parse(String(overlay?.data || '{}')), ...patch };
                   delete fileData.parentItem;
                   delete fileData.collections;
-                  db.prepare('INSERT OR REPLACE INTO web_file_data VALUES(?,?)').run(id, encode(fileData));
+                  db.prepare('INSERT INTO library_file_metadata_write VALUES(?,?)').run(id, encode(fileData));
                 } else {
                   const saved = itemWrite(db, id, patch, false, e.source, true);
                   actual = project(kind, { ...nas, dateAdded: saved.dateAdded || nas?.dateAdded });
                 }
-                if (typeof nas?.note === 'string' && typeof patch.note === 'string') {
+                if (!config!.groupID && typeof nas?.note === 'string' && typeof patch.note === 'string') {
                   const flags = Array.from(
                     nas.note.matchAll(
                       /https?(?::\/\/|%3a%2f%2f)zotero\.org(?:\/users\/|%2fusers%2f)(local(?:\/|%2f)[\w-]+|\d+)(?:\/items\/|%2fitems%2f)[\w-]+/gi,
@@ -525,12 +624,13 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       transaction(db, () => {
         checkLocal();
         recordConflicts(db, entries);
-        pruneFileConflicts(db, remote, keys);
       });
       retryFileCleanup(db, dir);
       await options.afterWrite?.();
       checkLocal();
-      if (config!.files) {
+      const localCopies = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_attachment_forks'").get() &&
+        db.prepare('SELECT 1 FROM zotero_sync_attachment_forks LIMIT 1').get();
+      if (client.filesEnabled || localCopies) {
         await options.files?.(
           client,
           remote,
@@ -546,7 +646,10 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           },
           cloudVersion,
           manual,
-        );
+        ).catch(async error => {
+          if (error instanceof PreservedFileCopies) await options.afterWrite?.();
+          throw error;
+        });
       }
       await options.afterWrite?.();
       const last = new Date().toISOString();
@@ -557,20 +660,30 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       status = {
         ...status,
         phase: issues.length ? 'Review needed' : 'Up to date',
-        detail: issues.length ? issues.length + ' records held. ' + issues[0].conflict : '',
+        detail: [issues.length ? issues.length + ' records held. ' + issues[0].conflict : '',
+          readOnly ? 'This Zotero group is read-only.' : '',
+          config!.files && !client.filesEnabled ? 'Attachment files need file access on the Zotero key.' : '']
+          .filter(Boolean).join(' '),
         done: 0,
         total: 0,
         last,
       };
       observed = localVersion;
-      if (!config!.files && entries.every((entry) => entry.conflict)) {
+      if (!client.filesEnabled && entries.every((entry) => entry.conflict)) {
         settled = {
           remote: version,
+          readOnly,
           database: planSnapshot.database,
           phase: status.phase,
           detail: status.detail,
         };
       }
+      Object.assign(status, await fileNotice(status.phase, status.detail));
+    } catch (error) {
+      if (config!.groupID && (!client.groupPermissions.read || error instanceof CloudError && [401,403].includes(error.status))) {
+        await options.onGroupAccess?.(noGroupAccess());
+      }
+      throw error;
     } finally {
       nextRun = Math.max(nextRun, client.waitUntil);
     }
@@ -615,14 +728,24 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
     }, 15000);
     heartbeat.unref();
     retryPending = false;
-    active = execute(confirm, ac.signal, manual).catch((err) => {
-      // A completed rename or import usually needs just one fresh plan. An active
-      // mounted transfer or a continually changing library yields to the next tick.
-      if (err instanceof LocalSyncChange && !ac.signal.aborted && ownsLease() && Date.now() >= nextRun) {
-        return execute(undefined, ac.signal, manual);
+    async function run() {
+      // A concurrent NAS edit and the publication of its version copy can each
+      // require one new metadata snapshot. Bound retries independently.
+      let retryEdit = true, retryCopies = true;
+      for (;;) {
+        try {
+          await execute(confirm, ac.signal, manual);
+          return;
+        } catch (error) {
+          if (ac.signal.aborted || !ownsLease() || Date.now() < nextRun) throw error;
+          if (error instanceof PreservedFileCopies && retryCopies) retryCopies = false;
+          else if (error instanceof LocalSyncChange && retryEdit) retryEdit = false;
+          else throw error;
+          confirm = undefined;
+        }
       }
-      throw err;
-    }).catch((err) => {
+    }
+    active = run().catch((err) => {
       if (ac.signal.aborted) return;
       const localBusy = err instanceof RetryMergeError || err instanceof LocalSyncChange || databaseBusy(err);
       retryPending = true;

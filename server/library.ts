@@ -1,7 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { currentIndex, withLibrarySnapshot } from './web-read.ts';
+import { collectionWrite, itemWrite, WriteError, writeItemRecord } from './library-writer.ts';
+import { ensureWebVersions } from './web-versions.ts';
 
 export class RequestError extends Error {
   status: number;
@@ -27,15 +30,45 @@ export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
   const note = JSON.parse(String(row.data));
   note.itemType = 'note';
   note.parentItem ||= row.id;
-  db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(note), note.dateModified || row.updated);
+  writeItemRecord(db, key, note, String(note.dateModified || row.updated), true);
   db.prepare("UPDATE items SET data=json_remove(data,?),version=version+1 WHERE id=?")
     .run('$.notes[' + row.position + ']', row.id);
   return true;
 }
 
+// Browser uploads and metadata edits must start with the same effective parent
+// and field precedence as the Web Library's attachment view.
+export function storedItemData(db: DatabaseSync, key: string) {
+  const row = db.prepare(`SELECT i.data,a.item_id,a.name,a.mime,f.data AS overlay FROM items i
+    LEFT JOIN attachments a ON a.id=i.id LEFT JOIN web_file_data f ON f.key=a.id WHERE i.id=?`).get(key);
+  if (!row) return;
+  const base = JSON.parse(String(row.data));
+  if (!row.item_id) return base;
+  return {
+    title: row.name, filename: row.name, contentType: row.mime, linkMode: 'imported_file',
+    ...(row.item_id === key ? {} : { parentItem: row.item_id }),
+    ...base, ...JSON.parse(String(row.overlay || '{}')),
+  };
+}
+
+// A long-lived SQLite connection can still read the old inode after a NAS remount.
+const mounts = new WeakMap<DatabaseSync, string[]>();
+export function libraryMount(db: DatabaseSync) {
+  const mount = mounts.get(db);
+  if (!mount) throw new Error('Cannot verify the open library mount.');
+  return mount;
+}
+function mountIdentity(path: string, directory: boolean) {
+  const s = lstatSync(path, { bigint: true });
+  if (directory ? !s.isDirectory() : !s.isFile()) throw new Error('Invalid managed library mount.');
+  return [s.dev, s.ino].join(':');
+}
+
 export function openLibrary(root: string) {
   mkdirSync(join(root, 'files'), { recursive: true });
+  const mount = [mountIdentity(root, true), mountIdentity(join(root, 'files'), true)];
   const db = new DatabaseSync(join(root, 'library.sqlite'));
+  mounts.set(db, [...mount, mountIdentity(join(root, 'library.sqlite'), false)]);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -70,16 +103,21 @@ export function object(value: unknown): JsonObject {
   return value as JsonObject;
 }
 
-export function key(db: DatabaseSync) {
-  const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXY';
-  const exists = db.prepare(
-    'SELECT id FROM items WHERE id=? UNION ALL SELECT id FROM attachments WHERE id=? UNION ALL SELECT id FROM collections WHERE id=?',
-  );
-  let id: string;
-  do {
-    id = Array.from(randomBytes(8), (byte) => alphabet[byte % alphabet.length]).join('');
-  } while (exists.get(id, id, id));
-  return id;
+export function key(db: DatabaseSync, knownItemKeys?: ReadonlySet<string>) {
+  ensureWebVersions(db);
+  const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
+  const exists = db.prepare(`SELECT id FROM items WHERE id=? UNION ALL SELECT id FROM attachments WHERE id=?
+    UNION ALL SELECT id FROM collections WHERE id=?
+    UNION ALL SELECT key FROM web_deleted WHERE kind IN ('items','collections') AND key=?`);
+  const embedded = knownItemKeys ? undefined : db.prepare(`SELECT 1 FROM items i
+    WHERE (json_type(data,'$.notes')='array' OR json_type(data,'$.annotations')='array')
+      AND (EXISTS (SELECT 1 FROM json_each(i.data,'$.notes') n WHERE CASE WHEN n.type='object' THEN n.value->>'$.key' END=?)
+        OR EXISTS (SELECT 1 FROM json_each(i.data,'$.annotations') a WHERE CASE WHEN a.type='object' THEN a.value->>'$.key' END=?))
+    LIMIT 1`);
+  for (;;) {
+    const id = Array.from(randomBytes(8), byte => alphabet[byte % alphabet.length]).join('');
+    if (!exists.get(id, id, id, id) && !knownItemKeys?.has(id) && !embedded?.get(id, id)) return id;
+  }
 }
 function requiredText(value: unknown, label: string, limit: number) {
   if (typeof value !== 'string' || !value.trim() || value.length > limit) {
@@ -109,6 +147,17 @@ export function transaction<T>(db: DatabaseSync, action: () => T): T {
   }
 }
 
+// Zotero readers observe one library version for every committed group of objects.
+export function libraryTransaction<T>(db: DatabaseSync, action: () => T): T {
+  ensureWebVersions(db);
+  return transaction(db, () => {
+    db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
+    const result = action();
+    db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
+    return result;
+  });
+}
+
 export function collections(db: DatabaseSync) {
   return db.prepare('SELECT id,name,parent_id FROM collections ORDER BY name COLLATE NOCASE,id').all();
 }
@@ -117,7 +166,7 @@ export function createCollection(db: DatabaseSync, input: JsonObject) {
   const id = key(db);
   const name = requiredText(input.name, 'collection name', 300);
   const parent = input.parent_id == null ? null : collectionIDs(db, [input.parent_id])[0];
-  db.prepare('INSERT INTO collections(id,name,parent_id) VALUES(?,?,?)').run(id, name, parent);
+  libraryTransaction(db, () => collectionWrite(db, id, { name, parentCollection: parent }, false));
   return { id, name, parent_id: parent };
 }
 
@@ -145,51 +194,63 @@ export function listItems(db: DatabaseSync, query: URLSearchParams) {
 }
 
 export function readItem(db: DatabaseSync, id: string) {
-  const row = db.prepare('SELECT id,data,version,updated FROM items WHERE id=?').get(id);
-  if (!row) throw new RequestError(404, 'Item no longer exists.');
-  return {
-    id: String(row.id),
-    version: Number(row.version),
-    updated: String(row.updated),
-    data: JSON.parse(String(row.data)),
-    collections: db.prepare('SELECT collection_id FROM memberships WHERE item_id=?').all(id).map((r) =>
-      r.collection_id
-    ),
-    attachments: db.prepare('SELECT id,name,mime FROM attachments WHERE item_id=? ORDER BY name').all(id),
-  };
+  return withLibrarySnapshot(db, () => {
+    const index = currentIndex(db);
+    const item = index.items.get(id);
+    if (!item) throw new RequestError(404, 'Item no longer exists.');
+    const row = db.prepare('SELECT data,version FROM items WHERE id=?').get(id);
+    return {
+      id,
+      // Old callers pass the local row version on edits. Files can change
+      // independently of that row, and embedded children inherit their version.
+      version: row && !index.files.has(id) ? Number(row.version) : item.version,
+      updated: item.updated,
+      data: { ...(row ? JSON.parse(String(row.data)) : {}), ...item.data },
+      collections: item.data.collections || [],
+      attachments: (index.children.get(id) || []).flatMap(key => {
+        const file = index.files.get(key);
+        return file ? [{ id: file.id, name: file.name, mime: file.mime }] : [];
+      }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+    };
+  });
 }
 
 export function saveItem(db: DatabaseSync, input: JsonObject, id?: string) {
-  return transaction(db, () => {
+  return libraryTransaction(db, () => {
     const current = id ? readItem(db, id) : undefined;
     if (current && input.version !== current.version) {
       throw new RequestError(409, 'This item changed in another session. Reopen it before saving.');
     }
-    const patch = object(input.data);
-    const data = { ...(current?.data || {}), ...patch };
-    if (typeof data.parentItem === 'string' && data.parentItem && current?.data.parentItem !== data.parentItem &&
-        db.prepare("SELECT 1 FROM items WHERE id=? AND data->>'$.deleted'").get(data.parentItem)) {
-      throw new RequestError(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
-    }
-    data.title = requiredText(data.title, 'title', 10000);
-    data.itemType = requiredText(data.itemType || 'document', 'item type', 100);
-    if (
-      data.creators != null &&
-      (!Array.isArray(data.creators) ||
-        !data.creators.every((x: unknown) => x && typeof x === 'object' && !Array.isArray(x)))
-    ) throw new RequestError(400, 'Invalid creators.');
-    if (data.tags != null && !Array.isArray(data.tags)) throw new RequestError(400, 'Invalid tags.');
-    const encoded = JSON.stringify(data);
-    if (Buffer.byteLength(encoded) > 1048576) throw new RequestError(413, 'Item metadata is too large.');
-    const itemID = id || key(db), now = new Date().toISOString();
+    const patch = { ...object(input.data) };
     if (current) {
-      db.prepare('UPDATE items SET data=?, updated=?,version=version+1 WHERE id=?').run(encoded, now, itemID);
-    } else db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(itemID, encoded, now);
-    if (input.collections !== undefined) {
-      const ids = collectionIDs(db, input.collections);
-      db.prepare('DELETE FROM memberships WHERE item_id=?').run(itemID);
-      const insert = db.prepare('INSERT INTO memberships VALUES(?,?)');
-      for (const coll of ids) insert.run(itemID, coll);
+      for (const field of ['notes', 'annotations']) {
+        if (!(field in patch)) continue;
+        if (JSON.stringify(patch[field]) !== JSON.stringify(current.data[field])) {
+          throw new RequestError(400, 'Edit child notes and annotations through their item keys.');
+        }
+        delete patch[field];
+      }
+    }
+    if (input.collections !== undefined) patch.collections = collectionIDs(db, input.collections);
+    const childTypes = ['attachment', 'note', 'annotation'];
+    if (!current || !childTypes.includes(String(patch.itemType ?? current.data.itemType))) {
+      patch.title = requiredText(patch.title ?? current?.data.title, 'title', 10000);
+      patch.itemType = requiredText(patch.itemType || current?.data.itemType || 'document', 'item type', 100);
+      const creators = patch.creators ?? current?.data.creators;
+      if (creators != null && (!Array.isArray(creators) ||
+          !creators.every((x: unknown) => x && typeof x === 'object' && !Array.isArray(x)))) {
+        throw new RequestError(400, 'Invalid creators.');
+      }
+    }
+    // Legacy callers and earlier rows may use unwrapped tag strings.
+    const tags = patch.tags ?? current?.data.tags;
+    if (Array.isArray(tags)) patch.tags = tags.map(tag => typeof tag === 'string' ? { tag } : tag);
+    const itemID = id || key(db);
+    try {
+      itemWrite(db, itemID, patch, false, current?.data);
+    } catch (error) {
+      if (error instanceof WriteError) throw new RequestError(error.status, error.message);
+      throw error;
     }
     return readItem(db, itemID);
   });
