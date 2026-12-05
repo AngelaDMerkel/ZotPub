@@ -15,7 +15,7 @@ import {
   saveItem,
   verifyLibraryMount,
 } from './library.ts';
-import { connector, connectorHeaders, initializeConnector, serverName } from './connector.ts';
+import { connector, connectorHeaders, initializeConnector, recoverConnectorCaptures, serverName } from './connector.ts';
 import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
@@ -47,6 +47,7 @@ const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
 const catalog = process.argv.includes('--require-library-directory') ? openBoundLibrary(personalDir) : openLibrary(personalDir);
 initializeConnector(catalog);
+recoverConnectorCaptures(catalog, personalDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const config = syncConfig(), groups = groupLibraries(catalog,personalDir,config);
 const personal = await libraryRuntime(catalog,personalDir,config,{onVerifiedGroups:groups.verified});

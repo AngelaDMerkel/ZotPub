@@ -5,7 +5,8 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openLibrary } from './library.ts';
-import { connector, initializeConnector } from './connector.ts';
+import { spawnSync } from 'node:child_process';
+import { connector, initializeConnector, recoverConnectorCaptures } from './connector.ts';
 import { webEntity } from './web-read.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
@@ -423,4 +424,32 @@ test('the Connector drops trashed destinations, including nested collections and
   assert.equal(f.db.prepare("SELECT target FROM connector_sessions WHERE id='two'").get()?.target, 'L1');
   f.db.exec("DELETE FROM web_collection_data WHERE key='AAAAAAAA'");
   assert.equal((await (await f.post('getSelectedCollection', {})).json()).id, 'CBBBBBBBB');
+});
+
+test('a stopped Connector publisher retires only its abandoned payload before replay', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'zotpub-capture-crash-'));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const meta = {sessionID:'crash-test',url:'https://example.org/report.pdf',title:'Report'};
+  const request = {method:'POST',body:'%PDF fixture',headers:{'Content-Type':'application/pdf','X-Metadata':JSON.stringify(meta)}};
+  const endpoint = 'http://nas/connector/saveStandaloneAttachment';
+  const child = spawnSync(process.execPath, ['--input-type=module','-e', `
+    import fs from 'node:fs';
+    import {syncBuiltinESMExports} from 'node:module';
+    const link = fs.linkSync;
+    fs.linkSync = (...args) => { link(...args); process.kill(process.pid, 'SIGKILL'); };
+    syncBuiltinESMExports();
+    const {openLibrary} = await import(${JSON.stringify(new URL('./library.ts', import.meta.url).href)});
+    const {connector} = await import(${JSON.stringify(new URL('./connector.ts', import.meta.url).href)});
+    await connector(new Request(${JSON.stringify(endpoint)}, ${JSON.stringify(request)}), openLibrary(process.argv[1]), process.argv[1]);
+  `, dir]);
+  assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
+  const db = openLibrary(dir);
+  t.after(() => db.close());
+  assert.equal(readdirSync(join(dir,'files')).length, 1);
+  recoverConnectorCaptures(db, dir);
+  assert.equal(readdirSync(join(dir,'files')).length, 0);
+  for (let i=0; i<2; i++) assert.equal((await connector(new Request(endpoint,request), db,dir)).status,201);
+  assert.equal(db.prepare('SELECT count(*) n FROM attachments').get()!.n,1);
+  assert.equal(readdirSync(join(dir,'files')).length,1);
+  assert.deepEqual(readdirSync(join(dir,'.connector-staging')),[]);
 });
