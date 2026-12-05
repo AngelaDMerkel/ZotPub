@@ -179,3 +179,21 @@ test('a replacement during cloud publication leaves the managed pair and replace
   assert.equal(readFileSync(join(f.dir, String(original)), 'utf8'), primary);
   assert.equal(readFileSync(join(f.dir, archive.path), 'utf8'), 'external replacement');
 });
+
+test('cloud transfer preserves the original package when a PDF bundle layout cannot be materialized', async t => {
+  const f = fixture(t, true), id = 'ATTACH22', zip = join(f.dir, 'cloud.zip'), primary = '%PDF-1.4 cloud primary';
+  execFileSync('python3', ['-c',
+    'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1],"x"); z.writestr("paper.pdf",sys.argv[2]); z.writestr("data","file"); z.writestr("data/note.txt","child"); z.close()',
+    zip, primary]);
+  const archive = readFileSync(zip);
+  f.cloud.compressed.add(id);
+  f.cloud.files.set(id, archive);
+  f.cloud.save(id, {
+    itemType: 'attachment', linkMode: 'imported_file', filename: 'paper.pdf', contentType: 'application/pdf',
+    md5: createHash('md5').update(primary).digest('hex'),
+  });
+  assert.match((await f.first()).detail, /paths collide between a file and a directory/);
+  assert.equal(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id), undefined);
+  assert.equal(pdfBundle(f.db, id), undefined);
+  assert.deepEqual(f.cloud.files.get(id), archive);
+});

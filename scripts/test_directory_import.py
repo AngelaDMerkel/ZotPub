@@ -1277,6 +1277,28 @@ class DirectoryImport(DesktopLibraryFixture):
         with self.assertRaisesRegex(ValueError, 'bundle checksum changed'):
             self.run_job('import')
 
+    def test_pdf_bundle_import_rejects_unrepresentable_companions_before_publication(self):
+        package = self.webdav_dir / 'ATTACH02.zip'
+        original = package.read_bytes()
+        cases = [
+            (('data', 'data/observations.csv'), 'paths collide between a file and a directory'),
+            (('assets/notes.txt', 'ASSETS/NOTES.txt'), 'paths collide on a case-insensitive filesystem'),
+            (('AUX.txt',), 'has a nonportable filename'),
+        ]
+        for members, reason in cases:
+            with self.subTest(members=members):
+                package.write_bytes(original)
+                with zipfile.ZipFile(package, 'a') as archive:
+                    for name in members:
+                        archive.writestr(name, 'fixture')
+                expected = package.read_bytes()
+                self.resolve()
+                with self.assertRaisesRegex(engine.shared.ImportProblem, reason):
+                    self.run_job('import')
+                self.assertEqual(package.read_bytes(), expected)
+                self.assertFalse(self.dst.execute('SELECT 1 FROM attachments').fetchone())
+                self.assertFalse(any((self.data / 'files').iterdir()))
+
     def test_archived_pdf_migration_keeps_keys_labels_and_original_zip(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')

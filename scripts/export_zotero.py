@@ -20,7 +20,7 @@ import pdf_bundle
 
 from desktop_export_data import DesktopLibrary, read_records, reserve_desktop_keys
 from directory_import import MAX_BYTES
-from desktop_data import TYPE_DATES, bounded_copy, digest_stream, safe_name, source_date_values
+from desktop_data import TYPE_DATES, bounded_copy, digest_stream, portable_path_error, safe_name, source_date_values
 from pdf_naming import clean_component, has_table, parent_fd
 
 TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
@@ -184,9 +184,7 @@ def restore_pdf(output, prefix, package, primary, current, filename):
         entries = pdf_bundle.members(archive, primary)
         logical = PurePosixPath(primary).with_name(portable_name(filename, PurePosixPath(primary).name))
         # A user rename can match a companion file or directory, even only by case.
-        occupied = {str(p).casefold() for name in entries if name != primary
-                    for p in (PurePosixPath(name), *PurePosixPath(name).parents)}
-        if str(logical).casefold() in occupied:
+        if portable_path_error(logical if name == primary else name for name in entries):
             logical = PurePosixPath(primary)
         for name, info in entries.items():
             relative = str(logical) if name == primary else name
@@ -218,20 +216,8 @@ def restore_snapshot(output, prefix, file, primary, mime, warnings):
         if primary.parent != PurePosixPath('.') and needs_original_layout(archive, entries):
             return keep('nested snapshot links may depend on the original directory')
 
-        seen = {}
-        for info in entries:
-            rel = paths[info.filename].relative_to(primary.parent)
-            for index, part in enumerate(rel.parts):
-                if (re.search(r'[<>:"|?*]', part) or part.endswith((' ', '.'))
-                        or re.fullmatch(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?: *\..*)?', part, re.I)
-                        or len(part.encode()) > 255):
-                    return keep('snapshot has a nonportable filename')
-                component = rel.parts[:index + 1]
-                folded = unicodedata.normalize('NFC', '/'.join(component)).casefold()
-                directory = index + 1 < len(rel.parts)
-                if folded in seen and (not directory or seen[folded] != (component, True)):
-                    return keep('snapshot paths collide on a case-insensitive filesystem')
-                seen[folded] = (component, directory)
+        if problem := portable_path_error(paths[info.filename].relative_to(primary.parent) for info in entries):
+            return keep('snapshot ' + problem)
 
         for info in entries:
             rel = paths[info.filename].relative_to(primary.parent)

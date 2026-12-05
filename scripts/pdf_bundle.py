@@ -25,12 +25,15 @@ def initialize(db):
 
 
 def members(archive, primary):
+    primary = unicodedata.normalize('NFC', primary)
     raw = storage.zip_members(archive)
     entries = {unicodedata.normalize('NFC', name): info for name, info in raw.items()}
     if len(entries) != len(raw) or primary not in entries:
         raise ValueError('PDF bundle contains duplicate names or is missing its primary document.')
     if len(entries) > 100000 or sum(i.file_size for i in entries.values()) > MAX_BYTES:
         raise ValueError('PDF bundle exceeds the import limit.')
+    if problem := storage.portable_path_error(entries):
+        raise storage.ImportProblem('PDF bundle ' + problem + '.')
     return entries
 
 
@@ -55,6 +58,7 @@ def new_output(path):
 
 def split(source, primary, output):
     """Validate all member CRCs and extract the readable primary into a new file."""
+    primary = unicodedata.normalize('NFC', primary)
     with zipfile.ZipFile(source) as archive, new_output(output) as dest:
         entries = members(archive, primary)
         checks = {}
@@ -70,6 +74,7 @@ def split(source, primary, output):
 
 
 def render(source, primary, current, output):
+    primary = unicodedata.normalize('NFC', primary)
     with zipfile.ZipFile(source) as archive, new_output(output) as dest:
         entries = members(archive, primary)
         if sum(i.file_size for name, i in entries.items() if name != primary) + current.stat().st_size > MAX_BYTES:
@@ -89,10 +94,12 @@ def archive_signature(primary, checks):
 
 
 def sibling_names(names, primary):
-    parent = PurePosixPath(unicodedata.normalize('NFC', primary)).parent
+    primary = unicodedata.normalize('NFC', primary)
+    parent = PurePosixPath(primary).parent
     siblings = set()
-    for name in names:
-        path = PurePosixPath(unicodedata.normalize('NFC', name))
+    for original in names:
+        name = unicodedata.normalize('NFC', original)
+        path = PurePosixPath(name)
         if name != primary and path != parent and path.is_relative_to(parent):
             siblings.add(path.relative_to(parent).parts[0].casefold())
     return siblings

@@ -1,6 +1,7 @@
 """Exercise the native catalog, both NAS item representations, and attached file packaging."""
 import contextlib
 import gzip
+import hashlib
 import errno
 import os
 import re
@@ -17,6 +18,7 @@ import zipfile
 from desktop_export_data import desktop_keys, multipart_date
 from export_zotero import TEMPLATE, export_library, publish_zip, rename_new
 import directory_import
+import pdf_bundle
 from desktop_data import record_zip_format
 from desktop_test_fixture import TARGET
 
@@ -102,6 +104,29 @@ class DesktopExportTest(unittest.TestCase):
             self.assertTrue(db.execute('SELECT object FROM itemRelations').fetchone()[0].endswith('/items/BKABCD89'))
         with self.assertRaisesRegex(ValueError,'already exists'):
             export_library(self.nas, out)
+
+    def test_unrepresentable_pdf_bundle_cannot_publish_a_desktop_export(self):
+        primary = self.nas / 'files/2024/forest.pdf'
+        stored = primary.read_bytes()
+        companion = self.nas / 'files/bundle.zip'
+        with zipfile.ZipFile(companion, 'w') as archive:
+            archive.writestr('forest.pdf', stored)
+            archive.writestr('assets', b'a file')
+            archive.writestr('assets/readme.txt', b'a different file')
+        archived = companion.read_bytes()
+        with contextlib.closing(sqlite3.connect(self.nas / 'library.sqlite')) as db, db:
+            pdf_bundle.initialize(db)
+            db.execute('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)',
+                       ('FILEABCD', 'forest.pdf', 'files/bundle.zip', hashlib.sha256(archived).hexdigest(),
+                        hashlib.md5(stored).hexdigest()))
+        for zipped, name in [(False, 'Desktop'), (True, 'Desktop.zip')]:
+            with self.subTest(zipped=zipped):
+                output = self.root / name
+                with self.assertRaisesRegex(ValueError, 'paths collide between a file and a directory'):
+                    export_library(self.nas, output, zipped=zipped)
+                self.assertFalse(output.exists())
+                self.assertEqual(primary.read_bytes(), stored)
+                self.assertEqual(companion.read_bytes(), archived)
 
     def test_zip_reports_missing_bytes_and_excludes_nas_files(self):
         (self.nas/'files/2024/forest.pdf').unlink()

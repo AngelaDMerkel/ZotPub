@@ -7,6 +7,7 @@ import os
 from pathlib import PurePosixPath
 import re
 import stat
+import unicodedata
 import zipfile
 from uuid import uuid4
 
@@ -32,6 +33,28 @@ def safe_name(name):
             or re.match(r'^[A-Za-z]:', name) or any(ord(c) < 32 for c in name)):
         raise ImportProblem('unsafe attachment path')
     return name
+
+
+def portable_path_error(names):
+    """Find paths that cannot coexist in a portable Desktop attachment folder."""
+    seen = {}
+    for name in names:
+        parts = PurePosixPath(unicodedata.normalize('NFC', str(name))).parts
+        for index, part in enumerate(parts):
+            if (re.search(r'[<>:"|?*]', part) or part.endswith((' ', '.'))
+                    or re.fullmatch(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?: *\..*)?', part, re.I)
+                    or len(part.encode()) > 255):
+                return 'has a nonportable filename'
+            component = parts[:index + 1]
+            folded = '/'.join(component).casefold()
+            directory = index + 1 < len(parts)
+            if folded in seen and (not directory or seen[folded] != (component, True)):
+                previous, previous_directory = seen[folded]
+                if previous == component and previous_directory != directory:
+                    return 'paths collide between a file and a directory'
+                return 'paths collide on a case-insensitive filesystem'
+            seen[folded] = (component, directory)
+    return None
 
 
 def confined(root, relative):
