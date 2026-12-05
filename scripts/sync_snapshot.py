@@ -74,7 +74,7 @@ if __name__ == '__main__':
     pdf = args[:1] == ['--pdf']
     if pdf:
         args = args[1:]
-    if len(args) == 2 and args[0] == '--read-pdf':
+    if len(args) == 2 and args[0] == '--read-member':
         # Both descriptors are pinned by the HTTP server. No archive member is
         # used as a destination path.
         with os.fdopen(3, 'rb') as source, os.fdopen(4, 'wb') as output, zipfile.ZipFile(source) as archive:

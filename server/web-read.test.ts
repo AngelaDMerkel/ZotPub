@@ -105,7 +105,7 @@ test('stock library lists, selects, edits locally and resolves PDFs through v3',
   renameSync(join(root, 'files', 'backing'), join(root, 'files', 'paper'));
 
   assert.equal(await (await get('/users/1/items/FILE0001/file/view/url')).text(), '/files/FILE0001');
-  assert.equal((await get('/users/1/items/FILE0001/file')).headers.get('Location'), '/files/FILE0001');
+  assert.equal((await get('/users/1/items/FILE0001/file/view')).headers.get('Location'), '/files/FILE0001');
   assert.equal((await get('/users/1/settings/tagColors')).status, 404);
   assert.deepEqual(await rows('/groups'), []);
   assert.equal((await (await get('/items/new?itemType=book')).json()).creators[0].creatorType, 'author');

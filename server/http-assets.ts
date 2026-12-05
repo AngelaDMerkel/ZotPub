@@ -48,7 +48,11 @@ export async function staticAsset(res: ServerResponse, method: string, publicDir
       const inline = Array.from(html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi))
         .filter(([, attributes, code]) => !/\bsrc\s*=/i.test(attributes) && code.trim())
         .map(([, , code]) => "'sha256-" + createHash('sha256').update(code).digest('base64') + "'");
-      htmlPolicies.set(file, webPolicy(inline));
+      // The stock snapshot reader sets a same-origin base inside its sandboxed
+      // srcdoc so relative stylesheets and images resolve inside the attachment.
+      const policy = webPolicy(inline);
+      htmlPolicies.set(file, path === '/static/web-library/reader/reader.html'
+        ? policy.replace("base-uri 'none'", "base-uri 'self'") : policy);
     }
     res.setHeader('Content-Security-Policy', htmlPolicies.get(file)!);
   }

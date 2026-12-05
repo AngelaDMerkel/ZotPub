@@ -101,3 +101,77 @@
  
  (async () => {
      const citeprocJSPath = join(ROOT, 'src', 'static', 'js', 'citeproc.js');
+--- a/src/js/component/reader.jsx
++++ b/src/js/component/reader.jsx
+@@ -319,6 +319,9 @@
+ 			type: READER_CONTENT_TYPES[attachmentItem.contentType],
+ 			data: {
+ 				buf: new Uint8Array(cloneData(state.data)),
++				// The snapshot reader uses its document URL to resolve bundled resources.
++				...(attachmentItem.contentType === 'text/html' && url?.includes('/snapshot/') ?
++					{ url: new URL(url, window.location.origin).href } : {}),
+ 				baseURI: new URL('/', window.location).toString()
+ 			},
+ 			annotations: [...processedAnnotations, ...state.importedAnnotations],
+@@ -384,7 +387,7 @@
+ 		annotations, attachmentItem, attachmentKey, colorScheme, currentUserSlug, darkTheme, dispatch,
+ 		getProcessedAnnotations, handleChangeViewState, handleResizeSidebar, handleToggleSidebar, isGroup,
+ 		isReadOnly, isReaderSidebarOpen, lightTheme, location, locationValue, readerSidebarWidth, state.data,
+-		state.importedAnnotations, state.viewState, customThemes
++		state.importedAnnotations, state.viewState, customThemes, url
+ 	]);
+ 
+ 	const handleOnBeforeUnload = useCallback(() => {
+--- a/src/js/common/mime.js
++++ b/src/js/common/mime.js
+@@ -74,4 +74,20 @@
+ 	return '';
+ };
+ 
+-export { extensionLookup, sniffForMIMEType };
++// File.type may be empty for files the operating system does not recognize.
++// A supplied format distinguishes ZIP-based documents and legacy Office files
++// whose containers share magic bytes.
++const attachmentMIMEType = ({ file, fileName, contentType }) => {
++	if (contentType && contentType !== 'application/octet-stream') return contentType;
++	const extension = fileName?.split('.').pop().toLowerCase();
++	const byExtension = {
++		epub: 'application/epub+zip', pdf: 'application/pdf', html: 'text/html', htm: 'text/html',
++		docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
++		xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
++		pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
++	};
++	return (fileName?.includes('.') && Object.hasOwn(byExtension, extension) && byExtension[extension])
++		|| sniffForMIMEType(file) || 'application/octet-stream';
++};
++
++export { attachmentMIMEType, extensionLookup, sniffForMIMEType };
+--- a/src/js/actions/items-write.js
++++ b/src/js/actions/items-write.js
+@@ -9,7 +9,7 @@
+ import { getFilesData } from '../common/event';
+ import { getToggledTags, TOGGLE_TOGGLE } from '../common/tags';
+ import { parseDescriptiveString } from '../common/format';
+-import { sniffForMIMEType } from '../common/mime';
++import { attachmentMIMEType } from '../common/mime';
+ import { READER_CONTENT_TYPES } from '../constants/reader';
+ 
+ import {
+@@ -1792,7 +1792,7 @@
+ 			const attachmentItems = filesData.map(fd => ({
+ 				...attachmentTemplate,
+ 				collections: collection ? [collection] : [],
+-				contentType: sniffForMIMEType(fd.file) || fd.contentType,
++				contentType: attachmentMIMEType(fd),
+ 				filename: fd.fileName,
+ 				parentItem: parentItem || false,
+ 				title: fd.fileName,
+@@ -1869,7 +1869,7 @@
+ const updateAttachment = (attachmentKey, fd, libraryKey) => {
+ 	return async (dispatch) => {
+ 		const patch = {
+-			contentType: sniffForMIMEType(fd.file) || fd.contentType,
++			contentType: attachmentMIMEType(fd),
+ 			filename: fd.fileName,
+ 			title: fd.fileName,
+ 		};

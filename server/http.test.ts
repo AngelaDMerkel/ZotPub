@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 async function start(root: string, token: string, username = '', password = '', extraEnv: NodeJS.ProcessEnv = {}) {
   const entry = fileURLToPath(new URL('./http.ts', import.meta.url));
@@ -401,4 +401,90 @@ test('a bundled PDF opens inline with byte ranges and the raw download retains i
     db.close();
     await live.stop();
   }
+});
+
+test('native file redirects describe the transport and authorize that revision for a second GET', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-storage-download-')), token = randomBytes(32).toString('hex');
+  const live = await start(root, token), headers = {'Zotero-API-Key': token};
+  const db = new DatabaseSync(join(root, 'library.sqlite'));
+  t.after(async () => {db.close(); await live.stop(); rmSync(root, {recursive: true, force: true});});
+  const addItem = db.prepare("INSERT INTO items(id,data,updated) VALUES(?,?,'2026-01-01')");
+  const addFile = db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)');
+  const files: [string,string,string,Buffer][] = [
+    ['EMPTY001','EMPTY','application/octet-stream',Buffer.alloc(0)],
+    ['WORD0001','Lab notes.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document',Buffer.from('PK\x03\x04Office')],
+    ['BINARY01','README','application/octet-stream',Buffer.from([0,255,1,2])],
+    ['EPUB0001','livre.epub','application/epub+zip',Buffer.from('PK\x03\x04EPUB')],
+    ['VECTOR01','diagram.svg','image/svg+xml',Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')],
+  ];
+  for (const [key, filename, mime, bytes] of files) {
+    const md5 = createHash('md5').update(bytes).digest('hex'), mtime = 1612345678123;
+    addItem.run(key, JSON.stringify({itemType:'attachment', linkMode:'imported_file', filename, contentType:mime, md5, mtime}));
+    addFile.run(key, key, filename, mime, 'files/' + key);
+    writeFileSync(join(root, 'files', key), bytes);
+    const api = live.origin + '/zapi/users/1/items/' + key;
+    const meta = await (await fetch(api, {headers})).json();
+    assert.equal(meta.data.contentType, mime);
+    const view = await (await fetch(api + '/file/view/url', {headers})).text();
+    const browserHeaders = {Authorization:'Bearer ' + token};
+    const browser = await fetch(live.origin + view, {headers:browserHeaders});
+    if (!bytes.length) {
+      assert.equal((await fetch(live.origin + view, {method:'HEAD', headers:browserHeaders})).headers.get('content-length'), '0');
+      const range = await fetch(live.origin + view, {headers:{...browserHeaders, range:'bytes=0-'}});
+      assert.equal(range.status, 416);
+      assert.equal(range.headers.get('content-range'), 'bytes */0');
+    }
+    assert.match(browser.headers.get('content-disposition')!, /^attachment;/);
+    assert.match(browser.headers.get('content-security-policy')!, /sandbox/);
+    assert.deepEqual(Buffer.from(await browser.arrayBuffer()), bytes);
+    const transfer = await fetch(api + '/file', {headers, redirect:'manual'});
+    assert.equal(transfer.status, 302);
+    assert.equal(transfer.headers.get('zotero-file-compressed'), 'No');
+    assert.equal(transfer.headers.get('zotero-file-md5'), md5);
+    assert.equal(transfer.headers.get('zotero-file-size'), String(bytes.length));
+    assert.equal(transfer.headers.get('zotero-file-modification-time'), String(mtime));
+    assert.equal(transfer.headers.get('last-modified-version'), String(meta.version));
+    const location = new URL(transfer.headers.get('location')!);
+    const content = await fetch(location);
+    assert.equal(content.status, 200);
+    assert.equal(content.headers.get('etag'), '"' + md5 + '"');
+    assert.equal(content.headers.get('content-disposition'), "attachment; filename*=UTF-8''" + encodeURIComponent(filename));
+    assert.deepEqual(Buffer.from(await content.arrayBuffer()), bytes);
+    assert.equal((await fetch(location.origin + location.pathname)).status, 401);
+    writeFileSync(join(root, 'files', key), Buffer.from('revised'));
+    assert.equal((await fetch(location)).status, 412);
+  }
+});
+
+test('the snapshot reader gets the HTML entry page and sibling resources while storage receives the full ZIP', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-snapshot-reader-')), token = randomBytes(32).toString('hex');
+  const live = await start(root, token), headers = {Authorization:'Bearer ' + token};
+  const db = new DatabaseSync(join(root, 'library.sqlite'));
+  t.after(async () => {db.close(); await live.stop(); rmSync(root, {recursive:true, force:true});});
+  const html = '<html><link rel="stylesheet" href="../style.css"><p>Field notes</p></html>';
+  const css = 'p{color:green}', path = join(root, 'files', 'snapshot.zip');
+  execFileSync('python3', ['-c', "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('doc/index.html',sys.argv[2]); z.writestr('style.css',sys.argv[3]); z.close()",path,html,css]);
+  db.exec(`INSERT INTO items(id,data,updated) VALUES('PARENT01','{"itemType":"webpage","title":"Field notes"}','2026-01-01');
+    INSERT INTO attachments VALUES('SNAP0001','PARENT01','index.html.zip','application/zip','files/snapshot.zip');
+    CREATE TABLE zotero_zip_formats(id TEXT PRIMARY KEY,primaryPath TEXT,contentType TEXT);
+    INSERT INTO zotero_zip_formats VALUES('SNAP0001','doc/index.html','text/html');`);
+  const api = live.origin + '/zapi/users/1/items/';
+  const parent = await (await fetch(api + 'PARENT01', {headers})).json();
+  assert.equal(parent.links.attachment.attachmentType, 'text/html');
+  const snapshot = await (await fetch(api + 'SNAP0001', {headers})).json();
+  assert.equal(snapshot.data.contentType, 'text/html');
+  assert.equal(snapshot.data.filename, 'index.html');
+  const view = new URL(await (await fetch(api + 'SNAP0001/file/view/url', {headers})).text(), live.origin);
+  const primary = await fetch(view, {headers});
+  assert.equal(await primary.text(), html);
+  assert.equal(primary.headers.get('content-type'), 'application/octet-stream');
+  assert.match(primary.headers.get('content-security-policy')!, /sandbox/);
+  const stylesheet = await fetch(new URL('../style.css',view), {headers});
+  assert.equal(await stylesheet.text(), css);
+  assert.equal(stylesheet.headers.get('content-type'), 'text/css');
+  const redirect = await fetch(api + 'SNAP0001/file', {headers,redirect:'manual'});
+  const zip = readFileSync(path);
+  assert.equal(redirect.headers.get('zotero-file-compressed'), 'Yes');
+  assert.equal(redirect.headers.get('zotero-file-md5'), createHash('md5').update(zip).digest('hex'));
+  assert.deepEqual(Buffer.from(await (await fetch(redirect.headers.get('location')!)).arrayBuffer()), zip);
 });

@@ -73,6 +73,7 @@ test('group discovery, settings, files, range reads and upload capabilities stay
   assert.deepEqual((await list.json()).map((g:{id:number})=>g.id),[71,72]);
   assert.equal((await get('/zapi/groups/73/items')).status,404);
   assert.equal((await (await get('/zapi/keys/current')).json()).access.groups['71'].write,true);
+  let signedGroupFile = '';
   for (const id of [0,71,72]) {
     const api = '/zapi/'+(id?'groups/'+id:'users/1');
     const result=await (await get(api+'/items/'+item)).json();
@@ -81,6 +82,12 @@ test('group discovery, settings, files, range reads and upload capabilities stay
     const attachment=await (await get(api+'/items/'+file)).json();
     const href=attachment.links.enclosure.href;
     assert.equal(href,(id?'/groups/'+id:'')+'/files/'+file);
+    if (id === 71) {
+      const transfer = await get(api+'/items/'+file+'/file', {redirect:'manual'});
+      signedGroupFile = transfer.headers.get('location')!;
+      assert.equal((await fetch(signedGroupFile)).status, 200);
+      assert.equal((await fetch(signedGroupFile.replace('/groups/71/', '/groups/72/'))).status, 401);
+    }
     const range=await get(href,{headers:{range:'bytes=5-'}});
     assert.equal(range.status,206);
     assert.equal(await range.text(),String(id));
@@ -113,6 +120,7 @@ test('group discovery, settings, files, range reads and upload capabilities stay
   grant(123,true);
   assert.equal((await get('/groups/71/api/collections',format)).status,403);
   assert.equal((await get('/groups/71/files/'+file)).status,403);
+  assert.equal((await fetch(signedGroupFile)).status,403);
 });
 
 test('only the paired, approved personal switch starts the registered group worker and revocation stops it', async t => {

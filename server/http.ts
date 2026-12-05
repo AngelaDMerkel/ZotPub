@@ -1,13 +1,10 @@
 import { openBoundLibrary } from './bind-library.ts';
-import { isDeepStrictEqual } from 'node:util';
-import { bundlePayload, pdfBundle } from './pdf-bundle.ts';
+import { attachmentDownloads, downloadGrant } from './attachment-download.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
-import { archivedPdfReader } from './archived-pdf.ts';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pipeline } from 'node:stream/promises';
 import {
   collections,
   createCollection,
@@ -24,8 +21,8 @@ import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
 import { shell } from './web-shell.ts';
 import { groupLibraries } from './group-libraries.ts';
-import { libraryRuntime, type LibraryRuntime } from './library-runtime.ts';
-import { currentStamp, existingManagedFile, fileStamp, retryFileCleanup } from './managed-files.ts';
+import { libraryRuntime } from './library-runtime.ts';
+import { retryFileCleanup } from './managed-files.ts';
 import { createDirectoryImports } from './directory-import.ts';
 import { webRead } from './web-read.ts';
 import { webVersion } from './web-versions.ts';
@@ -109,116 +106,7 @@ async function translateCitationFile(req: IncomingMessage, res: ServerResponse) 
     throw new RequestError(error.code === 'OBJECT_REQUIRED' ? 502 : error.status, error.code);
   }
 }
-const pdfReader = archivedPdfReader();
-function openAttachment({db,dataDir}: LibraryRuntime, id: string) {
-  const hasArchives = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get();
-  const lookup = db.prepare(`SELECT a.name,a.mime,a.path, ${hasArchives ? 'z.primaryPath' : 'NULL'} AS pdfMember
-    FROM attachments a
-    ${hasArchives ? `LEFT JOIN zotero_zip_formats z ON z.id=a.id AND z.contentType='application/pdf'
-      AND a.mime='application/zip'` : ''} WHERE a.id=?`);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const row = lookup.get(id);
-    if (!row) throw new RequestError(404, 'Attachment not found.');
-    try {
-      const path = existingManagedFile(dataDir, String(row.path));
-      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      if (lookup.get(id)?.path === row.path) return { fd, row, path };
-      closeSync(fd);
-      if (attempt === 1) throw new RequestError(409, 'Attachment moved. Retry the download.');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      // The naming worker can publish a new DB path between lookup and open.
-      if (attempt > 0 || lookup.get(id)?.path === row.path) {
-        throw new RequestError(404, 'Attachment file is missing.');
-      }
-    }
-  }
-  throw new RequestError(404, 'Attachment file is missing.');
-}
-async function attachment(req: IncomingMessage, res: ServerResponse, library: LibraryRuntime, id: string, archive: boolean) {
-  const {db,dataDir} = library;
-  const { fd: stored, row, path } = openAttachment(library,id);
-  let fd = stored;
-  const bundle = archive ? pdfBundle(db, id, dataDir) : undefined;
-  if (bundle) {
-    // The reader uses the managed plain PDF. An explicit archive download also
-    // includes the companions, even after a browser or filesystem PDF edit.
-    const original = fileStamp(fstatSync(stored, { bigint: true }));
-    closeSync(stored);
-    const client = new AbortController();
-    const abort = () => client.abort();
-    res.once('close', abort);
-    try {
-      const prepared = await bundlePayload(dataDir, path, bundle, client.signal, String(row.name));
-      try {
-        prepared.verify();
-        const owner = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
-        const current = pdfBundle(db, id, dataDir);
-        if (currentStamp(path) !== original || owner?.path !== row.path || !isDeepStrictEqual(current, bundle)) {
-          throw new RequestError(409, 'Attachment changed. Retry the download.');
-        }
-        fd = openSync(prepared.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-        try { prepared.verify(); } catch (error) { closeSync(fd); throw error; }
-      } finally {
-        await prepared.close();
-      }
-    } finally {
-      res.off('close', abort);
-    }
-    row.mime = 'application/zip';
-    row.name += '.zip';
-  } else if (row.pdfMember && !archive) {
-    try {
-      fd = await pdfReader.open(stored, String(row.pdfMember));
-    } finally {
-      closeSync(stored);
-    }
-    row.mime = 'application/pdf';
-    row.name = basename(String(row.pdfMember));
-  }
-  if (res.destroyed) {
-    closeSync(fd);
-    return;
-  }
-  const size = fstatSync(fd).size;
-  // The native note editor displays imported raster images from this endpoint.
-  const mime = String(row.mime);
-  const raster = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'].includes(
-    mime,
-  );
-  const inline = raster || mime === 'application/pdf';
-  if (raster) res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-  res.setHeader('Content-Type', inline ? mime : 'application/octet-stream');
-  const filename = encodeURIComponent(String(row.name)).replace(/'/g, '%27');
-  res.setHeader('Content-Disposition', (inline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + filename);
-  res.setHeader('Accept-Ranges', 'bytes');
-  let start = 0, end = size - 1;
-  if (req.headers.range) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
-    if (match && (match[1] || match[2])) {
-      if (match[1]) {
-        start = Number(match[1]);
-        if (match[2]) end = Math.min(end, Number(match[2]));
-      } else start = Math.max(0, size - Number(match[2]));
-    } else start = size;
-    if (start > end || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
-      res.setHeader('Content-Range', 'bytes */' + size);
-      closeSync(fd);
-      res.writeHead(416);
-      res.end();
-      return;
-    }
-    res.statusCode = 206;
-    res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + size);
-  }
-  res.setHeader('Content-Length', Math.max(0, end - start + 1));
-  if (req.method === 'HEAD' || size === 0) {
-    closeSync(fd);
-    res.end();
-    return;
-  }
-  return pipeline(createReadStream(path, { fd, start, end, autoClose: true }), res);
-}
+const downloads = attachmentDownloads();
 const server = createServer(async (req, res) => {
   res.setHeader('Server', serverName);
   res.setHeader('Cache-Control', 'no-store');
@@ -260,16 +148,19 @@ const server = createServer(async (req, res) => {
       res.end();
       return;
     }
-    if (!isAuthorized(req.headers.authorization, isConnector)) {
+    const read = method === 'GET' || method === 'HEAD';
+    const fileGrant = read && /^\/files\/[^/]+(?:\/archive)?$/.test(scopedPath) ? downloadGrant(url) : undefined;
+    const apiKey = req.headers['zotero-api-key'];
+    const keyAuthorized = path.startsWith('/zapi/') && typeof apiKey === 'string' && timingSafeEqual(digest(apiKey), tokenDigest);
+    if (!fileGrant && !keyAuthorized && !isAuthorized(req.headers.authorization, isConnector)) {
       if (!isConnector) res.setHeader('WWW-Authenticate', 'Basic realm="Research library", charset="UTF-8"');
       return json(res, 401, { error: 'Library credentials required.' });
     }
-    if (!['GET', 'HEAD'].includes(method) && !req.headers.authorization?.startsWith('Bearer ')) {
+    if (!read && !keyAuthorized && !req.headers.authorization?.startsWith('Bearer ')) {
       if (!matchesOrigin) {
         throw new RequestError(403, 'Request origin does not match this library.');
       }
     }
-    const read = method === 'GET' || method === 'HEAD';
     if (read && (path === '/zapi/users/1/groups' || groupPath && path === groupPath[0] && path.startsWith('/zapi/'))) {
       const entries = await groups.list();
       if (groupID) {
@@ -348,6 +239,11 @@ const server = createServer(async (req, res) => {
     const origin = new URL(configuredOrigin || 'http://' + (req.headers.host || 'localhost'));
     if (path.startsWith('/zapi/')) {
       const normalized = new URL(path.slice(5) + url.search, origin);
+      const download = /^\/(?:users\/1|groups\/[0-9]+)\/items\/([\w-]+)\/file\/?$/.exec(normalized.pathname);
+      if (read && download) {
+        await downloads.serve(req, res, library, download[1], {redirect: origin});
+        return;
+      }
       const limit = /^\/(?:users\/1|groups\/[0-9]+)\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
       const apiReq = await toWebRequest(req, normalized, limit);
       let result;
@@ -374,9 +270,13 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    const file = /^\/files\/([^/]+)(\/archive)?$/.exec(path);
+    const file = /^\/files\/([^/]+)(?:\/(archive)|\/snapshot\/(.+))?$/.exec(path);
     if (file && ['GET', 'HEAD'].includes(method)) {
-      await attachment(req, res, library, file[1], !!file[2]);
+      let member: string | undefined;
+      if (file[3]) {
+        try { member = decodeURIComponent(file[3]); } catch { throw new RequestError(400, 'Invalid snapshot member.'); }
+      }
+      await downloads.serve(req, res, library, file[1], {archive: !!file[2], member, expectedMD5: fileGrant || undefined});
       return;
     }
     if (path === '/api/collections' && method === 'GET') return json(res, 200, collections(db));
@@ -430,7 +330,7 @@ function stop() {
   directoryImports.close();
   personal.events.close();
   const draining = Promise.all([groups.close(),personal.close()]);
-  server.close(() => Promise.all([draining,pdfReader.close()]).then(() => { groups.closeDatabases(); catalog.close(); }));
+  server.close(() => Promise.all([draining,downloads.close()]).then(() => { groups.closeDatabases(); catalog.close(); }));
 
 }
 process.once('SIGTERM', stop);
