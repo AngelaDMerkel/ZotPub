@@ -2,14 +2,18 @@
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 
 from export_zotero import rename_new
+from pdf_bundle import receipt_identity
+from pdf_naming import has_table
 
 
 def inventory(root):
@@ -126,6 +130,8 @@ def migrate(source, destination):
                 with dst.open('rb') as copied:
                     os.fsync(copied.fileno())
                 originals[stamp[:2]] = dst
+        for scope in catalogs:
+            rebase_file_receipts(target, scope, source, files)
         copied_counts = {path: catalog_counts(target / path, group) for path, group in catalogs.items()}
         if copied_counts != expected or inventory(source) != (files, directories):
             raise ValueError('The source changed or catalog counts differ. Stop the library before migrating.')
@@ -143,6 +149,80 @@ def migrate(source, destination):
             os.close(fd)
     totals = {table: sum(rows[table] for rows in expected.values()) for table in expected[Path('.')]}
     return totals, len(files)
+
+
+def rebase_file_receipts(staged, scope, source, files):
+    """Only a receipt proved on the old mount can acquire a new file identity."""
+    def captured(relative):
+        parts = relative.split('/')
+        if len(parts) < 2 or parts[0] != 'files' or any(p in ('', '.', '..') or '\\' in p for p in parts):
+            raise ValueError(f'Invalid managed path in a pending file operation: {relative!r}')
+        return files.get(scope / relative)
+
+    def unverified(relative):
+        return ValueError(f'Cannot verify a pending file operation for {scope / relative}. '
+                          'Resolve the pending operation on the original library, stop it, then retry migration.')
+
+    root = staged / scope
+    with contextlib.closing(sqlite3.connect(root / 'library.sqlite')) as db, db:
+        db.execute('PRAGMA synchronous=FULL')
+        for table, column in [('pdf_naming_moves', 'source'), ('pdf_naming_cleanup', 'path')]:
+            if not has_table(db, table):
+                continue
+            for old, target, dev, ino in db.execute(f'SELECT {column},target,dev,ino FROM {table}').fetchall():
+                old_stamp, target_stamp = captured(old), captured(target)
+                # Cleanup can be interrupted just after the old hard link is removed.
+                proof = target if table == 'pdf_naming_cleanup' and old_stamp is None else old
+                stamp = target_stamp if proof == target else old_stamp
+                if not stamp or stamp[:2] != (dev, ino):
+                    raise unverified(proof)
+                if table == 'pdf_naming_cleanup' and db.execute(
+                    'SELECT 1 FROM attachments WHERE path=?', (target,)
+                ).fetchone() and (not target_stamp or target_stamp[:2] != (dev, ino)):
+                    raise unverified(target)
+                copied = (root / proof).stat()
+                db.execute(f'UPDATE {table} SET dev=?,ino=? WHERE {column}=?', (copied.st_dev, copied.st_ino, old))
+
+        if not has_table(db, 'web_unlink_identities'):
+            return
+        node_receipts = []
+        for relative, receipt in db.execute('SELECT path,identity FROM web_unlink_identities').fetchall():
+            stamp = captured(relative)
+            if stamp is None:
+                # The retired file is gone. A future occupant must never inherit this unlink.
+                db.execute('DELETE FROM web_unlink_identities WHERE path=?', (relative,))
+                db.execute('DELETE FROM web_pending_unlinks WHERE path=?', (relative,))
+            elif receipt.startswith('stat1:'):
+                if receipt != 'stat1:' + ':'.join(map(str, stamp)):
+                    raise unverified(relative)
+                db.execute('UPDATE web_unlink_identities SET identity=? WHERE path=?',
+                           (receipt_identity((root / relative).stat()), relative))
+            else:
+                node_receipts.append([relative, receipt])
+        if node_receipts:
+            # Node records nanosecond birth times, which Linux Python's stat cannot read.
+            # Use the same receipt functions as the unlink worker, preserving its exact format.
+            worker = """
+                import { lstatSync, readFileSync } from 'node:fs';
+                import { join } from 'node:path';
+                import { fileStamp, fileIdentity } from './server/managed-files.ts';
+                const [source, target] = process.argv.slice(1);
+                const updates = JSON.parse(readFileSync(0, 'utf8')).map(([path, receipt]) => {
+                    const old = lstatSync(join(source, path), {bigint: true});
+                    const format = [fileIdentity, fileStamp].find(make => make(old) === receipt);
+                    return format ? format(lstatSync(join(target, path), {bigint: true})) : null;
+                });
+                process.stdout.write(JSON.stringify(updates));
+            """
+            result = subprocess.run(['node', '--input-type=module', '-e', worker, str(source / scope), str(root)],
+                                    cwd=Path(__file__).resolve().parents[1], text=True, input=json.dumps(node_receipts),
+                                    capture_output=True)
+            if result.returncode:
+                raise ValueError('Unable to verify pending file removals. Run migration using the release library image.')
+            for (relative, _), receipt in zip(node_receipts, json.loads(result.stdout), strict=True):
+                if receipt is None:
+                    raise unverified(relative)
+                db.execute('UPDATE web_unlink_identities SET identity=? WHERE path=?', (receipt, relative))
 
 
 if __name__ == '__main__':
