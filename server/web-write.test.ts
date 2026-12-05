@@ -200,3 +200,33 @@ test('replacing source metadata preserves independent children and deleting a PD
   const deleted = db.prepare("SELECT key FROM web_deleted WHERE kind='items' ORDER BY key").all().map(r => r.key);
   assert.deepEqual(deleted, ['BOOKA234', 'FILEA234', 'FILEB234', 'MARKA234', 'MARKB234', 'NOTEA234']);
 });
+
+test('editing an attachment with imported metadata updates the values the library actually displays', async t => {
+  const { webEntity } = await import('./web-read.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'library-file-overlay-'));
+  const db = openLibrary(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  db.exec(`INSERT INTO items(id,data,updated) VALUES
+    ('FILEA234','{"itemType":"attachment","title":"Original","linkMode":"imported_file"}','2025-01-01'),
+    ('BOOKA234','{"itemType":"book"}','2025-01-01');
+    INSERT INTO attachments VALUES('FILEA234','BOOKA234','article.pdf','application/pdf','files/article');
+    INSERT INTO web_file_data VALUES('FILEA234','{"title":"Imported title","note":"Imported note","tags":[{"tag":"field"}]}');`);
+  const edit = (method: string, fields: object) => webWrite(new Request('http://local/users/1/items/FILEA234', {
+    method, headers: { 'Content-Type': 'application/json', 'If-Unmodified-Since-Version': String(objectVersion(db, 'items', 'FILEA234')) },
+    body: JSON.stringify(fields),
+  }), db, dir);
+  assert.equal((await edit('PATCH', { title: 'Edited' }))?.status, 204);
+  const saved = webEntity(db, 'items', 'FILEA234')!.data;
+  assert.equal(saved.title, 'Edited');
+  assert.equal(saved.parentItem, 'BOOKA234');
+  assert.equal(saved.note, 'Imported note');
+  assert.deepEqual(saved.tags, [{tag: 'field'}]);
+  assert.equal((await edit('PUT', { itemType: 'attachment', linkMode: 'imported_file', title: 'Standalone' }))?.status, 204);
+  const replaced = webEntity(db, 'items', 'FILEA234')!.data;
+  assert.equal(replaced.title, 'Standalone');
+  assert.equal(replaced.note, undefined);
+  assert.deepEqual(replaced.tags, []);
+  assert.equal(replaced.parentItem, undefined);
+  assert.equal(db.prepare('SELECT item_id FROM attachments').get()?.item_id, 'FILEA234');
+});

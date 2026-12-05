@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -112,12 +113,23 @@ test('local PDF upload validates capability, integrity, ownership, versions and 
     const updated = new URLSearchParams(form);
     updated.set('md5', createHash('md5').update(newer).digest('hex'));
     updated.set('filesize', String(newer.length));
+    const imported = new DatabaseSync(join(dir, 'library.sqlite'));
+    try {
+      imported.prepare('INSERT OR REPLACE INTO web_file_data VALUES(?,?)').run('PDFKEY01',
+        JSON.stringify({ deleted: 1, note: 'Imported note', mtime: 1 }));
+      assert.equal((await post(file, matching, updated)).status, 400);
+      imported.exec("UPDATE web_file_data SET data=json_remove(data,'$.deleted') WHERE key='PDFKEY01'");
+    } finally {
+      imported.close();
+    }
     const next = await (await post(file, matching, updated)).json();
     assert.equal((await post(next.url, {}, newer)).status, 201);
     assert.equal((await post(file, matching, new URLSearchParams({ upload: next.uploadKey }))).status, 204);
     assert.deepEqual(readFileSync(namedPath), newer);
     assert.deepEqual(readdirSync(join(dir, 'files', '2024')), ['Chen - 2024 - Article.pdf']);
     const latest = await (await fetch(base + '/zapi/users/1/items/PDFKEY01', { headers })).json();
+    assert.equal(latest.data.note, 'Imported note');
+    assert.equal(latest.data.mtime, Number(updated.get('mtime')));
     const removed = await fetch(base + '/zapi/users/1/items/PDFKEY01', {
       method: 'DELETE',
       headers: { ...headers, 'If-Unmodified-Since-Version': String(latest.version) },

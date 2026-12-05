@@ -33,6 +33,21 @@ export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
   return true;
 }
 
+// Browser uploads and metadata edits must start with the same effective parent
+// and field precedence as the Web Library's attachment view.
+export function storedItemData(db: DatabaseSync, key: string) {
+  const row = db.prepare(`SELECT i.data,a.item_id,a.name,a.mime,f.data AS overlay FROM items i
+    LEFT JOIN attachments a ON a.id=i.id LEFT JOIN web_file_data f ON f.key=a.id WHERE i.id=?`).get(key);
+  if (!row) return;
+  const base = JSON.parse(String(row.data));
+  if (!row.item_id) return base;
+  return {
+    title: row.name, filename: row.name, contentType: row.mime, linkMode: 'imported_file',
+    ...(row.item_id === key ? {} : { parentItem: row.item_id }),
+    ...base, ...JSON.parse(String(row.overlay || '{}')),
+  };
+}
+
 export function openLibrary(root: string) {
   mkdirSync(join(root, 'files'), { recursive: true });
   const db = new DatabaseSync(join(root, 'library.sqlite'));

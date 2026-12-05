@@ -5,7 +5,7 @@ import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, queueFileRemoval } from './managed-files.ts';
-import { RequestError, transaction } from './library.ts';
+import { RequestError, storedItemData, transaction } from './library.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
 const maxBytes = 128 * 1024 * 1024;
@@ -77,9 +77,8 @@ function claim(db: DatabaseSync, id: string, token: string): Upload {
   return row as unknown as Upload;
 }
 function target(db: DatabaseSync, key: string) {
-  const row = db.prepare('SELECT data FROM items WHERE id=?').get(key);
-  if (!row) fail(404, 'Attachment item not found.');
-  const data = JSON.parse(String(row.data));
+  const data = storedItemData(db, key);
+  if (!data) fail(404, 'Attachment item not found.');
   if (
     data.itemType !== 'attachment' || !['imported_file', 'imported_url'].includes(data.linkMode) ||
     data.deleted
@@ -116,9 +115,10 @@ function reply(db: DatabaseSync, status: number, data?: unknown, revision = webV
 }
 function metadata(db: DatabaseSync, id: string, file: { filename: string; md5: string; mtime: number }) {
   const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE items SET data=json_set(data,'$.filename',?,'$.contentType','application/pdf','$.md5',?,'$.mtime',?,'$.dateModified',?), updated=?,version=version+1 WHERE id=?`,
-  ).run(file.filename, file.md5, file.mtime, now, now, id);
+  const data = { ...storedItemData(db, id), filename: file.filename, contentType: 'application/pdf',
+    md5: file.md5, mtime: file.mtime, dateModified: now };
+  db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(JSON.stringify(data), now, id);
+  db.prepare('DELETE FROM web_file_data WHERE key=?').run(id);
 }
 function finish(db: DatabaseSync, dataDir: string, key: string, token: string, req: Request) {
   const upload = claim(db, key, token);

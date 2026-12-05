@@ -1,4 +1,4 @@
-import { ensureAttachmentOwner } from './library.ts';
+import { ensureAttachmentOwner, storedItemData } from './library.ts';
 import { NoteLinks } from './note-links.ts';
 import { randomBytes } from 'node:crypto';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
@@ -56,11 +56,10 @@ function keyString(value: unknown): string {
 }
 function jsonRow(
   db: DatabaseSync,
-  table: 'items' | 'web_collection_data' | 'web_file_data',
+  table: 'web_collection_data' | 'web_file_data',
   key: string,
 ): Data {
-  const column = table === 'items' ? 'id' : 'key';
-  const row = db.prepare(`SELECT data FROM ${table} WHERE ${column}=?`).get(key);
+  const row = db.prepare(`SELECT data FROM ${table} WHERE key=?`).get(key);
   return row ? JSON.parse(String(row.data)) : {};
 }
 
@@ -117,10 +116,11 @@ export function itemWrite(
   fromSync = false,
 ) {
   const file = db.prepare('SELECT id,item_id FROM attachments WHERE id=?').get(key);
-  const hasRow = !!db.prepare('SELECT 1 FROM items WHERE id=?').get(key);
+  const base = storedItemData(db, key);
+  const hasRow = base !== undefined;
   let fileOnly = !!file && !hasRow;
   const original = hasRow
-    ? jsonRow(db, 'items', key)
+    ? base
     : fileOnly
     ? { ...previous, ...jsonRow(db, 'web_file_data', key) }
     : previous || {};
@@ -154,8 +154,8 @@ export function itemWrite(
   const parent = data.parentItem || null;
   if (parent) {
     const parentKey = keyString(parent);
-    const storedParent=fromSync?db.prepare('SELECT data FROM items WHERE id=?').get(parentKey):undefined;
-    const obj = storedParent ? {data:JSON.parse(String(storedParent.data))} : webEntity(db, 'items', parentKey);
+    const storedParent = fromSync ? storedItemData(db, parentKey) : undefined;
+    const obj = storedParent ? { data: storedParent } : webEntity(db, 'items', parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
     if (!fromSync && obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
       reject(409, 'The parent item is in Trash. Reopen the surviving source before saving.');
@@ -201,14 +201,10 @@ export function itemWrite(
       if (!ensureAttachmentOwner(db, owner)) reject(409, 'The destination note could not be identified.');
       db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(owner, key);
     }
-    db.prepare("UPDATE web_file_data SET data=json_remove(data,'$.parentItem') WHERE key=? AND json_type(data,'$.parentItem') IS NOT NULL")
-      .run(key);
   }
-  if (fromSync && file && !fileOnly) {
-    const overlay = jsonRow(db, 'web_file_data', key);
-    for (const field of Object.keys(change)) delete overlay[field];
-    db.prepare('UPDATE web_file_data SET data=? WHERE key=?').run(JSON.stringify(overlay),key);
-  }
+  // The edited item row now contains the effective metadata. Retiring its old
+  // overlay prevents it from masking an edit or restoring a field omitted by PUT.
+  if (file) db.prepare('DELETE FROM web_file_data WHERE key=?').run(key);
   if (previous && !hasRow) removeEmbedded(db, key);
   db.prepare(
     'INSERT INTO items(id,data,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated,version=items.version+1',
