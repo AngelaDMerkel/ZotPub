@@ -8,7 +8,7 @@ ZotPub is a self-hosted alternative to [Zotero Desktop](https://www.zotero.org/d
 
 ### Import and Export
 
-ZotPub supports round-trip import and export of personal Zotero Desktop libraries, including source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
+Use the Web Library’s **Import from a File** action for RIS or BibTeX citations. Use **Import entire Zotero library…** for a Desktop data folder. ZotPub supports round-trip import and export of personal Zotero Desktop libraries, including source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
 
 ![Import review showing one duplicate reference and one missing document in a 12-reference library.](assets/import-review-dark.png)
 
@@ -24,11 +24,11 @@ Select two or more references of the same item type and click the **Merge Source
 
 ### Sync with zotero.org
 
-ZotPub can sync a personal library with zotero.org from the NAS. Configure a dedicated Zotero API key, enable **Sync with zotero.org** in Settings, and review the account and counts before the first transfer. References, collections, notes, annotations, and attachment records sync by default. ZotPub transfers file contents only when you set `ZOTERO_SYNC_ATTACHMENT_FILES=true` in `.env`. [Setup, duplicate handling, and conflict review](DEPLOY.md#sync-with-zoteroorg)
+ZotPub can sync a personal library with zotero.org from the NAS. Configure a dedicated Zotero API key, enable **Sync with zotero.org** in Settings, and review the account and counts before the first transfer. References, collections, notes, annotations, and attachment records sync by default. A local merge syncs the surviving reference, child links, replacement history and the retired reference’s Trash state. ZotPub transfers file contents only when you set `ZOTERO_SYNC_ATTACHMENT_FILES=true` in `.env`. [Setup, duplicate handling, and conflict review](DEPLOY.md#sync-with-zoteroorg)
 
 ### File Renaming
 
-With **Settings → Rename Source Files** enabled, ZotPub names primary PDFs by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names.
+With **Settings → Rename Source Files** enabled, ZotPub names primary source documents by author, year and title, for example `2024/Chen - 2024 - Mapping the urban forest.pdf`. Imports use this library-wide setting. After a merge, the primary file of each type takes its name from the merged citation. Supplements keep their original names. A multi-file PDF has an ordinary readable primary on the bind mount and a verified archive for its companion files.
 
 ### ZotPub Connector
 
