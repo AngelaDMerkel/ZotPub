@@ -13,6 +13,7 @@ import {
   readItem,
   RequestError,
   saveItem,
+  verifyLibraryMount,
 } from './library.ts';
 import { connector, connectorHeaders, initializeConnector, serverName } from './connector.ts';
 import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
@@ -118,6 +119,7 @@ const server = createServer(async (req, res) => {
     let path = url.pathname;
     const method = req.method || 'GET', isConnector = path.startsWith('/connector/');
     if (path === '/health' && method === 'GET') {
+      verifyLibraryMount(catalog, personalDir);
       catalog.prepare('SELECT 1').get();
       return json(res, 200, { status: 'ok' });
     }
@@ -186,6 +188,7 @@ const server = createServer(async (req, res) => {
     const need = exportRequest ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
     const library = groupID ? await groups.require(groupID,need,res) : personal;
     const {db,dataDir,naming,events,desktopExports,zoteroSync} = library;
+    verifyLibraryMount(db, dataDir);
     // Native group pages and group helper APIs share a URL prefix. Only the
     // explicit helper namespace and managed-file paths enter the per-library router.
     if (groupID && !path.startsWith('/zapi/')) {

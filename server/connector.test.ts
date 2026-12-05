@@ -4,20 +4,15 @@ import { test } from 'node:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openLibrary } from './library.ts';
 import { connector, initializeConnector } from './connector.ts';
 import { webEntity } from './web-read.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'nas-connector-test-'));
-  const db = new DatabaseSync(':memory:');
+  const db = openLibrary(dir);
   db.exec(`
-    PRAGMA foreign_keys=ON;
-    CREATE TABLE items(id TEXT PRIMARY KEY, data TEXT NOT NULL, updated TEXT NOT NULL, version INTEGER DEFAULT 1);
-    CREATE TABLE collections(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT);
-    CREATE TABLE memberships(item_id TEXT REFERENCES items(id),collection_id TEXT REFERENCES collections(id),PRIMARY KEY(item_id,collection_id));
-    CREATE TABLE attachments(id TEXT PRIMARY KEY,item_id TEXT REFERENCES items(id),name TEXT,mime TEXT,path TEXT);
     INSERT INTO collections VALUES ('AAAAAAAA','Acoustics',NULL),('BBBBBBBB','Birds','AAAAAAAA'),('ZZZZZZZZ','Zoology',NULL);
   `);
   function post(action: string, data: unknown) {

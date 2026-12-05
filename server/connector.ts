@@ -4,11 +4,11 @@ import { ensureWebVersions, setWebFileHash } from './web-versions.ts';
 import { CitationTranslationError, translateCitationText } from './citation-translation.ts';
 import { syncDirectory } from './managed-files.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { key as newKey, libraryTransaction } from './library.ts';
+import { key as newKey, libraryTransaction, verifyLibraryMount } from './library.ts';
 
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
@@ -690,7 +690,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       const owner = String(parent.item_id);
       const id = standalone ? owner : newKey(db);
       const path = 'files/' + randomUUID() + suffix;
-      mkdirSync(join(dataDir, 'files'), { recursive: true });
+      verifyLibraryMount(db, dataDir);
       const absolute = join(dataDir, path);
       // Open exclusively so an identifier collision cannot replace an existing file.
       const fd = openSync(absolute, 'wx', 0o600);
@@ -702,6 +702,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         closeSync(fd);
       }
       syncDirectory(join(dataDir, 'files'));
+      verifyLibraryMount(db, dataDir);
       const filename = sourceFilename(file, suffix);
       db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
       const metadata = {
@@ -723,7 +724,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       }
     });
   } catch (error) {
-    if (created) unlinkSync(created);
+    if (created) { verifyLibraryMount(db, dataDir); unlinkSync(created); }
     throw error;
   }
   return json(standalone ? { canRecognize: false } : {}, 201);

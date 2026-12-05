@@ -10,7 +10,7 @@ import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { isManagedFileReferenced, currentStamp, existingManagedFile, fileStamp, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
-import { ensureAttachmentOwner, RequestError, transaction } from './library.ts';
+import { ensureAttachmentOwner, RequestError, transaction, verifyLibraryMount } from './library.ts';
 import { writeItemRecord } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
@@ -441,6 +441,7 @@ async function registerUpload(req: Request, db: DatabaseSync, dataDir: string, k
   try {
     const prepared = stage ? await preparePackage(dataDir, pending!, stage, req.signal, prior) : undefined;
     result = transaction(db, () => {
+      verifyLibraryMount(db, dataDir);
       cleanup(db, dataDir);
       const upload = uploadKey === null ? undefined : claim(db, key, uploadKey);
       if (upload?.phase === 'committed') return reply(db, 204, undefined, upload.version!);
@@ -545,6 +546,7 @@ export async function webUploadContent(
   token: string,
 ) {
   initialize(db);
+  verifyLibraryMount(db, dataDir);
   const task = claim(db, key, token);
   if (task.phase === 'committed') fail(409, 'Upload is already registered.');
   const length = req.headers['content-length'];
@@ -580,6 +582,7 @@ export async function webUploadContent(
       fail(400, 'Uploaded file does not match the registration.');
     }
     if (handle) {
+      verifyLibraryMount(db, dataDir);
       await handle.sync();
       syncDirectory(join(dataDir, 'files'));
       const revision = fileStamp(await handle.stat({bigint:true}));

@@ -64,6 +64,15 @@ function mountIdentity(path: string, directory: boolean) {
   return [s.dev, s.ino].join(':');
 }
 
+export function verifyLibraryMount(db: DatabaseSync, root: string) {
+  const expected = libraryMount(db);
+  try {
+    if (mountIdentity(root, true) === expected[0] && mountIdentity(join(root, 'files'), true) === expected[1]
+        && mountIdentity(join(root, 'library.sqlite'), false) === expected[2]) return;
+  } catch { /* Detached and replaced directories both require the original mount. */ }
+  throw new RequestError(503, 'The library storage is unavailable. Restore the configured mount and retry.');
+}
+
 export function openLibrary(root: string) {
   mkdirSync(join(root, 'files'), { recursive: true });
   const mount = [mountIdentity(root, true), mountIdentity(join(root, 'files'), true)];
