@@ -45,7 +45,7 @@
  	const apiKey = useSelector(state => state.config.apiKey);
  	const streamingApiUrl = useSelector(state => state.config.streamingApiUrl);
 +	const nasChangesUrl = useSelector(state => state.config.nasChangesUrl);
-+	const defaultLibraryKey = useSelector(state => state.config.defaultLibraryKey);
++	const selectedLibraryKey = useSelector(state => state.current.libraryKey || state.config.defaultLibraryKey);
  	const externalLibraries = useSelector(state => state.config.libraries).filter(l => l.isExternal);
  	const ws = useRef(null);
  	const isTearDown = useRef(false);
@@ -54,18 +54,18 @@
  		}
  	}, []);
 +	useEffect(() => {
-+		if (!nasChangesUrl || !defaultLibraryKey) return;
-+		const url = new URL(nasChangesUrl, window.location.origin);
++		if (!nasChangesUrl || !/^(?:u1|g[1-9]\d*)$/.test(selectedLibraryKey)) return;
++		const url = new URL(selectedLibraryKey[0] === 'g' ? '/groups/' + selectedLibraryKey.slice(1) + nasChangesUrl : nasChangesUrl, window.location.origin);
 +		if (url.origin !== window.location.origin) return;
 +		const changes = new EventSource(url);
 +		changes.onmessage = event => {
 +			const version = Number(event.data);
 +			if (Number.isSafeInteger(version) && version > 0) {
-+				dispatch(remoteLibraryUpdate(defaultLibraryKey, version));
++				dispatch(remoteLibraryUpdate(selectedLibraryKey, version));
 +			}
 +		};
 +		return () => changes.close();
-+	}, [nasChangesUrl, defaultLibraryKey, dispatch]);
++	}, [nasChangesUrl, selectedLibraryKey, dispatch]);
  	return null;
  }
  

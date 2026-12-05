@@ -10,11 +10,10 @@ import { RequestError } from './library.ts';
 
 const run = promisify(execFile);
 const worker = fileURLToPath(new URL('../scripts/export_zotero.py', import.meta.url));
-const endpoint = '/api/desktop-exports';
 const prefix = '.zotpub-desktop-export-';
 const lifetime = 15 * 60_000;
 
-export async function createDesktopExports(root: string) {
+export async function createDesktopExports(root: string, endpoint = '/api/desktop-exports') {
   const ready = new Map<string, { directory: string; timer: NodeJS.Timeout; readers: number; retired: boolean }>();
   let closing = false;
   let preparing: AbortController | undefined;

@@ -1,14 +1,16 @@
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useSelector } from 'react-redux';
 import { createPortal } from 'react-dom';
 import { Icon, Switcher } from 'web-common/components';
 import FirstSync, { requestFirstReview } from './first-sync';
-import { request } from '../nas-http';
+import { request, libraryURL } from '../nas-http';
 
 const available = JSON.parse(document.getElementById('zotero-web-library-config')?.textContent || '{}')
   .zoteroSyncAvailable === true;
 const endpoint = '/api/zotero-sync';
 const listeners = new Set();
-let status = { enabled: false, loaded: false, phase: 'Ready to sync', detail: '', last: '', busy: false };
+const initialStatus = { enabled: false, loaded: false, phase: 'Ready to sync', detail: '', last: '', busy: false };
+let status = initialStatus, scope;
 let timer, epoch = 0, submitting = false;
 
 function publish(update) {
@@ -67,7 +69,16 @@ async function action(method, body) {
   }
 }
 function useStatus() {
-  return useSyncExternalStore(subscribe, () => status);
+  const key = useSelector(state => state.current.libraryKey || state.config.defaultLibraryKey);
+  const url = libraryURL(endpoint, key);
+  useEffect(() => {
+    if (url === scope) return;
+    scope = url;
+    epoch++;
+    publish(initialStatus);
+    if (available) poll();
+  }, [url]);
+  return useSyncExternalStore(subscribe, () => scope === url ? status : initialStatus);
 }
 function detail(state) {
   if (state.detail) return state.detail;

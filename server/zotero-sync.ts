@@ -181,7 +181,11 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         await client.identifyAccount(Number(s.account) || undefined);
         checkOwner();
         if (!config!.groupID && options.onVerifiedGroups) {
-          const groups = await client.verifiedGroups();
+          // Group discovery cannot prevent a verified personal account from syncing.
+          let groups: VerifiedGroup[] = [];
+          try { groups = await client.verifiedGroups(); } catch (error) {
+            if (signal.aborted) throw error;
+          }
           checkOwner();
           await options.onVerifiedGroups(groups, client.userID);
         }

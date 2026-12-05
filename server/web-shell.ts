@@ -12,7 +12,7 @@ export function shell(origin: URL, zoteroSyncAvailable = false) {
       credentials: 'same-origin',
       retry: 0,
     },
-    libraries: { includeMyLibrary: true, includeUserGroups: false, include: [] },
+    libraries: { includeMyLibrary: true, includeUserGroups: true, include: [] },
     streamingApiUrl: '',
     nasChangesUrl: '/api/changes',
     websiteUrl: origin.origin + '/',

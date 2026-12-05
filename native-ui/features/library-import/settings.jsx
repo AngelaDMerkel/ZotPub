@@ -8,7 +8,7 @@ import { SyncSetting } from '../nas-cloud-sync';
 function LibrarySwitch({ setting, label, defaultValue }) {
   const id = useId();
   const dispatch = useDispatch();
-  const library = useSelector(state => state.config.defaultLibraryKey);
+  const library = useSelector(state => state.current.libraryKey || state.config.defaultLibraryKey);
   const entry = useSelector(state => state.libraries[library]?.settings?.entries?.[setting]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
