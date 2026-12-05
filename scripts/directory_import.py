@@ -441,6 +441,9 @@ def ensure_tracking(db):
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
     )
+    # Keep the Desktop agreement independent of cloud transfers and Web Library replacements.
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_agreements(
+        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, contents TEXT NOT NULL)""")
 
 
 def migrate_embedded(db, data_by_key, owned):
@@ -721,40 +724,27 @@ def managed_digest(dst, root, key, relative, *, missing_ok=False):
         if missing_ok and not dest.exists():
             return None
         raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
-    if dst.execute('SELECT 1 FROM zotero_pdf_working WHERE id=?', (key,)).fetchone():
-        with pdf_bundle.managed_reader(root, relative) as reader:
-            return shared.digest_stream(reader)
-    actual = digest_file(dest)
-    initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
-    # A content-addressed filename can verify an older import with no checksum receipt.
-    legacy_hash = re.fullmatch(
-        'files/import-' + re.escape(key) + '-([0-9a-f]{64})(?:-[0-9a-f]{32})?', relative
-    )
-    if (initial and relative == initial[0] and actual != initial[1]) or (
-        legacy_hash and actual != legacy_hash[1]
-    ):
-        raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
-    if pdf_naming.has_table(dst, 'web_file_hashes'):
-        uploaded = dst.execute(
-            'SELECT md5 FROM web_file_hashes WHERE item=? AND path=?', (key, relative)
-        ).fetchone()
-        if uploaded and digest_file(dest, 'md5') != uploaded[0]:
-            raise Problem('verification', 'Managed file checksum changed for ' + key + '.')
-    return actual
+    with pdf_bundle.managed_reader(root, relative) as reader:
+        return shared.digest_stream(reader)
+
+
+def publish_verified(dst, root, key, spec, created):
+    relative = shared.publish_import_file(root / 'files', spec['temp'], key, spec['sha256'])
+    created.append(root / relative)
+    actual = managed_digest(dst, root, key, relative)
+    if actual != spec['sha256']:
+        raise Problem('verification', 'File checksum verification failed for ' + key + '.')
+    return relative, actual
 
 
 def install_file(dst, root, key, spec, data, created, rename_pdfs):
-    relative = shared.publish_import_file(root / 'files', spec['temp'], key, spec['sha256'])
-    created.append(root / relative)
+    relative, actual = publish_verified(dst, root, key, spec, created)
     parent = data.get('parentItem') or key
     dst.execute(
         'INSERT INTO library_file_write VALUES(?,?,?,?,?,1)',
         (key, parent, spec['name'], spec['mime'], relative),
     )
     pdf_naming.queue_import(dst, key, rename_pdfs)
-    actual = managed_digest(dst, root, key, relative)
-    if actual != spec['sha256']:
-        raise Problem('verification', 'File checksum verification failed for ' + key + '.')
     # Restoring a multi-file snapshot can turn a pending HTML placeholder into a managed ZIP.
     changed = {
         field: value
@@ -805,6 +795,123 @@ def retain_bundle(dst, root, key, spec):
         dst.execute('INSERT OR IGNORE INTO pdf_naming_queue(id,enabled) SELECT ?,enabled FROM pdf_naming_settings', (key,))
     # An upgrade of an existing plain PDF changes what sync and export can transfer.
     dst.execute('UPDATE attachments SET path=path WHERE id=?', (key,))
+
+
+def file_contents(sha, bundle):
+    if not bundle or not bundle[1]:
+        return sha
+    directory, members = bundle
+    # The primary's displayed basename may change with the library naming policy.
+    checks = dict(members)
+    checks['\0' + directory] = sha
+    return 'bundle:' + pdf_bundle.tree_digest(checks)
+
+
+def incoming_contents(spec):
+    if 'snapshotMembers' in spec:
+        return 'snapshot:' + pdf_bundle.tree_digest(spec['snapshotMembers'])
+    return file_contents(spec['sha256'], spec.get('bundleSignature'))
+
+
+def working_stamps(db, root, key, relative):
+    paths = [relative]
+    paths.extend(entry['path'] for entry in pdf_bundle.discover_companions(db, root, key, persist=False))
+    return {path: pdf_bundle.current_stamp(root, path) for path in paths}
+
+
+def compare_import_file(db, root, key, target, relative, spec):
+    """Only an established Desktop attachment can authorize a replacement."""
+    actual = managed_digest(db, root, target, relative, missing_ok=True)
+    if actual is None:
+        return 'Managed file is missing for ' + target
+    current = pdf_bundle.current_signature(db, root, target)
+    incoming = incoming_contents(spec)
+    local = file_contents(actual, current)
+    path = shared.confined(root, relative)
+    if 'snapshotMembers' in spec:
+        if shared.file_matches(path, actual, spec, MAX_BYTES):
+            local = incoming
+        elif zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                members = shared.zip_members(archive)
+                if sum(info.file_size for info in members.values()) <= MAX_BYTES:
+                    local = 'snapshot:' + pdf_bundle.tree_digest(shared.member_digests(members, archive.open))
+    row = db.execute('SELECT contents FROM zotero_directory_agreements WHERE id=?', (target,)).fetchone()
+    base = row[0] if row and key == target else None
+    owned = key == target and db.execute(
+        "SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
+    if not base and owned:
+        legacy = db.execute('SELECT sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
+        if not legacy:
+            named = re.fullmatch(r'files/import-' + re.escape(key) + r'-([0-9a-f]{64})(?:-[0-9a-f]{32})?', relative)
+            if named:
+                legacy = (named[1],)
+        if legacy:
+            package = pdf_bundle.manifest(db, key)
+            old_signature = pdf_bundle.archive_signature(package['primary_path'],
+                {entry['member']: entry['sha256'] for entry in package['members']}) if package else None
+            base = file_contents(legacy[0], old_signature)
+            if 'snapshotMembers' in spec and legacy[0] == actual:
+                base = local
+    spec['fileComparison'] = dict(baseline=base, local=local, incoming=incoming,
+                                  sourceSHA256=spec['sha256'], destinationSHA256=actual)
+    if local == incoming:
+        if current is None and 'bundleTemp' in spec and not compatible_bundle(db, root, target, spec):
+            return 'Source file format differs from attachment ' + target
+        spec['verifiedFile'] = (relative, shared.managed_stamp(root, relative), actual)
+        return None
+    # Older imports/merged sources sometimes have only the primary. Matching bytes
+    # can safely acquire newly available companions when there is no agreement.
+    if base is None and current is None and spec.get('bundleSignature') and actual == spec['sha256']:
+        if compatible_bundle(db, root, target, spec):
+            spec['verifiedFile'] = (relative, shared.managed_stamp(root, relative), actual)
+            return None
+    if not owned or base is None:
+        return 'Source file could not be verified against attachment ' + target
+    expected_members = dict(current[1]) if current else {}
+    incoming_members = dict(spec.get('bundleSignature', ('', ()))[1])
+    if incoming == base:
+        spec['fileHold'] = 'Kept file edited on NAS'
+    elif local != base:
+        spec['fileHold'] = 'Review required: both NAS and Desktop changed this attachment'
+    elif expected_members.keys() - incoming_members.keys():
+        spec['fileHold'] = 'Review required: incoming file omits existing companions'
+    else:
+        spec['replaceFile'] = True
+    return None
+
+
+def replace_import_file(db, root, key, old, spec, created, rename_pdfs):
+    stamps = spec['workingStamps']
+    if working_stamps(db, root, key, old) != stamps:
+        raise Problem('verification', 'Attachment changed during import: ' + key)
+    actual = spec['fileComparison']['destinationSHA256']
+    relative = old
+    if actual != spec['sha256']:
+        relative, actual = publish_verified(db, root, key, spec, created)
+    for path, expected in stamps.items():
+        if path == relative:
+            continue
+        with pdf_naming.parent_fd(root, path) as (fd, name):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if pdf_bundle.stamp(info) != expected:
+                raise Problem('verification', 'Attachment changed during import: ' + key)
+            pdf_bundle.queue_archive(db, path, info)
+    if pdf_bundle.manifest(db, key):
+        pdf_bundle.discover_companions(db, root, key, persist=True)
+        db.execute('DELETE FROM zotero_pdf_working WHERE id=?', (key,))
+    db.execute('UPDATE attachments SET path=? WHERE id=?', (relative, key))
+    pdf_naming.queue_import(db, key, rename_pdfs)
+    if relative != old and pdf_naming.has_table(db, 'web_file_hashes'):
+        if spec.get('snapshotMembers'):
+            db.execute('DELETE FROM web_file_hashes WHERE item=?', (key,))
+        else:
+            with pdf_bundle.managed_reader(root, relative) as reader:
+                md5 = shared.digest_stream(reader, 'md5')
+            db.execute('INSERT OR REPLACE INTO web_file_hashes VALUES(?,?,?)', (key, relative, md5))
+    if pdf_naming.has_table(db, 'zotero_zip_formats'):
+        db.execute('DELETE FROM zotero_zip_formats WHERE id=?', (key,))
+    return relative, actual
 
 
 def match_import_files(dst, root, available, records, matches, aliases):
@@ -866,8 +973,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     retired = {}
     for key in sorted(files, key=lambda k: k in file_aliases):
         spec = files[key]
-        if key in held and key not in missing:
-            audit(report, 'files', key, 'preserved', name=spec['name'], reason=held[key])
+        file_hold = held.get(key) or spec.get('fileHold')
+        if file_hold and key not in missing:
+            audit(report, 'files', key, 'preserved', name=spec['name'], reason=file_hold,
+                  **spec.get('fileComparison', {}))
             continue
         target = file_aliases.get(key, key)
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (target,)).fetchone()
@@ -944,6 +1053,9 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 )
                 continue
             relative, actual = install_file(dst, root, key, spec, data, created, rename_pdfs)
+        elif (spec.get('replaceFile') and current[0] == (source_parent or key)
+              and not data.get('deleted') and data.get('parentItem') == source_parent):
+            relative, actual = replace_import_file(dst, root, key, relative, spec, created, rename_pdfs)
         identical = bool(verified) or shared.file_matches(shared.confined(root, relative), actual, spec, MAX_BYTES)
         details = {}
         if identical and actual != spec['sha256']:
@@ -957,6 +1069,9 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         if same:
             retain_bundle(dst, root, key, spec)
             remember_verified_format(dst, key, spec)
+            dst.execute('INSERT OR REPLACE INTO zotero_directory_agreements VALUES(?,?)', (key, incoming_contents(spec)))
+            if not current or spec.get('replaceFile'):
+                dst.execute('INSERT OR REPLACE INTO zotero_directory_files VALUES(?,?,?)', (key, relative, actual))
         if same and enrich:
             duplicates.remember_file(dst, key, key, data_by_key[key], redirects=redirects, owners=owners)
         audit(
@@ -1059,14 +1174,26 @@ def execute(command, source, data, manifest):
                     spec = available.get(key)
                     reason = 'Source file could not be verified against attachment ' + target
                     if path and spec:
-                        stamp = shared.managed_stamp(data, path)
-                        actual = managed_digest(dst, data, target, path, missing_ok=True)
-                        if (shared.file_matches(shared.confined(data, path), actual, spec, MAX_BYTES)
-                                and compatible_bundle(dst, data, target, spec)):
-                            spec['verifiedFile'] = (path, stamp, actual)
-                            continue
+                        try:
+                            stamps = working_stamps(dst, data, target, path)
+                            reason = compare_import_file(dst, data, key, target, path, spec)
+                            if working_stamps(dst, data, target, path) != stamps:
+                                reason = 'Attachment changed during import: ' + target
+                            if not reason:
+                                spec['workingStamps'] = stamps
+                                continue
+                        except FileNotFoundError:
+                            reason = 'Managed attachment file is missing for ' + target
                     held[key] = reason
                     file_aliases.pop(key, None)
+                # A file hold leaves the attachment identity intact. Only an annotation
+                # anchored to a different primary needs to wait alongside the bytes.
+                for key, row in records.items():
+                    parent = available.get(row['parent'], {})
+                    if row['itemType'] == 'annotation' and parent.get('fileHold'):
+                        check = parent['fileComparison']
+                        if check['sourceSHA256'] != check['destinationSHA256']:
+                            held[key] = 'Annotation held because the Desktop and NAS documents have different contents'
                 held = held_records(records, held)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
@@ -1079,6 +1206,11 @@ def execute(command, source, data, manifest):
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
                 verify_note_rows(dst, data_by_key, inserted, report, held)
+                for spec in available.values():
+                    if spec.get('replaceFile') and any(
+                        pdf_bundle.current_stamp(data, path) != stamp for path, stamp in spec['workingStamps'].items()
+                    ):
+                        raise Problem('verification', 'Attachment changed during import: ' + spec['key'])
                 if versioned:
                     dst.execute('UPDATE web_clock SET batch=NULL WHERE id=1')
                 dst.commit()
@@ -1092,6 +1224,10 @@ def execute(command, source, data, manifest):
                 raise
             finally:
                 pdf_bundle.recover_stages(dst, data)
+        pdf_bundle.clean_archives(dst, data)
+        for key, spec in available.items():
+            if 'bundleTemp' in spec and key not in held and not spec.get('fileHold'):
+                pdf_bundle.place_companions(dst, data, file_aliases.get(key, key))
         shared.finish_pdf_naming(dst, data, attachments, {match['target'] for match in matches.values()})
         return report
 

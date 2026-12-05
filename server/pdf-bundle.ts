@@ -113,7 +113,7 @@ export async function discardBundleStage(root: string, stage: string) {
 }
 
 export function remoteBundleTree(archive: string, primary: string, logicalPrimary: string, signal: AbortSignal) {
-  return workerJSON<{ tree: string }>(['--inspect', archive, primary, '--as-primary', logicalPrimary], signal);
+  return workerJSON<{ tree: string; companions: string[] }>(['--inspect', archive, primary, '--as-primary', logicalPrimary], signal);
 }
 
 export async function placeCompanions(root: string, id: string) {

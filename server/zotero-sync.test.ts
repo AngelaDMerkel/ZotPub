@@ -128,6 +128,70 @@ test('file opt-in transfers in both directions, skips acknowledged bytes and hol
   assert.equal(readFileSync(path, 'utf8'), 'NAS replacement');
 });
 
+test('single-document storage ZIPs reconcile CSV and EPUB edits with ordinary NAS files across restart', async t => {
+  const f = fixture(t, true), csv = 'DATA2222', book = 'BBBB2222', paper = 'CCCC2222';
+  const cases = [[csv, 'data.csv', 'text/csv'], [book, 'book.epub', 'application/epub+zip']];
+  function publish(id: string, filename: string, type: string, contents: string, wrapped: boolean, comment = '') {
+    const bytes = Buffer.from(contents);
+    f.cloud.save(id, {itemType:'attachment',linkMode:'imported_file',filename,contentType:type,
+      md5:createHash('md5').update(bytes).digest('hex'),mtime:100});
+    if (wrapped) {
+      const path = join(f.dir, id + '.zip');
+      execFileSync('python3', ['-c',
+        'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr(sys.argv[2],sys.argv[3]); z.comment=sys.argv[4].encode(); z.close()',
+        path, filename, contents, comment]);
+      f.cloud.files.set(id, readFileSync(path));
+      f.cloud.compressed.add(id);
+    } else {
+      f.cloud.files.set(id, bytes);
+      f.cloud.compressed.delete(id);
+    }
+  }
+  const path = (id: string) => join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)!.path));
+  for (const [id, name, type] of cases) publish(id, name, type, 'base', true);
+  publish(paper, 'paper.pdf', 'application/pdf', 'base', false);
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  for (const [id] of cases) assert.equal(readFileSync(path(id), 'utf8'), 'base');
+  writeFileSync(path(csv), 'NAS CSV');
+  writeFileSync(path(paper), 'NAS PDF');
+  publish(paper, 'paper.pdf', 'application/pdf', 'base', true);
+  publish(csv, 'data.csv', 'text/csv', 'base', true, 'same file, recompressed');
+  publish(book, 'book.epub', 'application/epub+zip', 'incoming EPUB', false);
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.files.get(csv)?.toString(), 'NAS CSV');
+  assert.equal(f.cloud.files.get(paper)?.toString(), 'NAS PDF');
+  assert.equal(readFileSync(path(book), 'utf8'), 'incoming EPUB');
+  writeFileSync(path(csv), 'another NAS CSV');
+  publish(csv, 'data.csv', 'text/csv', 'cloud CSV', true);
+  publish(book, 'book.epub', 'application/epub+zip', 'second EPUB', true);
+  assert.match((await f.run()).detail, /Different attachment contents/);
+  assert.equal(readFileSync(path(csv), 'utf8'), 'another NAS CSV');
+  assert.equal(readFileSync(path(book), 'utf8'), 'second EPUB');
+  assert.ok(f.db.prepare('SELECT 1 FROM zotero_sync_file_conflicts WHERE key=?').get(csv));
+});
+
+test('a partially populated incoming PDF package holds the attachment and its registered companions', async t => {
+  const f = fixture(t, true), id = 'FFFF2222', path = join(f.dir,'incoming.zip');
+  const metadata = {itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf',
+    md5:createHash('md5').update('pdf').digest('hex')};
+  function publish(complete: boolean) {
+    const entries = {'paper.pdf':'pdf','data.csv':'dataset', ...(complete ? {'supplement.epub':'book'} : {})};
+    execFileSync('python3', ['-c', 'import sys,json,zipfile; z=zipfile.ZipFile(sys.argv[1],"w");' +
+      '[z.writestr(k,v) for k,v in json.loads(sys.argv[2]).items()]; z.close()', path, JSON.stringify(entries)]);
+    f.cloud.save(id, metadata);
+    f.cloud.compressed.add(id);
+    f.cloud.files.set(id,readFileSync(path));
+  }
+  publish(true);
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  publish(false);
+  await f.restart();
+  assert.match((await f.run()).detail, /Different attachment contents/);
+  const ebook = f.db.prepare("SELECT path FROM zotero_pdf_members WHERE id=? AND member='supplement.epub'").get(id);
+  assert.equal(readFileSync(join(f.dir,String(ebook?.path)),'utf8'), 'book');
+});
+
 test('a Desktop library imported after syncing remembers a unique DOI match across later imports and syncs', async (t) => {
   const f = fixture(t), desktop = fixture(t), online = 'AAAA2222', incoming = 'BBBB2222', note = 'CCCC2222';
   const ref = { itemType: 'journalArticle', title: 'Import order', DOI: '10.1234/order' };

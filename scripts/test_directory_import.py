@@ -796,9 +796,10 @@ class DirectoryImport(DesktopLibraryFixture):
         target = (
             self.data / self.dst.execute("SELECT path FROM attachments WHERE id='IMG00001'").fetchone()[0]
         )
-        target.write_bytes(b'tampered')
-        with self.assertRaisesRegex(engine.Problem, 'checksum changed'):
-            self.run_job('import')
+        target.write_bytes(b'edited on the NAS')
+        row = next(r for r in self.run_job('import')['records'] if r['key'] == 'IMG00001')
+        self.assertEqual(row['reason'], 'Kept file edited on NAS')
+        self.assertEqual(target.read_bytes(), b'edited on the NAS')
 
     def test_snapshot_preserves_dot_prefixed_assets_but_skips_os_and_index_caches(self):
         members = {
@@ -1135,9 +1136,9 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(row['status'], 'missing')
         self.assertIn('destinationSHA256', row)
         self.assertEqual(report['verified']['files'], 4)
-        file.write_bytes(b'corrupt')
-        with self.assertRaisesRegex(engine.Problem, 'Managed file checksum changed'):
-            self.run_job('import')
+        file.write_bytes(b'edited on the NAS')
+        row = next(r for r in self.run_job('import')['records'] if r['key'] == key)
+        self.assertEqual((row['status'], row['destinationSHA256']), ('missing', engine.digest_file(file)))
 
     def test_partial_keeps_local_file_and_moved_placeholder(self):
         self.manifest['allowMissing'] = True
@@ -1164,6 +1165,86 @@ class DirectoryImport(DesktopLibraryFixture):
             self.dst.execute("SELECT item_id FROM attachments WHERE id='LINKED01'").fetchone()[0], 'OTHER001'
         )
         self.assertEqual(self.run_job('import')['preserved']['files'], 2)
+
+    def test_three_way_file_reimport_continues_past_conflicts_and_retains_common_baseline(self):
+        self.manifest['allowMissing'] = True
+        primary = self.source / 'storage/ATTACH01/paper.pdf'
+        image = self.source / 'storage/IMG00001/tree.png'
+        book = self.source / 'storage/ENTRY001' / 'book.epub'
+        book.parent.mkdir()
+        book.write_bytes(b'original book')
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute("INSERT INTO items VALUES(33,2,1,'ENTRY001','2024-01-01','2024-01-01')")
+            db.execute("INSERT INTO itemAttachments VALUES(33,1,'storage:book.epub',0,'application/epub+zip')")
+        self.manifest['files'].append(dict(path=book.relative_to(self.source).as_posix(),size=book.stat().st_size))
+        def refresh():
+            for entry in self.manifest['files']:
+                entry['size'] = (self.source / entry['path']).stat().st_size
+        def stored(key):
+            return self.data / self.dst.execute('SELECT path FROM attachments WHERE id=?', (key,)).fetchone()[0]
+        refresh()
+        self.run_job('import')
+        original = stored('ATTACH01')
+        original.write_bytes(b'local paper')
+        primary.write_bytes(b'desktop paper')
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute("INSERT INTO items VALUES(40,3,1,'FILENOTE','2024-01-01','2024-01-02')")
+            db.execute("INSERT INTO itemNotes VALUES(40,2,'Attachment note','Attachment note')")
+            db.execute("INSERT INTO items VALUES(41,3,1,'BOOKNOTE','2024-01-01','2024-01-02')")
+            db.execute("INSERT INTO itemNotes VALUES(41,33,'EPUB note','EPUB note')")
+        image.write_bytes(b'new picture')
+        stored('ENTRY001').write_bytes(b'local book')
+        refresh()
+        rows = {r['key']: r for r in self.run_job('import')['records']}
+        self.assertIn('Review required', rows['ATTACH01']['reason'])
+        self.assertEqual(rows['FILENOTE']['status'], 'verified')
+        self.assertEqual(rows['BOOKNOTE']['status'], 'verified')
+        self.assertIn('different contents', rows['ANNOT001']['reason'])
+        self.assertEqual(rows['ENTRY001']['reason'], 'Kept file edited on NAS')
+        self.assertEqual(rows['IMG00001']['status'], 'verified')
+        self.assertEqual(stored('IMG00001').read_bytes(), b'new picture')
+        self.assertEqual(stored('ATTACH01').read_bytes(), b'local paper')
+        self.assertEqual(stored('ENTRY001').read_bytes(), b'local book')
+        # A new worker invocation sees the original common version, until the two agree again.
+        self.assertIn('Review required', next(r['reason'] for r in self.run_job('import')['records'] if r['key']=='ATTACH01'))
+        primary.write_bytes(b'local paper')
+        refresh()
+        self.assertEqual(next(r['status'] for r in self.run_job('import')['records'] if r['key']=='ATTACH01'), 'verified')
+        primary.write_bytes(b'next paper')
+        refresh()
+        self.run_job('import')
+        self.assertEqual(stored('ATTACH01').read_bytes(), b'next paper')
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
+        self.assert_working_files_only()
+
+    def test_bundle_reimport_compares_companion_contents_and_verifies_published_bytes(self):
+        folder = self.source / 'storage/ATTACH01'
+        companion = folder / 'data.csv'
+        companion.write_bytes(b'one')
+        (folder / 'supplement.epub').write_bytes(b'book')
+        self.manifest['files'].extend([dict(path='storage/ATTACH01/data.csv',size=3),
+                                       dict(path='storage/ATTACH01/supplement.epub',size=4)])
+        self.manifest['allowMissing'] = True
+        self.run_job('import')
+        def working():
+            return self.data / self.working_members(self.dst, 'ATTACH01')['data.csv']
+        original = working()
+        companion.write_bytes(b'two')
+        self.run_job('import')
+        self.assertEqual(working(), original)
+        self.assertEqual(working().read_bytes(), b'two')
+        ebook = self.manifest['files'].pop()
+        row = next(r for r in self.run_job('import')['records'] if r['key'] == 'ATTACH01')
+        self.assertIn('omits existing companions', row['reason'])
+        self.assertIn('supplement.epub', self.working_members(self.dst, 'ATTACH01'))
+        self.manifest['files'].append(ebook)
+        working().write_bytes(b'nas')
+        companion.write_bytes(b'new')
+        row = next(r for r in self.run_job('import')['records'] if r['key'] == 'ATTACH01')
+        self.assertIn('Review required', row['reason'])
+        self.assertNotEqual(row['local'], row['incoming'])
+        self.assertEqual(working().read_bytes(), b'nas')
+        self.assert_working_files_only()
 
     def test_partial_after_legacy_cli(self):
         self.seed_legacy_library()

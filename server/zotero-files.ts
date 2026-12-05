@@ -388,8 +388,8 @@ type FileReceipt = {
   archiveRevision: number | null;
 };
 type StoredContent = { compressed: boolean; md5: string };
-type InspectedFile = StoredContent & { sha?: string; redirect?: Response; bodyPath?: string };
-const isArchive = (format?: string | null) => format === 'archive' || format === 'working';
+type InspectedFile = StoredContent & { sha?: string; redirect?: Response; bodyPath?: string; singlePath?: string };
+const isArchive = (format?: string | null) => format === 'archive' || format === 'working' || format === 'wrapped';
 
 async function storageFile(client: ZoteroClient, row: RemoteObject) {
   const response = await client.request('/items/' + row.key + '/file', {}, true);
@@ -465,9 +465,8 @@ async function inspectIfStored(client: ZoteroClient, row: RemoteObject, legacySH
 
 // A new wire checksum may represent a recompression of the same working files.
 // Retain the bounded, verified body for this pass in case it is also needed for a pull.
-async function inspectRemoteBundle(
-  client: ZoteroClient, row: RemoteObject, storage: InspectedFile, filename: string,
-  primary: string, scratch: string,
+async function cacheRemoteArchive(
+  client: ZoteroClient, row: RemoteObject, storage: InspectedFile, scratch: string,
 ) {
   const path = join(scratch, 'remote.zip');
   const source = storage.redirect ? { response: storage.redirect, ...storage } : await storageFile(client, row);
@@ -486,6 +485,15 @@ async function inspectRemoteBundle(
     },
   }), createWriteStream(path, {flags:'wx', mode:0o600}), { signal: client.signal });
   if (hash.digest('hex') !== storage.md5) throw new Error('Attachment checksum mismatch for ' + row.key + '.');
+  storage.bodyPath = path;
+  return path;
+}
+
+async function inspectRemoteBundle(
+  client: ZoteroClient, row: RemoteObject, storage: InspectedFile, filename: string,
+  primary: string, scratch: string,
+) {
+  const path = await cacheRemoteArchive(client, row, storage, scratch);
   let pkg;
   try { pkg = await snapshot(path, filename, client.signal, true); }
   catch (error) {
@@ -494,9 +502,7 @@ async function inspectRemoteBundle(
   }
   if (pkg.md5 !== row.data.md5) throw new Error('Primary checksum mismatch for ' + row.key + '.');
   const logical = dirname(pkg.primary) === dirname(primary) && basename(pkg.primary) === filename ? primary : pkg.primary;
-  const { tree } = await remoteBundleTree(path, pkg.primary, logical, client.signal);
-  storage.bodyPath = path;
-  return tree;
+  return remoteBundleTree(path, pkg.primary, logical, client.signal);
 }
 
 async function download(
@@ -524,8 +530,9 @@ async function download(
     await response.body?.cancel();
     throw new CloudError(412, 'The online attachment changed.');
   }
-  const expected = inspected?.md5 || source.md5;
-  const compressed = source.compressed;
+  const single = inspected?.singlePath;
+  const expected = single ? row.data.md5 : inspected?.md5 || source.md5;
+  const compressed = source.compressed && !single;
   const part = 'files/' + randomUUID() + (compressed ? '.zip' : '.sync');
   const proof = pinName(part)!;
   transaction(db, () => {
@@ -557,7 +564,7 @@ async function download(
     const reused = compressed ? undefined : await reuseFile(db, dir, id, row.data.md5, dest, client.signal, own);
     let verifiedStamp: string;
     let pkg: { primary: string; md5: string } | null = null;
-    let strong = reused?.sha, archiveMD5: string | null = null;
+    let strong = reused?.sha, archiveMD5: string | null = single ? inspected!.md5 : null;
     if (reused) {
       verifiedStamp = pinPart(db, dir, part, proof, reused.info);
       await response.body?.cancel();
@@ -566,7 +573,7 @@ async function download(
       try {
         pinPart(db, dir, part, proof, await out.stat({bigint:true}));
         await pipeline(
-          inspected?.bodyPath ? createReadStream(inspected.bodyPath) : await fileBody(client, response, id),
+          inspected?.bodyPath ? createReadStream(single || inspected.bodyPath) : await fileBody(client, response, id),
           check, createWriteStream(dest, {fd:out.fd, autoClose:false}), { signal: client.signal },
         );
         verifiedStamp = fileStamp(await out.stat({bigint:true}));
@@ -667,7 +674,7 @@ async function download(
       if (currentStamp(dest) !== verifiedStamp) throw new LocalSyncChange('The staged download changed.');
       incoming?.verify();
       if (!incoming) db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
-        .run(id, verifiedStamp, archiveMD5 ?? row.data.md5, strong!);
+        .run(id, verifiedStamp, compressed ? archiveMD5 : row.data.md5, strong!);
       // Keep the raw file and its proof journaled until post-commit cleanup.
       db.prepare(
         'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version,archiveMD5,archiveRevision) VALUES(?,?,?,?,?,?,?,?)',
@@ -676,10 +683,10 @@ async function download(
         row.data.md5,
         incoming?.tree ?? strong!,
         Number(row.data.mtime) || null,
-        extracted ? 'working' : compressed ? 'archive' : 'plain',
+        extracted ? 'working' : compressed ? 'archive' : single ? 'wrapped' : 'plain',
         row.version,
         archiveMD5,
-        compressed ? libraryVersion : null,
+        archiveMD5 ? libraryVersion : null,
       );
       published();
     });
@@ -865,7 +872,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             localHash!,
             info!.sha,
             mtime,
-            bundle ? 'working' : pkg?.primaryPath ? 'archive' : 'plain',
+            !archiveMD5 ? 'plain' : bundle ? 'working' : pkg?.primaryPath ? 'archive' : 'wrapped',
             version,
             archiveMD5,
             archiveMD5 ? libraryVersion : null,
@@ -885,6 +892,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         verify();
         const equalHash = !!localHash && localHash === remoteHash;
         const archive = !!pkg?.primaryPath || isArchive(previous?.format);
+        const pdf = row.data.contentType === 'application/pdf' || /\.pdf$/i.test(filename);
+        const ordinary = !pkg?.primaryPath && (!pdf || !!file) && !/\.(?:x?html?|xht)$/i.test(filename) &&
+          !['text/html', 'application/xhtml+xml'].includes(row.data.contentType);
+
         // A storage registration advances the library revision even if the primary
         // file metadata is identical. A manual check also revalidates the archive.
         const cachedArchive = previous?.archiveMD5 && previous.archiveRevision === libraryVersion &&
@@ -892,7 +903,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         let storage: InspectedFile | null | undefined;
         if (
           remoteHash &&
-          (archive ? manual || !cachedArchive : file && !equalHash && (!previous || localChanged) ||
+          (archive ? manual || !cachedArchive : !equalHash && (ordinary || file && (!previous || localChanged)) ||
             (equalHash || previous?.md5 === remoteHash) &&
               (previous?.format !== 'plain' || timeChanged || previous.version !== row.version))
         ) {
@@ -911,27 +922,47 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           ? (storage.compressed ? storage.md5 : null)
           : previous?.archiveMD5 ?? null;
         const matchesLegacy = !!storage?.sha && storage.sha === previous?.sha;
-        let remoteTree: string | undefined;
+        let remoteTree: string | undefined, remoteMembers: string[] | undefined;
         if (bundle?.kind === 'working' && compressed && remoteArchiveMD5) {
-          if (remoteArchiveMD5 === bundle.source_md5) remoteTree = bundle.source_tree;
+          if (remoteArchiveMD5 === bundle.source_md5 && (!previous || previous.archiveMD5 === remoteArchiveMD5 || !storage)) {
+            remoteTree = bundle.source_tree;
+          }
           else if (previous?.format === 'working' && previous.archiveMD5 === remoteArchiveMD5) remoteTree = previous.sha;
           else if (storage) {
             remoteScratch = await mkdtemp(join(tmpdir(), 'zotpub-remote-'));
-            remoteTree = await inspectRemoteBundle(client, row, storage, filename, bundle.primary_path, remoteScratch);
+            ({ tree: remoteTree, companions: remoteMembers } =
+              await inspectRemoteBundle(client, row, storage, filename, bundle.primary_path, remoteScratch));
             verify();
           }
         }
+        // An enclosing ZIP is transport metadata when its only member is the
+        // document. Recompression alone does not change the common contents.
+        let wrapped = compressed && previous?.format === 'wrapped' && previous.md5 === remoteHash && previous.archiveMD5 === remoteArchiveMD5;
+        if (ordinary && compressed && storage && (!wrapped || !file)) {
+          remoteScratch = await mkdtemp(join(tmpdir(), 'zotpub-remote-'));
+          const archivePath = await cacheRemoteArchive(client, row, storage, remoteScratch);
+          const output = join(remoteScratch, 'document');
+          const result = JSON.parse((await execute('python3', [snapshotScript, '--single', archivePath, filename, output],
+            { signal: client.signal, env: { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1' } })).stdout);
+          if (result.md5 !== remoteHash) throw new Error('Primary checksum mismatch for ' + row.key + '.');
+          wrapped = result.single;
+          if (wrapped) storage.singlePath = output;
+          verify();
+        }
+        const hasCompanions = bundle?.kind === 'working' ? bundle.members.length !== 0 : !!bundle;
+        const previousMulti = isArchive(previous?.format) && previous?.format !== 'wrapped' &&
+          !(bundle?.kind === 'working' && !hasCompanions);
         const remoteChanged = !!previous && (previous.md5 !== remoteHash ||
-          (compressed
+          (compressed && !wrapped
             ? previous.archiveMD5 !== remoteArchiveMD5 && !matchesLegacy && (!remoteTree || remoteTree !== baseline)
-            : isArchive(previous.format)));
+            : previousMulti));
         const unchanged = previous && !localChanged && !remoteChanged;
         const sameArchive = bundle?.kind === 'working' ? remoteTree === info?.sha
           : bundle ? remoteArchiveMD5 === prepared?.archiveMd5 && localHash === bundle.primary_md5
           : remoteArchiveMD5 === info?.md5;
         const equalContents = !missingStorage && equalHash &&
-          (pkg?.primaryPath ? compressed && (sameArchive || unchanged) : !compressed);
-        const expand = equalHash && !pkg?.primaryPath && compressed && !isArchive(previous?.format);
+          (pkg?.primaryPath ? compressed ? sameArchive || unchanged : !!bundle && !hasCompanions : !compressed || wrapped);
+        const expand = equalHash && !pkg?.primaryPath && compressed && !wrapped && !isArchive(previous?.format);
         let downloaded = false;
         if (equalContents) {
           if (
@@ -945,8 +976,11 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
           continue;
         } else {
-          // A plain online replacement cannot implicitly discard the NAS companions.
-          const discardsCompanions = bundle && !compressed;
+          // Replacing a file cannot silently remove registered companions, including
+          // the case where a ZIP still contains some of its former members.
+          const names = remoteMembers && new Set(remoteMembers.map(name => name.normalize('NFC')));
+          const discardsCompanions = hasCompanions && (!compressed || remoteChanged && !!names &&
+            bundle?.kind === 'working' && bundle.members.some(m => !names.has(m.member.normalize('NFC'))));
           const both = !missingStorage && !expand && file && remoteHash &&
             (!previous || (localChanged && remoteChanged) || discardsCompanions);
           let choice;

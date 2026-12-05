@@ -214,7 +214,7 @@ def inspect_archive(source, primary, *, as_primary=None):
                 raise ValueError('Primary name conflicts with a companion.')
             checks[as_primary] = checks.pop(original)
             check_topology(checks)
-        return {'tree': tree_digest(checks)}
+        return {'tree': tree_digest(checks), 'companions': [name for name in entries if name != original]}
 
 
 def place_companions(db, root, key):
