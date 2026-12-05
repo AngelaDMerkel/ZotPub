@@ -1,7 +1,13 @@
-import { lstatSync, realpathSync, unlinkSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fsyncSync, openSync, lstatSync, realpathSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { RequestError, RetryMergeError, transaction } from './library.ts';
+
+/** Persist a new filename before committing the SQLite row that refers to it. */
+export function syncDirectory(directory: string) {
+  const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
 
 /** Resolve an existing managed file, including legacy names and readable year folders. */
 export function existingManagedFile(root: string, relative: string): string {
@@ -23,21 +29,30 @@ export function fileIdentity(s: BigIntStats) {
   return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs].join(':');
 }
 
-function identity(path: string) {
-  return fileIdentity(lstatSync(path, { bigint: true }));
+export function fileStamp(info: BigIntStats) {
+  return fileIdentity(info) + ':' + info.ctimeNs;
+}
+export function currentStamp(file: string) {
+  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  return info && fileStamp(info);
+}
+
+function matchesIdentity(info: BigIntStats, receipt: string) {
+  return receipt === fileIdentity(info) || receipt === fileStamp(info);
 }
 
 /** Call inside the transaction that replaces or removes the attachment. */
 export function queueFileRemoval(db: DatabaseSync, root: string, relative: string, expected?: string) {
-  let receipt: string;
+  let info: BigIntStats;
   try {
-    receipt = identity(existingManagedFile(root, relative));
+    info = lstatSync(existingManagedFile(root, relative), { bigint: true });
   } catch {
     if (expected) throw new RetryMergeError('The duplicate attachment changed. Review the merge again.');
     // Missing, inaccessible or unmanaged file. Preserve any future occupant of this path.
     return;
   }
-  if (expected && receipt !== expected) throw new RetryMergeError('The duplicate attachment changed. Review the merge again.');
+  if (expected && !matchesIdentity(info, expected)) throw new RetryMergeError('The attachment changed. Retry the operation.');
+  const receipt = expected ?? fileIdentity(info);
   db.prepare('INSERT OR IGNORE INTO web_pending_unlinks(path) VALUES(?)').run(relative);
   db.prepare('INSERT OR REPLACE INTO web_unlink_identities(path,identity) VALUES(?,?)').run(
     relative,
@@ -55,10 +70,10 @@ export function cleanDeletedFiles(db: DatabaseSync, root: string) {
       ).all()
     ) {
       const path = String(row.path);
-      if (row.identity && !db.prepare('SELECT 1 FROM attachments WHERE path=?').get(path)) {
+      if (row.identity && !db.prepare('SELECT 1 FROM attachments WHERE path=? UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?').get(path,path)) {
         try {
           const file = existingManagedFile(root, path);
-          if (identity(file) === row.identity) unlinkSync(file);
+          if (matchesIdentity(lstatSync(file, { bigint: true }), String(row.identity))) unlinkSync(file);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof RequestError)) {
             continue;

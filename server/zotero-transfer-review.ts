@@ -1,3 +1,4 @@
+import { pdfBundle } from './pdf-bundle.ts';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
@@ -72,18 +73,30 @@ export function estimateTransfers(
         }
       }
     }
+    const bundle = pdfBundle(db,id);
+    let companionStamp = '';
+    let transferSize = Number(stat?.size ?? 0);
+    if (bundle) {
+      try {
+        const archive = lstatSync(existingManagedFile(dir,bundle.path), {bigint:true});
+        companionStamp = fileIdentity(archive) + ':' + archive.ctimeNs;
+        transferSize = Number(archive.size);
+      } catch {
+        companionStamp = 'unavailable';
+      }
+    }
     const stamp = stat ? fileIdentity(stat) + ':' + stat.ctimeNs : '';
-    signature.update(JSON.stringify([key, stamp, r?.md5, r?.mtime]));
+    signature.update(JSON.stringify([key, stamp, companionStamp, r?.md5, r?.mtime]));
     if (!stat) {
       if (r?.md5) downloads++;
       continue;
     }
     if (
-      !packaged?.get(id) && r?.md5 && digest?.get(id, stamp)?.md5 === r.md5 &&
+      !bundle && !packaged?.get(id) && r?.md5 && digest?.get(id, stamp)?.md5 === r.md5 &&
       verified?.get(key, r.md5, Number(r.mtime) || null, remote.items.get(key)!.version)
     ) continue;
     uploads++;
-    bytes += Number(stat.size);
+    bytes += transferSize;
     if (r?.md5) downloads++;
   }
   return { downloads, uploads, bytes, signature: signature.digest('hex') };

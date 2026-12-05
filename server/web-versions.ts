@@ -25,6 +25,8 @@ export function ensureWebVersions(db: DatabaseSync) {
         coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0) AS deleted
       FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id;
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+      primary_path TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,primary_md5 TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
     CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);
@@ -58,6 +60,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     trigger('web_collection_data', op, mark('collections', 'new.key'));
     trigger('web_file_data', op, mark('items', 'new.key'));
     trigger('web_file_hashes', op, mark('items', 'new.item'));
+    trigger('zotero_pdf_bundles', op, mark('items', 'new.id'));
   }
   trigger('items', 'delete', remove('items', 'old.id'));
   trigger('collections', 'delete', remove('collections', 'old.id'));

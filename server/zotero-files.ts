@@ -1,3 +1,4 @@
+import { bundlePayload, pdfBundle, queueBundleRemoval, splitBundle } from './pdf-bundle.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type BigIntStats,
@@ -18,7 +19,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
-import { existingManagedFile, fileIdentity, queueFileRemoval } from './managed-files.ts';
+import { currentStamp, existingManagedFile, fileStamp, queueFileRemoval, syncDirectory } from './managed-files.ts';
 import { ensureAttachmentOwner, RetryMergeError, transaction } from './library.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion, setWebFileHash } from './web-versions.ts';
@@ -38,13 +39,7 @@ const execute = promisify(execFile);
 const snapshotScript = fileURLToPath(new URL('../scripts/sync_snapshot.py', import.meta.url));
 const fileLimit = 1024 ** 3;
 class PendingBrowserUpload extends RetryMergeError {}
-function fileStamp(info: BigIntStats) {
-  return fileIdentity(info) + ':' + info.ctimeNs;
-}
-export function currentStamp(file: string) {
-  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return info && fileStamp(info);
-}
+export { currentStamp } from './managed-files.ts';
 async function openManaged(file: string) {
   try {
     return await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -134,7 +129,7 @@ async function digest(db: DatabaseSync, key: string, file: string, signal: Abort
   }
 }
 function discardPart(db: DatabaseSync, dir: string, path: string) {
-  if (!db.prepare('SELECT 1 FROM attachments WHERE path=?').get(path) && existsSync(join(dir, path))) {
+  if (!db.prepare('SELECT 1 FROM attachments WHERE path=? UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?').get(path,path) && existsSync(join(dir, path))) {
     unlinkSync(existingManagedFile(dir, path));
   }
   db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(path);
@@ -431,6 +426,7 @@ async function download(
       done(null, chunk);
     },
   });
+  let pdfPart: string | undefined;
   try {
     const reused = compressed ? undefined : await reuseFile(db, dir, id, row.data.md5, dest, client.signal);
     let pkg: { primary: string; md5: string } | null = null;
@@ -464,21 +460,39 @@ async function download(
         strong,
       );
     }
+    if (pkg && (row.data.contentType === 'application/pdf' || (!row.data.contentType && /\.pdf$/i.test(pkg.primary)))) {
+      pdfPart = 'files/' + randomUUID() + '.pdf';
+      transaction(db, () => {
+        verify();
+        db.prepare('INSERT INTO zotero_sync_parts VALUES(?)').run(pdfPart!);
+      });
+      const extracted = await splitBundle(dest, pkg.primary, join(dir, pdfPart), client.signal);
+      if (extracted.md5 !== row.data.md5) throw new Error('Extracted PDF checksum mismatch.');
+    }
+    for (const path of pdfPart ? [part,pdfPart] : [part]) {
+      const handle = await openManaged(join(dir,path));
+      try { await handle.sync(); } finally { await handle.close(); }
+    }
+    syncDirectory(join(dir,'files'));
     transaction(db, () => {
       verify();
       const before = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);
       if (!ensureAttachmentOwner(db, String(parent))) {
         throw new Error('Attachment owner changed.');
       }
-      if (before) queueFileRemoval(db, dir, String(before.path));
+      if (before) {
+        queueFileRemoval(db, dir, String(before.path));
+        queueBundleRemoval(db, dir, id);
+        db.prepare('DELETE FROM zotero_pdf_bundles WHERE id=?').run(id);
+      }
       db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?) ON CONFLICT(id)
         DO UPDATE SET item_id=excluded.item_id,name=excluded.name,mime=excluded.mime,path=excluded.path`)
         .run(
           id,
           parent,
-          compressed ? filename + '.zip' : filename,
-          compressed ? 'application/zip' : String(row.data.contentType || 'application/octet-stream'),
-          part,
+          compressed && !pdfPart ? filename + '.zip' : filename,
+          pdfPart ? 'application/pdf' : compressed ? 'application/zip' : String(row.data.contentType || 'application/octet-stream'),
+          pdfPart ?? part,
         );
       if (pkg) {
         db.prepare('INSERT OR REPLACE INTO zotero_sync_snapshot_names VALUES(?,?,?)').run(
@@ -492,17 +506,20 @@ async function download(
           pkg.primary,
           pkg.md5,
         );
-        db.prepare('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)').run(
-          id,
-          pkg.primary,
-          String(row.data.contentType || 'text/html'),
-        );
+        if (pdfPart) {
+          db.prepare('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)').run(id,pkg.primary,part,strong!,pkg.md5);
+          db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
+        } else {
+          db.prepare('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)').run(
+            id, pkg.primary, String(row.data.contentType || 'text/html'),
+          );
+        }
       } else {
         db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
         db.prepare('DELETE FROM zotero_sync_snapshot_names WHERE id=?').run(id);
       }
-      if (!compressed && row.data.contentType === 'application/pdf') {
-        setWebFileHash(db, id, part, row.data.md5);
+      if (pdfPart || !compressed && row.data.contentType === 'application/pdf') {
+        setWebFileHash(db, id, pdfPart ?? part, row.data.md5);
       } else db.prepare('DELETE FROM web_file_hashes WHERE item=?').run(id);
       db.prepare('DELETE FROM zotero_sync_parts WHERE path=?').run(part);
       db.prepare(
@@ -520,7 +537,10 @@ async function download(
       published();
     });
   } finally {
-    transaction(db, () => discardPart(db, dir, part));
+    transaction(db, () => {
+      discardPart(db, dir, part);
+      if (pdfPart) discardPart(db, dir, pdfPart);
+    });
   }
 }
 
@@ -586,6 +606,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
       if (objectVersion(db, 'items', id) !== version) {
         throw new LocalSyncChange('NAS attachment changed while preparing transfers.');
       }
+      let prepared: Awaited<ReturnType<typeof bundlePayload>> | undefined;
       try {
         const stored = db.prepare(
           'SELECT a.path,a.name,h.md5 AS knownHash FROM attachments a LEFT JOIN web_file_hashes h ON h.item=a.id AND h.path=a.path WHERE a.id=?',
@@ -596,15 +617,21 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
+        const bundle = pdfBundle(db,id);
+        if (bundle) {
+          if (!file) throw new Error('The primary PDF is missing for ' + id);
+          prepared = await bundlePayload(dir, file, bundle, client.signal);
+          file = prepared.path;
+        }
         const info = file ? await digest(db, id, file, client.signal) : null;
-        const pkg = db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(id);
+        const pkg = bundle ? { primaryPath: bundle.primary_path } : db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(id);
         const filename = fileName(row.data.filename) ||
           (pkg?.primaryPath ? fileName(basename(String(pkg.primaryPath))) : null) || fileName(stored?.name);
         if (!filename) {
           if (file || row.data.md5) problems.push('Missing filename for ' + id);
           continue;
         }
-        const localHash = file && pkg?.primaryPath
+        const localHash = prepared ? prepared.primaryMd5 : file && pkg?.primaryPath
           ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal)
           : info?.md5;
         const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
@@ -631,6 +658,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           );
         const verify = () => {
           revision.check();
+          prepared?.verify();
           if (hasPendingFileWrites(db, [id])) {
             throw new PendingBrowserUpload('Waiting for a Web Library file replacement.');
           }
@@ -691,8 +719,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           db.prepare('DELETE FROM zotero_sync_file_conflicts WHERE key=?').run(row.key);
           continue;
         } else {
+          // A plain online replacement cannot implicitly discard the NAS companions.
+          const discardsCompanions = bundle && !compressed;
           const both = !missingStorage && !expand && file && remoteHash &&
-            (!previous || (localChanged && remoteChanged));
+            (!previous || (localChanged && remoteChanged) || discardsCompanions);
           let choice;
           if (both) {
             db.prepare(
@@ -735,7 +765,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             if (quota) continue;
             report('Uploading files', i, files.length);
             if (Number(info!.info.size) > fileLimit) throw new Error('Attachment exceeds 1 GiB: ' + id);
-            const mtime = Number(info!.info.mtimeMs);
+            const mtime = bundle ? Math.trunc(lstatSync(existingManagedFile(dir,String(stored!.path))).mtimeMs) : Number(info!.info.mtimeMs);
             let temp: string | undefined, accepted: Response, sentArchiveMD5: string | null = null;
             try {
               let source = file!,
@@ -793,13 +823,12 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             verify();
           }
         }
-        if (
-          !downloaded && stored && info && stored.knownHash !== info.md5 && !pkg?.primaryPath &&
-          entity.data.contentType === 'application/pdf'
-        ) {
+        const verifiedPdfHash = bundle ? prepared?.primaryMd5 : !pkg?.primaryPath ? info?.md5 : null;
+        if (!downloaded && stored && verifiedPdfHash && stored.knownHash !== verifiedPdfHash &&
+            entity.data.contentType === 'application/pdf') {
           transaction(db, () => {
             verify();
-            setWebFileHash(db, id, String(stored.path), info.md5);
+            setWebFileHash(db, id, String(stored.path), verifiedPdfHash);
             revision.published();
           });
         }
@@ -817,6 +846,8 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         }
         if (err instanceof CloudError && err.status === 413) quota = true;
         problems.push(row.key + ': ' + (err instanceof Error ? err.message : 'Attachment transfer failed.'));
+      } finally {
+        await prepared?.close();
       }
     }
     revision.check();

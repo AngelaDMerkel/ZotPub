@@ -787,7 +787,24 @@ test('a regular PDF discovers supplemental files on a new object revision even w
   f.cloud.save(a, data);
   assert.equal((await f.run()).phase, 'Up to date');
   const stored = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
-  assert.deepEqual(readFileSync(join(f.dir, stored)), readFileSync(zip));
+  assert.equal(readFileSync(join(f.dir, stored), 'utf8'), 'Primary');
+  const archivePath = String(f.db.prepare('SELECT path FROM zotero_pdf_bundles WHERE id=?').get(a)!.path);
+  assert.deepEqual(readFileSync(join(f.dir, archivePath)), readFileSync(zip));
+
+  writeFileSync(join(f.dir, stored), 'Edited primary');
+  assert.equal((await f.run()).phase, 'Up to date');
+  const uploaded = join(f.dir, 'published.zip');
+  writeFileSync(uploaded, f.cloud.files.get(a)!);
+  const unpacked = execFileSync('python3', ['-c',
+    "import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode() for n in z.namelist()}))",
+    uploaded], {encoding:'utf8'});
+  assert.deepEqual(JSON.parse(unpacked), {'main.pdf':'Edited primary','extra.txt':'new'});
+  const uploads = f.cloud.bodyUploads;
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.bodyUploads, uploads);
+  assert.equal(f.db.prepare('SELECT md5 FROM web_file_hashes WHERE item=?').get(a)?.md5, checksum('Edited primary'));
+
 });
 
 test('ambiguous legacy collection ownership requires a choice and preserves the selected destination', async (t) => {

@@ -5,6 +5,7 @@
 !server/**
 server/*.test.ts
 !scripts/
+!scripts/pdf_bundle.py
 !scripts/desktop_data.py
 !scripts/sync_snapshot.py
 !scripts/zotero_sync_review.py
