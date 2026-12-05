@@ -564,3 +564,78 @@ index 30fea4a..1681e6d 100644
  		"firstSaveToServer": true,
  		"suppressAllHostsRecommendation": false,
  		"reportTranslationFailure": true,
+--- a/src/common/itemSaver_background.js
++++ b/src/common/itemSaver_background.js
+@@ -95,12 +95,13 @@
+ 		contentType: attachment.mimeType,
+ 		parentItemID: attachment.parentItem,
+ 		title: this._rfc2047Encode(attachment.title),
++		filename: this._rfc2047Encode(attachment.filename),
+ 	});
+ 
+ 	return Zotero.Connector.callMethod({
+ 		method: "saveAttachment",
+ 		headers: {
+-			"Content-Type": `${attachment.mimeType}`,
++			"Content-Type": attachment.mimeType || "application/octet-stream",
+ 			"X-Metadata": metadata
+ 		},
+ 		queryString: `sessionID=${sessionID}`
+@@ -121,12 +122,13 @@
+ 		url: attachment.url,
+ 		contentType: attachment.mimeType,
+ 		title: this._rfc2047Encode(attachment.title),
++		filename: this._rfc2047Encode(attachment.filename),
+ 	});
+ 
+ 	return Zotero.Connector.callMethod({
+ 		method: "saveStandaloneAttachment",
+ 		headers: {
+-			"Content-Type": `${attachment.mimeType}`,
++			"Content-Type": attachment.mimeType || "application/octet-stream",
+ 			"X-Metadata": metadata
+ 		},
+ 		queryString: `sessionID=${sessionID}`,
+@@ -236,6 +238,9 @@
+ 	let xhr = await Zotero.HTTP.request("GET", attachment.url, options);
+ 	let validationError = this._validateResponse(attachment, xhr);
+ 	if (xhr.status >= 200 && xhr.status < 400 && !validationError) {
++		attachment.filename ||= Zotero.ContentTypeHandler?._getFilenameFromContentDisposition(
++			xhr.getResponseHeader('Content-Disposition')
++		);
+ 		return xhr.response;
+ 	}
+ 	
+--- a/src/browserExt/contentTypeHandler.js
++++ b/src/browserExt/contentTypeHandler.js
+@@ -239,23 +239,13 @@
+ 	_getFilenameFromContentDisposition: function(contentDisposition) {
+ 		if (!contentDisposition) return null;
+ 		
+-		// Try to extract filename from "filename=" parameter
+-		const filenameMatch = contentDisposition.match(/filename\s*=\s*(['"]?)([^'";\s]+)\1/i);
+-		if (filenameMatch && filenameMatch[2]) {
+-			return filenameMatch[2];
+-		}
+-		
+-		// Try to extract filename from "filename*=" parameter (RFC 5987)
+-		const filenameStarMatch = contentDisposition.match(/filename\*\s*=\s*([^']+)'[^']*'([^;]+)/i);
+-		if (filenameStarMatch && filenameStarMatch[2]) {
+-			try {
+-				return decodeURIComponent(filenameStarMatch[2]);
+-			} catch (e) {
+-				return filenameStarMatch[2];
+-			}
+-		}
+-		
+-		return null;
++		// Prefer the UTF-8 filename over its ASCII fallback.
++		const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]*)/i.exec(contentDisposition);
++		if (encoded) {
++			try { return decodeURIComponent(encoded[1].trim()); } catch {}
++		}
++		const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]+))/i.exec(contentDisposition);
++		return plain ? (plain[1]?.replace(/\\(.)/g, '$1') ?? plain[2].trim()) : null;
+ 	},
+ 	
+ 	// Return this for a blocked webNavigation when showing a confirmation dialog
