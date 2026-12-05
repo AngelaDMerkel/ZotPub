@@ -492,6 +492,47 @@ class DesktopExportTest(unittest.TestCase):
                 export_library(self.nas, out)
         self.assertEqual(list(out.iterdir()), [])
 
+    def test_overlapping_exports_use_independent_snapshots(self):
+        from export_zotero import Output
+        add = Output.add
+        pdf = self.nas / 'files/2024/forest.pdf'
+        original = pdf.read_bytes()
+        second = self.root / 'second'
+
+        def overlap(output, relative, source):
+            if relative.endswith('/forest.pdf'):
+                with patch.object(Output, 'add', add):
+                    export_library(self.nas, second)
+                pdf.write_bytes(b'edited after both snapshots')
+            add(output, relative, source)
+
+        first = self.root / 'first.zip'
+        with patch.object(Output, 'add', overlap):
+            export_library(self.nas, first, zipped=True)
+        with zipfile.ZipFile(first) as archive:
+            self.assertEqual(archive.read('Zotero/storage/FILEABCD/forest.pdf'), original)
+        self.assertEqual((second / 'storage/FILEABCD/forest.pdf').read_bytes(), original)
+
+    def test_in_place_edit_during_export_aborts_before_publication(self):
+        import shutil
+        original_copy = shutil.copyfileobj
+        pdf = self.nas / 'files/2024/forest.pdf'
+
+        def edit_while_copying(reader, writer, **kwargs):
+            if os.path.samestat(os.fstat(reader.fileno()), pdf.stat()):
+                before = pdf.stat()
+                pdf.write_bytes(b'X' * before.st_size)
+                os.utime(pdf, ns=(before.st_atime_ns, before.st_mtime_ns))
+            original_copy(reader, writer, **kwargs)
+
+        for zipped in (False, True):
+            out = self.root / ('export.zip' if zipped else 'Desktop')
+            with self.subTest(zipped=zipped), patch('export_zotero.shutil.copyfileobj', edit_while_copying):
+                with self.assertRaisesRegex(ValueError, 'FILEABCD: attachment changed'):
+                    export_library(self.nas, out, zipped=zipped)
+                self.assertFalse(out.exists())
+                self.assertFalse(list(self.nas.glob('.desktop-pins-*')))
+
     def test_zip_is_private_and_no_clobber_on_a_no_link_destination(self):
         out = self.root/'complete.zip'
         old = os.umask(0o022)

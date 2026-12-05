@@ -26,21 +26,52 @@ from pdf_naming import clean_component, has_table, parent_fd
 TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')
 
 
-def pin(data, relative, target):
-    with parent_fd(data, relative) as (fd, name):
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError('Invalid managed file: ' + relative)
-        os.link(name, target, src_dir_fd=fd, follow_symlinks=False)
-        if not os.path.samestat(st, target.lstat()):
-            raise ValueError('Attachment changed during export: ' + relative)
+def file_revision(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def copy_payloads(src, data, work):
+    paths = [(key, path, 'primary') for key, path in src.execute('SELECT id,path FROM attachments')]
+    if has_table(src, 'zotero_pdf_bundles'):
+        paths.extend((key, path, 'bundle') for key, path in src.execute('SELECT id,path FROM zotero_pdf_bundles'))
+    copies = {}
+    for index, (key, relative, kind) in enumerate(paths):
+        try:
+            with parent_fd(data, relative) as (fd, name):
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            continue
+        target = work / f'payload-{index}'
+        with os.fdopen(descriptor, 'rb') as reader:
+            info = os.fstat(reader.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f'{key}: invalid managed file')
+            revision = file_revision(info)
+            with target.open('xb') as writer:
+                shutil.copyfileobj(reader, writer, length=1024 * 1024)
+            if file_revision(os.fstat(reader.fileno())) != revision:
+                raise ValueError(f'{key}: attachment changed during export. Retry the export.')
+        copies[key, kind] = target, revision
+    return copies
+
+
+def verified_copy(data, relative, key, copy):
+    target, expected = copy or (None, None)
+    try:
+        with parent_fd(data, relative) as (fd, name):
+            actual = file_revision(os.stat(name, dir_fd=fd, follow_symlinks=False))
+    except FileNotFoundError:
+        actual = None
+    if expected != actual:
+        raise ValueError(f'{key}: attachment changed during export. Retry the export.')
     return target
 
 
 def pin_files(data, work):
-    """Capture records, reserve stable export keys, and pin files in one short transaction."""
+    """Copy bytes outside the writer lock, then check the source revisions against the captured records."""
     with contextlib.closing(sqlite3.connect((data / 'library.sqlite').as_uri() + '?mode=rw', uri=True, timeout=30)) as src:
         src.row_factory = sqlite3.Row
+        copies = copy_payloads(src, data, work)
         src.execute('BEGIN IMMEDIATE')
         records = read_records(src)
         files = records[1]
@@ -70,17 +101,15 @@ def pin_files(data, work):
         bundles = ({key: (primary, path, sha) for key, primary, path, sha in
                     src.execute('SELECT id,primary_path,path,sha256 FROM zotero_pdf_bundles')}
                    if has_table(src, 'zotero_pdf_bundles') else {})
-        for i, (key, file) in enumerate(files.items()):
-            try:
-                target = pin(data, file['path'], work / f'file-{i}')
-            except FileNotFoundError:
-                if key in bundles:
-                    raise ValueError(f'{key}: primary PDF unavailable')
-                target = None
+        for key, file in files.items():
+            target = verified_copy(data, file['path'], key, copies.get((key, 'primary')))
             file.update(pinned=target, imported=key in imported_files, zip_format=formats.get(key))
             if key in bundles:
                 primary, path, sha = bundles[key]
-                file['bundle'] = (primary, pin(data, path, work / f'bundle-{i}'), sha)
+                package = verified_copy(data, path, key, copies.get((key, 'bundle')))
+                if not target or not package:
+                    raise ValueError(f'{key}: primary PDF or companion archive unavailable')
+                file['bundle'] = (primary, package, sha)
         key_maps = reserve_desktop_keys(src, records[0], records[2])
         src.commit()
         return (*records, key_maps, source_dates, note_accounts)
