@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import unittest
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 import directory_import as engine
@@ -254,12 +255,14 @@ class DirectoryImport(DesktopLibraryFixture):
         self.manifest['resolutions'].pop('LINKED01')
         self.manifest['allowMissing'] = True
         self.run_job('import')
+        # Historical merged snapshots could retain their ZIP after losing its
+        # format marker. Re-create that format from the original WebDAV package.
         with self.dst:
-            path, = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH03'").fetchone()
-            self.dst.execute("UPDATE attachments SET id='KEEPHTML',path='files/legacy.zip' WHERE id='ATTACH03'")
+            self.dst.execute("DELETE FROM zotero_pdf_working WHERE id='ATTACH03'")
+            self.dst.execute("UPDATE attachments SET id='KEEPHTML',path='files/legacy.zip',mime='application/zip',name='index.html.zip' WHERE id='ATTACH03'")
             self.dst.execute("UPDATE items SET id='KEEPHTML',data=json_set(data,'$.relations',json(?)) WHERE id='ATTACH03'",
                              (json.dumps({'dc:replaces': 'http://zotero.org/users/1/items/ATTACH03'}),))
-        with zipfile.ZipFile(self.data / path) as src, zipfile.ZipFile(self.data / 'files/legacy.zip', 'w') as dst:
+        with zipfile.ZipFile(self.webdav_dir / 'ATTACH03.zip') as src, zipfile.ZipFile(self.data / 'files/legacy.zip', 'w') as dst:
             for name in reversed(src.namelist()):
                 dst.writestr(name, src.read(name))
         self.assertEqual(self.run_job('import')['verified']['files'], 4)
@@ -843,8 +846,10 @@ class DirectoryImport(DesktopLibraryFixture):
         report = self.run_job('import')
         self.assertEqual(next(r['status'] for r in report['records'] if r['key'] == 'ATTACH03'), 'verified')
         rel = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH03'").fetchone()[0]
-        with zipfile.ZipFile(self.data / rel) as archive:
-            self.assertEqual({name: archive.read(name) for name in archive.namelist()}, expected)
+        members_on_disk = {'index.html': (self.data / rel).read_bytes()}
+        members_on_disk.update({name: (self.data / path).read_bytes()
+                                for name, path in self.working_members(self.dst, 'ATTACH03').items()})
+        self.assertEqual(members_on_disk, expected)
         # Apply the same member filter to a Zotero WebDAV archive when scanning or verifying.
         archive_path = self.webdav_dir / 'ATTACH03.zip'
         with zipfile.ZipFile(archive_path, 'w') as archive:
@@ -1105,8 +1110,10 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(full['preserved']['notes'], 1)
         self.assertEqual(item('ATTACH02')['title'], 'NAS title')
         self.assertEqual(item('CHILD001')['note'], 'NAS note')
-        self.assertEqual(item('ATTACH03')['contentType'], 'application/zip')
-        self.assertEqual(item('ATTACH03')['filename'], 'index.html.zip')
+        self.assertEqual(item('ATTACH03')['contentType'], 'text/html')
+        html_path, = self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH03'").fetchone()
+        self.assertEqual(item('ATTACH03')['filename'], Path(html_path).name)
+        self.assertTrue(html_path.lower().endswith('.html'))
         self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], num_items)
         self.assertTrue(self.run_job('scan')['previouslyImported'])
         self.assertEqual(self.run_job('import')['verified'], full['verified'])

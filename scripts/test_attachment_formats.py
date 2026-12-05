@@ -71,7 +71,7 @@ class DesktopAttachmentFormats(unittest.TestCase):
         self.assertFalse([r for r in first['records'] if r.get('key','').startswith('TYPE') and r['status']=='missing'])
         reports = {(r['kind'],r['key'],r.get('name')) for r in first['records']}
         for key,name,*_ in formats:
-            self.assertIn(('files',key,name if key != 'TYPESAAA' else 'index.html.zip'), reports)
+            self.assertIn(('files',key,name), reports)
         self.assertIn(('attachment member','TYPEWAAA','data/results.csv'), reports)
         self.assertIn(('attachment member','TYPESAAA','styles/page.css'), reports)
         self.assertTrue(any(kind=='reference' and key=='PAPER001' for kind,key,_ in reports))
@@ -81,14 +81,15 @@ class DesktopAttachmentFormats(unittest.TestCase):
             return f.data / path
         for key,name,mime,contents,others in formats:
             with self.subTest(key=key):
-                if key == 'TYPESAAA':
-                    with zipfile.ZipFile(managed(key)) as snapshot:
-                        self.assertEqual(snapshot.read(name),contents)
-                        for member,data in others.items():
-                            self.assertEqual(snapshot.read(member),data)
-                else:
-                    self.assertEqual(managed(key).read_bytes(),contents)
-                    self.assertEqual(managed(key).name,name)
+                self.assertEqual(managed(key).read_bytes(),contents)
+                self.assertEqual(managed(key).name,name)
+                if others:
+                    members = f.working_members(f.dst, key)
+                    for member,expected in others.items():
+                        self.assertEqual((f.data/members[member]).read_bytes(),expected)
+        page = f.working_members(f.dst, 'TYPESAAA')
+        edited_css = b'p {color: navy}'
+        (f.data/page['styles/page.css']).write_bytes(edited_css)
         edited_doc = document('Edited on the NAS')
         managed('TYPEWAAA').write_bytes(edited_doc)
         edited_html = b'<p>Edited HTML</p>'
@@ -105,4 +106,4 @@ class DesktopAttachmentFormats(unittest.TestCase):
                     expected = {'TYPEWAAA':edited_doc,'TYPEHAAA':edited_html}.get(key,contents)
                     self.assertEqual((folder/name).read_bytes(),expected)
                     for member,data in others.items():
-                        self.assertEqual((folder/member).read_bytes(),data)
+                        self.assertEqual((folder/member).read_bytes(),edited_css if member == 'styles/page.css' else data)

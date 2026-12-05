@@ -165,7 +165,7 @@ def link_name(path):
 
 
 def is_snapshot(name, mime):
-    return mime in ('text/html', 'application/xhtml+xml') or name.lower().endswith(
+    return mime.partition(';')[0].strip().lower() in ('text/html', 'application/xhtml+xml') or name.lower().endswith(
         ('.html', '.htm', '.xhtml')
     )
 
@@ -315,13 +315,6 @@ def copy_and_hash(reader, writer):
     return digest.hexdigest()
 
 
-def pack_snapshot(entries, opener, writer):
-    # Hash each member as it is copied, then independently read back the resulting ZIP.
-    if len(entries) > 100000:
-        raise Problem('invalid', 'A snapshot contains too many files.')
-    return shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES)
-
-
 def write_payload(root, spec, path):
     key, name, mime = spec['key'], spec['name'], spec['mime']
     main = shared.confined(root, spec['path'])
@@ -333,43 +326,40 @@ def write_payload(root, spec, path):
             total = sum(p.stat().st_size for p in entries.values())
         elif spec['source'] == 'webdav':
             archive = stack.enter_context(zipfile.ZipFile(main))
-            if not is_snapshot(name, mime):
-                try:
-                    entries = pdf_bundle.members(archive, spec['relative'])
-                except pdf_bundle.MissingPrimary as exc:
-                    raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.') from exc
-            else:
-                raw = shared.zip_members(archive)
-                entries = {unicodedata.normalize('NFC', n): info for n, info in raw.items()}
-                if len(entries) != len(raw):
-                    raise Problem('invalid', 'Archive contains duplicate normalized names.')
-                if spec['relative'] not in entries:
-                    raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
+            try:
+                entries = pdf_bundle.members(archive, spec['relative'], preserve_names=True)
+            except pdf_bundle.MissingPrimary as exc:
+                raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.') from exc
+            if is_snapshot(name, mime):
+                entries = {n: info for n, info in entries.items() if not shared.snapshot_cache(PurePosixPath(n).parts)}
+            primary = next((n for n in entries if unicodedata.normalize('NFC', n) == spec['relative']), None)
+            if primary is None:
+                raise Problem('verification', 'WebDAV archive does not contain ' + name + ' for ' + key + '.')
+            spec['relative'] = primary
             opener = archive.open
             total = sum(info.file_size for info in entries.values())
 
-        working_package = not is_snapshot(name, mime) and (
-            len(entries) > 1 or mime == 'application/pdf' and spec['source'] == 'webdav')
-        if working_package or (len(entries) > 1 and is_snapshot(name, mime)):
+        if len(entries) > 1 or (mime == 'application/pdf' and spec['source'] == 'webdav'):
             if total > MAX_BYTES or len(entries) > 100000:
                 raise Problem('invalid', 'Attachment bundle exceeds the import limit.')
-            if working_package:
-                package = path.with_suffix('.zip')
-                if spec['source'] == 'webdav':
-                    with main.open('rb') as reader, package.open('xb') as dest:
-                        shared.bounded_copy(reader, dest, MAX_BYTES)
-                    checks = pdf_bundle.split(package, spec['relative'], path)
-                else:
-                    with package.open('xb') as dest:
-                        expected = shared.snapshot_zip(dict(sorted(entries.items())), opener, dest, MAX_BYTES, escape_marker=True)
-                    checks = pdf_bundle.split(package, spec['relative'], path)
-                    if checks != expected:
-                        raise Problem('verification', 'Attachment bundle contents differ for ' + key + '.')
-                spec.update(bundleTemp=package, bundleSHA=digest_file(package),
-                            bundleSignature=pdf_bundle.archive_signature(spec['relative'], checks))
-                return name, mime, checks[spec['relative']]
-            with path.open('xb') as dest:
-                return name + '.zip', 'application/zip', pack_snapshot(entries, opener, dest)
+            package = path.with_suffix('.zip')
+            if spec['source'] == 'webdav' and not is_snapshot(name, mime):
+                with main.open('rb') as reader, package.open('xb') as dest:
+                    shared.bounded_copy(reader, dest, MAX_BYTES)
+                checks = pdf_bundle.split(package, spec['relative'], path)
+            else:
+                # A snapshot may include Zotero index files. Package the actual
+                # webpage assets and keep names relative to the original entry page.
+                with package.open('xb') as dest:
+                    expected = shared.snapshot_zip(dict(sorted(entries.items())), opener, dest, MAX_BYTES, escape_marker=True)
+                checks = pdf_bundle.split(package, spec['relative'], path)
+                if checks != {unicodedata.normalize('NFC', n): sha for n, sha in expected.items()}:
+                    raise Problem('verification', 'Attachment bundle contents differ for ' + key + '.')
+            spec.update(bundleTemp=package, bundleSHA=digest_file(package),
+                        bundleSignature=pdf_bundle.archive_signature(spec['relative'], checks))
+            if is_snapshot(name, mime):
+                spec['snapshotMembers'] = {n: checks[unicodedata.normalize('NFC', n)] for n in entries}
+            return name, mime, checks[unicodedata.normalize('NFC', spec['relative'])]
         source = opener(entries[spec['relative']]) if entries else main.open('rb')
         with source as reader, path.open('xb') as dest:
             return name, mime, copy_and_hash(reader, dest)
@@ -393,14 +383,6 @@ def prepare_files(root, attachments, records, needed, temp):
         ):
             if digest_file(path, 'md5') != expected.lower():
                 raise Problem('verification', 'Replacement checksum differs from Zotero for ' + key + '.')
-        if isinstance(original, dict):
-            spec['snapshotMembers'] = original
-            with zipfile.ZipFile(path) as packed:
-                if shared.member_digests(shared.zip_members(packed), packed.open) != original:
-                    raise Problem('verification', 'Snapshot contents differ for ' + key + '.')
-            original = digest_file(path)
-        if name != spec['name'] or mime != spec['mime']:
-            spec['sourceFormat'] = {'filename': spec['name'], 'contentType': spec['mime']}
         spec.update(name=name, mime=mime, sha256=original, temp=path)
 
 
@@ -866,7 +848,7 @@ def compatible_bundle(dst, root, key, spec):
 
 
 def retain_bundle(dst, root, key, spec):
-    if 'bundleTemp' not in spec:
+    if 'bundleTemp' not in spec or spec.get('matchedLegacyArchive'):
         return
     current = pdf_bundle.current_signature(dst, root, key)
     if current is not None:
@@ -889,20 +871,8 @@ def retain_bundle(dst, root, key, spec):
     dst.execute('UPDATE attachments SET path=path WHERE id=?', (key,))
 
 
-def file_contents(sha, bundle):
-    if not bundle or not bundle[1]:
-        return sha
-    directory, members = bundle
-    # The primary's displayed basename may change with the library naming policy.
-    checks = dict(members)
-    checks['\0' + directory] = sha
-    return 'bundle:' + pdf_bundle.tree_digest(checks)
-
-
 def incoming_contents(spec):
-    if 'snapshotMembers' in spec:
-        return 'snapshot:' + pdf_bundle.tree_digest(spec['snapshotMembers'])
-    return file_contents(spec['sha256'], spec.get('bundleSignature'))
+    return pdf_bundle.file_contents(spec['sha256'], spec.get('bundleSignature'))
 
 
 def working_stamps(db, root, key, relative):
@@ -918,16 +888,16 @@ def compare_import_file(db, root, key, target, relative, spec):
         return 'Managed file is missing for ' + target
     current = pdf_bundle.current_signature(db, root, target)
     incoming = incoming_contents(spec)
-    local = file_contents(actual, current)
+    local = pdf_bundle.file_contents(actual, current)
     path = shared.confined(root, relative)
-    if 'snapshotMembers' in spec:
+    if 'snapshotMembers' in spec and current is None and actual != spec['sha256'] and zipfile.is_zipfile(path):
         if shared.file_matches(path, actual, spec, MAX_BYTES):
+            # A pre-marker snapshot can still match byte-for-byte by member.
+            # Keep the original representation until its own integrity is established.
+            spec['matchedLegacyArchive'] = True
             local = incoming
-        elif zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path) as archive:
-                members = shared.zip_members(archive)
-                if sum(info.file_size for info in members.values()) <= MAX_BYTES:
-                    local = 'snapshot:' + pdf_bundle.tree_digest(shared.member_digests(members, archive.open))
+        else:
+            return 'Review required: existing archive differs from the incoming snapshot'
     row = db.execute('SELECT contents FROM zotero_directory_agreements WHERE id=?', (target,)).fetchone()
     base = row[0] if row and key == target else None
     owned = key == target and db.execute(
@@ -942,13 +912,13 @@ def compare_import_file(db, root, key, target, relative, spec):
             package = pdf_bundle.manifest(db, key)
             old_signature = pdf_bundle.archive_signature(package['primary_path'],
                 {entry['member']: entry['sha256'] for entry in package['members']}) if package else None
-            base = file_contents(legacy[0], old_signature)
-            if 'snapshotMembers' in spec and legacy[0] == actual:
+            base = pdf_bundle.file_contents(legacy[0], old_signature)
+            if 'snapshotMembers' in spec and current is None and legacy[0] == actual:
                 base = local
     spec['fileComparison'] = dict(baseline=base, local=local, incoming=incoming,
                                   sourceSHA256=spec['sha256'], destinationSHA256=actual)
     if local == incoming:
-        if current is None and 'bundleTemp' in spec and not compatible_bundle(db, root, target, spec):
+        if current is None and 'bundleTemp' in spec and not spec.get('matchedLegacyArchive') and not compatible_bundle(db, root, target, spec):
             return 'Source file format differs from attachment ' + target
         spec['verifiedFile'] = (relative, shared.managed_stamp(root, relative), actual)
         return None
@@ -995,12 +965,9 @@ def replace_import_file(db, root, key, old, spec, created, rename_pdfs):
     db.execute('UPDATE attachments SET path=? WHERE id=?', (relative, key))
     pdf_naming.queue_import(db, key, rename_pdfs)
     if relative != old and pdf_naming.has_table(db, 'web_file_hashes'):
-        if spec.get('snapshotMembers'):
-            db.execute('DELETE FROM web_file_hashes WHERE item=?', (key,))
-        else:
-            with pdf_bundle.managed_reader(root, relative) as reader:
-                md5 = shared.digest_stream(reader, 'md5')
-            db.execute('INSERT OR REPLACE INTO web_file_hashes VALUES(?,?,?)', (key, relative, md5))
+        with pdf_bundle.managed_reader(root, relative) as reader:
+            md5 = shared.digest_stream(reader, 'md5')
+        db.execute('INSERT OR REPLACE INTO web_file_hashes VALUES(?,?,?)', (key, relative, md5))
     if pdf_naming.has_table(db, 'zotero_zip_formats'):
         db.execute('DELETE FROM zotero_zip_formats WHERE id=?', (key,))
     return relative, actual
@@ -1252,7 +1219,15 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
             created = []
             pdf_naming.initialize(dst)
             aliases = duplicates.attachment_redirects(dst)
-            pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available})
+            upgrade_warnings = []
+            pdf_bundle.migrate(dst, data, only_keys={aliases.get(key, key) for key in available}, errors=upgrade_warnings)
+            upgrade_issues = {message.split(':',1)[0]: message for message in upgrade_warnings}
+            for key in available:
+                if aliases.get(key,key) in upgrade_issues:
+                    held[key] = upgrade_issues[aliases.get(key,key)]
+            for warning in upgrade_warnings:
+                report['records'].append(dict(kind='migration', name=warning.split(':',1)[0],
+                                              status='preserved', reason=warning))
             dst.execute('BEGIN IMMEDIATE')
             try:
                 versioned = pdf_naming.has_table(dst, 'web_clock')
@@ -1266,6 +1241,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 file_aliases = duplicates.attachment_redirects(dst)
                 paths = duplicates.managed_paths(dst)
                 for key in attachments.keys() & (file_aliases.keys() | paths.keys()):
+                    if key in held:
+                        continue
                     target = file_aliases.get(key, key)
                     path = paths.get(target)
                     if path is None and key == target and records[key]['trashed']:
