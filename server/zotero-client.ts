@@ -42,6 +42,24 @@ export function revision(response: Response) {
   return Number(value);
 }
 
+function withCreatorNameFields(record: Fields) {
+  if (!Array.isArray(record.creators)) return record;
+  return {
+    ...record,
+    creators: record.creators.map((creator: Fields) => {
+      // Zotero requires both name fields in two-field mode, even for a mononym.
+      if (!creator || typeof creator !== 'object' || 'name' in creator) return creator;
+      if (typeof creator.lastName === 'string' && !('firstName' in creator)) {
+        return { ...creator, firstName: '' };
+      }
+      if (typeof creator.firstName === 'string' && !('lastName' in creator)) {
+        return { ...creator, lastName: '' };
+      }
+      return creator;
+    }),
+  };
+}
+
 export class ZoteroClient {
   readonly config: SyncConfig;
   readonly signal: AbortSignal;
@@ -193,7 +211,7 @@ export class ZoteroClient {
         'If-Unmodified-Since-Version': String(version),
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(kind === 'items' ? payload.map(withCreatorNameFields) : payload),
     });
     const result = await res.json(), rows = new Map<string, RemoteObject>();
     const libraryVersion = revision(res);
