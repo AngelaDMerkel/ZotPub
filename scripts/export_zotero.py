@@ -19,7 +19,7 @@ import zipfile
 
 import pdf_bundle
 
-from desktop_export_data import DesktopLibrary, read_records, reserve_desktop_keys
+from desktop_export_data import DesktopLibrary, group_identity, read_records, reserve_desktop_keys
 from directory_import import MAX_BYTES
 from desktop_data import TYPE_DATES, bounded_copy, digest_stream, portable_path_error, safe_name, source_date_values
 from pdf_naming import clean_component, has_table, parent_fd
@@ -69,7 +69,8 @@ class SourceFile:
 
 
 def capture_library(src, data):
-    records = read_records(src)
+    group = group_identity(src)
+    records = read_records(src, group)
     files = records[1]
     source_dates = ({key: json.loads(fields) for key, fields in src.execute('SELECT id,fields FROM zotero_source_dates')}
                     if has_table(src, 'zotero_source_dates') else {})
@@ -133,8 +134,8 @@ def capture_library(src, data):
                 warnings.append(f'{key}: companion archive unavailable ({path})')
             elif target:
                 file['legacy_pdf'] = primary, package, sha
-    key_maps = reserve_desktop_keys(src, records[0], records[2])
-    return (*records, key_maps, source_dates, note_accounts), inventory, warnings
+    key_maps = reserve_desktop_keys(src, records[0], records[2], group)
+    return (*records, key_maps, source_dates, note_accounts, group), inventory, warnings
 
 
 def portable_name(name, fallback):
@@ -202,7 +203,7 @@ def case_insensitive_folder(directory):
         return (Path(probe) / 'case').exists()
 
 
-def restore_pdf(output, prefix, primary, entries, opener, filename, warnings, case_insensitive):
+def restore_members(output, prefix, primary, entries, opener, filename, warnings, case_insensitive, mime):
     for name in entries:
         safe_name(name)
     if problem := portable_path_error(entries, case_insensitive=False, windows_names=False):
@@ -225,7 +226,7 @@ def restore_pdf(output, prefix, primary, entries, opener, filename, warnings, ca
         relative = str(logical) if name == primary else name
         with opener(name) as reader, output.member(prefix + relative) as dest:
             remaining -= bounded_copy(reader, dest, remaining)
-    return str(logical), 'application/pdf'
+    return str(logical), mime
 
 
 def restore_archived_pdf(output, prefix, package, primary, current, filename, warnings, case_insensitive):
@@ -237,7 +238,7 @@ def restore_archived_pdf(output, prefix, package, primary, current, filename, wa
         def opener(name):
             return current.open() if current and name == primary else archive.open(entries[name])
 
-        return restore_pdf(output, prefix, primary, entries, opener, filename, warnings, case_insensitive)
+        return restore_members(output, prefix, primary, entries, opener, filename, warnings, case_insensitive, 'application/pdf')
 
 
 def restore_snapshot(output, prefix, file, primary, mime, warnings):
@@ -319,7 +320,7 @@ def export_library(data, output_path, *, zipped=False):
         catalog, inventory, initial_warnings = capture_library(src, data)
         revision = src.execute('PRAGMA data_version').fetchone()[0]
         src.commit()
-        items, files, collections, memberships, settings, aliases, key_maps, source_dates, note_accounts = catalog
+        items, files, collections, memberships, settings, aliases, key_maps, source_dates, note_accounts, group = catalog
         staging = Path(partial)
         root = staging / 'Zotero'
         root.mkdir(mode=0o700)
@@ -342,7 +343,7 @@ def export_library(data, output_path, *, zipped=False):
             output = Output(root, archive)
             with contextlib.closing(sqlite3.connect(db_path)) as db, db:
                 db.execute('PRAGMA foreign_keys=ON')
-                native = DesktopLibrary(db, items, collections, warnings, aliases, key_maps, source_dates, note_accounts)
+                native = DesktopLibrary(db, items, collections, warnings, aliases, key_maps, source_dates, note_accounts, group)
                 stored = {}
                 for key, file in files.items():
                     if not file['source'] and not file.get('working_pdf'):
@@ -353,8 +354,8 @@ def export_library(data, output_path, *, zipped=False):
                     retained = False
                     if file.get('working_pdf'):
                         primary, members = file['working_pdf']
-                        stored[key] = restore_pdf(output, prefix, primary, members,
-                                                  lambda member: members[member].open(), name, warnings, case_insensitive)
+                        stored[key] = restore_members(output, prefix, primary, members,
+                                                  lambda member: members[member].open(), name, warnings, case_insensitive, file['mime'])
                         continue
                     if file.get('legacy_pdf'):
                         primary, package, expected = file['legacy_pdf']
