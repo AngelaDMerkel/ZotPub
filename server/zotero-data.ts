@@ -137,11 +137,13 @@ export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: '
 export class SyncKeys {
   db: DatabaseSync;
   user: number;
+  groupID?: number;
   maps = { items: new Map<string, string>(), collections: new Map<string, string>() };
   reverse = { items: new Map<string, string>(), collections: new Map<string, string>() };
   notes: NoteLinks;
   remote: RemoteLibrary;
-  constructor(db: DatabaseSync, user: number, remote: RemoteLibrary) {
+  constructor(db: DatabaseSync, user: number, remote: RemoteLibrary, groupID?: number) {
+    this.groupID = groupID;
     this.remote = remote;
     this.db = db;
     this.user = user;
@@ -221,6 +223,9 @@ export class SyncKeys {
     this.bind(kind, id, key);
     return id;
   }
+  itemPrefix(outbound: boolean) {
+    return 'http://zotero.org/' + (this.groupID ? 'groups/' + this.groupID : 'users/' + (outbound ? this.user : 1)) + '/items/';
+  }
   convert(
     input: Fields,
     localKey: string,
@@ -236,6 +241,16 @@ export class SyncKeys {
     const flags = outbound && typeof data.note === 'string' ? this.notes.flags(localKey, data.note) : [];
     let i = 0;
     const translate = (text: string, note: boolean, onOwner?: (own: boolean) => void) => {
+      if (this.groupID) {
+        // Group URIs already identify their library on both sides. Map only
+        // this group's keys, including encoded annotation provenance.
+        const groupURI = /((?:https?:\/\/zotero\.org\/groups\/|zotero:\/\/(?:select|open-pdf)\/groups\/)(\d+)\/(items|collections)\/|(?:https?%3a%2f%2fzotero\.org%2fgroups%2f|zotero%3a%2f%2f(?:select|open-pdf)%2fgroups%2f)(\d+)%2f(items|collections)%2f)([\w-]+)/gi;
+        return text.replace(groupURI, (whole, prefix, plain, type, encoded, encodedType, id) => {
+          const owned = Number(plain || encoded) === this.groupID;
+          onOwner?.(owned);
+          return owned ? prefix + key((type || encodedType).toLowerCase() as WebKind, id) : whole;
+        });
+      }
       return text.replace(uri, (whole, prefix, user, encoded, k) => {
         if (user || encoded) {
           const owner = user || encoded.replace(/%2f/gi, '/');
@@ -265,6 +280,7 @@ export class SyncKeys {
             const target = String(v);
             // Keep foreign account 1 distinct from the NAS's synthetic /users/1
             // namespace, including when the two accounts use the same item key.
+            if (this.groupID) return translate(target, false);
             if (this.user !== 1) {
               if (!outbound && /^https?:\/\/zotero\.org\/users\/1\/(?:items|collections)\//i.test(target)) {
                 return target.replace('://zotero.org/', '://www.zotero.org/');
@@ -331,7 +347,11 @@ export class SyncKeys {
       data.note = (result + translate(note.slice(end), true))
         .replace(
           /(zotero:\/\/open-pdf\/library\/items\/[\w-]+\?[^"'<>\s]*?\bannotation=)([\w-]+)/gi,
-          (_m: string, a: string, k: string) => a + key('items', k),
+          (whole: string, a: string, k: string) => this.groupID ? whole : a + key('items', k),
+        ).replace(
+          /(zotero:\/\/open-pdf\/groups\/(\d+)\/items\/[\w-]+\?[^"'< >\s]*?\bannotation=)([\w-]+)/gi,
+          (whole: string, prefix: string, group: string, id: string) =>
+            Number(group) === this.groupID ? prefix + key('items', id) : whole,
         ).replace(
           /(data-attachment-key=["'])([\w-]+)(["'])/gi,
           (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,

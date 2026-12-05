@@ -13,7 +13,7 @@ import { createZoteroSync } from '../zotero-sync.ts';
 import { attachmentSync } from '../zotero-files.ts';
 import { type Fields } from '../zotero-client.ts';
 
-function mockZotero() {
+export function mockZotero() {
   const items = new Map<string, Fields>(),
     collections = new Map<string, Fields>(),
     files = new Map<string, Buffer>();

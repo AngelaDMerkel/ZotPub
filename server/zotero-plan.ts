@@ -133,7 +133,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
                 ...new Set(
                   [].concat(
                     raw.relations?.['dc:relation'] || [],
-                    'http://zotero.org/users/1/items/' + wrappers.get(raw.parentItem),
+                    keys.itemPrefix(false) + wrappers.get(raw.parentItem),
                   ),
                 ),
               ],
@@ -153,7 +153,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       const data = project(kind, keys.convert(raw, id, true, kind, () => ambiguousNotes.add(id)));
       local[kind].set(keys.cloud(kind, id), data);
       for (const uri of data.relations?.['dc:replaces'] || []) {
-        const prefix = 'http://zotero.org/users/' + keys.user + '/items/';
+        const prefix = keys.itemPrefix(true);
         if (typeof uri === 'string' && uri.replace('https://', 'http://').startsWith(prefix)) {
           retired.add(uri.split('/').pop()!);
         }
@@ -173,7 +173,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     for (const value of Array.isArray(replaced) ? replaced : replaced ? [replaced] : []) {
       if (
         typeof value === 'string' &&
-        value.replace('https://', 'http://').startsWith('http://zotero.org/users/' + keys.user + '/items/')
+        value.replace('https://', 'http://').startsWith(keys.itemPrefix(true))
       ) cloudRetired.add(value.split('/').pop()!);
     }
     if (

@@ -69,7 +69,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
       // Related Items exposes the connection between the two independent records.
       const related = fields.relations?.['dc:relation'];
       fields.relations = { ...fields.relations, 'dc:relation': [...new Set([
-        ...(Array.isArray(related) ? related : related ? [related] : []), 'http://zotero.org/users/1/items/' + e.id,
+        ...(Array.isArray(related) ? related : related ? [related] : []), keys.itemPrefix(false) + e.id,
       ])] };
       itemWrite(db, copy, fields, false, undefined, true);
       if (local && typeof fields.note === 'string' && fields.note === local.note) {
