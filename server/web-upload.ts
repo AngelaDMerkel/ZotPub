@@ -10,7 +10,7 @@ import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { isManagedFileReferenced, currentStamp, existingManagedFile, fileStamp, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
-import { ensureAttachmentOwner, RequestError, transaction } from './library.ts';
+import { ensureAttachmentOwner, RequestError, transaction, verifyLibraryMount } from './library.ts';
 import { writeItemRecord } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
@@ -168,7 +168,7 @@ async function inspectFile(path: string, signal: AbortSignal, requireSignature: 
   }
 }
 
-function storedArchive(db: DatabaseSync, key: string) {
+export function storedArchive(db: DatabaseSync, key: string) {
   if (!hasTable(db, 'zotero_zip_formats')) return;
   return db.prepare(
     `SELECT z.primaryPath FROM zotero_zip_formats z JOIN attachments a USING(id)
@@ -190,6 +190,10 @@ async function archiveInfo<T>(dir: string, key: string, path: string, filename: 
 
 type Archived = { primary: string; size: number; md5: string; archive_sha256: string; companions: string[] };
 
+export function measureArchivedFile(dir: string, key: string, path: string, member: string, signal: AbortSignal) {
+  return archiveInfo<Archived>(dir, key, path, member, signal);
+}
+
 async function verifyReplacement(db: DatabaseSync, dir: string, key: string, signal: AbortSignal, incomingArchive: boolean) {
   const previous = stored(db, key);
   if (!previous) return;
@@ -199,7 +203,7 @@ async function verifyReplacement(db: DatabaseSync, dir: string, key: string, sig
     const path = existingManagedFile(dir, relative);
     const stamp = currentStamp(path);
     const member = storedArchive(db, key);
-    const archive = member ? await archiveInfo<Archived>(dir, key, relative, member, signal) : undefined;
+    const archive = member ? await measureArchivedFile(dir, key, relative, member, signal) : undefined;
     const file = archive || await inspectFile(path, signal, false);
     const md5 = file.md5;
     const bundle = incomingArchive ? pdfBundle(db, key, dir) : undefined;
@@ -441,6 +445,7 @@ async function registerUpload(req: Request, db: DatabaseSync, dataDir: string, k
   try {
     const prepared = stage ? await preparePackage(dataDir, pending!, stage, req.signal, prior) : undefined;
     result = transaction(db, () => {
+      verifyLibraryMount(db, dataDir);
       cleanup(db, dataDir);
       const upload = uploadKey === null ? undefined : claim(db, key, uploadKey);
       if (upload?.phase === 'committed') return reply(db, 204, undefined, upload.version!);
@@ -545,6 +550,7 @@ export async function webUploadContent(
   token: string,
 ) {
   initialize(db);
+  verifyLibraryMount(db, dataDir);
   const task = claim(db, key, token);
   if (task.phase === 'committed') fail(409, 'Upload is already registered.');
   const length = req.headers['content-length'];
@@ -580,6 +586,7 @@ export async function webUploadContent(
       fail(400, 'Uploaded file does not match the registration.');
     }
     if (handle) {
+      verifyLibraryMount(db, dataDir);
       await handle.sync();
       syncDirectory(join(dataDir, 'files'));
       const revision = fileStamp(await handle.stat({bigint:true}));

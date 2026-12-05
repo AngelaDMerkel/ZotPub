@@ -5,7 +5,7 @@ import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts
 import { type Entry, fingerprint, label, plan, recordConflicts } from './zotero-plan.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { RequestError, RetryMergeError, transaction } from './library.ts';
+import { RequestError, RetryMergeError, transaction, verifyLibraryMount } from './library.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
 import { collectionWrite, itemWrite } from './library-writer.ts';
 import { removeObject } from './web-write.ts';
@@ -194,6 +194,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
   async function execute(confirm: string | undefined, signal: AbortSignal, manual: boolean) {
     const client = new ZoteroClient(config!, signal, options.fetcher);
     const checkOwner = () => {
+      verifyLibraryMount(db, dir);
       signal.throwIfAborted();
       if (!ownsLease() || !state().enabled) throw new LocalSyncChange();
     };
@@ -374,6 +375,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       let localVersion = planSnapshot.version, cloudVersion = version;
       const issues = entries.filter((e) => e.conflict);
       const checkLocal = () => {
+        verifyLibraryMount(db, dir);
         signal.throwIfAborted();
         checkMountedImport(dir);
         if (!state().enabled) throw new Error('Sync was disabled.');

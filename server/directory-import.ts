@@ -68,10 +68,11 @@ type Inventory = {
 };
 type DuplicateMode = 'skip' | 'fill-missing';
 type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean; duplicateMode?: DuplicateMode };
-type GroupAccess = { account: number; groups: { id:number; name:string; read:boolean; write:boolean; filesRead:boolean; filesWrite:boolean }[] };
+type GroupAccess = { account: number; groups: { id:number; name:string; importRestriction?:string; read:boolean; write:boolean; filesRead:boolean; filesWrite:boolean }[] };
 type ReviewedGroup = { id:number; account:number; counts:Record<string, number> };
 type Job = {
   reviewed_groups: string | null;
+  review_libraries: string | null;
   rename_source_files: number | null;
   duplicate_mode: DuplicateMode | null;
   deduplicate_imports: number | null;
@@ -279,7 +280,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: () => Promise<GroupAccess | undefined> } = {},
+  options: { script?: string; python?: string; libraryMount?: string[]; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: () => Promise<GroupAccess | undefined> } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -318,6 +319,11 @@ export function createDirectoryImports(
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='reviewed_groups'").get()) {
     db.exec('ALTER TABLE jobs ADD COLUMN reviewed_groups TEXT');
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='review_libraries'").get()) {
+    db.exec(`ALTER TABLE jobs ADD COLUMN review_libraries TEXT;
+      UPDATE jobs SET phase='error',fault='{"code":"interrupted","message":"Rescan the folder to review each library."}'
+      WHERE phase='review'`);
+  }
   const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??
     fileURLToPath(new URL('../scripts/directory_import.py', import.meta.url));
@@ -349,6 +355,7 @@ export function createDirectoryImports(
       updated: j.updated,
       created: j.created,
       inventory: j.inventory ? JSON.parse(j.inventory) : null,
+      ...(j.phase === 'review' && j.review_libraries ? {libraries: JSON.parse(j.review_libraries)} : {}),
       previouslyImported: !!j.repeated,
       duplicateCount: Number(countDuplicates.get(j.id)!.n),
       ...(j.duplicate_mode ? { duplicateMode: j.duplicate_mode } : {}),
@@ -655,13 +662,15 @@ export function createDirectoryImports(
         insert.run(id, importKey(key, d.groupID), target, JSON.stringify(d));
       }
       db.prepare(
-        "UPDATE jobs SET phase='review',updated=unixepoch(),inventory=?,missing=?,repeated=?,reviewed_groups=?,fault=NULL WHERE id=?",
+        "UPDATE jobs SET phase='review',updated=unixepoch(),inventory=?,missing=?,repeated=?,reviewed_groups=?,review_libraries=?,fault=NULL WHERE id=?",
       )
         .run(
           JSON.stringify(counts),
           JSON.stringify(missing),
           r.previouslyImported ? 1 : 0,
           JSON.stringify(r.groupReview ?? []),
+          JSON.stringify(Array.isArray(r.libraries) ? r.libraries.map(lib =>
+            lib.status === 'excluded' ? lib : {...lib, counts: inventory(lib.counts)}) : null),
           id,
         );
     });
@@ -839,6 +848,7 @@ export function createDirectoryImports(
     const scratch = join(p.temp, 'worker');
     privateDir(scratch);
     atomicJson(p.manifest, {
+      libraryMount: options.libraryMount,
       files,
       resolutions,
       ...(requested.allowMissing ? { allowMissing: true } : {}),
@@ -883,7 +893,7 @@ export function createDirectoryImports(
       let granted: GroupAccess | undefined;
       try { granted = await options.getVerifiedGroups?.(); } catch { /* Unverified groups are skipped. */ }
       if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(granted ? {account:granted.account,
-        groups:granted.groups.map(({id,name,read,write,filesRead,filesWrite}) => ({id,name,read,write,filesRead,filesWrite}))} : {}) + '\n');
+        groups:granted.groups.map(({id,name,read,write,filesRead,filesWrite,importRestriction}) => ({id,name,read,write,filesRead,filesWrite,importRestriction}))} : {}) + '\n');
     });
     const timer = setTimeout(
       () => child.kill('SIGKILL'),

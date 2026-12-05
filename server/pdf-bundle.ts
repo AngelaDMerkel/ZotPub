@@ -152,7 +152,7 @@ export async function migratePdfBundles(root: string) {
   await run('python3', [worker, '--migrate', '--data', root]);
 }
 
-async function measure(path: string, signal?: AbortSignal) {
+export async function measureWorkingFile(path: string, signal?: AbortSignal) {
   const before = currentStamp(path), saved = recent.get(path);
   if (!before) throw new RetryMergeError('A managed attachment file is missing.');
   if (saved?.stamp === before) return saved;
@@ -217,11 +217,11 @@ export async function inspectBundle(root: string, primary: string, bundle: PdfBu
   if (bundle.kind === 'working' && cached?.stamp === files.stamp) {
     return { ...files, primaryMd5: cached.md5, tree: cached.sha, archiveMd5: undefined, hashes: undefined, verify };
   }
-  const pdf = await measure(primary, signal);
+  const pdf = await measureWorkingFile(primary, signal);
   const records = [{ name: Buffer.from(bundle.primary_path), sha: pdf.sha }];
   let archiveMd5: string | undefined;
   for (const member of files.members) {
-    const info = await measure(member.absolute, signal);
+    const info = await measureWorkingFile(member.absolute, signal);
     if (info.stamp !== member.stamp) throw new RetryMergeError('The PDF companion files changed.');
     if (bundle.kind === 'legacy') {
       if (info.sha !== bundle.sha256) throw new Error('The stored PDF companion archive has changed.');

@@ -8,9 +8,9 @@ ZotPub is a self-hosted alternative to [Zotero Desktop](https://www.zotero.org/d
 
 ### Import and Export
 
-Use the Web Library’s **Import from a File** action for RIS or BibTeX citations. Use **Import entire Zotero library…** for a Desktop data folder. Desktop folder imports include My Library and eligible groups. Export the selected library with its source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
+Use the Web Library’s **Import from a File** action for RIS or BibTeX citations. Use **Import entire Zotero library…** for a Desktop data folder. The folder review lists My Library first, then each group by name and ID. Each included library has its own counts. A skipped group shows the reason. Export the selected library with its source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
 
-![Import review showing one duplicate reference and one missing document in a 12-reference library.](assets/import-review-dark.png)
+![Import review with separate counts for My Library and group 8001, and a file-permission explanation for skipped group 8002.](assets/import-review-dark.png)
 
 ### Merge and Deduplication
 
@@ -47,6 +47,8 @@ The Chrome Connector saves references and the attachments supplied by the site t
 ## Docker Compose
 
 Download `compose.yaml` from the same release as your Connector. Its image digests identify the tested library and translation services. Place the file and the `.env` below in the same directory. [Release Compose download](https://github.com/AngelaDMerkel/ZotPub/releases/latest/download/compose.yaml)
+
+[How the clients, services and NAS storage fit together](DEPLOY.md#architecture)
 
 ### `.env`
 
@@ -94,3 +96,7 @@ Set these options in `.env` for the release Compose deployment.
 3. Paste the `LIBRARY_TOKEN` value from your `.env` and click **Connect**. [Connector installation and updates](connector/README.md#install-the-release)
 
 ![Pairing the Chrome Connector with a local ZotPub server and confirming the Connected status.](assets/connector-pairing.gif)
+
+## License
+
+ZotPub’s source code is licensed under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0-only). Zotero components and other third-party materials retain their respective copyright notices and license terms. [Zotero licensing](https://www.zotero.org/support/licensing)

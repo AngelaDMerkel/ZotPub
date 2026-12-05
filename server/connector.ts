@@ -2,13 +2,13 @@ import { itemWrite, writeItemRecord, WriteError } from './library-writer.ts';
 import { NoteLinks } from './note-links.ts';
 import { ensureWebVersions, setWebFileHash } from './web-versions.ts';
 import { CitationTranslationError, translateCitationText } from './citation-translation.ts';
-import { syncDirectory } from './managed-files.ts';
+import { fileStamp, isManagedFileReferenced, syncDirectory } from './managed-files.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { key as newKey, libraryTransaction } from './library.ts';
+import { key as newKey, libraryTransaction, transaction, verifyLibraryMount } from './library.ts';
 
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
@@ -644,6 +644,48 @@ function sourceFilename(file: Pick<Upload, 'url' | 'title' | 'filename'>, extens
   const title = basename(file.title) || 'Attachment';
   return hasExtension(title) ? title : title + extension;
 }
+// The temporary hard link is the ownership receipt on either side of SQLite COMMIT.
+// A crash before link() leaves only a private stage. After link(), both names
+// identify the same inode until the attachment row and retry receipt commit.
+const captureDirectory = '.connector-staging';
+const captureName = /^([a-f0-9-]{36}(?:\.(?:pdf|epub|html|xhtml))?)\.([a-f0-9]{64})$/;
+
+function retireCapture(db: DatabaseSync, root: string, name: string) {
+  const match = captureName.exec(name);
+  if (!match) return;
+  verifyLibraryMount(db, root);
+  const directory = join(root, captureDirectory);
+  if (!lstatSync(directory).isDirectory()) throw new Error('Invalid Connector staging directory.');
+  const stage = join(directory, name);
+  const staged = lstatSync(stage, {bigint:true, throwIfNoEntry:false});
+  if (!staged?.isFile()) return;
+  const relative = 'files/' + match[1], file = join(root, relative);
+  const visible = lstatSync(file, {bigint:true, throwIfNoEntry:false});
+  if (visible?.isFile() && visible.dev === staged.dev && visible.ino === staged.ino
+      && !isManagedFileReferenced(db, relative)) {
+    if (visible.size <= BigInt(MAX_FILE) && hash(readFileSync(stage)) === match[2]
+        && fileStamp(lstatSync(file, {bigint:true})) === fileStamp(visible)) {
+      unlinkSync(file);
+      syncDirectory(join(root, 'files'));
+    } else {
+      console.warn('Preserving independently changed Connector file:', relative);
+    }
+  }
+  unlinkSync(stage);
+  syncDirectory(directory);
+}
+
+export function recoverConnectorCaptures(db: DatabaseSync, root: string) {
+  verifyLibraryMount(db, root);
+  const directory = join(root, captureDirectory);
+  const entry = lstatSync(directory, {throwIfNoEntry:false});
+  if (!entry) return;
+  if (!entry.isDirectory()) throw new Error('Invalid Connector staging directory.');
+  transaction(db, () => {
+    for (const name of readdirSync(directory)) retireCapture(db, root, name);
+  });
+}
+
 function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
   if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
   if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
@@ -655,7 +697,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       string
     >)[file.mime] ?? '';
   const name = file.title || 'Attachment';
-  let created: string | undefined;
+  let staged: string | undefined;
   try {
     libraryTransaction(db, () => {
       if (standalone) {
@@ -689,19 +731,27 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       }
       const owner = String(parent.item_id);
       const id = standalone ? owner : newKey(db);
-      const path = 'files/' + randomUUID() + suffix;
-      mkdirSync(join(dataDir, 'files'), { recursive: true });
-      const absolute = join(dataDir, path);
-      // Open exclusively so an identifier collision cannot replace an existing file.
-      const fd = openSync(absolute, 'wx', 0o600);
-      created = absolute;
+      const basename = randomUUID() + suffix;
+      const path = 'files/' + basename;
+      verifyLibraryMount(db, dataDir);
+      const directory = join(dataDir, captureDirectory);
+      if (mkdirSync(directory, {recursive:true, mode:0o700})) syncDirectory(dataDir);
+      if (!lstatSync(directory).isDirectory()) throw new Error('Invalid Connector staging directory.');
+      const nameOnDisk = basename + '.' + digest;
+      const stage = join(directory, nameOnDisk);
+      const fd = openSync(stage, 'wx', 0o600);
+      staged = nameOnDisk;
       try {
         writeFileSync(fd, file.bytes);
         fsyncSync(fd);
       } finally {
         closeSync(fd);
       }
+      syncDirectory(directory);
+      verifyLibraryMount(db, dataDir);
+      linkSync(stage, join(dataDir, path));
       syncDirectory(join(dataDir, 'files'));
+      verifyLibraryMount(db, dataDir);
       const filename = sourceFilename(file, suffix);
       db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
       const metadata = {
@@ -722,9 +772,11 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         writeItemRecord(db, owner, JSON.parse(String(row.data)), new Date().toISOString(), false);
       }
     });
-  } catch (error) {
-    if (created) unlinkSync(created);
-    throw error;
+  } finally {
+    if (staged) {
+      try { transaction(db, () => retireCapture(db, dataDir, staged!)); }
+      catch { console.warn('Connector staging cleanup is pending:', staged); }
+    }
   }
   return json(standalone ? { canRecognize: false } : {}, 201);
 }

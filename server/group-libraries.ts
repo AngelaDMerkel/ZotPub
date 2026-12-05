@@ -164,7 +164,7 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
       const verified = await refresh(true);
       const personal = paired();
       if (!verified.userID || personal?.account && personal.account !== verified.userID) return;
-      return {account:verified.userID,groups:verified.groups.map(g => ({id:g.id,name:g.name,...g.permissions}))};
+      return {account:verified.userID,groups:verified.groups.map(g => ({id:g.id,name:g.name,...g.permissions,importRestriction:g.importRestriction}))};
     },
     verified(groups: VerifiedGroup[],userID: number) { accept({groups,userID}); },
     updateOpened,

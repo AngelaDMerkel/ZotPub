@@ -67,7 +67,11 @@ finally:
     const { id } = await request('', 'POST', { folder: 'Selected', files });
     await request('/' + id + '/file?path=zotero.sqlite', 'PUT', readFileSync(join(source, 'zotero.sqlite')));
     await request('/' + id + '/scan', 'POST');
-    for (const file of (await waitPhase(id, 'review')).remaining) {
+    const reviewed = await waitPhase(id, 'review');
+    assert.deepEqual(reviewed.libraries.map((s: {name:string}) => s.name), ['My Library', 'Field team']);
+    assert.equal(reviewed.libraries[1].groupID, 8001);
+    assert.equal(reviewed.libraries[0].counts.references + reviewed.libraries[1].counts.references, reviewed.inventory.references);
+    for (const file of reviewed.remaining) {
       await request('/' + id + '/file?path=' + encodeURIComponent(file.path), 'PUT', readFileSync(join(source, file.path)));
     }
     return id;

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { fileRevisions } from './file-revisions.ts';
 import { changeFeed } from './changes.ts';
 import { retryFileCleanup } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
@@ -28,15 +29,16 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
   const flush = async () => { retryFileCleanup(db,root); await naming.flush(); };
   await flush();
   const exports = await createDesktopExports(root,config?.groupID ? '/groups/' + config.groupID + '/api/desktop-exports' : undefined);
-  const events = changeFeed(db);
+  const revisions = fileRevisions(db, root);
+  const events = changeFeed(db, () => revisions.refresh());
   const merge = automaticMerges(db,root,flush,3000,canMerge);
   const sync = createZoteroSync(db,root,config,{...options, files:attachmentSync(db,root),afterWrite:flush});
-  return { db,dataDir:root,naming,events,desktopExports:exports,zoteroSync:sync,
+  return { db,dataDir:root,naming,events,revisions,desktopExports:exports,zoteroSync:sync,
     async close() {
       stopped = true;
       clearTimeout(timer);
       events.close();
-      await Promise.all([exports.close(), merge.close(), sync?.close(),recovery]);
+      await Promise.all([revisions.close(), exports.close(), merge.close(), sync?.close(),recovery]);
     },
   };
 }

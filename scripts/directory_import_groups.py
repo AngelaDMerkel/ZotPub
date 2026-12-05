@@ -43,11 +43,18 @@ def source_libraries(src):
 
 def full_access(access, group, account=None):
     current = access and access.get('account')
-    if type(current) is not int or current <= 0 or (account is not None and current != account):
-        raise GroupUnavailable('A matching authenticated Zotero account could not be verified.')
+    if type(current) is not int or current <= 0:
+        raise GroupUnavailable('ZotPub couldn’t verify this group on zotero.org.')
+    if account is not None and current != account:
+        raise GroupUnavailable('The connected account changed after this group was reviewed.')
     member = next((g for g in access.get('groups', []) if g.get('id') == group), None)
-    if not member or not all(member.get(k) is True for k in ('read','write','filesRead','filesWrite')):
-        raise GroupUnavailable('Current group membership and full metadata and file permissions could not be verified.')
+    if not member:
+        raise GroupUnavailable('This group ID is not visible to the connected Zotero account and API key.')
+    for permission, detail in [('read', 'read records'), ('write', 'edit records'),
+                               ('filesRead', 'read files'), ('filesWrite', 'edit files')]:
+        if member.get(permission) is not True:
+            raise GroupUnavailable(member.get('importRestriction') or
+                                   f'The connected account and API key cannot {detail} in this group.')
     return current, member.get('name')
 
 
@@ -67,6 +74,8 @@ def checked_group(data, group, account):
         if row and row[0] is not None and row[0] != account:
             raise GroupUnavailable('This NAS group belongs to another configured account.')
     if target.exists():
+        if not (target / 'files').is_dir():
+            raise GroupUnavailable('The files directory for this NAS group is unavailable.')
         if not (target / 'library.sqlite').is_file():
             raise GroupUnavailable('The existing group directory has no verified library identity.')
         try:
@@ -105,6 +114,8 @@ def publish_group(data, target, stage, group, name, account):
 
 def scoped_manifest(manifest, group):
     result = dict(manifest)
+    if group:
+        result.pop('libraryMount', None)
     prefix = f'g{group}.' if group else ''
     for field in ('resolutions', 'duplicateReview'):
         if field in result and isinstance(result[field], dict):
@@ -130,6 +141,8 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
     from directory_import import manifest_input, open_source
     import import_duplicates
     source, data = source.resolve(strict=True), data.resolve(strict=True)
+    expected = import_scratch.service_mount(manifest)
+    import_scratch.check_mount(data, expected)
     with contextlib.closing(open_source(source, manifest_input(manifest))) as src:
         personal, groups = source_libraries(src)
         # A Desktop storage directory has only an attachment key in its name. When
@@ -137,6 +150,10 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
         contested = {key for key, in src.execute("""SELECT i.key FROM items i JOIN itemAttachments a USING(itemID)
             WHERE a.linkMode IN (0,1,4) GROUP BY i.key HAVING count(DISTINCT i.libraryID)>1""")} if groups else set()
     result = single(command, source, data, scoped_manifest(manifest, None), personal, contested=contested, scratch=scratch)
+    def section(report, name, group=None):
+        return dict(name=name, groupID=group, counts=dict(report['counts']),
+                    missing=len(report['missing']), duplicates=len(report.get('duplicates', [])))
+    result['libraries'] = [section(result, 'My Library')]
     if not groups:
         return result
     get_access = group_access or (lambda: {})
@@ -153,6 +170,7 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
                 raise GroupUnavailable('This group and account were outside the reviewed import scope.')
             target = checked_group(data, group, account)
             def verify():
+                import_scratch.check_mount(data, expected)
                 full_access(get_access(), group, account)
             with contextlib.ExitStack() as stack:
                 stage = target
@@ -171,11 +189,14 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
                 if command == 'import':
                     if stage != target:
                         verify()
+                    import_scratch.check_mount(data, expected)
                     publish_group(data, target, stage, group, name, account)
                 result['groupReview'].append(dict(id=group,account=account,counts=group_result['counts']))
+                result['libraries'].append(section(group_result, name, group))
                 combine(result, group_result, group, name)
         except GroupUnavailable as exc:
             excluded = dict(kind='library',name=name,status='excluded',reason=str(exc),groupID=group)
+            result['libraries'].append(excluded)
             result['excludedLibraries'].append(excluded)
             if command == 'import':
                 result['records'].append(excluded)

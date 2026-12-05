@@ -305,6 +305,8 @@ class DesktopLibrary:
                 return uri
             keys = self.collection_keys if match[3] == 'collections' else self.replaced_keys if replaced else self.item_keys
             return match[1] + keys.get(match[4], match[4])
+        if re.fullmatch(r'https?://www\.zotero\.org/users/1/(items|collections)/[^/]+', uri):
+            return uri.replace('://www.zotero.org/', '://zotero.org/')
         match = re.fullmatch(r'https?://zotero\.org/users/(\d+|local/[A-Za-z0-9]+)/(items|collections)/([^/]+)', uri)
         if match:
             owner, kind, key = match.groups()

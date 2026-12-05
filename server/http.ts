@@ -9,12 +9,14 @@ import {
   collections,
   createCollection,
   listItems,
+  libraryMount,
   openLibrary,
   readItem,
   RequestError,
   saveItem,
+  verifyLibraryMount,
 } from './library.ts';
-import { connector, connectorHeaders, initializeConnector, serverName } from './connector.ts';
+import { connector, connectorHeaders, initializeConnector, recoverConnectorCaptures, serverName } from './connector.ts';
 import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
@@ -46,6 +48,7 @@ const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
 const catalog = process.argv.includes('--require-library-directory') ? openBoundLibrary(personalDir) : openLibrary(personalDir);
 initializeConnector(catalog);
+recoverConnectorCaptures(catalog, personalDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const config = syncConfig(), groups = groupLibraries(catalog,personalDir,config);
 const personal = await libraryRuntime(catalog,personalDir,config,{onVerifiedGroups:groups.verified});
@@ -54,6 +57,7 @@ const directoryImports = createDirectoryImports(personalDir, {
   getRenameSourceFiles: personal.naming.enabled,
   getDeduplicateImports: () => dedupSetting.get()?.data !== 'false',
   getVerifiedGroups: groups.verifiedImport,
+  libraryMount: libraryMount(catalog),
 });
 let stopping = false;
 const maxSize = 128 * 1024 * 1024;
@@ -118,6 +122,7 @@ const server = createServer(async (req, res) => {
     let path = url.pathname;
     const method = req.method || 'GET', isConnector = path.startsWith('/connector/');
     if (path === '/health' && method === 'GET') {
+      verifyLibraryMount(catalog, personalDir);
       catalog.prepare('SELECT 1').get();
       return json(res, 200, { status: 'ok' });
     }
@@ -186,6 +191,7 @@ const server = createServer(async (req, res) => {
     const need = exportRequest ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
     const library = groupID ? await groups.require(groupID,need,res) : personal;
     const {db,dataDir,naming,events,desktopExports,zoteroSync} = library;
+    verifyLibraryMount(db, dataDir);
     // Native group pages and group helper APIs share a URL prefix. Only the
     // explicit helper namespace and managed-file paths enter the per-library router.
     if (groupID && !path.startsWith('/zapi/')) {
@@ -239,6 +245,13 @@ const server = createServer(async (req, res) => {
     if (path.startsWith('/zapi/')) {
       const normalized = new URL(path.slice(5) + url.search, origin);
       const download = /^\/(?:users\/1|groups\/[0-9]+)\/items\/([\w-]+)\/file\/?$/.exec(normalized.pathname);
+      if (read) {
+        const items = /^\/(?:users\/1|groups\/\d+)\/items\/([^/]+)(?:\/file(?:\/|$)|\/?$)/.exec(normalized.pathname);
+        const single = items && !['top','trash'].includes(items[1]) ? items[1] : undefined;
+        if (single || /^\/(?:users\/1|groups\/\d+)\/(?:items|collections|deleted)(?:\/|$)/.test(normalized.pathname)) {
+          await library.revisions.refresh(single);
+        }
+      }
       if (read && download) {
         await downloads.serve(req, res, library, download[1], {redirect: origin});
         return;

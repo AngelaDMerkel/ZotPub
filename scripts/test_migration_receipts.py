@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from desktop_test_fixture import TARGET
-from migrate_library_data import migrate
+from migrate_library_data import check_backup, migrate
 import pdf_bundle
 import pdf_naming
 
@@ -44,6 +44,19 @@ class MigrationReceipts(unittest.TestCase):
         self.assertEqual((self.target / self.plan[1]).read_bytes(), b'original')
         self.assertFalse((self.target / self.plan[0]).exists())
         self.assertTrue((self.source / self.plan[0]).is_file())
+
+    def test_portable_backup_requires_settled_rename_receipts(self):
+        with self.assertRaisesRegex(ValueError, 'pdf_naming_moves.*paper.pdf'):
+            check_backup(self.source)
+        with self.catalog(self.source) as db:
+            self.assertEqual(pdf_naming.drain(db, self.source)['pending'], 0)
+        check_backup(self.source)
+        import shutil
+        shutil.copytree(self.source, self.target)
+        check_backup(self.target)
+        with self.catalog(self.target) as db:
+            self.assertEqual(pdf_naming.drain(db, self.target)['errors'], [])
+        self.assertEqual((self.target / self.plan[1]).read_bytes(), b'original')
 
     def test_interrupted_rename_replays_with_new_inodes(self):
         self.check_resume()

@@ -3,16 +3,17 @@ import type { DatabaseSync } from 'node:sqlite';
 import { webVersion } from './web-versions.ts';
 
 /** Browser invalidations also cover commits made by a separate importer process. */
-export function changeFeed(db: DatabaseSync) {
+export function changeFeed(db: DatabaseSync, refresh?: () => Promise<void>) {
   const clients = new Set<ServerResponse>();
   let revision = webVersion(db), ticks = 0;
   const timer = setInterval(() => {
     if (!clients.size) return;
+    if (++ticks % 15 === 0) void refresh?.().catch(() => {});
     const next = webVersion(db);
     if (next !== revision) {
       revision = next;
       for (const client of clients) client.write('data: ' + revision + '\n\n');
-    } else if (++ticks % 15 === 0) {
+    } else if (ticks % 15 === 0) {
       for (const client of clients) client.write(': keepalive\n\n');
     }
   }, 1000);

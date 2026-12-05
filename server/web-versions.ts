@@ -21,6 +21,8 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS web_item_deletions_since ON web_deleted(version,key) WHERE kind='items';
     CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
     CREATE TABLE IF NOT EXISTS web_file_hashes(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL,md5 TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS web_file_observations(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+      path TEXT NOT NULL, stamp TEXT NOT NULL, contents TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
     CREATE VIEW IF NOT EXISTS web_attachment_owners AS
       SELECT a.id, a.item_id AS stored_owner, a.path,

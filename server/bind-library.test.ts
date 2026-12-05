@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { connector } from './connector.ts';
 import { openBoundLibrary } from './bind-library.ts';
 
 test('a fresh bind directory requires explicit initialization, then reopens as the same library', t => {
@@ -41,4 +42,23 @@ test('a populated catalog cannot initialize a replacement for missing or symlink
   assert.ok(!readdirSync(root).includes('files'));
   symlinkSync(join(root,'offline'),join(root,'files'));
   assert.throws(() => openBoundLibrary(root), /Check the bind mount or restore/);
+});
+
+test('a disconnected files directory cannot be recreated by a Connector save', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-detached-'));
+  t.after(() => rmSync(root, {recursive:true,force:true}));
+  writeFileSync(join(root,'.zotpub-new-library'), '');
+  const db = openBoundLibrary(root);
+  t.after(() => db.close());
+  renameSync(join(root,'files'), join(root,'detached'));
+  const upload = () => connector(new Request('http://nas/connector/saveStandaloneAttachment', {
+    method:'POST', body:'%PDF-test', headers:{
+      'Content-Type':'application/pdf', 'X-Metadata':JSON.stringify({sessionID:'capture',url:'https://example.org/a.pdf'}),
+    },
+  }), db, root);
+  await assert.rejects(upload, {status:503});
+  assert(!readdirSync(root).includes('files'));
+  assert.equal(db.prepare('SELECT count(*) n FROM items').get()!.n, 0);
+  renameSync(join(root,'detached'), join(root,'files'));
+  assert.equal((await upload()).status, 201);
 });
