@@ -275,9 +275,7 @@ def export_library(data, output_path, *, zipped=False, work_dir=None):
         if zipped:
             publish_zip(archive_path, output_path)
         else:
-            if output_path.exists() or output_path.is_symlink():
-                raise ValueError('The output path was created during the export.')
-            root.rename(output_path)
+            rename_new(root, output_path)
         return len(items), len(collections), len(stored), warnings
 
 

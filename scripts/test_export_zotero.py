@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 import zipfile
 
 from desktop_export_data import desktop_keys, multipart_date
-from export_zotero import TEMPLATE, export_library, publish_zip
+from export_zotero import TEMPLATE, export_library, publish_zip, rename_new
 import directory_import
 import import_zotero
 from import_zotero import record_zip_format
@@ -483,6 +483,21 @@ class DesktopExportTest(unittest.TestCase):
         stored = '2024-03-15 March 15, 2024'
         self.assertEqual(multipart_date(stored, original=stored), stored)
         self.assertEqual(multipart_date(stored), '2024-03-15 ' + stored)
+
+    def test_directory_created_during_export_is_preserved(self):
+        out = self.root / 'Desktop'
+        def concurrent_directory(source, destination):
+            destination.mkdir()
+            identity = destination.stat()
+            try:
+                rename_new(source, destination)
+            finally:
+                self.assertTrue(os.path.samestat(identity, destination.stat()))
+
+        with patch('export_zotero.rename_new', side_effect=concurrent_directory):
+            with self.assertRaises(FileExistsError):
+                export_library(self.nas, out)
+        self.assertEqual(list(out.iterdir()), [])
 
     def test_zip_is_private_and_no_clobber_on_a_no_link_destination(self):
         out = self.root/'complete.zip'
