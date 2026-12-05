@@ -33,9 +33,9 @@ jobs:
         shell: bash
         run: |
           prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
-          library="$prefix-library:latest"
-          connector="$prefix-connector:latest"
-          translation="$prefix-translation:latest"
+          library="$prefix-library:$REVISION"
+          connector="$prefix-connector:$REVISION"
+          translation="$prefix-translation:$REVISION"
           labels=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
                   --label "org.opencontainers.image.revision=$REVISION")
           docker buildx create --driver docker-container --use
@@ -53,16 +53,34 @@ jobs:
           echo "TRANSLATION_IMAGE=$translation" >> "$GITHUB_ENV"
           echo "CONNECTOR_IMAGE=$connector" >> "$GITHUB_ENV"
 
+      - name: Verify release images and run regression suites
+        if: steps.check.outputs.publish == 'true'
+        run: bash .github/scripts/verify-release.sh
+
       - name: Publish images, Compose file, and Chrome connector
         if: steps.check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$TRANSLATION_IMAGE"
-          docker push "$LIBRARY_IMAGE"
-          docker push "$CONNECTOR_IMAGE"
-          sed "s|ghcr.io/angeladmerkel/zotpub-|ghcr.io/${GITHUB_REPOSITORY,,}-|g" compose.yaml > "$RUNNER_TEMP/compose.yaml"
+          for image in "$TRANSLATION_IMAGE" "$LIBRARY_IMAGE" "$CONNECTOR_IMAGE"; do
+            docker push "$image"
+          done
+          # The release download must keep the same library and translator when
+          # a later release moves latest. Only accept a digest for the pushed repo.
+          digest_ref() {
+            docker image inspect --format '{{json .RepoDigests}}' "$1" |
+              jq -er --arg repo "${1%:*}" 'map(select(startswith($repo + "@sha256:"))) | unique | select(length == 1) | .[0]'
+          }
+          library=$(digest_ref "$LIBRARY_IMAGE")
+          translation=$(digest_ref "$TRANSLATION_IMAGE")
+          sed -e "s|ghcr.io/angeladmerkel/zotpub-library:latest|$library|g" \
+              -e "s|ghcr.io/angeladmerkel/zotpub-translation:latest|$translation|g" \
+              compose.yaml > "$RUNNER_TEMP/compose.yaml"
+          for image in "$TRANSLATION_IMAGE" "$LIBRARY_IMAGE" "$CONNECTOR_IMAGE"; do
+            docker tag "$image" "${image%:*}:latest"
+            docker push "${image%:*}:latest"
+          done
           gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/zotero-connector.zip" \
             --target "$REVISION" --title "latest" --latest \
             --notes "Download compose.yaml and follow the [Docker Compose instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/README.md#docker-compose). For Chrome, download zotero-connector.zip and follow the [Connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."

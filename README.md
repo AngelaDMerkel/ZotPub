@@ -98,7 +98,7 @@ The [release Compose file](compose.yaml) supports these overrides in `.env`.
 | `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match ownership when using a host directory. |
 | `APP_ORIGIN` | Empty | Base address users open, including the scheme and any port. [Tailscale HTTP setup](DEPLOY.md#http-with-tailscale-serve) · [HTTPS setup](DEPLOY.md#remote-access-over-https) |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Maximum size in GiB and file count per library import. |
-| `LIBRARY_IMAGE`, `TRANSLATION_IMAGE` | Release images tagged `latest` | Pin a specific image or digest. |
+| `LIBRARY_IMAGE`, `TRANSLATION_IMAGE` | Image digests in the release download, `latest` in the repository | Override the library or translation image. |
 
 ## Install the ZotPub Connector
 

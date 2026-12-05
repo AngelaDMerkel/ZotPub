@@ -6,6 +6,8 @@ The NAS runs Zotero's native Web Library and a single-user TypeScript service. A
 
 Place the release’s `compose.yaml` and a `.env` file in the same directory. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234`. The base address opens the Web Library directly.
 
+Each release’s Compose download pins the library and translator by image digest. To upgrade, back up the volume, replace the Compose file with the new release’s copy, then run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
+
 Docker stores the SQLite database and attachments in the `library-data` named volume. Stop the library or use a consistent filesystem snapshot before backing up the entire volume. To use a host directory instead, set `LIBRARY_DATA` to its absolute path. It must support SQLite locking and hard links and be writable by the container user (UID/GID 1000 by default).
 
 ## Upgrading a bind-mounted library
