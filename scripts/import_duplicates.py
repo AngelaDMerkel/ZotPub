@@ -1,6 +1,9 @@
 """Match incoming bibliographic references to the single-user NAS library."""
 
 from bisect import bisect_left
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
@@ -14,7 +17,26 @@ from pdf_naming import has_table, queue_owner_files
 CHILD_TYPES = {'note', 'attachment', 'annotation'}
 MODES = ('skip', 'fill-missing')
 SCHEMA = json.loads((Path(__file__).resolve().parents[1] / 'server' / 'web-schema.json').read_text())['itemTypes']
-ITEM_URI = re.compile(r'https?://zotero\.org/users/1/items/([A-Za-z0-9_-]+)$')
+_group = ContextVar('desktop_import_group', default=None)
+
+
+@contextmanager
+def group_scope(group):
+    previous = _group.set(group)
+    try:
+        yield
+    finally:
+        _group.reset(previous)
+
+
+def uri_scope():
+    return 'groups/' + str(_group.get()) if _group.get() else 'users/1'
+
+
+@lru_cache(maxsize=64)
+def scoped_uri(scope):
+    return re.compile(r'https?://zotero\.org/' + re.escape(scope) + r'/items/([A-Za-z0-9_-]+)$')
+
 
 
 def doi(value):
@@ -146,7 +168,7 @@ def desktop_owners(src):
     return owners or {'1'}
 
 
-def desktop_replacements(src, library, owners):
+def desktop_replacements(src, library, owners, *, group=None):
     """Read personal-library replacement keys in the Desktop schema."""
     history = defaultdict(set)
     if not has_table(src, 'itemRelations'):
@@ -155,10 +177,15 @@ def desktop_replacements(src, library, owners):
     for key, uri in src.execute("""SELECT i.key,r.object FROM itemRelations r JOIN items i USING(itemID)
         JOIN relationPredicates p USING(predicateID) WHERE p.predicate='dc:replaces' AND i.libraryID=?
         AND i.itemID NOT IN (SELECT itemID FROM deletedItems)""", (library,)):
-        match = re.fullmatch(r'https?://zotero\.org/users/(local/[A-Za-z0-9]+|[0-9]+)/items/([A-Z0-9]{8})', uri)
-        if match and match[1] in owners and match[2] != key:
-            history[key].add(match[2])
-            retired_keys.add(match[2])
+        if group:
+            match = re.fullmatch(r'https?://zotero\.org/groups/' + str(group) + r'/items/([A-Z0-9]{8})', uri)
+            prior = match[1] if match else None
+        else:
+            match = re.fullmatch(r'https?://zotero\.org/users/(local/[A-Za-z0-9]+|[0-9]+)/items/([A-Z0-9]{8})', uri)
+            prior = match[2] if match and match[1] in owners else None
+        if prior and prior != key:
+            history[key].add(prior)
+            retired_keys.add(prior)
     if retired_keys:
         # A restored note or file can still be a valid link destination in this snapshot.
         live = {key for key, in src.execute("""SELECT key FROM items WHERE libraryID=?
@@ -171,7 +198,7 @@ def desktop_replacements(src, library, owners):
 
 def include_history(data, keys):
     if keys:
-        data['relations'] = {'dc:replaces': ['http://zotero.org/users/1/items/' + k for k in sorted(keys)]}
+        data['relations'] = {'dc:replaces': ['http://zotero.org/' + uri_scope() + '/items/' + k for k in sorted(keys)]}
 
 
 class MatchIndex:
@@ -199,7 +226,7 @@ class MatchIndex:
                 self.dois[kind, identifier].add(key)
             urls = json.loads(replaced) if replaced else []
             for url in urls if isinstance(urls, list) else [urls]:
-                match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+                match = scoped_uri(uri_scope()).fullmatch(url) if isinstance(url, str) else None
                 if match:
                     self.replaced[match[1]].add(key)
         if has_table(db, 'web_deleted'):
@@ -350,7 +377,7 @@ def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):
     key, target = match['key'], match['target']
     retired = []
     for uri in incoming.get('relations', {}).get('dc:replaces', []):
-        old = ITEM_URI.fullmatch(uri)[1]
+        old = scoped_uri(uri_scope()).fullmatch(uri)[1]
         if old != target and not db.execute('SELECT 1 FROM items WHERE id=? UNION ALL SELECT 1 FROM attachments WHERE id=?',
                                             (old, old)).fetchone():
             retired.append(old)
@@ -413,7 +440,7 @@ def attachment_redirects(db):
         relations = json.loads(raw) if raw else {}
         urls = relations.get('dc:replaces', []) if isinstance(relations, dict) else []
         for url in urls if isinstance(urls, list) else [urls]:
-            match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+            match = scoped_uri(uri_scope()).fullmatch(url) if isinstance(url, str) else None
             if match:
                 targets[match[1]].add(key)
     occupied = 'SELECT 1 FROM items WHERE id=? UNION ALL SELECT 1 FROM attachments WHERE id=? LIMIT 1'
@@ -434,22 +461,34 @@ _NOTE_ITEM = re.compile(
     r'(?P<key>[a-z0-9_-]+)', re.I)
 
 
+@lru_cache(maxsize=64)
+def note_pattern(group):
+    if group is None:
+        return _NOTE_ITEM
+    # Explicit group URIs belong to this group only. Personal and other group links are external.
+    prefix = r'(?:https?://zotero\.org|zotero://(?:select|open-pdf))/groups/' + str(group) + '/items/'
+    encoded = r'(?:https?%3a%2f%2fzotero\.org|zotero%3a%2f%2f(?:select|open-pdf))%2fgroups%2f' + str(group) + '%2fitems%2f'
+    return re.compile('(' + prefix + '|' + encoded + r')(?P<key>[a-z0-9_-]+)', re.I)
+
+
 def note_redirects(targets, owners=('1',)):
     qualified = {(owner, key): target for owner in owners for key, target in targets.items()}
     return {**targets, **qualified}
 
 
 def link_owner(match):
+    if _group.get() is not None:
+        return None
     owner = match['user'] or match['encoded_user']
     return re.sub('%2f', '/', owner, flags=re.I) if owner else None
 
 
 def note_keys(note, owners=('1',)):
-    return (m['key'] for m in _NOTE_ITEM.finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
+    return (m['key'] for m in note_pattern(_group.get()).finditer(note or '') if (owner := link_owner(m)) is None or owner in owners)
 
 
 def qualified_links(note):
-    return (m for m in _NOTE_ITEM.finditer(note or '') if link_owner(m) is not None)
+    return (m for m in note_pattern(_group.get()).finditer(note or '') if link_owner(m) is not None)
 
 
 def link_id(match):
@@ -548,7 +587,7 @@ def save_note_flags(db, key, note, flags):
 
 
 def note_account_receipts(note, owners):
-    for match in _NOTE_ITEM.finditer(note or ''):
+    for match in note_pattern(_group.get()).finditer(note or ''):
         owner = link_owner(match)
         if owner and ((owner == '1' and owner not in owners) or (owner != '1' and owner in owners)):
             yield owner + '/' + match['key']
@@ -579,7 +618,7 @@ def stored_note_targets(src, dst, library, owners, key, note, targets):
     links = {}
     original = None
     flags = iter(note_flags(dst, key, note)) if stored_order(dst, key) else None
-    for match in _NOTE_ITEM.finditer(note or ''):
+    for match in note_pattern(_group.get()).finditer(note or ''):
         item = match['key']
         owner = link_owner(match)
         local = next(flags) if flags is not None and owner is not None else None
@@ -631,7 +670,7 @@ def rewrite_note(data, redirects, flags=None):
             start, end = match.span('user' if match['user'] else 'encoded_user')
             prefix = prefix[:start-match.start()] + '1' + prefix[end-match.start():]
         return prefix + target
-    rewritten = _NOTE_ITEM.sub(replace, original)
+    rewritten = note_pattern(_group.get()).sub(replace, original)
     if rewritten == original:
         return False
     data['note'] = rewritten
@@ -814,7 +853,7 @@ def remember_file(db, key, target, *contributions, redirects=None, owners=frozen
     data = {**(json.loads(row[0]) if row else {}), **(json.loads(overlay[0]) if overlay else {})}
     original = dict(data)
     relations = dict(data.get('relations') or {})
-    provenance = {'dc:replaces': 'http://zotero.org/users/1/items/' + key} if key != target else {}
+    provenance = {'dc:replaces': 'http://zotero.org/' + uri_scope() + '/items/' + key} if key != target else {}
     for contribution in (*contributions, {'relations': provenance}):
         for name, urls in (contribution or {}).get('relations', {}).items():
             prior = relations.get(name, [])
@@ -861,14 +900,14 @@ def redirect_related(data, owner, redirects, survivors):
     original = related if isinstance(related, list) else [related]
     urls = []
     for url in original:
-        match = ITEM_URI.fullmatch(url) if isinstance(url, str) else None
+        match = scoped_uri(uri_scope()).fullmatch(url) if isinstance(url, str) else None
         if match and match[1] == owner and owner in survivors:
             continue
         if match and match[1] in redirects:
             target = redirects[match[1]]
             if target == owner:
                 continue
-            url = 'http://zotero.org/users/1/items/' + target
+            url = 'http://zotero.org/' + uri_scope() + '/items/' + target
         if url not in urls:
             urls.append(url)
     if urls == original:

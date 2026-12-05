@@ -22,7 +22,6 @@ class DirectoryImport(DesktopLibraryFixture):
             for i, typeid, key in [
                 (10, 3, 'SOLE0001'),
                 (11, 2, 'IMG00001'),
-                (12, 2, 'HIDDEN01'),
                 (13, 1, 'TRASH002'),
             ]:
                 db.execute(
@@ -38,9 +37,6 @@ class DirectoryImport(DesktopLibraryFixture):
             db.execute(
                 'UPDATE itemNotes SET note=? WHERE itemID=5',
                 ('<p>Child</p><img data-attachment-key="IMG00001">',),
-            )
-            db.execute(
-                "INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType) VALUES(12,13,'storage:missing.pdf',0,'application/pdf')"
             )
             db.execute('INSERT INTO deletedItems(itemID) VALUES(13)')
         image = self.source / 'storage' / 'IMG00001' / 'tree.png'
@@ -570,7 +566,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual([get()[f] for f in ('date','abstractNote','title')], ['Local date','Local abstract','Local title'])
         self.assertEqual(len(get()['creators']),2)
         self.assertEqual([r['fields'] for r in report['records'] if r['kind']=='reference'], [['creators']])
-        self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],1)
+        self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle' AND NOT coalesce(json_extract(data,'$.deleted'),0)").fetchone()[0],1)
 
     def test_doi_match_remaps_children_and_survives_edit_and_deletion(self):
         self.set_source_doi()
@@ -648,7 +644,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(data['title'],'Local title')
         self.assertEqual([t['tag'] for t in data['tags']],['Local','Research'])
         self.assertEqual(len(data['creators']),3)
-        self.assertEqual(self.dst.execute("SELECT collection_id FROM memberships WHERE item_id='DEST0001'").fetchall(),[('COLLECT2',)])
+        self.assertEqual(self.dst.execute("SELECT collection_id FROM memberships WHERE item_id='DEST0001' ORDER BY collection_id").fetchall(),[('COLLECT2',), ('COLLECT3',)])
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='CHILD001'").fetchone()[0],'DEST0001')
         # Removing an already-imported tag or membership on the NAS is respected on replay.
         with self.dst:
@@ -668,7 +664,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.run_job('import')
         self.assertEqual(self.review_duplicates()[0]['reason'],'key')
         self.run_job('import')
-        self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],2)
+        self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle' AND NOT coalesce(json_extract(data,'$.deleted'),0)").fetchone()[0],2)
 
     def add_desktop_merge(self):
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
@@ -779,7 +775,7 @@ class DirectoryImport(DesktopLibraryFixture):
         scan = self.run_job('scan')
         self.assertEqual(
             scan['counts'],
-            dict(collections=2, references=1, notes=2, documents=4, embeddedImages=1, annotations=1),
+            dict(collections=4, references=3, notes=2, documents=4, embeddedImages=1, annotations=1),
         )
         self.assertEqual({f['key'] for f in scan['missing']}, {'ATTACH02', 'ATTACH03', 'LINKED01'})
         self.assertEqual(
@@ -949,8 +945,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.manifest['files'].pop()
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute("INSERT INTO libraries(libraryID,type,editable,filesEditable) VALUES(4,'group',1,1)")
-        with self.assertRaisesRegex(engine.Problem, 'Group librar'):
-            self.run_job('scan')
+        self.assertEqual(self.run_job('scan')['excludedLibraries'][0]['status'], 'excluded')
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('DELETE FROM libraries WHERE libraryID=4')
         self.resolve()
@@ -1203,8 +1198,8 @@ class DirectoryImport(DesktopLibraryFixture):
         book.parent.mkdir()
         book.write_bytes(b'original book')
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
-            db.execute("INSERT INTO items VALUES(33,2,1,'ENTRY001','2024-01-01','2024-01-01')")
-            db.execute("INSERT INTO itemAttachments VALUES(33,1,'storage:book.epub',0,'application/epub+zip')")
+            db.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(33,2,1,'ENTRY001','2024-01-01','2024-01-01')")
+            db.execute("INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType) VALUES(33,1,'storage:book.epub',0,'application/epub+zip')")
         self.manifest['files'].append(dict(path=book.relative_to(self.source).as_posix(),size=book.stat().st_size))
         def refresh():
             for entry in self.manifest['files']:
@@ -1217,10 +1212,10 @@ class DirectoryImport(DesktopLibraryFixture):
         original.write_bytes(b'local paper')
         primary.write_bytes(b'desktop paper')
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
-            db.execute("INSERT INTO items VALUES(40,3,1,'FILENOTE','2024-01-01','2024-01-02')")
-            db.execute("INSERT INTO itemNotes VALUES(40,2,'Attachment note','Attachment note')")
-            db.execute("INSERT INTO items VALUES(41,3,1,'BOOKNOTE','2024-01-01','2024-01-02')")
-            db.execute("INSERT INTO itemNotes VALUES(41,33,'EPUB note','EPUB note')")
+            db.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(40,3,1,'FILENOTE','2024-01-01','2024-01-02')")
+            db.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(40,2,'Attachment note','Attachment note')")
+            db.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(41,3,1,'BOOKNOTE','2024-01-01','2024-01-02')")
+            db.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(41,33,'EPUB note','EPUB note')")
         image.write_bytes(b'new picture')
         stored('ENTRY001').write_bytes(b'local book')
         refresh()

@@ -110,9 +110,8 @@ def item_graph(src, library):
             if id_ in ancestors or id_ not in records:
                 raise Problem('invalid', 'Invalid parent relationship in the source database.')
             row = records[id_]
-            active[id_] = not row['trashed'] and (
-                row['parentID'] is None or live(row['parentID'], ancestors | {id_})
-            )
+            parent_active = row['parentID'] is None or live(row['parentID'], ancestors | {id_})
+            active[id_] = parent_active and not row['trashed']
         return active[id_]
 
     titles = dict(
@@ -125,8 +124,7 @@ def item_graph(src, library):
     )
     result = {}
     for id_, row in records.items():
-        if not live(id_, set()):
-            continue
+        row['inTrash'] = not live(id_, set())
         key = shared.key_of(row['key'])
         if key in result or not row['itemType']:
             raise Problem('invalid', 'Invalid or duplicate item key in the source.')
@@ -137,13 +135,6 @@ def item_graph(src, library):
 
 
 def collection_graph(src, library):
-    deleted = (
-        {r[0] for r in src.execute('SELECT collectionID FROM deletedCollections')}
-        if src.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections'"
-        ).fetchone()
-        else set()
-    )
     children = defaultdict(list)
     for row in src.execute(
         'SELECT collectionID,parentCollectionID,key,collectionName FROM collections WHERE libraryID=?',
@@ -154,11 +145,13 @@ def collection_graph(src, library):
     result = {}
     while todo:
         parent, row = todo.pop()
-        if row['collectionID'] in deleted:
-            continue
         key = shared.key_of(row['key'])
+        if key in result:
+            raise Problem('invalid', 'Duplicate collection identity in the source library.')
         result[key] = (row['collectionName'], parent)
         todo.extend((key, child) for child in children[row['collectionID']])
+    if len(result) != sum(len(group) for group in children.values()):
+        raise Problem('invalid', 'A source collection has a missing or cyclic parent.')
     return result
 
 
@@ -177,19 +170,16 @@ def is_snapshot(name, mime):
     )
 
 
-def plan(src, files, resolutions):
+def plan(src, files, resolutions, library=None, prefix='', contested=()):
     if not isinstance(resolutions, dict):
         raise Problem('invalid', 'Invalid attachment replacement list.')
-    libraries = src.execute('SELECT libraryID,type FROM libraries').fetchall()
-    if any(r['type'] == 'group' for r in libraries):
-        raise Problem(
-            'groups', 'Group libraries need a separate destination. Choose a personal library to continue.'
-        )
-    users = [r['libraryID'] for r in libraries if r['type'] == 'user']
-    if len(users) != 1:
-        raise Problem('invalid', 'No unique personal library was found.')
-    records = item_graph(src, users[0])
-    collections = collection_graph(src, users[0])
+    if library is None:
+        users = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchall()
+        if len(users) != 1:
+            raise Problem('invalid', 'No unique personal library was found.')
+        library = users[0][0]
+    records = item_graph(src, library)
+    collections = collection_graph(src, library)
     counts = dict(
         collections=len(collections), references=0, notes=0, documents=0, embeddedImages=0, annotations=0
     )
@@ -227,13 +217,13 @@ def plan(src, files, resolutions):
         expected = 'storage/' + key + '/' + relative
         kind = 'linked' if mode == 2 else 'webdav'
         spec = dict(name=name, relative=relative, mime=mime, key=key)
-        if mode != 2 and expected in files:
+        if mode != 2 and expected in files and key not in contested:
             paths = sorted(set(contents[key]) | {expected})
             needed.update({p: files[p] for p in paths})
             spec.update(source='stored', path=expected, parts=paths)
         elif key in resolutions:
             resolution = resolutions[key]
-            staged = 'resolutions/' + key + ('.file' if kind == 'linked' else '.zip')
+            staged = 'resolutions/' + prefix + key + ('.file' if kind == 'linked' else '.zip')
             if (
                 resolution.get('path') != staged
                 or resolution.get('kind') != kind
@@ -265,7 +255,8 @@ def plan(src, files, resolutions):
         records,
         collections,
         attachments,
-        dict(counts=counts, needed=[dict(path=p, size=n) for p, n in needed.items()], missing=missing),
+        dict(counts=counts, needed=[dict(path=p, size=n) for p, n in needed.items()], missing=missing,
+             excludedLibraries=[]),
     )
 
 
@@ -487,6 +478,54 @@ def imported_collections(dst, collections, owned):
         shared.mark(dst, 'collection', key)
 
 
+def restore_trash(src, dst, records, collections, owned, inserted, held, aliases, matches, library):
+    """Sync only explicit Trash flags, leaving descendants attached to their original parent."""
+    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_trash(
+        kind TEXT NOT NULL,id TEXT NOT NULL,deleted INTEGER NOT NULL,PRIMARY KEY(kind,id))""")
+    dst.execute("""CREATE TABLE IF NOT EXISTS web_collection_data(
+        key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))""")
+    deleted_collections = set()
+    if pdf_naming.has_table(src, 'deletedCollections'):
+        deleted_collections = {key for key, in src.execute("""SELECT c.key FROM collections c
+            JOIN deletedCollections USING(collectionID) WHERE c.libraryID=?""", (library,))}
+    def apply(kind, key, incoming, local, fresh, write):
+        previous = dst.execute('SELECT deleted FROM zotero_directory_trash WHERE kind=? AND id=?', (kind,key)).fetchone()
+        if incoming != local and (fresh or (previous is not None and bool(previous[0]) == local)):
+            write()
+        dst.execute("""INSERT INTO zotero_directory_trash VALUES(?,?,?) ON CONFLICT(kind,id)
+            DO UPDATE SET deleted=excluded.deleted WHERE deleted!=excluded.deleted""", (kind,key,int(incoming)))
+
+    for key, row in records.items():
+        if key in held or key in aliases or key in matches and matches[key].get('target') != key:
+            continue
+        stored = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+        if not stored:
+            continue
+        current = json.loads(stored[0])
+        incoming = bool(row['trashed'])
+        def write_item():
+            if incoming:
+                current['deleted'] = 1
+            else:
+                current.pop('deleted', None)
+            dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key,json.dumps(current)))
+        apply('item',key,incoming,bool(current.get('deleted')),key in inserted,write_item)
+    for key in collections:
+        if not dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
+            continue
+        stored = dst.execute('SELECT data FROM web_collection_data WHERE key=?', (key,)).fetchone()
+        current = json.loads(stored[0]) if stored else {}
+        incoming = key in deleted_collections
+        def write_collection():
+            if incoming:
+                current['deleted'] = 1
+            else:
+                current.pop('deleted', None)
+            dst.execute("""INSERT INTO web_collection_data VALUES(?,?) ON CONFLICT(key)
+                DO UPDATE SET data=excluded.data""", (key,json.dumps(current)))
+        apply('collection',key,incoming,bool(current.get('deleted')),('collection',key) not in owned,write_collection)
+
+
 def check_review(matches, reviewed):
     if reviewed is None:
         return
@@ -511,7 +550,17 @@ def held_records(records, reasons):
     return held
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners):
+def protect_retired_sources(db, records, matches, held, aliases):
+    # Desktop Trash can contain the predecessor of an active record with another
+    # source key. Preserve the already selected NAS survivor and its children.
+    live_targets = {m['target'] for m in matches.values() if m['target']}
+    for key, row in records.items():
+        if row['inTrash'] and (key in live_targets or key in aliases and aliases[key] != key):
+            held[key] = 'Trashed source already represented by a surviving NAS record'
+    return held_records(records, held)
+
+
+def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
     ensure_tracking(dst)
     owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
     imported_collections(dst, collections, owned)
@@ -571,7 +620,8 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         parent_data = (
             dst.execute('SELECT data FROM items WHERE id=?', (parent,)).fetchone() if parent else None
         )
-        parent_removed = parent and ((not parent_data and parent not in known_files) or (parent_data and json.loads(parent_data[0]).get('deleted')))
+        parent_removed = parent and ((not parent_data and parent not in known_files) or (parent_data and json.loads(parent_data[0]).get('deleted')
+                                     and not records.get(parent, {}).get('inTrash')))
         legacy_child = bool(
             parent and parent == records[key]['parent'] and ('item', parent) in owned and original['itemType'] in ('note', 'annotation')
         )
@@ -658,7 +708,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         collection,
         item,
     ) in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
-        JOIN items i USING(itemID)"""):
+        JOIN items i USING(itemID) WHERE i.libraryID=c.libraryID AND c.libraryID=?""", (library,)):
         if item in held or collection not in collections:
             continue
         if item in inserted:
@@ -1042,7 +1092,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
             )
             continue
         if not current:
-            if data.get('deleted') or data.get('itemType') != 'attachment':
+            if (data.get('deleted') and not records[key]['trashed']) or data.get('itemType') != 'attachment':
                 audit(
                     report,
                     'files',
@@ -1064,7 +1114,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         same = (
             identical
             and (not current or current[0] == (source_parent or key))
-            and not data.get('deleted')
+            and (not data.get('deleted') or records[key]['trashed'])
             and data.get('parentItem') == source_parent
         )
         if same:
@@ -1091,7 +1141,12 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     duplicates.route_stored_file_links(dst, retired, note_scope)
 
 
-def execute(command, source, data, manifest):
+def execute(command, source, data, manifest, *, group_access=None, reviewed_groups=None):
+    import directory_import_groups
+    return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups)
+
+
+def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None):
     source = source.resolve(strict=True)
     data = data.resolve(strict=True)
     duplicate_mode = manifest.get('duplicateMode')
@@ -1119,18 +1174,18 @@ def execute(command, source, data, manifest):
             # before beginning any transaction (executescript can commit a pending one).
             dst.executescript(WRITER_SCHEMA)
         dst.execute('BEGIN')
-        records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}))
+        records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}), library,
+                                                        f'g{group}.' if group else '', contested)
         report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
         duplicate_mode, enabled = duplicates.policy(dst, duplicate_mode, enabled)
         enrich = enabled is True and duplicate_mode == 'fill-missing'
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
-                if not row['parent'] and row['itemType'] not in duplicates.CHILD_TYPES}
-        library, = src.execute("SELECT libraryID FROM libraries WHERE type='user'").fetchone()
-        owners = duplicates.desktop_owners(src)
-        history = duplicates.desktop_replacements(src, library, owners)
+                if not row['parent'] and not row['inTrash'] and row['itemType'] not in duplicates.CHILD_TYPES}
+        owners = set() if group else duplicates.desktop_owners(src)
+        history = duplicates.desktop_replacements(src, library, owners, group=group)
         for key, retired in history.items():
             if key in refs:
-                duplicates.include_history(refs[key], retired - records.keys())
+                duplicates.include_history(refs[key], {old for old in retired if old not in records or records[old]['inTrash']})
         matches = duplicates.MatchIndex(dst, enabled).plan(refs, history=history)
         held = held_records(records, {key: match['holdReason'] for key, match in matches.items() if not match['target']})
         if held:
@@ -1145,7 +1200,7 @@ def execute(command, source, data, manifest):
         if report['missing'] and manifest.get('allowMissing') is not True:
             raise Problem('unresolved', 'Locate all missing files before importing.')
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
-        report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=[])
+        report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
         output = shared.confined(data, 'files')
         output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output, prefix='.import-') as temp:
@@ -1195,17 +1250,18 @@ def execute(command, source, data, manifest):
                         check = parent['fileComparison']
                         if check['sourceSHA256'] != check['destinationSHA256']:
                             held[key] = 'Annotation held because the Desktop and NAS documents have different contents'
-                held = held_records(records, held)
+                held = protect_retired_sources(dst, records, matches, held, file_aliases)
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
                 redirects = index.redirects(matches, file_aliases, owners)
                 owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners
+                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
+                restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
                 verify_note_rows(dst, data_by_key, inserted, report, held)
                 for spec in available.values():
                     if spec.get('replaceFile') and any(
@@ -1214,6 +1270,8 @@ def execute(command, source, data, manifest):
                         raise Problem('verification', 'Attachment changed during import: ' + spec['key'])
                 if versioned:
                     dst.execute('UPDATE web_clock SET batch=NULL WHERE id=1')
+                if before_commit:
+                    before_commit()
                 dst.commit()
             except BaseException:
                 # Remove files exclusively created by this attempt before releasing its DB write lock.
@@ -1238,10 +1296,14 @@ def main():
     parser.add_argument('command', choices=('scan', 'import'))
     for name in ('source', 'data', 'manifest', 'report'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--group-channel', action='store_true')
     args = parser.parse_args()
     try:
         manifest = json.loads(args.manifest.read_text())
-        result = execute(args.command, args.source, args.data, manifest)
+        from directory_import_groups import request_access
+        reviewed = manifest.get('reviewedGroups') if args.group_channel else None
+        result = execute(args.command, args.source, args.data, manifest,
+                         group_access=request_access if args.group_channel else None, reviewed_groups=reviewed)
     except Problem as exc:
         output_json(args.report, dict(error=str(exc), code=exc.code))
         return 1
@@ -1267,6 +1329,7 @@ def main():
     output_json(args.report, result)
     if args.command == 'import':
         summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing', 'duplicateResults')}
+        summary['excludedLibraries'] = result.get('excludedLibraries', [])
         output_json(Path(str(args.report) + '.summary.json'), summary)
     return 0
 

@@ -121,7 +121,7 @@ export default function useDirectoryImport() {
     const approval = approvedImport.current;
     if (
       status.phase !== 'review' || approval?.id !== id ||
-      status.missing.some((file) => !approval.missingKeys.has(file.key))
+      status.missing.some((file) => !approval.missingKeys.has(file.scopeKey || file.key))
     ) {
       showJob(status);
       return;
@@ -193,7 +193,7 @@ export default function useDirectoryImport() {
     // A retry may reuse this tab's choice only for the missing files shown at review.
     approvedImport.current = {
       id: reviewedJob.id,
-      missingKeys: new Set(reviewedJob.missing.map((f) => f.key)),
+      missingKeys: new Set(reviewedJob.missing.map((f) => f.scopeKey || f.key)),
     };
     return run((signal) => transfer(reviewedJob.id, signal));
   }, [run, transfer]);
@@ -246,7 +246,7 @@ export default function useDirectoryImport() {
       });
       change({ page: 'recovery-upload', label: file.name, percent: 0, message: '' });
       await upload(
-        jobURL(id, '/resolutions/' + encodeURIComponent(doc.key) + '?' + params),
+        jobURL(id, '/resolutions/' + encodeURIComponent(doc.scopeKey || doc.key) + '?' + params),
         file,
         signal,
         (n) => change({ percent: file.size ? Math.floor(100 * n / file.size) : 0 }),

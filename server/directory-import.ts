@@ -21,6 +21,7 @@ import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transaction } from './library.ts';
+import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 
 const BASE = '/api/directory-imports';
@@ -49,6 +50,8 @@ type FileEntry = { path: string; size: number };
 type SourceFile = FileEntry & { sha: string | null };
 type Missing = {
   key: string;
+  scopeKey?: string;
+  groupID?: number;
   name: string;
   kind: 'linked' | 'webdav';
   parentTitle: string;
@@ -65,7 +68,10 @@ type Inventory = {
 };
 type DuplicateMode = 'skip' | 'fill-missing';
 type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean; duplicateMode?: DuplicateMode };
+type GroupAccess = { account: number; groups: { id:number; name:string; read:boolean; write:boolean; filesRead:boolean; filesWrite:boolean }[] };
+type ReviewedGroup = { id:number; account:number; counts:Record<string, number> };
 type Job = {
+  reviewed_groups: string | null;
   rename_source_files: number | null;
   duplicate_mode: DuplicateMode | null;
   deduplicate_imports: number | null;
@@ -242,21 +248,29 @@ function inventory(raw: unknown): Inventory {
     annotations: count('annotations'),
   };
 }
+function importKey(key: string, group: unknown) {
+  if (group === undefined) return key;
+  if (typeof group !== 'number' || !Number.isSafeInteger(group) || group <= 0) return bad('Invalid group identity.');
+  return 'g' + group + '.' + key;
+}
+
 function missingFrom(raw: unknown): Missing[] {
   if (!Array.isArray(raw)) return bad('Invalid source report.');
   const seen = new Set<string>();
   return raw.map((row) => {
     const f = obj(row), key = text(f.key), name = text(f.name);
+    const scopeKey = importKey(key, f.groupID);
     if (
-      !KEY.test(key) || seen.has(key) || !name || !['linked', 'webdav'].includes(text(f.kind)) ||
+      !KEY.test(key) || seen.has(scopeKey) || !name || !['linked', 'webdav'].includes(text(f.kind)) ||
       (f.parent != null && !KEY.test(text(f.parent)))
     ) return bad('Invalid source attachment.');
-    seen.add(key);
+    seen.add(scopeKey);
     return {
       key,
+      ...(f.groupID ? {groupID:Number(f.groupID),scopeKey} : {}),
       name,
       parent: f.parent == null ? null : String(f.parent),
-      parentTitle: text(f.item),
+      parentTitle: (f.groupID && f.libraryName ? text(f.libraryName) + ' — ' : '') + text(f.item),
       kind: f.kind as Missing['kind'],
       ...(f.relativePath ? { relativePath: text(f.relativePath) } : {}),
     };
@@ -265,7 +279,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean } = {},
+  options: { script?: string; python?: string; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: () => Promise<GroupAccess | undefined> } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -300,6 +314,9 @@ export function createDirectoryImports(
   }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='deduplicate_imports'").get()) {
     db.exec('ALTER TABLE jobs ADD COLUMN deduplicate_imports INTEGER CHECK(deduplicate_imports IN (0,1))');
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='reviewed_groups'").get()) {
+    db.exec('ALTER TABLE jobs ADD COLUMN reviewed_groups TEXT');
   }
   const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??
@@ -619,15 +636,16 @@ export function createDirectoryImports(
             Object.values(obj(d.fields)).some(value => typeof value !== 'string')) {
           return bad('Invalid duplicate review record.');
         }
-        insert.run(id, key, target, JSON.stringify(d));
+        insert.run(id, importKey(key, d.groupID), target, JSON.stringify(d));
       }
       db.prepare(
-        "UPDATE jobs SET phase='review',updated=unixepoch(),inventory=?,missing=?,repeated=?,fault=NULL WHERE id=?",
+        "UPDATE jobs SET phase='review',updated=unixepoch(),inventory=?,missing=?,repeated=?,reviewed_groups=?,fault=NULL WHERE id=?",
       )
         .run(
           JSON.stringify(counts),
           JSON.stringify(missing),
           r.previouslyImported ? 1 : 0,
+          JSON.stringify(r.groupReview ?? []),
           id,
         );
     });
@@ -636,12 +654,19 @@ export function createDirectoryImports(
     const inv = inventory(r.counts);
     const j = job(id);
     const reviewedInventory: Inventory = JSON.parse(j.inventory!);
-    const expected = new Map((JSON.parse(j.missing) as Missing[]).map((f) => [f.key, f]));
+    const excluded = new Set((Array.isArray(r.excludedLibraries) ? r.excludedLibraries : []).map(g => g.groupID));
+    for (const group of JSON.parse(j.reviewed_groups || '[]') as ReviewedGroup[]) {
+      if (!excluded.has(group.id)) continue;
+      const prior = inventory(group.counts);
+      for (const key of Object.keys(prior) as (keyof Inventory)[]) reviewedInventory[key] -= prior[key];
+    }
+    const expected = new Map((JSON.parse(j.missing) as Missing[]).filter(f => !f.groupID || !excluded.has(f.groupID))
+      .map((f) => [f.scopeKey || f.key, f]));
     const missing = missingFrom(r.missing);
     if (
       Object.keys(inv).some((k) => inv[k as keyof Inventory] !== reviewedInventory[k as keyof Inventory]) ||
       missing.length !== expected.size || missing.some((f) => {
-        const seen = expected.get(f.key);
+        const seen = expected.get(f.scopeKey || f.key);
         return !seen || seen.name !== f.name || seen.kind !== f.kind || seen.parentTitle !== f.parentTitle ||
           seen.relativePath !== f.relativePath || (seen.parent !== undefined && seen.parent !== f.parent);
       })
@@ -750,7 +775,7 @@ export function createDirectoryImports(
     }
     if (action === 'import') {
       if (!j.inventory) conflict('Scan the source before importing.');
-      const omitted = new Set((JSON.parse(j.missing) as Missing[]).map((f) => f.key));
+      const omitted = new Set((JSON.parse(j.missing) as Missing[]).map((f) => f.scopeKey || f.key));
       if (omitted.size) {
         if (!requested.allowMissing) conflict('Resolve missing files or explicitly choose a partial import.');
         const resolutions = db.prepare('SELECT resolution FROM files WHERE job=? AND resolution IS NOT NULL')
@@ -802,6 +827,7 @@ export function createDirectoryImports(
       duplicateMode: duplicateMode ?? undefined,
       deduplicateImports: deduplicate === null ? undefined : !!deduplicate,
       duplicateReview,
+      reviewedGroups: j.reviewed_groups ? JSON.parse(j.reviewed_groups) : action === 'import' ? [] : null,
     });
     rmSync(p.report, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
@@ -820,8 +846,9 @@ export function createDirectoryImports(
       p.manifest,
       '--report',
       p.report,
+      ...(options.script && !options.getVerifiedGroups ? [] : ['--group-channel']),
     ], {
-      stdio: 'ignore',
+      stdio: ['pipe','pipe','ignore'],
       env: {
         PATH: process.env.PATH,
         LANG: 'C.UTF-8',
@@ -829,6 +856,15 @@ export function createDirectoryImports(
       },
     });
     workers.set(id, child);
+    const channel = createInterface({input:child.stdout});
+    child.stdin.on('error', () => {}); // The worker may exit during an access check.
+    channel.on('line', async line => {
+      if (line !== 'verify-groups') return;
+      let granted: GroupAccess | undefined;
+      try { granted = await options.getVerifiedGroups?.(); } catch { /* Unverified groups are skipped. */ }
+      if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(granted ? {account:granted.account,
+        groups:granted.groups.map(({id,name,read,write,filesRead,filesWrite}) => ({id,name,read,write,filesRead,filesWrite}))} : {}) + '\n');
+    });
     const timer = setTimeout(
       () => child.kill('SIGKILL'),
       (action === 'scan' ? 30 : 1440) * 60_000,
@@ -971,11 +1007,11 @@ export function createDirectoryImports(
         await put(req, j, path, Number(f.size));
         reply(res, 204);
       } else if (
-        parts.length === 3 && op === 'resolutions' && KEY.test(key) &&
+        parts.length === 3 && op === 'resolutions' && /^(?:g[1-9]\d{0,15}\.)?[A-Z0-9]{8}$/.test(key) &&
         method === 'PUT'
       ) {
         ensureSourcePhase(j);
-        const f = (JSON.parse(j.missing) as Missing[]).find((f) => f.key === key);
+        const f = (JSON.parse(j.missing) as Missing[]).find((f) => (f.scopeKey || f.key) === key);
         const name = safePath(url.searchParams.get('name')),
           kind = url.searchParams.get('kind');
         if (!f || kind !== f.kind || name.includes('/')) {
@@ -983,7 +1019,7 @@ export function createDirectoryImports(
         }
         if (
           name !==
-            (kind === 'webdav' ? key + '.zip' : basename(f.name).normalize('NFC'))
+            (kind === 'webdav' ? f.key + '.zip' : basename(f.name).normalize('NFC'))
         ) {
           return bad(
             'The selected file does not match the expected attachment name.',

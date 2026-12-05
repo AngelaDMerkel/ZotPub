@@ -89,7 +89,7 @@ export default function DirectoryImport() {
   }
   function locate(doc) {
     replacement.current = doc;
-    if (doc.kind === 'linked' && explicitFileKey !== doc.key) linkedInput.current?.click();
+    if (doc.kind === 'linked' && explicitFileKey !== (doc.scopeKey || doc.key)) linkedInput.current?.click();
     else replacementInput.current?.click();
   }
   function onReplacement(event, directory) {
@@ -99,7 +99,7 @@ export default function DirectoryImport() {
     if (!files.length || !doc) return;
     const file = directory ? linkedFile(files, doc) : files[0];
     if (!file) {
-      setExplicitFileKey(doc.key);
+      setExplicitFileKey(doc.scopeKey || doc.key);
       change({ message: 'Select Locate again to choose ' + doc.name + ' directly.' });
       return;
     }
@@ -280,7 +280,7 @@ export default function DirectoryImport() {
           {locating && (
             <ul aria-label='Missing documents'>
               {missing.map((doc) => (
-                <li className='flex-row justify-content-between align-items-center' key={doc.key}>
+                <li className='flex-row justify-content-between align-items-center' key={doc.scopeKey || doc.key}>
                   <span className='truncate' title={doc.name + ' — ' + doc.parentTitle}>{doc.name}</span>
                   <Button
                     className='btn-link'
