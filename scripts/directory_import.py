@@ -874,7 +874,7 @@ def retain_bundle(dst, root, key, spec):
             raise Problem('verification', 'Merged sources contain different companions for ' + key + '.')
         return
     if digest_file(spec['bundleTemp']) != spec['bundleSHA']:
-        raise Problem('verification', 'PDF bundle checksum verification failed for ' + key + '.')
+        raise Problem('verification', 'Attachment bundle checksum verification failed for ' + key + '.')
     pdf_bundle.materialize(dst, root, key, spec['bundleTemp'], spec['relative'])
     # A plain PDF imported by an earlier version may already occupy a name used
     # by a recovered companion. Let the naming worker reserve a safe primary basename.

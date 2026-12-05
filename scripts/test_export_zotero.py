@@ -173,9 +173,9 @@ class DesktopExportTest(unittest.TestCase):
         (self.nas / paths['support.txt']).unlink()
         output = self.root / 'Desktop.zip'
         warnings = export_library(self.nas, output, zipped=True)[3]
-        self.assertIn('FILEABCD: PDF companion unavailable (support.txt)', warnings)
+        self.assertIn('FILEABCD: attachment companion unavailable (support.txt)', warnings)
         with zipfile.ZipFile(output) as archive:
-            self.assertIn('FILEABCD: PDF companion unavailable (support.txt)',
+            self.assertIn('FILEABCD: attachment companion unavailable (support.txt)',
                           archive.read('Zotero/export-report.txt').decode())
             self.assertIn('Zotero/storage/FILEABCD/forest.pdf', archive.namelist())
             self.assertIn('Zotero/storage/IMAGEABC/leaf.png', archive.namelist())

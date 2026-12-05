@@ -116,16 +116,16 @@ def capture_library(src, data):
             for entry in pdf_bundle.discover_companions(src, data, key):
                 name = entry['member']
                 if name == primary:
-                    raise ValueError(f'{key}: PDF manifest also lists the primary as a companion')
+                    raise ValueError(f'{key}: attachment manifest also lists the primary as a companion')
                 member = capture(key, entry['path'])
                 if member:
                     members[name] = member
                 else:
-                    warnings.append(f'{key}: PDF companion unavailable ({name})')
+                    warnings.append(f'{key}: attachment companion unavailable ({name})')
             if target:
                 members[primary] = target
             else:
-                warnings.append(f'{key}: primary PDF unavailable ({primary})')
+                warnings.append(f'{key}: primary attachment file unavailable ({primary})')
             file['working_pdf'] = primary, members
         elif key in bundles:
             primary, path, sha = bundles[key]
@@ -207,7 +207,7 @@ def restore_members(output, prefix, primary, entries, opener, filename, warnings
     for name in entries:
         safe_name(name)
     if problem := portable_path_error(entries, case_insensitive=False, windows_names=False):
-        raise ValueError(f'{prefix}: PDF bundle {problem}.')
+        raise ValueError(f'{prefix}: attachment bundle {problem}.')
     logical = PurePosixPath(primary).with_name(portable_name(filename, PurePosixPath(primary).name))
     # A user rename can match a companion file or directory, even only by case.
     occupied = {unicodedata.normalize('NFC', str(p)).casefold() for name in entries if name != primary
@@ -218,9 +218,9 @@ def restore_members(output, prefix, primary, entries, opener, filename, warnings
     if not output.archive:
         problem = portable_path_error(names, case_insensitive=case_insensitive, windows_names=os.name == 'nt')
         if problem:
-            raise ValueError(f'{prefix}: PDF bundle {problem} for this destination.')
+            raise ValueError(f'{prefix}: attachment bundle {problem} for this destination.')
     if problem := portable_path_error(names):
-        warnings.append(f'{prefix}: PDF bundle {problem}. Original companion paths preserved.')
+        warnings.append(f'{prefix}: attachment bundle {problem}. Original companion paths preserved.')
     remaining = MAX_BYTES
     for name in entries:
         relative = str(logical) if name == primary else name
