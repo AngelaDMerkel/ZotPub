@@ -417,6 +417,23 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(self.dst.execute('SELECT added_note FROM connector_items').fetchone()[0], new)
         self.assertEqual(self.dst.execute('SELECT note FROM connector_sessions').fetchone()[0], new)
 
+    def test_import_repairs_a_keyed_connector_note_without_changing_the_browser_draft(self):
+        engine.pdf_naming.initialize(self.dst)
+        previous = 'zotero://open-pdf/library/items/OLDPDF01'
+        repaired = 'zotero://open-pdf/library/items/KEEPFILE'
+        self.local_reference('CAPTURE1')
+        self.local_reference('NOTE0001', itemType='note', parentItem='CAPTURE1', note=previous)
+        with self.dst:
+            self.dst.execute('CREATE TABLE connector_items(session_id TEXT,source TEXT,item_id TEXT,added_note TEXT,added_note_key TEXT)')
+            self.dst.execute('CREATE TABLE connector_promoted_notes(session_id TEXT,source TEXT,note_key TEXT)')
+            self.dst.execute('CREATE TABLE connector_sessions(id TEXT,note TEXT)')
+            self.dst.execute("INSERT INTO connector_items VALUES('s','1','CAPTURE1',?,'NOTE0001')", (previous,))
+            self.dst.execute("INSERT INTO connector_promoted_notes VALUES('s','1','NOTE0001')")
+            self.dst.execute("INSERT INTO connector_sessions VALUES('s',?)", (previous,))
+            engine.duplicates.route_stored_file_links(self.dst, {'OLDPDF01': 'KEEPFILE'})
+        self.assertEqual(self.dst.execute('SELECT added_note FROM connector_items').fetchone()[0], repaired)
+        self.assertEqual(self.dst.execute('SELECT note FROM connector_sessions').fetchone()[0], previous)
+
     def test_new_pdf_note_uses_surviving_reference_key(self):
         self.manifest['allowMissing'] = True
         self.set_source_doi()

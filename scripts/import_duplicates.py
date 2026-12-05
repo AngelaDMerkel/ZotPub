@@ -644,19 +644,27 @@ def rewrite_stored_note(db, data, redirects, owner, *, embedded=False):
     if flags is not None:
         save_note_flags(db, key, data['note'], flags)
     if (embedded or data.get('itemType') == 'note') and has_table(db, 'connector_items'):
+        keyed = any(r[1] == 'added_note_key' for r in db.execute('PRAGMA table_info(connector_items)'))
         if has_table(db, 'connector_promoted_notes'):
             binding = 'c.item_id=? AND n.session_id IS NULL' if embedded else 'n.note_key=?'
+            params = [owner]
+            if keyed and embedded:
+                binding += ' AND (c.added_note_key IS NULL OR c.added_note_key=?)'
+                params.append(data.get('key'))
+            elif keyed:
+                binding = '(CASE WHEN n.session_id IS NULL THEN c.added_note_key ELSE n.note_key END)=?'
             receipt = db.execute(f"""SELECT c.session_id,c.source FROM connector_items c
                 LEFT JOIN connector_promoted_notes n USING(session_id,source)
-                WHERE {binding} AND c.added_note=?""", (owner, original)).fetchone()
+                WHERE {binding} AND c.added_note=?""", (*params, original)).fetchone()
         else:
             receipt = db.execute('SELECT session_id,source FROM connector_items WHERE item_id=? AND added_note=?',
                                  (owner, original)).fetchone() if embedded else None
         if receipt:
             db.execute('UPDATE connector_items SET added_note=? WHERE session_id=? AND source=?',
                        (data['note'], *receipt))
-            db.execute('UPDATE connector_sessions SET note=? WHERE id=? AND note=?',
-                       (data['note'], receipt[0], original))
+            if not keyed:  # Older services use a single value for the client draft and the stored note.
+                db.execute('UPDATE connector_sessions SET note=? WHERE id=? AND note=?',
+                           (data['note'], receipt[0], original))
     return True
 
 

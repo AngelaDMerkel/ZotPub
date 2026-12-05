@@ -1,7 +1,9 @@
 import { NoteLinks } from './note-links.ts';
-import { ensureWebVersions } from './web-versions.ts';
+import { ensureWebVersions, setWebFileHash } from './web-versions.ts';
+import { CitationTranslationError, translateCitationText } from './citation-translation.ts';
+import { syncDirectory } from './managed-files.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -10,7 +12,7 @@ import { key as newKey, transaction } from './library.ts';
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
 type Session = { id: string; fingerprint: string; target: string; tags: string; note: string };
-type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string; owns_membership: number };
+type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string; added_note_key: string | null; owns_membership: number };
 type Target = { id: string; name: string; level: number; filesEditable: boolean };
 export const serverName = 'zotpub';
 export const connectorHeaders = {
@@ -34,9 +36,13 @@ function json(value: unknown, status = 200) {
   return Response.json(value, { status, headers: connectorHeaders });
 }
 
+function isObject(value: unknown): value is Fields {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 function object(value: unknown): Fields {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BadRequest('OBJECT_REQUIRED');
-  return value as Fields;
+  if (!isObject(value)) throw new BadRequest('OBJECT_REQUIRED');
+  return value;
 }
 
 function textField(value: unknown, label: string, max = 4096): string {
@@ -83,6 +89,9 @@ export function mergeConnectorItems(db: DatabaseSync, keys: string[], keeper: st
 }
 
 function ensurePromotedNotes(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('connector_items') WHERE name='added_note_key'").get()) {
+    db.exec('ALTER TABLE connector_items ADD COLUMN added_note_key TEXT');
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS connector_promoted_notes(
     session_id TEXT NOT NULL, source TEXT NOT NULL, note_key TEXT UNIQUE REFERENCES items(id) ON DELETE SET NULL,
     PRIMARY KEY(session_id,source), FOREIGN KEY(session_id,source) REFERENCES connector_items(session_id,source) ON DELETE CASCADE)`);
@@ -92,74 +101,93 @@ export function bindPromotedNotes(db: DatabaseSync, owner: string, notes: { key:
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_items'").get()) return;
   ensurePromotedNotes(db);
   const insert = db.prepare('INSERT INTO connector_promoted_notes VALUES(?,?,?)');
-  const sessions = db.prepare(`SELECT c.session_id,c.source,c.added_note FROM connector_items c
+  const sessions = db.prepare(`SELECT c.session_id,c.source,c.added_note,c.added_note_key FROM connector_items c
     WHERE c.item_id=? AND NOT EXISTS(SELECT 1 FROM connector_promoted_notes n WHERE n.session_id=c.session_id AND n.source=c.source)`)
     .all(owner);
+  const existing = db.prepare(`SELECT id FROM items WHERE id=? AND data->>'$.itemType'='note'
+    AND NOT EXISTS (SELECT 1 FROM connector_promoted_notes WHERE note_key=items.id)`);
   for (const session of sessions) {
-    const index = notes.findLastIndex((note) => note.note && note.note === session.added_note);
-    const key = index < 0 ? null : notes.splice(index, 1)[0].key;
+    const index = notes.findLastIndex(note => session.added_note_key
+      ? note.key === session.added_note_key : note.note && note.note === session.added_note);
+    const key = index >= 0 ? notes.splice(index, 1)[0].key : existing.get(session.added_note_key)?.id ?? null;
     insert.run(session.session_id, session.source, key);
   }
 }
 
-export function rewriteConnectorNote(db: DatabaseSync, key: string, original: string, rewritten: string, embedded = false) {
+export function rewriteConnectorNote(db: DatabaseSync, key: string, original: string, rewritten: string, embeddedKey?: string | null) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_promoted_notes'").get()) return;
-  const binding = embedded ? 'c.item_id=? AND n.session_id IS NULL' : 'n.note_key=?';
+  ensurePromotedNotes(db);
+  const binding = embeddedKey !== undefined
+    ? 'c.item_id=? AND n.session_id IS NULL AND (c.added_note_key IS NULL OR c.added_note_key=?)'
+    : '(CASE WHEN n.session_id IS NULL THEN c.added_note_key ELSE n.note_key END)=?';
+  const params = embeddedKey !== undefined ? [key, embeddedKey, original] : [key, original];
   const bound = db.prepare(`SELECT c.session_id,c.source FROM connector_items c LEFT JOIN connector_promoted_notes n
-    USING(session_id,source) WHERE ${binding} AND c.added_note=?`).get(key, original);
-  if (!bound) return;
-  db.prepare('UPDATE connector_items SET added_note=? WHERE session_id=? AND source=?')
+    USING(session_id,source) WHERE ${binding} AND c.added_note=?`).get(...params);
+  // The browser may echo its original draft after a library-side citation repair.
+  if (bound) db.prepare('UPDATE connector_items SET added_note=? WHERE session_id=? AND source=?')
     .run(rewritten, bound.session_id, bound.source);
-  db.prepare('UPDATE connector_sessions SET note=? WHERE id=? AND note=?').run(rewritten, bound.session_id, original);
 }
 
-function updatePromotedNote(db: DatabaseSync, session: string, row: SavedItem, note: string) {
+function canParentNote(item: Fields) {
+  return !['note', 'attachment', 'annotation'].includes(String(item.itemType));
+}
+
+function updateSessionNote(db: DatabaseSync, session: string, row: SavedItem, parent: Fields, note: string) {
   const link = db.prepare('SELECT note_key FROM connector_promoted_notes WHERE session_id=? AND source=?')
     .get(session, row.source);
-  if (!link) return false;
-  if (note === row.added_note) return true;
+  let key = String((link ? link.note_key : row.added_note_key) || '');
+  const current = key ? db.prepare('SELECT data FROM items WHERE id=?').get(key) : undefined;
+  let data = current ? JSON.parse(String(current.data)) : undefined;
+  const notes: unknown[] = Array.isArray(parent.notes) ? parent.notes : [];
+  const position = !link && !current && row.added_note
+    ? notes.findLastIndex(entry => isObject(entry) && entry.note === row.added_note &&
+        (!key || entry.key === key))
+    : -1;
+  const prior = position >= 0 ? notes[position] as Fields : undefined;
   const now = new Date().toISOString();
-  const old = link.note_key ? db.prepare('SELECT data FROM items WHERE id=?').get(link.note_key) : undefined;
-  const data = old && JSON.parse(String(old.data));
-  let key = null;
-  if (data && !data.deleted && data.parentItem === row.item_id && data.note === row.added_note) {
+  if (!link && !current && !canParentNote(parent)) {
+    if (prior) notes.splice(position, 1);
     if (note) {
-      new NoteLinks(db).prepareEdit(String(link.note_key), data.note, note);
+      key = String(prior?.key || newKey(db));
+      new NoteLinks(db).prepareEdit(key, prior?.note, note);
+      notes.push({ ...prior, key, note });
+    }
+    if (prior || note) parent.notes = notes;
+    return note ? key : null;
+  }
+  if (prior) {
+    const priorKey = typeof prior.key === 'string' && prior.key || newKey(db);
+    const occupied = db.prepare('SELECT id FROM items WHERE id=? UNION ALL SELECT id FROM attachments WHERE id=?');
+    if (!occupied.get(priorKey, priorKey)) {
+      const { key: _key, ...legacy } = prior;
+      data = { ...legacy, itemType: 'note', parentItem: row.item_id };
+      key = insertCaptureItem(db, data, String(data.dateModified || parent.dateAdded || now), priorKey);
+      notes.splice(position, 1);
+      if (!notes.length) delete parent.notes;
+    }
+  }
+  if (data && data.itemType === 'note' && !data.deleted && data.parentItem === row.item_id && data.note === row.added_note) {
+    if (note) {
+      new NoteLinks(db).prepareEdit(key, data.note, note);
       data.note = note;
     } else data.deleted = 1;
     data.dateModified = now;
-    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?').run(
-      JSON.stringify(data),
-      now,
-      link.note_key,
-    );
-    if (note) key = link.note_key;
-  } else if (note) {
-    key = newKey(db);
-    db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(
-      key,
-      JSON.stringify({
-        itemType: 'note',
-        parentItem: row.item_id,
-        note,
-        dateAdded: now,
-        dateModified: now,
-      }),
-      now,
-    );
+    db.prepare('UPDATE items SET data=?,updated=?,version=version+1 WHERE id=?')
+      .run(JSON.stringify(data), now, key);
+  } else {
+    // Preserve independent edits to a previously captured note.
+    key = note ? insertCaptureItem(db, { itemType: 'note', parentItem: row.item_id, note }, now) : '';
   }
-  db.prepare('UPDATE connector_promoted_notes SET note_key=? WHERE session_id=? AND source=?').run(
-    key,
-    session,
-    row.source,
-  );
-  return true;
+  db.prepare(`INSERT INTO connector_promoted_notes(session_id,source,note_key) VALUES(?,?,?)
+    ON CONFLICT(session_id,source) DO UPDATE SET note_key=excluded.note_key`).run(session, row.source, note ? key : null);
+  return note ? key : null;
 }
 
-function init(db: DatabaseSync) {
+export function initializeConnector(db: DatabaseSync) {
   if (initialized.has(db)) return;
   ensureWebVersions(db);
-  db.exec(`
+  transaction(db, () => {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS connector_sessions (
       id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, target TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
       note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT (unixepoch())
@@ -167,12 +195,17 @@ function init(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS connector_items (
       session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
       item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, added_tags TEXT NOT NULL DEFAULT '[]',
-      added_note TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id, source)
+      added_note TEXT NOT NULL DEFAULT '', added_note_key TEXT, PRIMARY KEY(session_id, source)
     );
+    CREATE INDEX IF NOT EXISTS connector_items_by_item ON connector_items(item_id);
     CREATE TABLE IF NOT EXISTS connector_uploads (
       session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
       digest TEXT NOT NULL, attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
       PRIMARY KEY(session_id, source)
+    );
+    CREATE TABLE IF NOT EXISTS connector_link_captures(
+      session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
+      PRIMARY KEY(session_id,source)
     );
     CREATE TABLE IF NOT EXISTS connector_settings (id INTEGER PRIMARY KEY CHECK(id = 1), target TEXT NOT NULL);
     INSERT OR IGNORE INTO connector_settings VALUES (1, 'L1');
@@ -185,8 +218,10 @@ function init(db: DatabaseSync) {
         UNION ALL SELECT c.* FROM visible c JOIN active p ON c.parent_id=p.id
       ) SELECT * FROM active;
   `);
-  ensureMembershipOwnership(db);
-  ensurePromotedNotes(db);
+    ensureMembershipOwnership(db);
+    ensurePromotedNotes(db);
+    repairLegacyCaptures(db);
+  });
   initialized.add(db);
 }
 
@@ -252,12 +287,139 @@ function beginSession(db: DatabaseSync, id: string, fingerprint: string, destina
   return true;
 }
 
-function saveItem(db: DatabaseSync, session: Session, source: string | null, data: Fields) {
-  const key = newKey(db);
-  const captured = new Date().toISOString();
+function insertCaptureItem(db: DatabaseSync, data: Fields, captured: string, key = newKey(db)) {
   const metadata = { ...data, dateAdded: data.dateAdded || captured };
   if (data.accessDate === 'CURRENT_TIMESTAMP') Object.assign(metadata, { accessDate: captured });
   db.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(key, JSON.stringify(metadata), captured);
+  return key;
+}
+
+function capturedNote(value: unknown) {
+  const note = typeof value === 'string' ? { note: value } : value;
+  return isObject(note) && typeof note.note === 'string' ? note : undefined;
+}
+
+function linkedAttachment(value: unknown) {
+  if (!isObject(value) || (value.snapshot !== false && value.linkMode !== 'linked_url') ||
+      typeof value.url !== 'string' || !value.url.trim()) return undefined;
+  const title = typeof value.title === 'string' && value.title || 'Attachment';
+  const fields: Fields = { itemType: 'attachment', linkMode: 'linked_url', url: value.url, title };
+  for (const field of ['note', 'tags', 'relations', 'accessDate', 'dateAdded', 'dateModified']) {
+    if (field in value) fields[field] = value[field];
+  }
+  const contentType = value.contentType || value.mimeType;
+  if (typeof contentType === 'string' && contentType) fields.contentType = contentType;
+  return { attachment: value, data: fields };
+}
+
+function attachmentIdentity(parent: string, source: string) {
+  return JSON.stringify([parent, source]);
+}
+
+function saveLinkedAttachment(
+  db: DatabaseSync, link: NonNullable<ReturnType<typeof linkedAttachment>>, parent: string, date: string,
+  entries: { session: string; source: string }[],
+) {
+  const { attachment, data } = link;
+  const url = String(attachment.url);
+  const source = String(attachment.id || url);
+  const uploaded = db.prepare('SELECT 1 FROM connector_uploads WHERE session_id=? AND source=?');
+  // Preserve a payload already recorded for this source by an earlier release.
+  if (entries.some(entry => uploaded.get(entry.session, attachmentIdentity(entry.source, source)))) return false;
+  insertCaptureItem(db, { ...data, parentItem: parent }, date);
+  const remember = db.prepare('INSERT OR IGNORE INTO connector_link_captures VALUES(?,?)');
+  for (const entry of entries) {
+    remember.run(entry.session, attachmentIdentity(entry.source, source));
+    if (source !== url) remember.run(entry.session, attachmentIdentity(entry.source, url));
+  }
+  return true;
+}
+
+function repairLegacyCaptures(db: DatabaseSync) {
+  const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE name=?");
+  const moveReservation = table.get('zotero_desktop_keys')
+    ? db.prepare("UPDATE zotero_desktop_keys SET source=? WHERE kind='items' AND source=?") : undefined;
+  const reservationExists = moveReservation
+    ? db.prepare("SELECT 1 FROM zotero_desktop_keys WHERE kind='items' AND source=?") : undefined;
+  const moveBinding = table.get('zotero_sync_bindings')
+    ? db.prepare("UPDATE zotero_sync_bindings SET local=? WHERE kind='items' AND local=?") : undefined;
+  const bindingExists = moveBinding
+    ? db.prepare("SELECT 1 FROM zotero_sync_bindings WHERE kind='items' AND local=?") : undefined;
+  const existingEmbedded = db.prepare(`SELECT 1 FROM items i
+    WHERE EXISTS (SELECT 1 FROM json_each(i.data,'$.notes') j
+      WHERE CASE WHEN j.type='object' THEN json_extract(j.value,'$.key') END=?)
+      OR EXISTS (SELECT 1 FROM json_each(i.data,'$.annotations') j
+      WHERE CASE WHEN j.type='object' THEN json_extract(j.value,'$.key') END=?) LIMIT 1`);
+  const retired = db.prepare("SELECT 1 FROM web_deleted WHERE kind='items' AND key=?");
+  const sessions = db.prepare('SELECT session_id AS session,source FROM connector_items WHERE item_id=?');
+  const unbound = db.prepare(`SELECT c.session_id,c.source,c.added_note FROM connector_items c
+    WHERE c.item_id=? AND c.added_note<>'' AND c.added_note_key IS NULL
+      AND NOT EXISTS(SELECT 1 FROM connector_promoted_notes n WHERE n.session_id=c.session_id AND n.source=c.source)`);
+  const bind = db.prepare('UPDATE connector_items SET added_note_key=? WHERE session_id=? AND source=?');
+  const update = db.prepare('UPDATE items SET data=?,version=version+1 WHERE id=?');
+  const parents = db.prepare(`SELECT id,data,updated FROM items
+    WHERE json_type(data,'$.notes')='array' OR json_type(data,'$.attachments')='array'`).all();
+  for (const row of parents) {
+    const parent = String(row.id);
+    const item = JSON.parse(String(row.data));
+    let changed = false;
+    if (Array.isArray(item.notes)) {
+      const used = new Set(item.notes.filter(isObject).map((note: Fields) => note.key));
+      item.notes = item.notes.map((value: unknown, index: number) => {
+        const note = capturedNote(value);
+        if (!note || note.key) return value;
+        let key: string;
+        do { key = newKey(db); } while (used.has(key) || existingEmbedded.get(key, key) ||
+          reservationExists?.get(key) || bindingExists?.get(key) || retired.get(key));
+        used.add(key);
+        const legacy = parent + '/note/' + index;
+        moveReservation?.run(key, legacy);
+        moveBinding?.run(key, legacy);
+        changed = true;
+        return { ...note, key };
+      });
+      const available = item.notes.filter(isObject);
+      for (const session of unbound.all(parent)) {
+        const index = available.findLastIndex((note: Fields) => note.key && note.note === session.added_note);
+        if (index >= 0) bind.run(String(available.splice(index, 1)[0].key), session.session_id, session.source);
+      }
+    }
+    if (Array.isArray(item.attachments)) {
+      const entries = sessions.all(parent) as { session: string; source: string }[];
+      item.attachments = item.attachments.filter((value: unknown) => {
+        const link = linkedAttachment(value);
+        if (!link) return true;
+        const source = link.attachment.parentItem;
+        const matching = source ? entries.filter(entry => entry.source === String(source)) : entries;
+        const saved = saveLinkedAttachment(db, link, parent, String(row.updated), matching);
+        changed ||= saved;
+        return !saved;
+      });
+      if (!item.attachments.length) delete item.attachments;
+    }
+    if (changed) update.run(JSON.stringify(item), parent);
+  }
+}
+
+function saveItem(db: DatabaseSync, session: Session, source: string | null, data: Fields) {
+  const captured = new Date().toISOString();
+  const { notes, attachments, ...parent } = data;
+  const key = insertCaptureItem(db, parent, captured);
+  if (Array.isArray(notes)) {
+    for (const value of notes) {
+      const note = capturedNote(value);
+      if (!note) continue;
+      const { key: _key, version: _version, id: _id, collections: _collections, ...child } = note;
+      insertCaptureItem(db, { ...child, itemType: 'note', parentItem: key }, captured);
+    }
+  }
+  if (Array.isArray(attachments)) {
+    const entries = source === null ? [] : [{ session: session.id, source }];
+    for (const attachment of attachments) {
+      const link = linkedAttachment(attachment);
+      if (link) saveLinkedAttachment(db, link, key, captured, entries);
+    }
+  }
   // Child records inherit their parent’s collection and are not separate session targets.
   if (source === null) return key;
   db.prepare('INSERT INTO connector_items(session_id,source,item_id) VALUES(?,?,?)').run(
@@ -333,30 +495,7 @@ async function importCitations(req: Request, db: DatabaseSync) {
   }
 
   const destination = target(db);
-  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30000)]);
-  const endpoint = new URL('/import', process.env.TRANSLATION_SERVER_URL || 'http://127.0.0.1:1969');
-  let records: unknown;
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST', headers: { 'Content-Type': 'text/plain' }, body,
-      redirect: 'error', signal,
-    });
-    if (!response.ok) {
-      if (response.status === 413) throw new BadRequest('CITATION_FILE_TOO_LARGE', 413);
-      if ((await response.text()).includes('No suitable translators found')) {
-        throw new BadRequest('UNRECOGNIZED_CITATION_FILE', 422);
-      }
-      throw new BadRequest('CITATION_TRANSLATION_FAILED', 502);
-    }
-    records = await response.json();
-    signal.throwIfAborted();
-  } catch (error) {
-    if (error instanceof BadRequest) throw error;
-    throw new BadRequest('CITATION_TRANSLATOR_UNAVAILABLE', 503);
-  }
-  if (!Array.isArray(records)) throw new BadRequest('INVALID_TRANSLATOR_RESPONSE', 502);
-  if (!records.length) throw new BadRequest('NO_CITATIONS_FOUND', 422);
-  const items = records;
+  const items = await translateCitationText(body, req.signal);
   return transaction(db, () => {
     if (beginSession(db, sessionID, fingerprint, destination)) {
       if (destination !== rootTarget && !db.prepare('SELECT 1 FROM connector_destinations WHERE id=?').get(destination.slice(1))) {
@@ -441,21 +580,9 @@ function updateSession(db: DatabaseSync, data: Fields) {
       const retained = new Set(base.map(tagName));
       const addedTags = requestedTags.filter((tag) => !retained.has(tag) || peerTags.has(tag));
       if (previous.size || addedTags.length) item.tags = [...base, ...addedTags.filter(tag => !retained.has(tag)).map(tag => ({ tag }))];
-      if ((row.added_note || note) && !updatePromotedNote(db, id, row, note)) {
-        const notes: unknown[] = Array.isArray(item.notes) ? [...item.notes] : [];
-        const index = row.added_note
-          ? notes.findLastIndex((entry) =>
-            entry && typeof entry === 'object' && (entry as Fields).note === row.added_note
-          )
-          : -1;
-        const priorNote = index < 0 ? undefined : notes.splice(index, 1)[0] as Fields;
-        if (note) {
-          const key = String(priorNote?.key || newKey(db));
-          new NoteLinks(db).prepareEdit(key, priorNote?.note, note);
-          notes.push({ ...priorNote, key, note });
-        }
-        item.notes = notes;
-      }
+      const nextNote = note === s.note ? row.added_note : note;
+      const noteKey = nextNote === row.added_note ? row.added_note_key :
+        updateSessionNote(db, id, row, item, nextNote);
       const updated = JSON.stringify(item);
       if (original !== updated || dest !== s.target) {
         db.prepare('UPDATE items SET data=?, updated=?, version=version+1 WHERE id=?').run(
@@ -464,10 +591,11 @@ function updateSession(db: DatabaseSync, data: Fields) {
           item_id,
         );
       }
-      db.prepare('UPDATE connector_items SET owns_membership=?,added_tags=?,added_note=? WHERE session_id=? AND source=?').run(
+      db.prepare('UPDATE connector_items SET owns_membership=?,added_tags=?,added_note=?,added_note_key=? WHERE session_id=? AND source=?').run(
         ownsMembership,
         JSON.stringify(addedTags),
-        note,
+        nextNote,
+        noteKey,
         id,
         row.source,
       );
@@ -504,18 +632,19 @@ type Upload = {
   mime: string;
   bytes: Uint8Array;
 };
-function sourcePdfName(file: Upload) {
+function sourceFilename(file: Upload, extension: '.pdf' | '.epub') {
   try {
-    const basename = decodeURIComponent(new URL(file.url).pathname.split('/').pop() || '');
-    if (/\.pdf$/i.test(basename)) return decodedTitle(basename);
+    const basename = decodedTitle(decodeURIComponent(new URL(file.url).pathname.split('/').pop() || ''));
+    if (basename.toLowerCase().endsWith(extension)) return basename;
   } catch { /* Some translators supply a title without a file URL. */ }
-  return /\.pdf$/i.test(file.title) ? file.title : (file.title || 'Attachment') + '.pdf';
+  const title = file.title || 'Attachment';
+  return title.toLowerCase().endsWith(extension) ? title : title + extension;
 }
 function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
   if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
   if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
   const digest = hash(file.bytes);
-  const identity = JSON.stringify([file.parent, file.source]);
+  const identity = attachmentIdentity(file.parent, file.source);
   const suffix =
     ({ 'application/pdf': '.pdf', 'application/epub+zip': '.epub', 'text/html': '.html' } as Record<
       string,
@@ -551,6 +680,9 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         if (digest !== exists.digest) throw new BadRequest('ATTACHMENT_EXISTS', 409);
         return;
       }
+      if (db.prepare('SELECT 1 FROM connector_link_captures WHERE session_id=? AND source=?').get(file.session, identity)) {
+        return;
+      }
       const id = newKey(db);
       const path = 'files/' + randomUUID() + suffix;
       mkdirSync(join(dataDir, 'files'), { recursive: true });
@@ -560,10 +692,14 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       created = absolute;
       try {
         writeFileSync(fd, file.bytes);
+        fsyncSync(fd);
       } finally {
         closeSync(fd);
       }
-      const filename = file.mime === 'application/pdf' ? sourcePdfName(file) : name;
+      syncDirectory(join(dataDir, 'files'));
+      let filename = name;
+      if (file.mime === 'application/pdf') filename = sourceFilename(file, '.pdf');
+      if (file.mime === 'application/epub+zip') filename = sourceFilename(file, '.epub');
       db.prepare('INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?)').run(
         id,
         parent.item_id,
@@ -571,6 +707,9 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
         file.mime,
         path,
       );
+      if (file.mime === 'application/pdf') {
+        setWebFileHash(db, id, path, createHash('md5').update(file.bytes).digest('hex'));
+      }
       if (filename !== name) {
         db.prepare('INSERT INTO web_file_data(key,data) VALUES(?,?)').run(
           id,
@@ -643,7 +782,7 @@ function singleFile(db: DatabaseSync, dir: string, data: Fields) {
 export async function connector(request: Request, db: DatabaseSync, dataDir: string): Promise<Response> {
   const action = new URL(request.url).pathname.slice('/connector/'.length);
   try {
-    init(db);
+    initializeConnector(db);
     if (request.method === 'GET' && action === 'ping') {
       return new Response(serverName + ' connector server is available', { headers: connectorHeaders });
     }
@@ -686,7 +825,7 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
         return json({ error: 'UNSUPPORTED_CONNECTOR_METHOD' }, 404);
     }
   } catch (error) {
-    if (error instanceof BadRequest) return json({ error: error.message }, error.status);
+    if (error instanceof BadRequest || error instanceof CitationTranslationError) return json({ error: error.message }, error.status);
     throw error;
   }
 }
