@@ -103,6 +103,8 @@ assert.equal(archive.status, 200);
 assert.ok(Buffer.from(await archive.arrayBuffer()).includes(Buffer.from('Zotero/zotero.sqlite')));
 JS
 
+docker exec -i "$library" node --input-type=module < .github/scripts/verify-web-api.mjs
+
 docker run --rm --network "container:$translator" -e TRANSLATION_SERVER_URL \
   -v "$PWD:/src:ro" -w /src "$LIBRARY_IMAGE" \
   sh -ec 'node --test server/*.test.ts native-ui/tests/*.test.mjs connector/tests/*.test.mjs'

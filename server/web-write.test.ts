@@ -174,6 +174,47 @@ test('child attachments retain uploaded bytes on edit and trash, and remove mana
   }
 });
 
+test('annotations keep historical parents and accept new file parents permitted by Zotero', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'library-annotation-parent-'));
+  const db = openLibrary(dir);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const send = async (method: string, path: string, data: unknown) =>
+    (await webWrite(new Request('http://test/users/1/items' + path, {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+    }), db, dir))!;
+  const post = async (data: Record<string, unknown>[]) => {
+    const res = await send('POST', '', data);
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  assert.deepEqual((await post([
+    { key: 'ATTACH01', itemType: 'attachment', linkMode: 'linked_url', contentType: 'application/pdf' },
+    { key: 'ATTACH02', itemType: 'attachment', linkMode: 'imported_file', contentType: 'application/epub+zip' },
+    { key: 'ATTACH03', itemType: 'attachment', linkMode: 'imported_url', contentType: 'text/html' },
+    { key: 'ATTACH04', itemType: 'attachment', linkMode: 'imported_file', contentType: 'image/png' },
+    { key: 'ATTACH05', itemType: 'attachment', linkMode: 'imported_file', contentType: 'application/pdf' },
+  ])).failed, {});
+  const data = (parentItem: string, annotationType: string) => ({ itemType: 'annotation', parentItem, annotationType });
+  const batch = await post([
+    data('ATTACH01', 'highlight'), data('ATTACH02', 'highlight'), data('ATTACH02', 'ink'),
+    data('ATTACH03', 'note'), data('ATTACH04', 'image'), data('ATTACH05', 'image'),
+  ]);
+  assert.deepEqual(Object.keys(batch.success), ['1', '3', '5']);
+  assert.deepEqual(Object.values(batch.failed).map((v: {code: number}) => v.code), [400, 400, 400]);
+
+  db.prepare("INSERT INTO items(id,data,updated) VALUES('LEGACY01',?,'2026-01-01')")
+    .run(JSON.stringify(data('ATTACH01', 'highlight')));
+  const previous = objectVersion(db, 'items', 'LEGACY01');
+  assert.equal((await send('PATCH', '/LEGACY01', { version: previous, annotationComment: 'Edited' })).status, 204);
+  assert.equal((await send('PATCH', '/LEGACY01', {
+    version: objectVersion(db, 'items', 'LEGACY01'), parentItem: 'ATTACH04',
+  })).status, 400);
+  assert.equal(db.prepare("SELECT data->>'$.annotationComment' AS comment FROM items WHERE id='LEGACY01'").get()?.comment, 'Edited');
+});
+
 test('replacing source metadata preserves independent children and deleting a PDF retires its embedded highlights', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'library-legacy-children-'));
   const db = openLibrary(dir);

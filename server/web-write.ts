@@ -169,6 +169,20 @@ export function itemWrite(
       ? parentType === 'note'
       : ['note', 'attachment'].includes(String(data.itemType)) && ordinaryParent;
     if (!validParent) reject(400, 'Invalid parent item type');
+    if (data.itemType === 'annotation' && (original.itemType !== 'annotation' || original.parentItem !== parentKey)) {
+      let contentType = obj.data.contentType;
+      if (contentType === 'application/zip' &&
+          db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_zip_formats'").get()) {
+        // A verified archive can be the backing file for a readable Zotero attachment.
+        contentType = db.prepare('SELECT contentType FROM zotero_zip_formats WHERE id=? AND primaryPath IS NOT NULL')
+          .get(parentKey)?.contentType;
+      }
+      const textAnnotation = ['note', 'highlight', 'underline'].includes(String(data.annotationType));
+      if (obj.data.linkMode === 'linked_url' || (contentType !== 'application/pdf' &&
+          !(textAnnotation && ['application/epub+zip', 'text/html'].includes(String(contentType))))) {
+        reject(400, 'Invalid file attachment for this annotation type');
+      }
+    }
     if (Array.isArray(memberships) && memberships.length) {
       reject(400, 'Child items cannot be added to collections');
     }

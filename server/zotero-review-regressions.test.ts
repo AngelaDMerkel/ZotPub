@@ -142,7 +142,10 @@ test('a retrieved standalone Connector PDF retains its payload, annotations and 
 });
 test('note links remap the PDF key, highlight query and encoded annotation keys together', async (t) => {
   const f = fixture(t);
-  await f.write({ key: 'custom-pdf', itemType: 'attachment', linkMode: 'imported_file', filename: 'p.pdf' });
+  await f.write({
+    key: 'custom-pdf', itemType: 'attachment', linkMode: 'imported_file',
+    filename: 'p.pdf', contentType: 'application/pdf',
+  });
   await f.write({
     key: 'custom-ann',
     itemType: 'annotation',
@@ -1102,6 +1105,7 @@ test('a confirmed library applies a clean online merge and protects edits below 
         parentItem: a,
         linkMode: 'imported_file',
         filename: 'p.pdf',
+        contentType: 'application/pdf',
       });
       await f.first();
       await f.run();
