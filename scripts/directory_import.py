@@ -228,7 +228,7 @@ def plan(src, files, resolutions):
         kind = 'linked' if mode == 2 else 'webdav'
         spec = dict(name=name, relative=relative, mime=mime, key=key)
         if mode != 2 and expected in files:
-            paths = sorted(contents[key]) if is_snapshot(name, mime) or mime.lower() == 'application/pdf' else [expected]
+            paths = sorted(set(contents[key]) | {expected})
             needed.update({p: files[p] for p in paths})
             spec.update(source='stored', path=expected, parts=paths)
         elif key in resolutions:
@@ -342,7 +342,7 @@ def write_payload(root, spec, path):
             total = sum(p.stat().st_size for p in entries.values())
         elif spec['source'] == 'webdav':
             archive = stack.enter_context(zipfile.ZipFile(main))
-            if mime == 'application/pdf':
+            if not is_snapshot(name, mime):
                 try:
                     entries = pdf_bundle.members(archive, spec['relative'])
                 except pdf_bundle.MissingPrimary as exc:
@@ -357,11 +357,12 @@ def write_payload(root, spec, path):
             opener = archive.open
             total = sum(info.file_size for info in entries.values())
 
-        pdf_package = mime == 'application/pdf' and (len(entries) > 1 or spec['source'] == 'webdav')
-        if pdf_package or (len(entries) > 1 and is_snapshot(name, mime)):
+        working_package = not is_snapshot(name, mime) and (
+            len(entries) > 1 or mime == 'application/pdf' and spec['source'] == 'webdav')
+        if working_package or (len(entries) > 1 and is_snapshot(name, mime)):
             if total > MAX_BYTES or len(entries) > 100000:
                 raise Problem('invalid', 'Attachment bundle exceeds the import limit.')
-            if pdf_package:
+            if working_package:
                 package = path.with_suffix('.zip')
                 if spec['source'] == 'webdav':
                     with main.open('rb') as reader, package.open('xb') as dest:
@@ -372,10 +373,10 @@ def write_payload(root, spec, path):
                         expected = shared.snapshot_zip(dict(sorted(entries.items())), opener, dest, MAX_BYTES, escape_marker=True)
                     checks = pdf_bundle.split(package, spec['relative'], path)
                     if checks != expected:
-                        raise Problem('verification', 'PDF bundle contents differ for ' + key + '.')
+                        raise Problem('verification', 'Attachment bundle contents differ for ' + key + '.')
                 spec.update(bundleTemp=package, bundleSHA=digest_file(package),
                             bundleSignature=pdf_bundle.archive_signature(spec['relative'], checks))
-                return name, 'application/pdf', checks[spec['relative']]
+                return name, mime, checks[spec['relative']]
             with path.open('xb') as dest:
                 return name + '.zip', 'application/zip', pack_snapshot(entries, opener, dest)
         source = opener(entries[spec['relative']]) if entries else main.open('rb')
@@ -395,7 +396,7 @@ def prepare_files(root, attachments, records, needed, temp):
         expected = records[key]['storageHash']
         if (
             spec['source'] != 'stored'
-            and mime != 'application/zip'
+            and (mime != 'application/zip' or isinstance(original, str))
             and expected
             and re.fullmatch('[a-fA-F0-9]{32}', expected)
         ):
@@ -766,7 +767,7 @@ def compatible_bundle(dst, root, key, spec):
     if 'bundleTemp' not in spec:
         return True
     file = dst.execute('SELECT mime FROM attachments WHERE id=?', (key,)).fetchone()
-    if file and file[0].lower() != 'application/pdf':
+    if file and file[0].lower() != spec['mime'].lower():
         return False
     current = pdf_bundle.current_signature(dst, root, key)
     # A verified plain PDF can acquire the companions missing from older imports.
@@ -779,7 +780,7 @@ def retain_bundle(dst, root, key, spec):
     current = pdf_bundle.current_signature(dst, root, key)
     if current is not None:
         if current != spec['bundleSignature']:
-            raise Problem('verification', 'Merged sources contain different PDF companions for ' + key + '.')
+            raise Problem('verification', 'Merged sources contain different companions for ' + key + '.')
         return
     if digest_file(spec['bundleTemp']) != spec['bundleSHA']:
         raise Problem('verification', 'PDF bundle checksum verification failed for ' + key + '.')

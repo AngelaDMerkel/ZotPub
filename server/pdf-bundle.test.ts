@@ -214,6 +214,29 @@ test('sync includes a new NAS companion, holds a missing member and resumes afte
   assert.notDeepEqual(f.cloud.files.get(id), online);
 });
 
+test('a compressed EPUB with companion files syncs as an editable EPUB', async t => {
+  const f = fixture(t, true), id = 'BBBB2222', zip = join(f.dir, 'archive.zip'), primary = 'EPUB contents';
+  execFileSync('python3', ['-c',
+    'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("paper.epub",sys.argv[2]); z.writestr("data/notes.csv","1,2")',
+    zip, primary]);
+  f.cloud.compressed.add(id);
+  f.cloud.files.set(id, readFileSync(zip));
+  f.cloud.save(id, { itemType:'attachment', linkMode:'imported_file', contentType:'application/epub+zip', filename:'paper.epub',
+    md5:createHash('md5').update(primary).digest('hex') });
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  const file = f.db.prepare('SELECT mime,path FROM attachments WHERE id=?').get(id)!;
+  assert.equal(file.mime, 'application/epub+zip');
+  assert.equal(readFileSync(join(f.dir, String(file.path)), 'utf8'), primary);
+  const member = workingMember(f.db, id);
+  writeFileSync(join(f.dir, member), '3,4');
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.equal(f.cloud.bodyUploads, 1);
+  writeFileSync(zip, f.cloud.files.get(id)!);
+  assert.equal(execFileSync('python3', ['-c',
+    'import sys,zipfile; print(zipfile.ZipFile(sys.argv[1]).read("data/notes.csv").decode())', zip], {encoding:'utf8'}).trim(), '3,4');
+});
+
 test('cloud transfer preserves the original package when a PDF bundle layout cannot be materialized', async t => {
   const f = fixture(t, true), id = 'ATTACH22', zip = join(f.dir, 'cloud.zip'), primary = '%PDF-1.4 cloud primary';
   execFileSync('python3', ['-c',

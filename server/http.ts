@@ -179,7 +179,7 @@ async function attachment(req: IncomingMessage, res: ServerResponse, id: string,
     const abort = () => client.abort();
     res.once('close', abort);
     try {
-      const prepared = await bundlePayload(dataDir, path, bundle, client.signal);
+      const prepared = await bundlePayload(dataDir, path, bundle, client.signal, String(row.name));
       try {
         prepared.verify();
         const owner = db.prepare('SELECT path FROM attachments WHERE id=?').get(id);

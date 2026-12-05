@@ -487,7 +487,7 @@ def plan(db, root, key, index=None):
         extension = file_extension(source, original, mime)
         if len(extension.encode()) > 80:
             extension = ''
-        siblings = companion_names(db, root, key) if kind == 'application/pdf' else ()
+        siblings = companion_names(db, root, key)
         target = choose_path(db, root, key, source, year, stem, index, extension, siblings)
         if target == source:
             update_names(db, key, owner, source, target)

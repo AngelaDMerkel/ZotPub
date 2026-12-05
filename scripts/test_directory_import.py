@@ -55,6 +55,32 @@ class DirectoryImport(DesktopLibraryFixture):
             'resolutions': {},
         }
 
+    def test_epub_with_nested_data_is_one_editable_attachment_on_replay(self):
+        folder = self.source / 'storage' / 'BOOKFILE'
+        (folder / 'dataset').mkdir(parents=True)
+        (folder / 'paper.epub').write_bytes(b'original EPUB')
+        (folder / 'dataset/results.csv').write_bytes(b'1,2')
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(61,2,1,'BOOKFILE','2025-01-01','2025-01-02')")
+            db.execute("INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType) VALUES(61,1,'storage:paper.epub',0,'application/epub+zip')")
+        self.manifest.update(allowMissing=True, renameSourceFiles=False, files=[
+            {'path': p.relative_to(self.source).as_posix(), 'size': p.stat().st_size}
+            for p in self.source.rglob('*') if p.is_file()])
+        self.run_job('import')
+        current = self.dst.execute("SELECT mime,path FROM attachments WHERE id='BOOKFILE'").fetchone()
+        self.assertEqual(current[0], 'application/epub+zip')
+        self.assertEqual((self.data / current[1]).read_bytes(), b'original EPUB')
+        members = self.working_members(self.dst, 'BOOKFILE')
+        self.assertEqual(set(members), {'dataset/results.csv'})
+        (self.data / members['dataset/results.csv']).write_bytes(b'changed locally')
+        self.run_job('import')
+        self.assertEqual(self.working_members(self.dst, 'BOOKFILE'), members)
+        out = self.data / 'transport.zip'
+        engine.pdf_bundle.pack(self.dst, self.data, 'BOOKFILE', out)
+        with zipfile.ZipFile(out) as archive:
+            self.assertEqual(archive.read('dataset/results.csv'), b'changed locally')
+            self.assertEqual(archive.read('paper.epub'), b'original EPUB')
+
     def seed_legacy_library(self):
         # Historic import state: child metadata on the paper, managed snapshot with no item row.
         data = {'itemType': 'journalArticle', 'title': 'Research paper',
@@ -877,8 +903,8 @@ class DirectoryImport(DesktopLibraryFixture):
         engine.pdf_naming.set_setting(self.dst, True)
         self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
         renamed = path_of('ATTACH01')
-        self.assertTrue(renamed.startswith('files/2024/Smith'))
-        self.assertTrue(renamed.endswith(' - 2024 - Research paper.pdf'))
+        # Multiple candidate PDFs were imported together without a designated primary.
+        self.assertEqual(renamed, 'files/2024/paper.pdf')
         receipt = self.dst.execute(
             "SELECT path,sha256 FROM zotero_directory_files WHERE id='ATTACH01'"
         ).fetchone()
@@ -886,6 +912,9 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(self.run_job('import')['verified']['files'], 5)
 
     def test_batch_can_enable_naming_without_changing_library_default(self):
+        # The cited work has one eligible PDF. The other two attachments are standalone.
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID IN (3,6)')
         engine.pdf_naming.initialize(self.dst)
         engine.pdf_naming.set_setting(self.dst, False)
         self.manifest.update(renameSourceFiles=True, allowMissing=True)
@@ -1266,6 +1295,7 @@ class DirectoryImport(DesktopLibraryFixture):
 
         key = 'ATTACHAB'
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID IN (3,6)')
             db.executemany('UPDATE items SET key=? WHERE key=?',
                            [(key, 'ATTACH01'), ('PAPERABC', 'PAPER001'), ('ANNOTABC', 'ANNOT001')])
         (self.source / 'storage/ATTACH01').rename(self.source / 'storage' / key)
@@ -1459,7 +1489,7 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertFalse(engine.pdf_naming.drain(self.dst, self.data)['errors'])
         path, mime, original = self.dst.execute(
             "SELECT a.path,a.mime,b.primary_path FROM attachments a JOIN zotero_pdf_working b USING(id) WHERE a.id='ATTACH01'").fetchone()
-        self.assertTrue(path.startswith('files/2024/Smith'))
+        self.assertEqual(path, 'files/2024/paper.pdf')
         self.assertEqual(mime, 'application/pdf')
         self.assertEqual((self.data / path).read_bytes(), b'%PDF-local')
         self.assertEqual(original, 'nested/paper.pdf')

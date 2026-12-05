@@ -510,7 +510,7 @@ def read_plan(fd, token, items):
         plan = json.load(receipt)
     folder, targets = plan['directory'], plan['files']
     for slot, path in targets:
-        if (not re.fullmatch(r'[0-9]+', slot) or not (path == 'files/import-pdf-' + token + '.pdf'
+        if (not re.fullmatch(r'[0-9]+', slot) or not (path in ('files/import-pdf-' + token + '.pdf', 'files/import-attachment-' + token)
                 or path.startswith(('files/companions/' + token + '/', 'files/companions/.incoming-' + token + '/')))):
             raise ValueError('Invalid publication path')
         storage.safe_name(path)
@@ -975,7 +975,9 @@ def main():
         if not args.stage_dir:
             parser.error('--extract requires --stage-dir to support interruption recovery')
         token = checked_token(args.stage_dir)
-        target = 'files/import-pdf-' + token + '.pdf'
+        target = 'files/' + Path(dest).name
+        if target not in ('files/import-pdf-' + token + '.pdf', 'files/import-attachment-' + token):
+            parser.error('--extract output must match its registered stage')
         if Path(dest).parent.resolve(strict=True) / Path(dest).name != root / target:
             parser.error('--extract output must match its registered PDF stage')
         with database(root, readonly=True) as db:

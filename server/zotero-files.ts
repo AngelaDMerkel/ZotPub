@@ -581,12 +581,12 @@ async function download(
         await out.close();
       }
       if (compressed) {
-        const pdf = row.data.contentType === 'application/pdf' || !row.data.contentType && /\.pdf$/i.test(filename);
+        const document = !['text/html', 'application/xhtml+xml'].includes(row.data.contentType) && !/\.x?html?$/i.test(filename);
         try {
-          pkg = await snapshot(dest, filename, client.signal, pdf);
+          pkg = await snapshot(dest, filename, client.signal, document);
         } catch (error) {
           if (!priorMember || priorMember === filename || client.signal.aborted) throw error;
-          pkg = await snapshot(dest, priorMember, client.signal, pdf);
+          pkg = await snapshot(dest, priorMember, client.signal, document);
         }
       }
       const hash = md5.digest('hex');
@@ -598,9 +598,11 @@ async function download(
     }
     own(verifiedStamp);
     if (currentStamp(dest) !== verifiedStamp) throw new LocalSyncChange('The staged download changed.');
-    if (pkg && (row.data.contentType === 'application/pdf' || (!row.data.contentType && /\.pdf$/i.test(pkg.primary)))) {
+    const pdf = row.data.contentType === 'application/pdf' || !row.data.contentType && /\.pdf$/i.test(filename);
+    const snapshotFile = ['text/html', 'application/xhtml+xml'].includes(row.data.contentType) || /\.x?html?$/i.test(filename);
+    if (pkg && !snapshotFile) {
       const token = randomUUID();
-      pdfPart = 'files/import-pdf-' + token + '.pdf';
+      pdfPart = pdf ? 'files/import-pdf-' + token + '.pdf' : 'files/import-attachment-' + token;
       stage = 'files/companions/' + token;
       transaction(db, () => {
         verify();
@@ -636,7 +638,7 @@ async function download(
           id,
           parent,
           compressed && !pdfPart ? filename + '.zip' : filename,
-          pdfPart ? 'application/pdf' : compressed ? 'application/zip' : String(row.data.contentType || 'application/octet-stream'),
+          compressed && !pdfPart ? 'application/zip' : String(row.data.contentType || (pdf ? 'application/pdf' : 'application/octet-stream')),
           pdfPart ?? part,
         );
       if (pkg) {
@@ -850,7 +852,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           : file ? await digest(db, id, file, client.signal) : null;
         if (prepared && prepared.stamp !== cached?.stamp) db.prepare('INSERT OR REPLACE INTO zotero_sync_digests VALUES(?,?,?,?)')
           .run(id, prepared.stamp, prepared.primaryMd5, prepared.tree);
-        const pkg = bundle ? { primaryPath: bundle.primary_path, contentType: 'application/pdf' }
+        const pkg = bundle ? { primaryPath: bundle.primary_path, contentType: entity.data.contentType }
           : db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?').get(id);
         const filename = fileName(row.data.filename) ||
           (pkg?.primaryPath ? fileName(basename(String(pkg.primaryPath))) : null) || fileName(stored?.name);
