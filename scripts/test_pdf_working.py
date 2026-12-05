@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import pdf_bundle as bundle
@@ -200,6 +201,62 @@ with bundle.database(root) as db:
         with archive.open('rb') as source:
             result = bundle.install_members(self.root, 'REMOTE', source, 'nested/paper.pdf', token=token, primary_target=primary)
         return stage, self.root / primary, self.root / result['members'][0]['path']
+
+    def test_failed_metadata_commit_preserves_independently_edited_bundle_files(self):
+        archive = self.seed('PAPER', {'notes.txt': b'notes', 'image.png': b'original', 'clean.txt': b'scratch'})
+        token = bundle.stage_token('PAPER')
+        with self.assertRaisesRegex(RuntimeError, 'cancel commit'), self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.assertTrue(bundle.migrate_one(self.db, self.root, 'PAPER', token))
+            primary = self.root / self.db.execute("SELECT path FROM attachments WHERE id='PAPER'").fetchone()[0]
+            companion = self.files / 'companions' / token
+            primary.write_bytes(b'%PDF-edited')
+            (companion / 'notes.txt').write_bytes(b'edits')
+            replacement = self.root / 'replacement'
+            replacement.write_bytes(b'original')  # Identical bytes, a different file.
+            replacement.replace(companion / 'image.png')
+            raise RuntimeError('cancel commit')
+
+        self.assertIsNone(bundle.manifest(self.db, 'PAPER'))
+        bundle.recover_stages(self.db, self.root)
+        self.assertEqual(primary.read_bytes(), b'%PDF-edited')
+        self.assertEqual((companion / 'notes.txt').read_bytes(), b'edits')
+        self.assertEqual((companion / 'image.png').read_bytes(), b'original')
+        self.assertFalse((companion / 'clean.txt').exists())
+        self.assertTrue(archive.is_file())
+        self.assertFalse((self.root / bundle.stage_path(token)).exists())
+        self.assertEqual(bundle.migrate(self.db, self.root), 1)
+        self.assertEqual(primary.read_bytes(), b'%PDF-edited')
+        self.assertEqual((companion / 'notes.txt').read_bytes(), b'edits')
+
+    def test_old_journal_retains_linked_files_without_content_evidence(self):
+        token = 'old-receipt'
+        stage, primary, member = self.stage_download(token)
+        receipt = stage / 'receipt'
+        plan = json.loads(receipt.read_text())
+        plan['files'] = [target[:2] for target in plan['files']]
+        receipt.write_text(json.dumps(plan))
+        member.write_bytes(b'owner edit')
+        bundle.finish_stage(self.db, self.root, token)
+        self.assertEqual(member.read_bytes(), b'owner edit')
+        self.assertEqual(primary.read_bytes(), b'%PDF-source')
+        self.assertFalse(stage.exists())
+
+    def test_atomic_replacement_while_rollback_hashes_keeps_the_new_file(self):
+        token = 'replaced-during-check'
+        stage, primary, member = self.stage_download(token)
+        digest = bundle.storage.digest_stream
+        def replace_publication(reader):
+            value = digest(reader)
+            if os.path.samestat(os.fstat(reader.fileno()), member.stat()):
+                fresh = self.root / 'replacement'
+                fresh.write_bytes(b'outside edit')
+                fresh.replace(member)
+            return value
+        with patch.object(bundle.storage, 'digest_stream', side_effect=replace_publication):
+            bundle.finish_stage(self.db, self.root, token)
+        self.assertEqual(member.read_bytes(), b'outside edit')
+        self.assertFalse(primary.exists() or stage.exists())
 
     def test_remounted_stage_uses_live_hardlinks_for_ownership(self):
         token = 'cloud-intake'

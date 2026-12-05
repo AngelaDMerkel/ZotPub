@@ -515,16 +515,24 @@ def read_plan(fd, token, items):
         return None, []
     with read_stage_file(fd, 'receipt') as receipt:
         plan = json.load(receipt)
-    folder, targets = plan['directory'], plan['files']
-    for slot, path in targets:
+    targets = []
+    for entry in plan['files']:
+        if len(entry) == 2:  # Old journals have no evidence of the originally published bytes.
+            slot, path = entry
+            checksum = None
+        else:
+            slot, path, checksum = entry
+            if not re.fullmatch(r'[0-9a-f]{64}', checksum):
+                raise ValueError('Invalid publication checksum')
         if (not re.fullmatch(r'[0-9]+', slot) or not (path in ('files/import-pdf-' + token + '.pdf', 'files/import-attachment-' + token)
                 or path.startswith(('files/companions/' + token + '/', 'files/companions/.incoming-' + token + '/')))):
             raise ValueError('Invalid publication path')
         storage.safe_name(path)
-    return folder, targets
+        targets.append((slot, path, checksum))
+    return plan['directory'], targets
 
 
-def pinned_publication(root, fd, slot, path, *, unlink=False):
+def pinned_publication(root, fd, slot, path, *, unlink=False, checksum=None):
     """Compare live hardlinks in the current mount's identity namespace."""
     try:
         with pdf_naming.parent_fd(root, path) as (parent, basename):
@@ -533,8 +541,20 @@ def pinned_publication(root, fd, slot, path, *, unlink=False):
             if not stat.S_ISREG(pinned.st_mode) or not os.path.samestat(pinned, current):
                 return False
             if unlink:
-                os.unlink(basename, dir_fd=parent)
-                os.fsync(parent)
+                if checksum is None:
+                    print(f'Preserving {path}: the old publication journal has no checksum.', file=sys.stderr)
+                    return False
+                # The staging slot and public file share an inode. An editor can
+                # change both through the public path before SQLite rolls back.
+                before = stamp(pinned)
+                with read_stage_file(fd, slot) as reader:
+                    if (stamp(os.fstat(reader.fileno())) != before or pinned.st_size > MAX_BYTES
+                            or storage.digest_stream(reader) != checksum
+                            or stamp(os.stat(basename, dir_fd=parent, follow_symlinks=False)) != before):
+                        print(f'Preserving {path}: the file changed after publication.', file=sys.stderr)
+                        return False
+                    os.unlink(basename, dir_fd=parent)
+                    os.fsync(parent)
             return True
     except OSError as exc:
         if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
@@ -570,7 +590,7 @@ def verify_stage(root, fd, token, items):
         elif legacy:
             here = os.fstat(fd)
             if ((here.st_dev, here.st_ino) != tuple(map(int, legacy.groups()))
-                    and not any(pinned_publication(root, fd, slot, path) for slot, path in targets)):
+                    and not any(pinned_publication(root, fd, slot, path) for slot, path, _ in targets)):
                 raise UnverifiedStage(token, 'legacy mount identity changed and no published hardlink verifies the stage')
             # Verification must survive a second crash after the last published link is removed.
             os.link('owner', witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
@@ -595,7 +615,7 @@ def owns_companion_directory(root, fd, relative, folder, targets):
         if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
             raise
         return False
-    return any(path.startswith(relative + '/') and pinned_publication(root, fd, slot, path) for slot, path in targets)
+    return any(path.startswith(relative + '/') and pinned_publication(root, fd, slot, path) for slot, path, _ in targets)
 
 
 def finish_stage(db, root, token):
@@ -611,16 +631,16 @@ def finish_stage(db, root, token):
             items = set(os.listdir(fd))
             folder, targets = verify_stage(root, fd, token, items)
             private = 'files/companions/.incoming-' + token
-            directory = private if any(p.startswith(private + '/') for _, p in targets) else 'files/companions/' + token
+            directory = private if any(p.startswith(private + '/') for _, p, _ in targets) else 'files/companions/' + token
             owned_folder = owns_companion_directory(root, fd, directory, folder, targets)
         except UnverifiedStage:
             raise
         except (OSError, TypeError, KeyError, ValueError) as exc:
             raise UnverifiedStage(token, 'ownership or publication receipt could not be verified') from exc
-        for slot, path in targets:
+        for slot, path, checksum in targets:
             if referenced(db, path):
                 continue
-            pinned_publication(root, fd, slot, path, unlink=True)
+            pinned_publication(root, fd, slot, path, unlink=True, checksum=checksum)
             if owned_folder:
                 prune_companions(root, path, db)
         if owned_folder:
@@ -706,8 +726,6 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
                 slot = str(index)
                 sha, md5 = hashlib.sha256(), hashlib.md5()
                 path = primary_target if name == primary else parent + '/' + (physical_alias(name) if isolate else name)
-                if path:
-                    targets.append((slot, path))
                 dest = open_new(fd, slot) if path else contextlib.nullcontext()
                 with archive.open(info) as reader, dest as writer:
                     for chunk in iter(lambda: reader.read(1024 * 1024), b''):
@@ -720,6 +738,8 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
                         writer.flush()
                         os.fsync(writer.fileno())
                 checks[name] = sha.hexdigest()
+                if path:
+                    targets.append((slot, path, checks[name]))
                 if name == primary:
                     primary_md5 = md5.hexdigest()
                 else:
@@ -742,18 +762,15 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
             os.fsync(receipt.fileno())
         os.rename('pending', 'receipt', src_dir_fd=fd, dst_dir_fd=fd)
         os.fsync(fd)
-        expected = {entry['path']: entry['sha256'] for entry in companions}
-        if primary_target:
-            expected[primary_target] = result['sha256']
         stamps = {}
-        for slot, path in targets:
+        for slot, path, checksum in targets:
             with pdf_naming.parent_fd(root, path, create=True) as (directory, name):
                 os.link(slot, name, src_dir_fd=fd, dst_dir_fd=directory, follow_symlinks=False)
                 os.fsync(directory)
             with managed_reader(root, path) as reader:
                 info = os.fstat(reader.fileno())
                 if (not os.path.samestat(info, os.stat(slot, dir_fd=fd, follow_symlinks=False))
-                        or storage.digest_stream(reader) != expected[path]):
+                        or storage.digest_stream(reader) != checksum):
                     raise ValueError('Stored attachment member failed checksum verification.')
                 stamps[path] = stamp(info)
         if any(current_stamp(root, path) != expected for path, expected in stamps.items()):
