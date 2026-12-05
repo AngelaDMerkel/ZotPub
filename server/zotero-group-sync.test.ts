@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -92,6 +92,14 @@ test('group sync isolates metadata, file URLs, relations, key mappings, read-onl
 
   const run = async () => { sync.run(); await sync.settle(); };
   f.key.access.groups.all = { library: true };
+  unlinkSync(join(root,'files/sample.pdf'));
+  const transfers = f.requests.length;
+  await run();
+  assert.equal(readFileSync(join(root,'files/sample.pdf'),'utf8'),'%PDF group');
+  const repair = f.requests.slice(transfers);
+  assert.ok(repair.includes('GET /groups/19/items/GRPPDF22/file'));
+  assert.ok(repair.includes('GET /groups/19/items'));
+  assert.ok(!repair.some(request => request.includes('/users/') || request.startsWith('POST ')));
   await write({ key: 'custom-parent', title: 'Pending NAS edit' });
   f.cloud.save('REMETE22', { itemType: 'book', title: 'Allowed download' });
   const before = f.cloud.writes.length;

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { browserImport, fixture, python } from './test-support/zotero.ts';
+import { browserImport, fixture, mockZotero, python } from './test-support/zotero.ts';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { webWrite } from './web-write.ts';
@@ -303,12 +303,12 @@ test('older packaged documents keep their original companions when their cloud f
   assert.deepEqual(readFileSync(join(f.dir, 'files/original.zip')), zip);
 });
 
-test('a partially populated incoming PDF package preserves the complete NAS version as a sibling', async t => {
+test('omission alone retains registered NAS companions, while changed online contents preserve both versions', async t => {
   const f = fixture(t, true), id = 'FFFF2222', path = join(f.dir,'incoming.zip');
   const metadata = {itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf',
     md5:createHash('md5').update('pdf').digest('hex')};
-  function publish(complete: boolean) {
-    const entries = {'paper.pdf':'pdf','data.csv':'dataset', ...(complete ? {'supplement.epub':'book'} : {})};
+  function publish(complete: boolean, data = 'dataset') {
+    const entries = {'paper.pdf':'pdf','data.csv':data, ...(complete ? {'supplement.epub':'book'} : {})};
     execFileSync('python3', ['-c', 'import sys,json,zipfile; z=zipfile.ZipFile(sys.argv[1],"w");' +
       '[z.writestr(k,v) for k,v in json.loads(sys.argv[2]).items()]; z.close()', path, JSON.stringify(entries)]);
     f.cloud.save(id, metadata);
@@ -318,6 +318,13 @@ test('a partially populated incoming PDF package preserves the complete NAS vers
   publish(true);
   assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
   publish(false);
+  await f.restart();
+  const held = await f.run();
+  assert.match(held.detail,/online package omits registered companions: supplement.epub/);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_file_copies').get()?.n,0);
+  const original = f.db.prepare("SELECT path FROM zotero_pdf_members WHERE id=? AND member='supplement.epub'").get(id);
+  assert.equal(readFileSync(join(f.dir,String(original?.path)),'utf8'),'book');
+  publish(false,'new online dataset');
   await f.restart();
   const result = await f.run();
   assert.equal(result.phase,'Up to date',result.detail);
@@ -747,4 +754,175 @@ test('matching stored file downloads reuse verified NAS bytes while keeping anno
   assert.equal(files.length, 2);
   writeFileSync(files[0], 'revised PDF');
   assert.deepEqual(readFileSync(files[1]), pdf);
+});
+
+test('missing plain, wrapped, and HTML bundle files recover in place and upload a surviving edit', async t => {
+  const f = fixture(t,true);
+  const regular = 'AAAA2222', wrapped = 'BBBB2222', snapshot = 'CCCC2222';
+  const docx = transportZip({'word/document.xml':Buffer.from('original document')});
+  const blob = Buffer.from([0,255,9]), html = Buffer.from('<img src="figure.svg">');
+  const figure = Buffer.from('<svg/>'), notes = Buffer.from('draft');
+  function publish(key: string, filename: string, type: string, bytes: Buffer, members?: Record<string,Buffer>) {
+    f.cloud.save(key,{itemType:'attachment',linkMode:'imported_file',filename,contentType:type,
+      md5:createHash('md5').update(bytes).digest('hex'),mtime:22});
+    f.cloud.files.set(key,members ? transportZip(members) : bytes);
+    if (members) f.cloud.compressed.add(key);
+  }
+  publish(regular,'paper.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document',docx);
+  publish(wrapped,'binary','application/octet-stream',blob,{'data/binary':blob});
+  publish(snapshot,'index.html','text/html',html,{'index.html':html,'figure.svg':figure,'notes.txt':notes});
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  const path = (key: string) => join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)?.path));
+  const member = (name: string) => join(f.dir,String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=? AND member=?').get(snapshot,name)?.path));
+  const files = [path(regular),path(wrapped),path(snapshot),member('figure.svg')];
+  writeFileSync(member('notes.txt'),'edited locally');
+  for (const file of files) unlinkSync(file);
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  for (const [i, bytes] of [docx,blob,html,figure].entries()) assert.deepEqual(readFileSync(files[i]),bytes);
+  assert.equal(readFileSync(member('notes.txt'),'utf8'),'edited locally');
+  assert.equal(unpackTransport(f.cloud.files.get(snapshot)!)['notes.txt'],Buffer.from('edited locally').toString('base64'));
+  const uploads = f.cloud.bodyUploads, downloads = f.cloud.bodyDownloads;
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  assert.equal(f.cloud.bodyUploads,uploads);
+  assert.equal(f.cloud.bodyDownloads,downloads);
+});
+
+test('missing bytes hold their receipt when remote storage, its version, or known local bytes disagree', async t => {
+  const f = fixture(t,true), id = 'AAAA2222', name = 'dataset.dat', original = Buffer.from('verified');
+  const data = {itemType:'attachment',linkMode:'imported_file',filename:name,contentType:'application/octet-stream',
+    md5:createHash('md5').update(original).digest('hex'),mtime:1};
+  f.cloud.save(id,data);
+  f.cloud.files.set(id,original);
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  const relative = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)?.path);
+  const path = join(f.dir,relative);
+  const receipt = () => f.db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(id);
+  const agreed = receipt();
+  unlinkSync(path);
+  f.cloud.files.delete(id);
+  assert.match((await f.run()).detail,/NAS backup/);
+  f.cloud.files.set(id,Buffer.from('invalid replacement'));
+  await f.restart();
+  assert.match((await f.run()).detail,/NAS backup/);
+  assert.equal(existsSync(path),false);
+  f.cloud.files.set(id,original);
+  f.db.prepare('UPDATE zotero_sync_digests SET sha=? WHERE key=?').run(createHash('sha256').update('unpublished edit').digest('hex'),id);
+  await f.restart();
+  assert.match((await f.run()).detail,/NAS backup/);
+  f.db.prepare('DELETE FROM zotero_sync_digests WHERE key=?').run(id);
+  f.cloud.save(id,{...data,title:'changed record'});
+  await f.restart();
+  assert.match((await f.run()).detail,/NAS backup/);
+  assert.deepEqual(receipt(),agreed);
+  assert.equal(existsSync(path),false);
+  assert.equal(f.cloud.bodyUploads,0);
+});
+
+test('missing companion requires a NAS backup after an observed edit or a changed online ZIP', async t => {
+  const f = fixture(t,true), id = 'AAAA2222', html = Buffer.from('page'), name = 'page.htm';
+  const data = {itemType:'attachment',linkMode:'imported_url',filename:name,contentType:'text/html',
+    md5:createHash('md5').update(html).digest('hex')};
+  f.cloud.save(id,data);
+  f.cloud.compressed.add(id);
+  const archive = transportZip({[name]:html, 'pict.png':Buffer.from('picture'), 'keep.txt':Buffer.from('keep')});
+  f.cloud.files.set(id,archive);
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  const member = (name: string) => join(f.dir,String(f.db.prepare('SELECT path FROM zotero_pdf_members WHERE id=? AND member=?').get(id,name)?.path));
+  const path = member('pict.png'), survivor = member('keep.txt');
+  writeFileSync(path,'edited picture');
+  f.onResponse((url,init) => url.pathname.endsWith('/file') && init.method !== 'POST', () => {
+    throw new Error('The storage service is offline.');
+  });
+  assert.match((await f.run()).detail,/offline/);
+  unlinkSync(path);
+  await f.restart();
+  assert.match((await f.run()).detail,/NAS backup/);
+  assert.equal(existsSync(path),false);
+  f.cloud.files.set(id,transportZip({[name]:html, 'keep.txt':Buffer.from('changed')})); // Same item version and primary MD5
+  await f.restart();
+  assert.match((await f.run()).detail,/NAS backup/);
+  assert.equal(readFileSync(survivor,'utf8'),'keep');
+  assert.equal(f.cloud.bodyUploads,0);
+});
+
+test('a concurrent NAS occupant, revoked file access, or online Trash takes precedence over missing-file recovery', async t => {
+  const f = fixture(t,true), id = 'AAAA2222', parent = 'BBBB2222', bytes = Buffer.from('cloud');
+  f.cloud.save(parent,{itemType:'book',title:'parent'});
+  const data = {itemType:'attachment',parentItem:parent,linkMode:'imported_file',filename:'data.csv',contentType:'text/csv',
+    md5:createHash('md5').update(bytes).digest('hex')};
+  f.cloud.save(id,data);
+  f.cloud.files.set(id,bytes);
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  const path = join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(id)?.path));
+  unlinkSync(path);
+  f.onResponse(url => url.hostname === 'storage.example', () => writeFileSync(path,'concurrent local file',{flag:'wx'}));
+  await f.run();
+  assert.equal(readFileSync(path,'utf8'),'concurrent local file');
+  const uploads = f.cloud.bodyUploads;
+  unlinkSync(path);
+  await f.restart();
+  f.onResponse(url => url.hostname === 'storage.example', () => f.cloud.setFileAccess(false));
+  assert.match((await f.run()).detail,/NAS backup/);
+  assert.equal(existsSync(path),false);
+  f.cloud.setFileAccess(true);
+  await f.restart();
+  f.onResponse(url => url.hostname === 'storage.example', () => f.cloud.save(parent,{itemType:'book',title:'parent',deleted:1}));
+  await f.run();
+  assert.equal(existsSync(path),false);
+  await f.restart();
+  await f.run();
+  assert.equal(existsSync(path),false);
+  assert.equal(f.cloud.bodyUploads,uploads);
+});
+
+test('old raw transport ZIPs and separate legacy PDF archives recover their original bytes and paths', async t => {
+  const f = fixture(t,true), opaque = 'AAAA2222', legacy = 'BBBB2222';
+  const html = Buffer.from('page'), pdf = Buffer.from('pdf');
+  const pageArchive = transportZip({'index.html':html,'extra.txt':Buffer.from('extra')});
+  const pdfArchive = transportZip({'paper.pdf':pdf,'figure.svg':Buffer.from('figure')});
+  const row = f.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)');
+  const paths = ['files/original-page.zip','files/original.pdf','files/original-pdf.zip'];
+  const bytes = [pageArchive,pdf,pdfArchive];
+  paths.forEach((path,i) => writeFileSync(join(f.dir,path),bytes[i]));
+  await f.write({key:opaque,itemType:'attachment',linkMode:'imported_url',filename:'index.html',contentType:'text/html'});
+  row.run(opaque,opaque,'index.html.zip','application/zip',paths[0]);
+  f.db.exec('CREATE TABLE zotero_zip_formats(id TEXT PRIMARY KEY,primaryPath TEXT,contentType TEXT)');
+  f.db.prepare('INSERT INTO zotero_zip_formats VALUES(?,?,?)').run(opaque,'index.html','text/html');
+  await f.write({key:legacy,itemType:'attachment',linkMode:'imported_file',filename:'paper.pdf',contentType:'application/pdf'});
+  row.run(legacy,legacy,'paper.pdf','application/pdf',paths[1]);
+  f.db.prepare('INSERT INTO zotero_pdf_bundles VALUES(?,?,?,?,?)').run(legacy,'paper.pdf',paths[2],
+    createHash('sha256').update(pdfArchive).digest('hex'),createHash('md5').update(pdf).digest('hex'));
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  const uploads = f.cloud.bodyUploads;
+  paths.forEach(path => unlinkSync(join(f.dir,path)));
+  await f.restart();
+  assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
+  paths.forEach((path,i) => assert.deepEqual(readFileSync(join(f.dir,path)),bytes[i]));
+  assert.equal(f.cloud.bodyUploads,uploads);
+});
+
+test('upload quota preserves an edited NAS file while another attachment recovers from storage', async t => {
+  const cloud = mockZotero(), source = cloud.fetcher;
+  const edited = 'AAAA2222', missing = 'BBBB2222', original = Buffer.from('common bytes');
+  cloud.fetcher = (input, init) => new URL(String(input)).pathname.endsWith('/' + edited + '/file') && init?.method === 'POST'
+    ? Promise.resolve(new Response(null,{status:413})) : source(input,init);
+  const f = fixture(t,true,86400000,cloud);
+  for (const key of [edited,missing]) {
+    cloud.save(key,{itemType:'attachment',linkMode:'imported_file',filename:key + '.bin',contentType:'application/octet-stream',
+      md5:createHash('md5').update(original).digest('hex')});
+    cloud.files.set(key,original);
+  }
+  assert.equal((await f.first()).phase,'Up to date',f.svc.status.detail);
+  const path = (key: string) => join(f.dir,String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)?.path));
+  writeFileSync(path(edited),'pending upload');
+  unlinkSync(path(missing));
+  assert.match((await f.run()).detail,/quota/);
+  assert.equal(readFileSync(path(edited),'utf8'),'pending upload');
+  assert.deepEqual(readFileSync(path(missing)),original);
+  assert.deepEqual(cloud.files.get(edited),original);
+  assert.equal(cloud.bodyUploads,0);
 });

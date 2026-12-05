@@ -1,4 +1,4 @@
-import { bundlePayload, discardBundleStage, extractBundle, inspectBundle, pdfBundle, placeCompanions, queueBundleRemoval, remoteBundleTree, type BundleDigest, type ExtractedBundle } from './pdf-bundle.ts';
+import { bundlePayload, discardBundleStage, extractBundle, inspectBundle, MissingCompanionError, inspectMissingFiles, restoreMissingFiles, pdfBundle, placeCompanions, queueBundleRemoval, remoteBundleTree, type BundleDigest, type ExtractedBundle, type PdfBundle, type MissingFiles } from './pdf-bundle.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type BigIntStats,
@@ -28,6 +28,7 @@ import { objectVersion, setWebFileHash } from './web-versions.ts';
 import { hasPendingFileWrites } from './strict-duplicates.ts';
 import {
   CloudError,
+  validKey,
   type Fields,
   type Progress,
   type RemoteLibrary,
@@ -42,6 +43,7 @@ const snapshotScript = fileURLToPath(new URL('../scripts/sync_snapshot.py', impo
 const fileLimit = 1024 ** 3;
 export class PreservedFileCopies extends LocalSyncChange {}
 class PendingBrowserUpload extends RetryMergeError {}
+class RecoveryNeedsBackup extends Error {}
 export { currentStamp } from './managed-files.ts';
 async function openManaged(file: string) {
   try {
@@ -104,6 +106,9 @@ function schema(db: DatabaseSync) {
     `CREATE TABLE IF NOT EXISTS zotero_sync_files(key TEXT PRIMARY KEY,md5 TEXT NOT NULL,sha TEXT NOT NULL,mtime INTEGER,format TEXT,version INTEGER,archiveMD5 TEXT,archiveRevision INTEGER);
     CREATE TABLE IF NOT EXISTS zotero_sync_digests(key TEXT PRIMARY KEY,stamp TEXT NOT NULL,md5 TEXT NOT NULL,sha TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_primary_hashes(key TEXT PRIMARY KEY,sha TEXT NOT NULL,member TEXT NOT NULL,md5 TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS zotero_sync_member_hashes(
+      id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,source TEXT NOT NULL,member TEXT NOT NULL,
+      observed TEXT NOT NULL,agreed TEXT,PRIMARY KEY(id,member));
     CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);
     CREATE TABLE IF NOT EXISTS zotero_sync_file_conflicts(key TEXT PRIMARY KEY,local TEXT,remote TEXT,choice TEXT);
     CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primaryPath TEXT,contentType TEXT);`,
@@ -470,26 +475,29 @@ async function inspectIfStored(client: ZoteroClient, row: RemoteObject, legacySH
 
 // A new wire checksum may represent a recompression of the same working files.
 // Retain the bounded, verified body for this pass in case it is also needed for a pull.
-async function cacheRemoteArchive(
+async function cacheRemoteFile(
   client: ZoteroClient, row: RemoteObject, storage: InspectedFile, scratch: string,
 ) {
-  const path = join(scratch, 'remote.zip');
+  if (storage.bodyPath) return storage.bodyPath;
+  const path = join(scratch, 'remote');
   const source = storage.redirect ? { response: storage.redirect, ...storage } : await storageFile(client, row);
-  if (!source.compressed || source.md5 && source.md5 !== storage.md5) {
+  if (source.compressed !== storage.compressed || source.md5 && source.md5 !== storage.md5) {
     await source.response.body?.cancel();
     throw new CloudError(412, 'The online attachment changed.');
   }
-  const hash = createHash('md5');
+  const hash = createHash('md5'), strong = createHash('sha256');
   let bytes = 0;
   await pipeline(await fileBody(client, source.response, row.key), new Transform({
     transform(chunk, _, done) {
       bytes += chunk.length;
       if (bytes > fileLimit) return done(new Error('Attachment exceeds the 1 GiB transfer limit.'));
       hash.update(chunk);
+      strong.update(chunk);
       done(null, chunk);
     },
   }), createWriteStream(path, {flags:'wx', mode:0o600}), { signal: client.signal });
   if (hash.digest('hex') !== storage.md5) throw new Error('Attachment checksum mismatch for ' + row.key + '.');
+  storage.sha = strong.digest('hex');
   storage.bodyPath = path;
   return path;
 }
@@ -498,7 +506,7 @@ async function inspectRemoteBundle(
   client: ZoteroClient, row: RemoteObject, storage: InspectedFile, filename: string,
   primary: string, scratch: string,
 ) {
-  const path = await cacheRemoteArchive(client, row, storage, scratch);
+  const path = await cacheRemoteFile(client, row, storage, scratch);
   let pkg;
   try { pkg = await snapshot(path, filename, client.signal); }
   catch (error) {
@@ -507,7 +515,128 @@ async function inspectRemoteBundle(
   }
   if (pkg.md5 !== row.data.md5) throw new Error('Primary checksum mismatch for ' + row.key + '.');
   const logical = dirname(pkg.primary) === dirname(primary) && basename(pkg.primary) === filename ? primary : pkg.primary;
-  return remoteBundleTree(path, pkg.primary, logical, client.signal);
+  return { ...await remoteBundleTree(path, pkg.primary, logical, client.signal), primary: pkg.primary };
+}
+
+type WorkingBundle = Extract<PdfBundle, {kind:'working'}>;
+
+function memberHashes(db: DatabaseSync, bundle: WorkingBundle) {
+  const rows = db.prepare('SELECT member,observed,agreed FROM zotero_sync_member_hashes WHERE id=? AND source=?')
+    .all(bundle.id, bundle.source_sha256);
+  return new Map(rows.map(row => [String(row.member).normalize(), row]));
+}
+
+// Keep evidence of measured NAS edits even when an upload is refused or interrupted.
+// Intake hashes describe the initial working directory, which can outlive many later edits.
+function observeMembers(db: DatabaseSync, bundle: WorkingBundle, hashes: Map<string,string>) {
+  const save = db.prepare(`INSERT INTO zotero_sync_member_hashes VALUES(?,?,?,?,NULL)
+    ON CONFLICT(id,member) DO UPDATE SET observed=excluded.observed,source=excluded.source,
+    agreed=CASE WHEN source=excluded.source THEN agreed END
+    WHERE source<>excluded.source OR observed<>excluded.observed`);
+  transaction(db, () => {
+    for (const [member, sha] of hashes) save.run(bundle.id,bundle.source_sha256,member,sha);
+  });
+}
+
+async function verifyRecoveryAccess(client: ZoteroClient, row: RemoteObject, storage: InspectedFile) {
+  // A signed URL can keep working after a key loses access or an attachment is
+  // trashed. Recheck the API scope, the storage object, and the active ancestry.
+  await client.identify(client.userID);
+  if (!client.filesEnabled) throw new Error('The paired Zotero key cannot read this file.');
+  const current = await inspectIfStored(client,row);
+  if (!current || current.compressed !== storage.compressed || current.md5 !== storage.md5) {
+    throw new Error('The verified Zotero Storage object changed.');
+  }
+  let key = row.key, libraryVersion: string | null = null;
+  const seen = new Set<string>();
+  while (key) {
+    if (!validKey(key) || seen.has(key)) throw new Error('The attachment has invalid online ancestry.');
+    // The single-item endpoint's version header belongs to that item. A
+    // filtered list supplies the shared library revision across ancestry reads.
+    const response = await client.request('/items?includeTrashed=1&itemKey=' + key);
+    const version = response.headers.get('Last-Modified-Version');
+    const rows = await response.json();
+    const item = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
+    if (!version || libraryVersion !== null && version !== libraryVersion ||
+        item?.key !== key || item.data?.key !== key || item.data.deleted ||
+        key === row.key && (item.version !== row.version || item.data.md5 !== row.data.md5)) {
+      throw new CloudError(412, 'The online attachment or its parent changed while restoring files.');
+    }
+    seen.add(key);
+    libraryVersion = version;
+    key = item.data.parentItem;
+  }
+}
+
+async function recoverMissingFiles(db: DatabaseSync, dir: string, client: ZoteroClient, row: RemoteObject,
+  plan: MissingFiles, bundle: PdfBundle | undefined, knownHash: unknown, previous: FileReceipt | undefined,
+  verify: () => void) {
+  const paths = plan.missing.map(m => m.path).join(', ');
+  const primaryMissing = plan.missing.some(m => m.member === null);
+  const cached = db.prepare('SELECT md5,sha FROM zotero_sync_digests WHERE key=?').get(plan.key);
+  const mismatch = () => new Error('The last verified checksums do not match.');
+  let scratch: string | undefined;
+  try {
+    verify();
+    if (!previous || !(previous.format === 'plain' || isArchive(previous.format)) ||
+        previous.version !== row.version || previous.md5 !== row.data.md5 ||
+        previous.mtime !== (Number(row.data.mtime) || null) || !/^[a-f0-9]{32}$/.test(previous.md5) ||
+        primaryMissing && knownHash && knownHash !== previous.md5) throw mismatch();
+    const storage = await inspectIfStored(client,row);
+    if (!storage) throw new Error('The paired Zotero library has no stored file.');
+    if (storage.compressed !== isArchive(previous.format) ||
+        storage.md5 !== (storage.compressed ? previous.archiveMD5 : previous.md5)) throw mismatch();
+    scratch = await mkdtemp(join(tmpdir(), 'zotpub-repair-'));
+    const path = await cacheRemoteFile(client,row,storage,scratch);
+    let source = {path, md5:storage.md5, archivePrimary:undefined as string | undefined};
+    if (bundle) {
+      if (!storage.compressed || !plan.primaryMember) throw mismatch();
+      const archive = await inspectRemoteBundle(client,row,storage,fileName(row.data.filename) || basename(plan.primaryMember),
+        plan.primaryMember,scratch);
+      source.archivePrimary = archive.primary;
+      if (bundle.kind === 'working') {
+        const baseline = previous.sha === bundle.source_sha256 ? bundle.source_tree : previous.sha;
+        if (archive.tree !== baseline) throw mismatch();
+        const observed = memberHashes(db,bundle);
+        const intake = new Map(bundle.members.map(m => [m.member.normalize(),m.sha256]));
+        const candidate = new Map(Object.entries(archive.hashes).map(([name,sha]) => [name.normalize(),sha]));
+        for (const {member} of plan.missing) {
+          const name = (member ?? bundle.primary_path).normalize();
+          const observation = observed.get(name);
+          const sha = observation?.observed ?? intake.get(name);
+          if (!candidate.has(name) || sha !== undefined && sha !== candidate.get(name)) throw mismatch();
+          // Earlier releases only saved the whole-tree digest. With a divergent
+          // tree we can attribute the primary by MD5, but cannot locate a companion edit.
+          if (!observation && cached && cached.sha !== baseline && (member !== null || cached.md5 !== previous.md5)) {
+            throw mismatch();
+          }
+          if (member === null && !observation && !knownHash && bundle.source_tree !== baseline) throw mismatch();
+        }
+      } else if (plan.missing.some(m => m.member === '') && storage.sha !== bundle.sha256 ||
+          primaryMissing && cached && cached.md5 !== previous.md5) throw mismatch();
+    } else {
+      let sha = storage.sha;
+      if (previous.format === 'wrapped') {
+        const output = join(scratch,'document'), name = fileName(row.data.filename);
+        if (!name) throw mismatch();
+        const single = JSON.parse((await execute('python3',[snapshotScript,'--single',path,name,output],
+          {signal:client.signal,env:{PATH:process.env.PATH,PYTHONDONTWRITEBYTECODE:'1'}})).stdout);
+        if (!single.single || single.md5 !== previous.md5) throw mismatch();
+        source = {path:output, md5:single.md5, archivePrimary:undefined};
+        sha = (await digest(db,plan.key,output,client.signal,false)).sha;
+      }
+      if (sha !== previous.sha || cached && cached.sha !== sha) throw mismatch();
+    }
+    verify();
+    await restoreMissingFiles(db,dir,plan,source,client.signal,verify,() => verifyRecoveryAccess(client,row,storage));
+  } catch (error) {
+    if (client.signal.aborted || error instanceof RetryMergeError || error instanceof LocalSyncChange ||
+        error instanceof CloudError && [412,429].includes(error.status)) throw error;
+    throw new RecoveryNeedsBackup('Restore ' + paths + ' from a NAS backup. ' +
+      (error instanceof Error ? error.message : 'No verified Zotero Storage copy is accessible.'));
+  } finally {
+    if (scratch) await rm(scratch,{recursive:true,force:true});
+  }
 }
 
 async function download(
@@ -643,6 +772,7 @@ async function download(
       if (before) {
         if (replaced.primary) queueFileRemoval(db, dir, String(before.path), replaced.primary);
         queueBundleRemoval(db, dir, id, replaced.members ?? new Map());
+        db.prepare('DELETE FROM zotero_sync_member_hashes WHERE id=?').run(id);
         db.prepare('DELETE FROM zotero_pdf_working WHERE id=?').run(id);
         db.prepare('DELETE FROM zotero_pdf_bundles WHERE id=?').run(id);
       }
@@ -674,6 +804,8 @@ async function download(
           db.prepare('INSERT INTO zotero_pdf_directories VALUES(?,?) ON CONFLICT(id) DO NOTHING').run(id, extracted.directory!);
           const insert = db.prepare('INSERT INTO zotero_pdf_members(id,member,path,sha256) VALUES(?,?,?,?)');
           for (const m of members) insert.run(id, m.member, m.path, m.sha256);
+          const receipt = db.prepare('INSERT INTO zotero_sync_member_hashes VALUES(?,?,?,?,?)');
+          for (const [member,sha] of incoming!.hashes!) receipt.run(id,source_sha256,member,sha,options.copy ? null : sha);
           db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
         } else {
           db.prepare('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)').run(
@@ -728,7 +860,7 @@ async function download(
   }
 }
 
-function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, key: string, blocked?: Set<string>) {
+export function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, key: string, blocked?: Set<string>) {
   const item = items.get(key)?.data;
   if (
     item?.itemType !== 'attachment' ||
@@ -736,9 +868,10 @@ function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, key: str
   ) return false;
   const seen = new Set<string>();
   while (key) {
-    if (items.get(key)?.data.deleted || blocked?.has(key) || seen.has(key)) return false;
+    const data = items.get(key)?.data;
+    if (!data || data.deleted || blocked?.has(key) || seen.has(key)) return false;
     seen.add(key);
-    key = items.get(key)?.data.parentItem;
+    key = data.parentItem;
   }
   return true;
 }
@@ -894,6 +1027,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
       }
     }
     for (const [i, row] of files.entries()) {
+      if (!client.filesEnabled) break; // The paired key may have lost access during a recovery.
       revision.check();
       const id = keys.local('items', row.key);
       const entity = localItems.get(id);
@@ -915,20 +1049,32 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
-        const attachmentLink = remote.items.get(row.data.parentItem)?.links?.attachment?.href;
-        const designated = typeof attachmentLink === 'string' &&
-          attachmentLink.split('?')[0].endsWith('/items/' + row.key);
-        const recordRole = () => {
-          if (designated && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pdf_naming_roles'").get()) {
-            db.prepare(`INSERT INTO pdf_naming_roles(id,declared) VALUES(?,1)
-              ON CONFLICT(id) DO UPDATE SET declared=1 WHERE declared IS NOT 1`).run(id);
-          }
-        };
-        if (stored) recordRole();
         const bundle = pdfBundle(db, id, dir);
-        if (bundle && !file) throw new Error('The primary attachment file is missing for ' + id);
+        const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key) as
+          | FileReceipt
+          | undefined;
         const cached = bundle && db.prepare('SELECT stamp,md5,sha FROM zotero_sync_digests WHERE key=?').get(id) as BundleDigest | undefined;
-        const prepared = bundle && file ? await inspectBundle(dir, file, bundle, client.signal, cached) : undefined;
+        let prepared: Awaited<ReturnType<typeof inspectBundle>> | undefined;
+        if (bundle && file) {
+          try { prepared = await inspectBundle(dir,file,bundle,client.signal,cached); }
+          catch (error) {
+            if (!(error instanceof MissingCompanionError)) throw error;
+          }
+        }
+        if (stored && (!file || bundle && !prepared)) {
+          const missing = await inspectMissingFiles(db,dir,id,client.signal);
+          if (!missing) throw new LocalSyncChange('The unavailable attachment paths changed during inspection.');
+          const verifyRecord = () => {
+            revision.check();
+            if (hasPendingFileWrites(db,[id])) throw new PendingBrowserUpload('Waiting for a Web Library file replacement.');
+            if (objectVersion(db,'items',id) !== version) throw new LocalSyncChange('The NAS attachment changed.');
+          };
+          report('Restoring missing files',i,files.length);
+          await recoverMissingFiles(db,dir,client,row,missing,bundle,stored.knownHash,previous,verifyRecord);
+          file = existingManagedFile(dir,String(stored.path));
+          if (bundle) prepared = await inspectBundle(dir,file,bundle,client.signal);
+        }
+        if (bundle?.kind === 'working' && prepared?.hashes) observeMembers(db,bundle,prepared.hashes);
         const info = file && prepared
           ? { info: lstatSync(file, {bigint:true}), stamp: prepared.primaryStamp, md5: prepared.primaryMd5, sha: prepared.tree }
           : file ? await digest(db, id, file, client.signal) : null;
@@ -948,9 +1094,6 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
           ? row.data.md5
           : null;
-        const previous = db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(row.key) as
-          | FileReceipt
-          | undefined;
         // Old receipts store the source ZIP digest. The verified intake manifest
         // identifies its equivalent logical contents even after either local file was edited.
         const baseline = bundle?.kind === 'working' && previous?.sha === bundle.source_sha256
@@ -958,7 +1101,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const localChanged = !!previous && baseline !== info?.sha;
         const time = Number(row.data.mtime) || null;
         const timeChanged = !!previous && previous.mtime !== time;
-        const save = (mtime: number | null, version: number | null, archiveMD5: string | null) =>
+        const save = (mtime: number | null, version: number | null, archiveMD5: string | null) => {
           db.prepare(
             'INSERT OR REPLACE INTO zotero_sync_files(key,md5,sha,mtime,format,version,archiveMD5,archiveRevision) VALUES(?,?,?,?,?,?,?,?)',
           ).run(
@@ -971,6 +1114,10 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
             archiveMD5,
             archiveMD5 ? libraryVersion : null,
           );
+          if (bundle?.kind === 'working') db.prepare(
+            'UPDATE zotero_sync_member_hashes SET agreed=observed WHERE id=? AND source=? AND agreed IS NOT observed',
+          ).run(id,bundle.source_sha256);
+        };
         const verify = () => {
           revision.check();
           prepared?.verify();
@@ -1015,7 +1162,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           ? (storage.compressed ? storage.md5 : null)
           : previous?.archiveMD5 ?? null;
         const matchesLegacy = !!storage?.sha && storage.sha === previous?.sha;
-        let remoteTree: string | undefined, remoteMembers: string[] | undefined;
+        let remoteTree: string | undefined, remoteMembers: string[] | undefined, remoteHashes: Record<string,string> | undefined;
         if (bundle?.kind === 'working' && compressed && remoteArchiveMD5) {
           if (remoteArchiveMD5 === bundle.source_md5 && (!previous || previous.archiveMD5 === remoteArchiveMD5 || !storage)) {
             remoteTree = bundle.source_tree;
@@ -1023,7 +1170,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           else if (previous?.format === 'working' && previous.archiveMD5 === remoteArchiveMD5) remoteTree = previous.sha;
           else if (storage) {
             remoteScratch = await mkdtemp(join(tmpdir(), 'zotpub-remote-'));
-            ({ tree: remoteTree, companions: remoteMembers } =
+            ({ tree: remoteTree, companions: remoteMembers, hashes: remoteHashes } =
               await inspectRemoteBundle(client, row, storage, filename, bundle.primary_path, remoteScratch));
             verify();
           }
@@ -1033,7 +1180,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         let wrapped = compressed && previous?.format === 'wrapped' && previous.md5 === remoteHash && previous.archiveMD5 === remoteArchiveMD5;
         if (ordinary && compressed && storage && (!wrapped || !file)) {
           remoteScratch = await mkdtemp(join(tmpdir(), 'zotpub-remote-'));
-          const archivePath = await cacheRemoteArchive(client, row, storage, remoteScratch);
+          const archivePath = await cacheRemoteFile(client, row, storage, remoteScratch);
           const output = join(remoteScratch, 'document');
           const result = JSON.parse((await execute('python3', [snapshotScript, '--single', archivePath, filename, output],
             { signal: client.signal, env: { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1' } })).stdout);
@@ -1077,6 +1224,20 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           const names = remoteMembers && new Set(remoteMembers.map(name => name.normalize('NFC')));
           const discardsCompanions = hasCompanions && (!compressed || remoteChanged && !!names &&
             bundle?.kind === 'working' && bundle.members.some(m => !names.has(m.member.normalize('NFC'))));
+          if (discardsCompanions && !missingStorage && previous?.md5 === remoteHash && bundle?.kind === 'working') {
+            const observed = memberHashes(db,bundle);
+            const intake = new Map(bundle.members.map(m => [m.member.normalize(),m.sha256]));
+            const onlyOmissions = !compressed || !!remoteMembers && !!remoteHashes && remoteMembers.every(member => {
+              const name = member.normalize();
+              const agreed = observed.get(name)?.agreed ?? (baseline === bundle.source_tree ? intake.get(name) : undefined);
+              return agreed !== undefined && remoteHashes![member] === agreed;
+            });
+            if (onlyOmissions) {
+              const missing = bundle.members.filter(m => !names?.has(m.member.normalize())).map(m => m.member);
+              throw new Error('The online package omits registered companions: ' + missing.join(', ') +
+                '. The NAS files and their recorded paths were retained.');
+            }
+          }
           const both = !missingStorage && !expand && file && remoteHash &&
             (!previous || (localChanged && remoteChanged) || discardsCompanions);
           const pull = !missingStorage && (expand || !file || both ||
@@ -1104,7 +1265,6 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               storage ?? undefined,
               {beforeReplace: both ? preserveLocal : undefined},
             );
-            recordRole();
           } else {
             if (quota) continue;
             report('Uploading files', i, files.length);
@@ -1200,7 +1360,9 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           throw err;
         }
         if (err instanceof CloudError && err.status === 413) quota = true;
-        problems.push(row.key + ': ' + (err instanceof Error ? err.message : 'Attachment transfer failed.'));
+        const problem = row.key + ': ' + (err instanceof Error ? err.message : 'Attachment transfer failed.');
+        if (err instanceof RecoveryNeedsBackup) problems.unshift(problem);
+        else problems.push(problem);
       } finally {
         if (remoteScratch) await rm(remoteScratch, { recursive: true, force: true });
       }
