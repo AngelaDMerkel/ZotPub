@@ -2,9 +2,9 @@ import type { TestContext } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { openLibrary } from '../library.ts';
 import { webWrite } from '../web-write.ts';
@@ -283,4 +283,36 @@ export function python(name: string, args: string[]) {
     encoding: 'utf8',
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
   });
+}
+
+export async function browserImport(
+  f: ReturnType<typeof fixture>,
+  source: string,
+  renameSourceFiles: boolean,
+  deduplicateImports: boolean,
+  afterScan?: () => Promise<void>,
+) {
+  const manifest = join(f.dir, 'manifest.json'), report = join(f.dir, 'report.json');
+  const files = readdirSync(source, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map(
+    (e) => {
+      const path = join(e.parentPath, e.name);
+      return { path: relative(source, path), size: statSync(path).size };
+    },
+  );
+  const options = { files, resolutions: {}, allowMissing: true, renameSourceFiles, deduplicateImports };
+  writeFileSync(manifest, JSON.stringify(options));
+  const args = ['--data', f.dir, '--source', source, '--manifest', manifest, '--report', report];
+  python('directory_import.py', ['scan', ...args]);
+  const reviewed = JSON.parse(readFileSync(report, 'utf8')).duplicates;
+  if (afterScan) await afterScan();
+  writeFileSync(
+    manifest,
+    JSON.stringify({
+      ...options,
+      duplicateReview: Object.fromEntries(
+        reviewed.map((r: any) => [r.key, { target: r.target, fields: Object.keys(r.fields) }]),
+      ),
+    }),
+  );
+  python('directory_import.py', ['import', ...args]);
 }

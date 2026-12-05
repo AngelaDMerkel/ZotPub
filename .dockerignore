@@ -5,7 +5,9 @@
 !server/**
 server/*.test.ts
 !scripts/
-!scripts/import_zotero.py
+!scripts/desktop_data.py
+!scripts/sync_snapshot.py
+!scripts/zotero_sync_review.py
 !scripts/directory_import.py
 !scripts/pdf_naming.py
 !scripts/import_duplicates.py

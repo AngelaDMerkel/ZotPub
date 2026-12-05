@@ -2,12 +2,11 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import type { IncomingMessage } from 'node:http';
 import { webUpload, webUploadContent } from './web-upload.ts';
@@ -15,7 +14,7 @@ import { automaticMerges } from './automatic-merge.ts';
 import { mergeItems } from './item-merge.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { webEntity } from './web-read.ts';
-import { fixture, python } from './test-support/zotero.ts';
+import { browserImport, fixture, python } from './test-support/zotero.ts';
 
 const paper = 'AAAA2222', pdf = 'BBBB2222', annotation = 'CCCC2222';
 const original = 'source.pdf', bytes = Buffer.from('first PDF');
@@ -89,7 +88,7 @@ async function success(f: Fixture) {
   return s;
 }
 
-// These interleavings use the production naming process and import engines.
+// These interleavings use the production naming process and browser import worker.
 // The controlled boundary is an HTTP response from the test Zotero account.
 test('renaming after Zotero has accepted a metadata batch does not create a filename conflict', async (t) => {
   const { f, naming } = await namedLibrary(t, false);
@@ -176,41 +175,9 @@ function desktopCopy(source: Fixture) {
   python('export_zotero.py', ['--data', source.dir, '--output', copy]);
   return copy;
 }
-async function browserImport(
-  f: Fixture,
-  source: string,
-  renameSourceFiles: boolean,
-  deduplicateImports: boolean,
-  afterScan?: () => Promise<void>,
-) {
-  const manifest = join(f.dir, 'manifest.json'), report = join(f.dir, 'report.json');
-  const files = readdirSync(source, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map(
-    (e) => {
-      const path = join(e.parentPath, e.name);
-      return { path: relative(source, path), size: statSync(path).size };
-    },
-  );
-  const options = { files, resolutions: {}, allowMissing: true, renameSourceFiles, deduplicateImports };
-  writeFileSync(manifest, JSON.stringify(options));
-  const args = ['--data', f.dir, '--source', source, '--manifest', manifest, '--report', report];
-  python('directory_import.py', ['scan', ...args]);
-  const reviewed = JSON.parse(readFileSync(report, 'utf8')).duplicates;
-  if (afterScan) await afterScan();
-  writeFileSync(
-    manifest,
-    JSON.stringify({
-      ...options,
-      duplicateReview: Object.fromEntries(
-        reviewed.map((r: any) => [r.key, { target: r.target, fields: Object.keys(r.fields) }]),
-      ),
-    }),
-  );
-  python('directory_import.py', ['import', ...args]);
-}
-
-for (const method of ['mounted', 'browser']) {
+for (const repeat of [false, true]) {
   test(
-    method + ' import commits during a metadata upload and preserves both the NAS import and the online edit',
+    'browser import during metadata upload preserves both edits, repeated import: ' + repeat,
     async (t) => {
       const f = fixture(t), desktop = fixture(t);
       await f.write({ key: paper, itemType: 'book', title: 'Coast', DOI: '10.1234/coast' });
@@ -231,9 +198,9 @@ for (const method of ['mounted', 'browser']) {
         note: 'Imported note',
       });
       const copy = desktopCopy(desktop);
-      f.onResponse(isMetadata, () => {
-        if (method === 'mounted') python('import_zotero.py', ['--source', copy, '--data', f.dir]);
-        else return browserImport(f, copy, false, true);
+      f.onResponse(isMetadata, async () => {
+        await browserImport(f, copy, false, true);
+        if (repeat) await browserImport(f, copy, false, true);
       });
       await f.run();
       await f.restart();
@@ -288,50 +255,24 @@ async function until(check: () => boolean) {
   }
 }
 
-test('mounted import holds sync between metadata commit and file publication, then background sync resumes', async (t) => {
-  const f = fixture(t, true, 25), desktop = fixture(t);
+test('an older worker holding the transfer lock during upgrade still blocks sync until its bytes are published', async (t) => {
+  const f = fixture(t, true, 25);
   await f.first();
-  await addPaper(desktop);
-  const copy = desktopCopy(desktop);
-  const scripts = fileURLToPath(new URL('../scripts', import.meta.url));
-  // Pause inside the real mounted import, with its coordination lock still held.
-  const importer = spawn('python3', [
-    '-u',
-    '-c',
-    [
-      'import sys',
-      'sys.path.insert(0,sys.argv.pop(1))',
-      'import import_zotero as imp',
-      'copy_files=imp.copy_files',
-      'def paused(*args,**kwargs):',
-      '    print("metadata committed",flush=True)',
-      '    sys.stdin.readline()',
-      '    return copy_files(*args,**kwargs)',
-      'imp.copy_files=paused',
-      'imp.main()',
-    ].join('\n'),
-    scripts,
-    '--source',
-    copy,
-    '--data',
-    f.dir,
-  ], { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
-  const exited = once(importer, 'exit');
+  // Model the on-disk state of a worker started by the previous image.
+  // The new image has no entry point for creating this legacy import.
+  const barrier = new DatabaseSync(join(f.dir, '.mounted-import-upgrade.sqlite'));
+  barrier.exec('BEGIN EXCLUSIVE');
   try {
-    const [message] = await Promise.race([
-      once(importer.stdout, 'data'),
-      exited.then(([code]) => {
-        throw new Error('Import exited before file publication: ' + code);
-      }),
-    ]);
-    assert.match(String(message), /metadata committed/);
+    await addPaper(f);
+    const path = stored(f).path, staged = join(f.dir, 'unpublished.pdf');
+    renameSync(path, staged);
     await f.run();
     assert.equal(f.svc.status.phase, 'Waiting to sync');
     assert.equal(f.cloud.writes.length, 0);
     assert.equal(f.cloud.storageCalls, 0);
+    renameSync(staged, path);
   } finally {
-    importer.stdin.end('\n');
-    assert.equal((await exited)[0], 0);
+    barrier.close();
   }
   await until(() => f.svc.status.phase === 'Up to date' && f.cloud.files.has(pdf));
   sameAttachment(f, bytes);

@@ -302,7 +302,7 @@ function removeItems(db: DatabaseSync, keys: Iterable<string>, dataDir: string) 
 }
 
 function removeEmbeddedChildren(db: DatabaseSync, index: ReturnType<typeof currentIndex>, removed: Set<string>) {
-  // A mounted import can keep a highlight on the source row while the API
+  // An existing library can keep a highlight on the source row while the API
   // parents it to the PDF. Remove unkeyed highlights too, and leave siblings alone.
   const hosts = db.prepare(`SELECT id,data,updated FROM items WHERE json_type(data,'$.notes')='array'
     OR json_type(data,'$.annotations')='array'`).all();

@@ -70,7 +70,7 @@ When an item has been permanently removed on one side, sync can retain its count
 
 ### Imports and filename changes during sync
 
-A mounted Desktop import holds sync while it publishes its records and files. A reviewed browser import uses the deduplication and naming choices saved with that job. If either importer changes the library during a transfer, ZotPub checks the new library revision and reconciles the outstanding work. It keeps track of writes that Zotero has already accepted, including successful items in a partially rejected batch.
+A reviewed browser import uses the deduplication and naming choices saved with that job. If the import changes the library during a transfer, ZotPub checks the new library revision and reconciles the outstanding work. It keeps track of writes that Zotero has already accepted, including successful items in a partially rejected batch.
 
 Enabling **Rename Source Files** can change the filename on an attachment record. Sync sends the updated filename as metadata. A rename alone uses no additional file transfer. Disabling renaming keeps existing paths. If a file is renamed or replaced during upload, sync verifies the open file and its contents before registering the upload. A browser PDF replacement can finish before sync publishes another version of the same attachment. If both copies changed, including while file sync was off, ZotPub keeps both versions for review.
 
@@ -123,19 +123,6 @@ In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to ide
 **Deduplicate Imports** is a library-wide setting, enabled by default. A matching Zotero key, a previously matched or merged reference, or a unique normalized DOI of the same item type identifies a shared record. The importer keeps its populated citation fields and adds new notes, missing citation fields, creators, tags, and collections. Previously imported notes keep their local edits. If several existing references share a DOI, the incoming record and its children are skipped and reported until a unique match can be made. The import review shows a duplicate count and the downloaded report identifies each match. For records imported before metadata receipts existed, the first reimport establishes a baseline and preserves local removals. Turning the setting off allows distinct keys with the same DOI to import separately; known Zotero keys and prior matches still retain their identities. A scan uses the same setting through transfer and retries.
 
 The service stages jobs in `directory-imports/` under the library data directory, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata; multi-file webpage snapshots are stored as ZIPs.
-
-## Import from a NAS-mounted copy
-
-Quit Zotero and copy the complete personal data directory to a NAS-local import directory. Mount this copy read-only. Start the service once to initialize `/data/library.sqlite`. The importer preserves original keys and copies available stored files into managed storage.
-
-```sh
-docker compose run --rm --no-deps \
-  -v /absolute/nas/import-copy:/import:ro \
-  -v /absolute/nas/webdav/zotero:/webdav:ro \
-  library python3 scripts/import_zotero.py --source /import --data /data --webdav-dir /webdav
-```
-
-Omit the WebDAV mount and `--webdav-dir` when all files are in Zotero's `storage/`. For an HTTPS WebDAV service, use `--webdav-url https://host/dav/zotero/`; this must be the directory containing Zotero's keyed ZIP files. Pass `-e WEBDAV_USERNAME -e WEBDAV_PASSWORD` to Compose if authentication is required. A rerun can fill missing attachments while preserving NAS edits. Review the import counts and any skipped keys. Group libraries and linked files outside the source directory need separate handling. The importer reads WebDAV archives. Ongoing changes live on the NAS. Mounted imports inherit **Deduplicate Imports**. The existing `--duplicates skip` and `--duplicates fill-missing` flags are explicit overrides for the older metadata policies.
 
 ## Export to Zotero Desktop
 

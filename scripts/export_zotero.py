@@ -18,7 +18,7 @@ import zipfile
 
 from desktop_export_data import DesktopLibrary, read_records, reserve_desktop_keys
 from directory_import import MAX_BYTES
-from import_zotero import TYPE_DATES, bounded_copy, safe_name, source_date_values
+from desktop_data import TYPE_DATES, bounded_copy, safe_name, source_date_values
 from pdf_naming import clean_component, has_table, parent_fd
 
 TEMPLATE = Path(__file__).with_name('desktop-template.sqlite.gz')

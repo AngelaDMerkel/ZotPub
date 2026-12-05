@@ -1,5 +1,4 @@
 """Exercise the native catalog, both NAS item representations, and attached file packaging."""
-import argparse
 import contextlib
 import gzip
 import errno
@@ -18,9 +17,8 @@ import zipfile
 from desktop_export_data import desktop_keys, multipart_date
 from export_zotero import TEMPLATE, export_library, publish_zip, rename_new
 import directory_import
-import import_zotero
-from import_zotero import record_zip_format
-from test_import_zotero import TARGET
+from desktop_data import record_zip_format
+from desktop_test_fixture import TARGET
 
 
 def seed(root):
@@ -394,7 +392,7 @@ class DesktopExportTest(unittest.TestCase):
                 JOIN fieldsCombined USING(fieldID) WHERE key='CASEKEEP' AND fieldName='dateDecided'""").fetchone()
             self.assertEqual(chosen, dates[1][1])
 
-    def test_both_importers_preserve_edits_to_individual_native_date_fields(self):
+    def test_web_import_preserves_edits_to_individual_native_date_fields(self):
         source = self.root / 'source'
         source.mkdir()
         original = source / 'zotero.sqlite'
@@ -406,37 +404,32 @@ class DesktopExportTest(unittest.TestCase):
             for field, value in [('filingDate', filing), ('issueDate', issued)]:
                 value_id = db.execute('INSERT INTO itemDataValues(value) VALUES(?)', (value,)).lastrowid
                 db.execute('INSERT INTO itemData SELECT 1,fieldID,? FROM fields WHERE fieldName=?', (value_id,field))
-        for mode in ('mounted', 'browser'):
-            with self.subTest(mode=mode):
-                nas = self.root/mode
-                nas.mkdir()
-                with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
-                    db.executescript(TARGET)
-                def import_source():
-                    if mode == 'mounted':
-                        return import_zotero.run(argparse.Namespace(source=source, data=nas, webdav_dir=None,
-                                                                   webdav_url=None, max_file_mib=4))
-                    return directory_import.execute('import', source, nas, {
-                        'files': [{'path':'zotero.sqlite','size':original.stat().st_size}], 'resolutions': {}})
+        nas = self.root/'browser'
+        nas.mkdir()
+        with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+            db.executescript(TARGET)
+        def import_source():
+            return directory_import.execute('import', source, nas, {
+                'files': [{'path':'zotero.sqlite','size':original.stat().st_size}], 'resolutions': {}})
 
+        import_source()
+        for i, text in enumerate(('2024-03-15 (online first)', '2024-03-15 March 15, 2024')):
+            with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db, db:
+                db.execute("""UPDATE items SET data=json_set(data,'$.filingDate',?),version=version+1
+                    WHERE id='PATENTAB'""", (text,))
+                if i == 1:
+                    db.execute('DROP TABLE zotero_source_dates')  # upgrade a previously edited library
+            if i == 1:
                 import_source()
-                for i, text in enumerate(('2024-03-15 (online first)', '2024-03-15 March 15, 2024')):
-                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db, db:
-                        db.execute("""UPDATE items SET data=json_set(data,'$.filingDate',?),version=version+1
-                            WHERE id='PATENTAB'""", (text,))
-                        if i == 1:
-                            db.execute('DROP TABLE zotero_source_dates')  # upgrade a previously edited library
-                    if i == 1:
-                        import_source()
-                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
-                        baseline = db.execute("SELECT fields FROM zotero_source_dates WHERE id='PATENTAB'").fetchone()
-                        self.assertEqual(json.loads(baseline[0]), {'filingDate':filing, 'issueDate':issued})
-                    out = self.root/f'{mode}-{i}'
-                    export_library(nas,out)
-                    with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
-                        dates = dict(db.execute("""SELECT fieldName,value FROM itemData JOIN itemDataValues USING(valueID)
-                            JOIN fieldsCombined USING(fieldID) WHERE fieldName IN ('issueDate','filingDate')"""))
-                    self.assertEqual(dates, {'filingDate':'2024-03-15 '+text,'issueDate':issued})
+            with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+                baseline = db.execute("SELECT fields FROM zotero_source_dates WHERE id='PATENTAB'").fetchone()
+                self.assertEqual(json.loads(baseline[0]), {'filingDate':filing, 'issueDate':issued})
+            out = self.root/f'export-{i}'
+            export_library(nas,out)
+            with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+                dates = dict(db.execute("""SELECT fieldName,value FROM itemData JOIN itemDataValues USING(valueID)
+                    JOIN fieldsCombined USING(fieldID) WHERE fieldName IN ('issueDate','filingDate')"""))
+            self.assertEqual(dates, {'filingDate':'2024-03-15 '+text,'issueDate':issued})
 
     def test_edited_date_on_a_legacy_import_is_exported_as_entered(self):
         text = '2024-03-15 (online first)'

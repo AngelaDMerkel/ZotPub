@@ -17,7 +17,7 @@ import tempfile
 import unicodedata
 import zipfile
 
-import import_zotero as shared
+import desktop_data as shared
 import import_duplicates as duplicates
 import pdf_naming
 
@@ -296,7 +296,7 @@ def annotation_fields(src, id_):
 
 
 def item_metadata(src, row, file):
-    data = shared.metadata(src, row, False, include_children=False)
+    data = shared.metadata(src, row)
     if row['parent']:
         data['parentItem'] = row['parent']
     if row['itemType'] == 'annotation':
@@ -323,7 +323,7 @@ def pack_snapshot(entries, opener, writer):
     # Hash each member as it is copied, then independently read back the resulting ZIP.
     if len(entries) > 100000:
         raise Problem('invalid', 'A snapshot contains too many files.')
-    return shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES, record_hashes=True)
+    return shared.snapshot_zip(dict(sorted(entries.items())), opener, writer, MAX_BYTES)
 
 
 def write_payload(root, spec, handle):
@@ -695,7 +695,7 @@ def managed_digest(dst, root, key, relative, *, missing_ok=False):
         raise Problem('verification', 'Managed file bytes are missing for ' + key + '.')
     actual = digest_file(dest)
     initial = dst.execute('SELECT path,sha256 FROM zotero_directory_files WHERE id=?', (key,)).fetchone()
-    # Both importers use content-addressed filenames, including legacy imports with no receipt.
+    # A content-addressed filename can verify an older import with no checksum receipt.
     legacy_hash = re.fullmatch(
         'files/import-' + re.escape(key) + '-([0-9a-f]{64})(?:-[0-9a-f]{32})?', relative
     )

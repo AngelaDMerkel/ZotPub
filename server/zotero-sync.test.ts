@@ -1,6 +1,6 @@
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { fixture, python } from './test-support/zotero.ts';
+import { browserImport, fixture, python } from './test-support/zotero.ts';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -138,7 +138,7 @@ test('a Desktop library imported after syncing remembers a unique DOI match acro
   const copy = join(desktop.dir, 'Desktop');
   python('export_zotero.py', ['--data', desktop.dir, '--output', copy]);
   for (let i = 0; i < 2; i++) {
-    python('import_zotero.py', ['--data', f.dir, '--source', copy]);
+    await browserImport(f, copy, false, true);
     const state = await f.run();
     assert.equal(state.phase, 'Up to date', state.detail);
   }

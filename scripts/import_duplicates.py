@@ -228,7 +228,7 @@ class MatchIndex:
         # Desktop citation URIs identify their source account. Keep other libraries' links intact.
         return note_redirects(targets, owners)
 
-    def plan(self, references, *, details=True, history=None):
+    def plan(self, references, *, history=None):
         self.desktop = {}
         self.incoming = defaultdict(set)
         self.deleted_predecessors = set()
@@ -270,9 +270,9 @@ class MatchIndex:
                 identifier = doi(data.get('DOI'))
                 if identifier and self.refs.get(target) == kind and self.ref_doi.get(target, identifier) == identifier:
                     self.dois[kind, identifier].add(target)
-        return {k: match for k, data in references.items() if (match := self.match(k, data, details=details))}
+        return {k: match for k, data in references.items() if (match := self.match(k, data))}
 
-    def match(self, key, incoming, *, details=True):
+    def match(self, key, incoming):
         kind = incoming['itemType']
         if kind in CHILD_TYPES or incoming.get('parentItem'):
             return None
@@ -316,12 +316,10 @@ class MatchIndex:
         elif self.refs[target] == kind or reason in ('previous', 'merge') or (
             reason == 'key' and key in self.tracked
         ):
-            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0]) if details else {}
+            local = json.loads(self.db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()[0])
         else:
             return None
         baseline = key in self.legacy
-        if not details:
-            return dict(key=key, target=target, reason=reason, baseline=baseline)
         fields = {} if baseline else metadata_delta(self.db, incoming, local, key, target, self.enabled)
         return dict(key=key, target=target, reason=reason, title=local.get('title') or target,
                     incomingTitle=incoming.get('title') or key, baseline=baseline,
@@ -785,36 +783,13 @@ def add_file_metadata(db, key, data, incoming, redirects, addition, stored_flags
         data['tags'] = tags
 
 
-def source_note_seen(db, key, note, owners):
-    flags = [link_owner(m) in owners for m in qualified_links(note)]
-    receipts = {scalar_receipt('note', note), attachment_note_receipt(note, flags)}
-    return not receipts.isdisjoint(previous(db, key, 'attachment-note'))
-
-
-def pending_file_metadata(db, key, target, incoming, owners):
-    note = incoming.get('note')
-    if note and not source_note_seen(db, key, note, owners):
-        return True
-    tags = {identity('tags', tag) for tag in incoming.get('tags', [])}
-    if tags - {v.casefold() for v in previous(db, key, 'tags')}:
-        return True
-    scalars = previous(db, key, 'scalars')
-    missing = [f for f in ('url','accessDate','rights') if incoming.get(f) and scalar_receipt(f, incoming[f]) not in scalars]
-    if missing:
-        row = db.execute("""SELECT i.data,f.data FROM attachments a LEFT JOIN items i ON i.id=a.id
-            LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?""", (target,)).fetchone()
-        local = {k: v for raw in row or () for k, v in json.loads(raw or '{}').items()}
-        return any(not local.get(f) or local[f] == incoming[f] for f in missing)
-    return False
-
-
 def baseline_file(db, key, incoming, redirects, owners):
     flags = [link_owner(m) in owners for m in qualified_links(incoming.get('note'))]
     add_file_metadata(db, key, {}, incoming, redirects, flags, [])
     remember(db, key, 'attachment-baseline', ['1'])
 
 
-def remember_file(db, key, target, *contributions, redirects=None, initial_copy=False, owners=frozenset({'1'})):
+def remember_file(db, key, target, *contributions, redirects=None, owners=frozenset({'1'})):
     """Keep the survivor's identity and record replacement provenance for later snapshots."""
     if key == target:
         tracked = db.execute("SELECT 1 FROM zotero_imported WHERE kind='attachment' AND id=?", (key,)).fetchone()
@@ -855,12 +830,8 @@ def remember_file(db, key, target, *contributions, redirects=None, initial_copy=
         remember(db, target, 'note-accounts', previous(db, key, 'note-accounts'))
     if data.get('note') != original.get('note'):
         save_note_flags(db, target, data['note'], flags)
-    if initial_copy:
-        source = contributions[-1]
-        data.update(dateAdded=source['dateAdded'], dateModified=source['dateModified'])
     if data != original:
-        if not initial_copy:
-            data['dateModified'] = modification_time()
+        data['dateModified'] = modification_time()
         if row:
             data['dateAdded'] = data.get('dateAdded') or row[1]
         encoded = encode_merged(data, 'attachment')

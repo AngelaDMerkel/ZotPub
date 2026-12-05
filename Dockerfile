@@ -7,7 +7,7 @@ FROM node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY server/ ./server/
-COPY scripts/import_zotero.py scripts/sync_snapshot.py scripts/zotero_sync_review.py scripts/import_duplicates.py scripts/directory_import.py scripts/pdf_naming.py scripts/export_zotero.py scripts/desktop_export_data.py scripts/desktop-template.sqlite.gz scripts/desktop-template-COPYING ./scripts/
+COPY scripts/desktop_data.py scripts/sync_snapshot.py scripts/zotero_sync_review.py scripts/import_duplicates.py scripts/directory_import.py scripts/pdf_naming.py scripts/export_zotero.py scripts/desktop_export_data.py scripts/desktop-template.sqlite.gz scripts/desktop-template-COPYING ./scripts/
 COPY --from=native_web_library /build/build/static/web-library/ /app/public/static/web-library/
 ENV NODE_ENV=production APP_DATA=/data TOKEN_FILE=/run/secrets/library-token BIND_HOST=0.0.0.0 PORT=8080
 ENV TRANSLATION_SERVER_URL=http://translation:1969

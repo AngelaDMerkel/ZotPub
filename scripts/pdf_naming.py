@@ -40,7 +40,7 @@ def has_table(db, name):
 def initialize(db):
     """Install enqueue triggers before accepting library writes. No nested/implicit commit."""
     with locked(db):
-        # The CLI can initialize a library before the web server installs its API tables.
+        # A naming worker can open an existing library before the API tables are initialized.
         db.execute(
             'CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))'
         )

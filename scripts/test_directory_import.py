@@ -9,18 +9,13 @@ import zipfile
 from unittest.mock import patch
 
 import directory_import as engine
-import test_import_zotero as legacy
+from desktop_test_fixture import DesktopLibraryFixture
 
 
-class DirectoryImport(unittest.TestCase):
+class DirectoryImport(DesktopLibraryFixture):
     def setUp(self):
-        fixture = legacy.LibraryImport()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.fixture = fixture
-        self.source, self.data = fixture.options.source, fixture.options.data
-        self.dst = fixture.dst
-        with contextlib.closing(sqlite3.connect(fixture.input)) as db, db:
+        super().setUp()
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('DELETE FROM items WHERE libraryID=2')
             db.execute('DELETE FROM libraries WHERE libraryID=2')
             for i, typeid, key in [
@@ -59,6 +54,24 @@ class DirectoryImport(unittest.TestCase):
             'resolutions': {},
         }
 
+    def seed_legacy_library(self):
+        # Historic import state: child metadata on the paper, managed snapshot with no item row.
+        data = {'itemType': 'journalArticle', 'title': 'Research paper',
+                'notes': [{'key': 'CHILD001', 'note': '<p>Child</p><img data-attachment-key="IMG00001">'}],
+                'annotations': [{'key': 'ANNOT001', 'parentItem': 'ATTACH01', 'annotationText': 'Selected phrase'}]}
+        with self.dst:
+            engine.ensure_tracking(self.dst)
+            self.dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)', ('PAPER001', json.dumps(data), '2024-07-02'))
+            self.dst.executemany('INSERT INTO zotero_imported VALUES(?,?)',
+                                 [('item', 'PAPER001'), ('attachment', 'ATTACH01'), ('attachment', 'ATTACH03')])
+            engine.duplicates.remember(self.dst, 'PAPER001', 'notes-keys', ['', 'CHILD001'])
+            self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','PAPER001','paper.pdf','application/pdf','files/paper.pdf')")
+            self.dst.execute("INSERT INTO attachments VALUES('ATTACH03','PAPER001','index.html.zip','application/zip','files/old.zip')")
+            engine.shared.record_zip_format(self.dst, 'ATTACH03', 'index.html', 'text/html')
+        (self.data / 'files').mkdir(exist_ok=True)
+        shutil.copyfile(self.source / 'storage/ATTACH01/paper.pdf', self.data / 'files/paper.pdf')
+        shutil.copyfile(self.webdav_dir / 'ATTACH03.zip', self.data / 'files/old.zip')
+
     def resolve(self):
         folder = self.source / 'resolutions'
         folder.mkdir(exist_ok=True)
@@ -66,7 +79,7 @@ class DirectoryImport(unittest.TestCase):
             kind = 'linked' if key == 'LINKED01' else 'webdav'
             p = folder / (key + ('.file' if kind == 'linked' else '.zip'))
             if kind == 'webdav':
-                shutil.copyfile(self.fixture.options.webdav_dir / (key + '.zip'), p)
+                shutil.copyfile(self.webdav_dir / (key + '.zip'), p)
             else:
                 p.write_bytes(b'linked file')
             self.manifest['resolutions'][key] = {
@@ -79,13 +92,13 @@ class DirectoryImport(unittest.TestCase):
         return engine.execute(mode, self.source, self.data, self.manifest)
 
     def set_source_doi(self, value='https://doi.org/10.1234/Canopy'):
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute("INSERT INTO fields(fieldID,fieldName) VALUES(8,'DOI')")
             db.execute('INSERT INTO itemDataValues(valueID,value) VALUES(20,?)', (value,))
             db.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(1,8,20)')
         for entry in self.manifest['files']:
             if entry['path'] == 'zotero.sqlite':
-                entry['size'] = self.fixture.input.stat().st_size
+                entry['size'] = self.input.stat().st_size
 
     def local_reference(self, key, **fields):
         data = {'itemType':'journalArticle', 'title':'Local title', **fields}
@@ -137,7 +150,7 @@ class DirectoryImport(unittest.TestCase):
             self.assertEqual(json.loads(self.dst.execute(query).fetchone()[0])['relations']['dc:relation'], uri + other)
 
     def test_attachment_baseline_preserves_removals_on_enable_and_upgrade(self):
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Original','')")
             src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
         self.manifest.update(allowMissing=True, deduplicateImports=False)
@@ -153,34 +166,34 @@ class DirectoryImport(unittest.TestCase):
             data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()[0])
             self.assertFalse(data.get('note') or data.get('tags'))
 
-    def test_mounted_replay_remembers_an_already_matching_license(self):
+    def test_replay_remembers_an_already_matching_license(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
         with self.dst:
             self.dst.execute("UPDATE items SET data=json_set(data,'$.rights','License') WHERE id='ATTACH01'")
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
             src.execute("INSERT INTO itemDataValues(valueID,value) VALUES(21,'License')")
             src.execute("INSERT INTO itemData(itemID,fieldID,valueID) VALUES(2,11,21)")
-        self.fixture.run_import()
+        self.run_job('import')
         with self.dst:
             self.dst.execute("UPDATE items SET data=json_remove(data,'$.rights') WHERE id='ATTACH01'")
-        self.fixture.run_import()
+        self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT json_extract(data,'$.rights') FROM items WHERE id='ATTACH01'").fetchone()[0])
 
     def test_same_key_attachment_accepts_new_metadata_once(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'New PDF note','')")
             src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
-        self.fixture.run_import()
+        self.run_job('import')
         def attachment():
             return json.loads(self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()[0])
         modified = attachment()['dateModified']
         self.assertGreater(modified, '2024-07-02T14:00:00Z')
         self.assertEqual(self.dst.execute("SELECT updated FROM items WHERE id='ATTACH01'").fetchone(), (modified,))
-        self.fixture.run_import()
+        self.run_job('import')
         self.assertEqual(attachment()['dateModified'], modified)
         self.assertEqual(attachment()['note'], 'New PDF note')
         self.assertEqual(attachment()['tags'][0]['tag'], 'Research')
@@ -191,7 +204,7 @@ class DirectoryImport(unittest.TestCase):
         self.assertNotIn('tags', attachment())
         self.assertNotIn('dc:replaces', attachment().get('relations', {}))
 
-    def test_same_key_different_pdf_holds_annotations_in_both_importers(self):
+    def test_same_key_different_pdf_holds_annotations(self):
         self.local_reference('PAPER001')
         path = self.data / 'files' / 'nas.pdf'
         path.parent.mkdir(exist_ok=True)
@@ -200,19 +213,17 @@ class DirectoryImport(unittest.TestCase):
             self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','PAPER001','nas.pdf','application/pdf','files/nas.pdf')")
         self.manifest['allowMissing'] = True
         self.assertEqual(self.run_job('import')['preserved']['annotations'], 1)
-        self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
     def test_import_respects_note_receipt_after_a_merge_rewrites_its_links(self):
         self.consolidate_imported_file()
         note = 'zotero://open-pdf/library/items/ATTACH01'
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,?,'')", (note,))
         with self.dst:
             engine.duplicates.remember(self.dst, 'ATTACH01', 'attachment-note', [engine.duplicates.scalar_receipt('note', note)])
             self.dst.execute("UPDATE items SET data=json_set(data,'$.note','Local edit') WHERE id='KEEPFILE'")
         self.run_job('import')
-        self.fixture.run_import()
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='KEEPFILE'").fetchone()[0], 'Local edit')
 
     def test_repacked_merged_snapshot_verifies_by_member_contents(self):
@@ -229,7 +240,6 @@ class DirectoryImport(unittest.TestCase):
             for name in reversed(src.namelist()):
                 dst.writestr(name, src.read(name))
         self.assertEqual(self.run_job('import')['verified']['files'], 4)
-        self.assertEqual(self.fixture.run_import()['attachment_errors'], 0)
 
     def test_missing_survivor_holds_only_its_file_family(self):
         self.consolidate_imported_file()
@@ -240,75 +250,52 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(report['preserved']['annotations'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
-    def test_mounted_verification_rechecks_file_identity_after_hashing(self):
+    def test_new_reference_points_highlights_at_verified_file(self):
         self.consolidate_imported_file()
-        original = engine.shared.verify_source_files
-        def replace_after_check(options, src, dst, library, plan):
-            self.assertFalse(dst.in_transaction)
-            checked = original(options, src, dst, library, plan)
-            path = checked['ATTACH01'][1]
-            (self.data / path).write_bytes(b'changed after comparison')
-            return checked
-        with patch.object(engine.shared, 'verify_source_files', replace_after_check):
-            self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
-        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
-
-    def test_mounted_import_retries_if_verified_alias_disappears(self):
-        self.consolidate_imported_file()
-        verify = engine.shared.verify_source_files
-        def remove_alias(options, src, dst, library, plan):
-            checked = verify(options, src, dst, library, plan)
-            with self.dst:
-                self.dst.execute("UPDATE items SET data=json_remove(data,'$.relations') WHERE id='KEEPFILE'")
-            return checked
-        with patch.object(engine.shared, 'verify_source_files', remove_alias):
-            with self.assertRaisesRegex(engine.shared.ImportProblem, 'Retry the import'):
-                self.fixture.run_import()
-        self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
-
-    def test_new_mounted_reference_points_highlights_at_verified_file(self):
-        self.consolidate_imported_file()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(80,1,1,'NEWPAPER','2025-01-01','2025-01-01')")
             src.execute('UPDATE itemAttachments SET parentItemID=80 WHERE itemID=2')
-        self.fixture.run_import()
+        self.run_job('import')
         data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='NEWPAPER'").fetchone()[0])
-        self.assertEqual(data['annotations'][0]['parentItem'], 'KEEPFILE')
+        self.assertNotIn('annotations', data)
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('KEEPFILE',))
 
-    def test_mounted_import_ignores_metadata_from_trashed_source_parent(self):
+    def test_import_ignores_metadata_from_trashed_source_parent(self):
         self.consolidate_imported_file()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Discarded','')")
-        self.fixture.run_import()
+        self.run_job('import')
         data = json.loads(self.dst.execute("SELECT data FROM items WHERE id='KEEPFILE'").fetchone()[0])
         self.assertFalse(data.get('note'))
 
-    def test_mounted_highlight_waits_for_the_correct_placeholder_owner(self):
+    def test_highlight_waits_for_the_correct_placeholder_owner(self):
+        self.manifest['allowMissing'] = True
         self.local_reference('PAPER001')
         self.local_reference('OTHER001')
         self.local_reference('ATTACH01', itemType='attachment', parentItem='OTHER001')
-        self.fixture.run_import()
+        with self.assertRaisesRegex(engine.Problem, 'A NAS item already uses source key ATTACH01'):
+            self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
         self.assertIsNone(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
         with self.dst:
             self.dst.execute("UPDATE items SET data=json_set(data,'$.parentItem','PAPER001') WHERE id='ATTACH01'")
-        self.fixture.run_import()
+        self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
 
-    def test_mounted_highlights_cannot_attach_to_a_book_with_a_retired_pdf_key(self):
+    def test_highlights_cannot_attach_to_a_book_with_a_retired_pdf_key(self):
         self.consolidate_imported_file()
         self.local_reference('ATTACH01', itemType='book')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
-            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(81,4,1,'FRESHANN','2025-01-01','2025-01-01')")
-            src.execute("UPDATE items SET key='OLDANNOT' WHERE itemID=9")
-            src.execute("UPDATE itemAnnotations SET itemID=81 WHERE itemID=9")
-        self.fixture.run_import()
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("UPDATE items SET key='FRESHANN' WHERE itemID=9")
+        with self.assertRaisesRegex(engine.Problem, 'A NAS item already uses source key ATTACH01'):
+            self.run_job('import')
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='FRESHANN'").fetchone())
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.itemType') FROM items WHERE id='ATTACH01'").fetchone(), ('book',))
 
-    def test_changed_retired_file_holds_annotations_in_both_importers(self):
+    def test_changed_retired_file_holds_annotations(self):
         self.consolidate_imported_file()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(80,3,1,'NEWNOTE1','2025-01-01','2025-01-01')")
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(80,1,'zotero://open-pdf/library/items/ATTACH01','New')")
         pdf = self.source / 'storage' / 'ATTACH01' / 'paper.pdf'
@@ -324,10 +311,9 @@ class DirectoryImport(unittest.TestCase):
         pdf.write_bytes(b'%PDF-other')
         report = self.run_job('import')
         self.assertEqual(report['preserved']['annotations'], 1)
-        self.assertEqual(self.fixture.run_import()['attachment_errors'], 1)
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
         pdf.write_bytes(b'%PDF-local')
-        self.assertEqual(self.fixture.run_import()['attachment_errors'], 0)
+        self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='NEWNOTE1'").fetchone()[0], 'zotero://open-pdf/library/items/KEEPFILE')
         self.run_job('import')
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone()[0], 'KEEPFILE')
@@ -377,11 +363,11 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         with self.dst:
             self.dst.execute("UPDATE items SET data=json_set(data,'$.itemType','book') WHERE id='DEST0001'")
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(72,3,1,'NEWNOTE2','2025-04-01','2025-04-01')")
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(72,1,'New note','New note')")
         for f in self.manifest['files']:
-            if f['path']=='zotero.sqlite': f['size']=self.fixture.input.stat().st_size
+            if f['path']=='zotero.sqlite': f['size']=self.input.stat().st_size
         match, = self.review_duplicates()
         self.assertEqual((match['target'], match['fields']), ('DEST0001', {}))
         self.run_job('import')
@@ -431,20 +417,22 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute('SELECT added_note FROM connector_items').fetchone()[0], new)
         self.assertEqual(self.dst.execute('SELECT note FROM connector_sessions').fetchone()[0], new)
 
-    def test_new_mounted_pdf_note_uses_surviving_reference_key(self):
+    def test_new_pdf_note_uses_surviving_reference_key(self):
+        self.manifest['allowMissing'] = True
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'zotero://select/library/items/PAPER001','')")
         for _ in range(2):
-            self.fixture.run_import()
-            note, = self.dst.execute("SELECT json_extract(data,'$.note') FROM web_file_data WHERE key='ATTACH01'").fetchone()
+            self.review_duplicates()
+            self.run_job('import')
+            note, = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='ATTACH01'").fetchone()
             self.assertEqual(note, 'zotero://select/library/items/DEST0001')
 
     def test_remapped_note_links_and_encoded_citations(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute("UPDATE itemNotes SET note=? WHERE itemID=5",
                        ('<a href="zotero://select/library/items/PAPER001">Ref</a> http%3A%2F%2Fzotero.org%2Fusers%2F1%2Fitems%2FPAPER001 https://zotero.org/groups/1/items/PAPER001',))
         self.manifest['allowMissing'] = True
@@ -454,7 +442,7 @@ class DirectoryImport(unittest.TestCase):
         self.assertIn('%2Fitems%2FDEST0001',text)
         self.assertIn('/groups/1/items/PAPER001',text)
 
-    def test_mounted_duplicate_reuses_content_and_routes_annotation(self):
+    def test_duplicate_reuses_content_and_routes_annotation(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')
         stored = self.data/'files'/'kept.pdf'
@@ -462,19 +450,16 @@ class DirectoryImport(unittest.TestCase):
         stored.write_bytes((self.source/'storage'/'ATTACH01'/'paper.pdf').read_bytes())
         with self.dst:
             self.dst.execute("INSERT INTO attachments VALUES('KEEPFILE','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(2,1,0)')
             src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
             src.execute("INSERT INTO settings(setting,key,value) VALUES('account','userID','42')")
             src.execute("UPDATE itemNotes SET note='http://zotero.org/users/42/items/ATTACH01 https://zotero.org/users/1/items/ATTACH01' WHERE itemID=5")
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) SELECT 2,NULL,note,'PDF note' FROM itemNotes WHERE itemID=5")
-        self.fixture.options.duplicates = 'fill-missing'
-        find = engine.duplicates.FileCopies.find
-        def check_lock(copies, *args):
-            self.assertFalse(copies.db.in_transaction)
-            return find(copies, *args)
-        with patch.object(engine.duplicates.FileCopies, 'find', check_lock):
-            self.fixture.run_import()
+        self.manifest['allowMissing'] = True
+        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.input.stat().st_size
+        self.review_duplicates()
+        self.run_job('import')
         def saved():
             return json.loads(self.dst.execute("SELECT data FROM web_file_data WHERE key='KEEPFILE'").fetchone()[0])
         def check_links():
@@ -484,11 +469,11 @@ class DirectoryImport(unittest.TestCase):
             self.assertEqual(saved()['note'], expected)
         check_links()
         self.assertEqual(saved()['tags'], [{'tag': 'Research', 'type': 0}])
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
             src.execute("INSERT INTO itemDataValues(valueID,value) VALUES(21,'Source license')")
             src.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(2,11,21)')
-        self.fixture.run_import()
+        self.run_job('import')
         self.assertEqual(saved()['rights'], 'Source license')
         check_links()
         self.assertFalse(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
@@ -512,10 +497,10 @@ class DirectoryImport(unittest.TestCase):
 
     def test_oversized_reference_enrichment_rolls_back(self):
         self.local_reference('PAPER001', extra='€' * 200000)
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("UPDATE itemDataValues SET value=? WHERE valueID=3", ('水' * 200000,))
         self.manifest['allowMissing'] = True
-        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.input.stat().st_size
         with self.assertRaisesRegex(ValueError, 'reference metadata is too large'):
             self.run_job('import')
         self.assertFalse(self.dst.execute("SELECT json_extract(data,'$.abstractNote') FROM items WHERE id='PAPER001'").fetchone()[0])
@@ -565,7 +550,7 @@ class DirectoryImport(unittest.TestCase):
         self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
 
-    def test_ambiguous_mounted_parent_holds_even_a_verified_pdf(self):
+    def test_ambiguous_parent_holds_even_a_verified_pdf(self):
         self.set_source_doi()
         for key in ['DEST0001', 'DEST0002']:
             self.local_reference(key, DOI='10.1234/canopy')
@@ -574,11 +559,11 @@ class DirectoryImport(unittest.TestCase):
         shutil.copyfile(self.source / 'storage' / 'ATTACH01' / 'paper.pdf', dest)
         with self.dst:
             self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','DEST0001','kept.pdf','application/pdf','files/kept.pdf')")
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Ambiguous','')")
-        with patch.object(engine.shared, 'file_bytes', wraps=engine.shared.file_bytes) as read_file:
-            self.assertEqual(self.fixture.run_import()['ambiguous_duplicates'], 1)
-        self.assertNotIn('ATTACH01', [call.args[1] for call in read_file.call_args_list])
+        self.manifest['allowMissing'] = True
+        self.assertEqual(self.review_duplicates()[0]['reason'], 'ambiguous')
+        self.assertEqual(self.run_job('import')['duplicateResults']['skipped'], 1)
         self.assertIsNone(self.dst.execute("SELECT 1 FROM web_file_data WHERE key='ATTACH01' AND json_extract(data,'$.note') IS NOT NULL").fetchone())
 
     def test_prior_merge_and_ambiguous_doi(self):
@@ -642,20 +627,20 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute("SELECT count(*) FROM items WHERE json_extract(data,'$.itemType')='journalArticle'").fetchone()[0],2)
 
     def add_desktop_merge(self):
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
             src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(83,1,1,'DESKKEEP','2025-11-01','2025-11-01')")
             src.execute("INSERT INTO relationPredicates VALUES(1,'dc:replaces')")
             src.execute("INSERT INTO itemRelations VALUES(83,1,'http://zotero.org/users/1/items/PAPER001')")
             src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
-        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
 
-    def check_first_desktop_note_links(self, mounted, keeper='DESKKEEP', unsynced=False):
+    def check_first_desktop_note_links(self, keeper='DESKKEEP', unsynced=False):
         if keeper == 'PAPER001':
             self.local_reference(keeper)
         self.add_desktop_merge()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
             setting, value, owner = ('localUserKey', 'LOCALKEY', 'local/LOCALKEY') if unsynced else ('userID', '42', '42')
             src.execute("INSERT INTO settings(setting,key,value) VALUES('account',?,?)", (setting,value))
@@ -663,18 +648,10 @@ class DirectoryImport(unittest.TestCase):
             note = 'zotero://select/library/items/PAPER001 http%3A%2F%2Fzotero.org%2Fusers%2F42%2Fitems%2FPAPER001 https://zotero.org/users/1/items/PAPER001 https://zotero.org/users/99/items/PAPER001'
             note = note.replace('%2F42%2F', '%2F' + owner.replace('/', '%2F') + '%2F')
             src.execute("UPDATE itemNotes SET parentItemID=83,note=? WHERE itemID=5", (note,))
-        if mounted:
-            self.fixture.run_import()
-        else:
-            self.manifest['allowMissing'] = True
-            next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
-            self.run_job('import')
-        row = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='CHILD001'").fetchone()
-        if row:
-            actual, = row
-        else:
-            raw, = self.dst.execute('SELECT data FROM items WHERE id=?', (keeper,)).fetchone()
-            actual = json.loads(raw)['notes'][0]['note']
+        self.manifest['allowMissing'] = True
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
+        self.run_job('import')
+        actual, = self.dst.execute("SELECT json_extract(data,'$.note') FROM items WHERE id='CHILD001'").fetchone()
         self.assertEqual(actual, f'zotero://select/library/items/{keeper} http%3A%2F%2Fzotero.org%2Fusers%2F1%2Fitems%2F{keeper} https://zotero.org/users/1/items/PAPER001 https://zotero.org/users/99/items/PAPER001')
         if keeper == 'PAPER001':
             self.assertEqual(engine.duplicates.stored_order(self.dst, 'CHILD001')['1/PAPER001']['bits'], '10')
@@ -685,44 +662,26 @@ class DirectoryImport(unittest.TestCase):
             self.assertIn('https://zotero.org/users/1/items/PAPER001', repaired)
 
     def test_first_folder_import_repairs_desktop_note_links(self):
-        self.check_first_desktop_note_links(False)
-
-    def test_first_mounted_import_repairs_desktop_note_links(self):
-        self.check_first_desktop_note_links(True)
+        self.check_first_desktop_note_links()
 
     def test_unsynced_folder_import_preserves_external_account_one(self):
-        self.check_first_desktop_note_links(False, unsynced=True)
+        self.check_first_desktop_note_links(unsynced=True)
 
-    def test_unsynced_mounted_import_preserves_external_account_one(self):
-        self.check_first_desktop_note_links(True, unsynced=True)
-
-    def check_legacy_note_replay(self, mounted):
+    def test_folder_replay_backfills_legacy_note_ownership(self):
         self.manifest['allowMissing'] = True
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
             src.execute("INSERT INTO settings VALUES('account','userID','42')")
             src.execute("UPDATE itemNotes SET note='http://zotero.org/users/42/items/PAPER001 http://zotero.org/users/1/items/PAPER001' WHERE itemID=5")
-        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.fixture.input.stat().st_size
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
         self.run_job('import')
         with self.dst:
             self.dst.execute("DELETE FROM zotero_import_values WHERE field IN ('note-accounts','note-link-order')")
-        if mounted:
-            self.fixture.run_import()
-        else:
-            self.run_job('import')
+        self.run_job('import')
         self.assertEqual(engine.duplicates.stored_order(self.dst, 'CHILD001'), {'42/PAPER001':'1', '1/PAPER001':'0'})
 
-    def test_folder_replay_backfills_legacy_note_ownership(self):
-        self.check_legacy_note_replay(False)
-
-    def test_mounted_replay_backfills_legacy_note_ownership(self):
-        self.check_legacy_note_replay(True)
-
     def test_folder_import_translates_account_when_retaining_predecessor_key(self):
-        self.check_first_desktop_note_links(False, 'PAPER001')
-
-    def test_mounted_import_translates_account_when_retaining_predecessor_key(self):
-        self.check_first_desktop_note_links(True, 'PAPER001')
+        self.check_first_desktop_note_links('PAPER001')
 
     def test_desktop_merge_preserves_a_removed_predecessor(self):
         self.manifest['allowMissing'] = True
@@ -737,7 +696,6 @@ class DirectoryImport(unittest.TestCase):
                     self.dst.execute("DELETE FROM items WHERE id='PAPER001'")
             match, = self.review_duplicates()
             self.assertEqual(match['reason'], 'deleted')
-            self.assertEqual(self.fixture.run_import()['preserved_deletions'], 1)
             self.assertEqual(self.run_job('import')['duplicateResults']['skipped'], 1)
             self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='DESKKEEP'").fetchone())
 
@@ -749,7 +707,6 @@ class DirectoryImport(unittest.TestCase):
         self.add_desktop_merge()
         self.assertEqual(self.review_duplicates()[0]['reason'], 'deleted')
         self.assertEqual(self.run_job('import')['duplicateResults']['skipped'], 1)
-        self.assertEqual(self.fixture.run_import()['preserved_deletions'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='DESKKEEP'").fetchone())
 
     def test_incoming_desktop_merge_reuses_the_previously_imported_record(self):
@@ -758,17 +715,16 @@ class DirectoryImport(unittest.TestCase):
         self.add_desktop_merge()
         match, = self.review_duplicates()
         self.assertEqual((match['key'], match['target']), ('DESKKEEP', 'PAPER001'))
-        self.fixture.run_import()
         self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT id FROM items WHERE id='DESKKEEP'").fetchone())
 
     def test_deduplicate_matches_two_references_in_first_snapshot(self):
         self.set_source_doi()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(45,1,1,'INCOMING','2025-01-01','2025-01-02')")
             src.execute("INSERT INTO itemData(itemID,fieldID,valueID) VALUES(45,8,20)")
         for f in self.manifest['files']:
-            if f['path']=='zotero.sqlite': f['size']=self.fixture.input.stat().st_size
+            if f['path']=='zotero.sqlite': f['size']=self.input.stat().st_size
         self.manifest.update(allowMissing=True,deduplicateImports=True)
         match, = self.review_duplicates()
         self.assertEqual((match['key'],match['target']),('INCOMING','PAPER001'))
@@ -789,7 +745,7 @@ class DirectoryImport(unittest.TestCase):
         with self.assertRaisesRegex(engine.Problem, 'Locate all'):
             self.run_job('import')
         self.resolve()
-        before = engine.digest_file(self.fixture.input)
+        before = engine.digest_file(self.input)
         first = self.run_job('import')
         self.assertEqual(first['verified'], {'files': 5, 'notes': 2, 'annotations': 1})
         img = self.dst.execute("SELECT data FROM items WHERE id='IMG00001'").fetchone()
@@ -803,6 +759,10 @@ class DirectoryImport(unittest.TestCase):
             ],
             'PAPER001',
         )
+        paper = json.loads(self.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()[0])
+        self.assertNotIn('notes', paper)
+        self.assertNotIn('annotations', paper)
+        self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
         for record in first['records']:
             if record['kind'] == 'files':
                 self.assertEqual(record['sourceSHA256'], record['destinationSHA256'])
@@ -814,7 +774,7 @@ class DirectoryImport(unittest.TestCase):
         edited = self.run_job('import')
         self.assertEqual(edited['verified']['notes'], 1)
         self.assertEqual(edited['preserved']['notes'], 1)
-        self.assertEqual(engine.digest_file(self.fixture.input), before)
+        self.assertEqual(engine.digest_file(self.input), before)
         target = (
             self.data / self.dst.execute("SELECT path FROM attachments WHERE id='IMG00001'").fetchone()[0]
         )
@@ -845,7 +805,7 @@ class DirectoryImport(unittest.TestCase):
         with zipfile.ZipFile(self.data / rel) as archive:
             self.assertEqual({name: archive.read(name) for name in archive.namelist()}, expected)
         # Apply the same member filter to a Zotero WebDAV archive when scanning or verifying.
-        archive_path = self.fixture.options.webdav_dir / 'ATTACH03.zip'
+        archive_path = self.webdav_dir / 'ATTACH03.zip'
         with zipfile.ZipFile(archive_path, 'w') as archive:
             for name, contents in members.items():
                 archive.writestr(name, contents)
@@ -939,11 +899,11 @@ class DirectoryImport(unittest.TestCase):
         with self.assertRaisesRegex(engine.Problem, 'Quit Zotero'):
             self.run_job('scan')
         self.manifest['files'].pop()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute("INSERT INTO libraries(libraryID,type,editable,filesEditable) VALUES(4,'group',1,1)")
         with self.assertRaisesRegex(engine.Problem, 'Group librar'):
             self.run_job('scan')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('DELETE FROM libraries WHERE libraryID=4')
         self.resolve()
         archive = self.source / 'resolutions' / 'ATTACH02.zip'
@@ -955,28 +915,28 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.dst.execute('SELECT count(*) FROM items').fetchone()[0], 0)
         self.assertFalse(list((self.data / 'files').iterdir()))
 
-    def test_new_mounted_note_keeps_its_tags_and_dates(self):
+    def test_new_note_keeps_its_tags_and_dates(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(81,3,1,'NEWNOTE1','2026-09-01 12:00:00','2026-09-02 12:00:00')")
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(81,1,'body','Note')")
             src.execute('INSERT INTO itemTags(itemID,tagID,type) VALUES(81,1,0)')
-        self.fixture.run_import()
+        self.run_job('import')
         raw, updated = self.dst.execute("SELECT data,updated FROM items WHERE id='NEWNOTE1'").fetchone()
         data = json.loads(raw)
         self.assertEqual(data['tags'], [{'tag': 'Research', 'type': 0}])
         self.assertEqual(data['dateAdded'], '2026-09-01T12:00:00Z')
         self.assertEqual(updated, '2026-09-02T12:00:00Z')
 
-    def test_new_note_after_a_mounted_import_is_merged_once(self):
-        self.fixture.run_import()
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+    def test_new_note_in_a_legacy_library_is_merged_once(self):
+        self.seed_legacy_library()
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(62,3,1,'NEWNOTE1','2025-03-01','2025-03-01')")
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(62,1,'<p>New field note</p>','New field note')")
         for entry in self.manifest['files']:
             if entry['path'] == 'zotero.sqlite':
-                entry['size'] = self.fixture.input.stat().st_size
+                entry['size'] = self.input.stat().st_size
         self.manifest.update(deduplicateImports=True, allowMissing=True)
         self.review_duplicates()
         self.run_job('import')
@@ -986,7 +946,7 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(result,[('PAPER001','<p>New field note</p>')])
 
     def test_legacy_notes_promoted_without_losing_edits(self):
-        self.fixture.run_import()
+        self.seed_legacy_library()
         with self.dst:
             self.dst.execute(
                 "UPDATE items SET data=json_set(data,'$.notes[0].note','legacy change') WHERE id='PAPER001'"
@@ -1013,7 +973,7 @@ class DirectoryImport(unittest.TestCase):
         self.assertFalse(any((self.data / 'files').iterdir()))
 
     def test_mac_normalization_and_new_child_after_reimport(self):
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('UPDATE itemAttachments SET path=? WHERE itemID=2', ('storage:cafe\u0301.pdf',))
         local = self.source / 'storage/ATTACH01'
         (local / 'paper.pdf').rename(local / 'café.pdf')
@@ -1025,7 +985,7 @@ class DirectoryImport(unittest.TestCase):
         ]
         self.resolve()
         self.run_job('import')
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute(
                 "INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(22,3,1,'LATER001','2026-01-01','2026-01-01')"
             )
@@ -1033,7 +993,7 @@ class DirectoryImport(unittest.TestCase):
                 "INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(22,1,'<p>Later addition</p>','Later addition')"
             )
         self.manifest['files'][0:] = [
-            dict(path=e['path'], size=self.fixture.input.stat().st_size)
+            dict(path=e['path'], size=self.input.stat().st_size)
             if e['path'] == 'zotero.sqlite'
             else e
             for e in self.manifest['files']
@@ -1045,7 +1005,7 @@ class DirectoryImport(unittest.TestCase):
 
     def test_partial_import_preserves_pending_file_graph_and_restores_it(self):
         # The missing PDF has both a child note and a highlight; the missing image is embedded in a note.
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as db, db:
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('UPDATE itemAnnotations SET parentItemID=3 WHERE itemID=9')
             db.execute(
                 "INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(21,3,1,'PDFNOTE1','2026-01-02','2026-01-02')"
@@ -1054,7 +1014,7 @@ class DirectoryImport(unittest.TestCase):
                 "INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(21,3,'<p>PDF note</p>','PDF note')"
             )
         self.manifest['files'][0:] = [
-            dict(path=e['path'], size=self.fixture.input.stat().st_size)
+            dict(path=e['path'], size=self.input.stat().st_size)
             if e['path'] == 'zotero.sqlite'
             else e
             for e in self.manifest['files']
@@ -1138,7 +1098,7 @@ class DirectoryImport(unittest.TestCase):
         path.write_bytes(b'Another paper')
         with self.dst:
             self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','PAPER001','other.pdf','application/pdf','files/other.pdf')")
-        with contextlib.closing(sqlite3.connect(self.fixture.input)) as src, src:
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute("INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(2,NULL,'Unverified','')")
         self.manifest.update(allowMissing=True,files=[f for f in self.manifest['files'] if 'ATTACH01' not in f['path']])
         self.run_job('import')
@@ -1187,7 +1147,7 @@ class DirectoryImport(unittest.TestCase):
         self.assertEqual(self.run_job('import')['preserved']['files'], 2)
 
     def test_partial_after_legacy_cli(self):
-        self.fixture.run_import()
+        self.seed_legacy_library()
         self.manifest['allowMissing'] = True
         partial = self.run_job('import')
         self.assertEqual(partial['verified']['files'], 2)

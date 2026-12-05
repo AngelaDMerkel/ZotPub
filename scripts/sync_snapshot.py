@@ -8,7 +8,7 @@ import sys
 import zipfile
 from pathlib import PurePosixPath
 
-from import_zotero import safe_name, zip_members
+from desktop_data import safe_name, zip_members
 
 
 def primary_digest(path, filename):
