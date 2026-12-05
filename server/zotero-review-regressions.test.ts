@@ -224,6 +224,11 @@ function archive(path: string, asset: string) {
     asset,
   ]);
 }
+function snapshotAsset(f: Fixture, key = a) {
+  const row = f.db.prepare("SELECT path FROM zotero_pdf_members WHERE id=? AND member='asset'").get(key);
+  assert.ok(row, 'missing working snapshot asset for ' + key);
+  return join(f.dir, String(row.path));
+}
 const checksum = (v: string) => createHash('md5').update(v).digest('hex');
 test('snapshot metadata may be renamed independently of its primary archive member', async (t) => {
   const f = fixture(t, true);
@@ -245,7 +250,7 @@ test('snapshot metadata may be renamed independently of its primary archive memb
   await f.restart();
   await f.run();
   assert.equal(f.cloud.items.get(a)!.data.filename, 'renamed.html');
-  assert.equal(f.db.prepare('SELECT primaryPath FROM zotero_zip_formats').get()!.primaryPath, 'index.html');
+  assert.equal(f.db.prepare('SELECT primary_path FROM zotero_pdf_working').get()!.primary_path, 'index.html');
   assert.equal(f.cloud.bodyDownloads, 1);
   // No data changes: neither primary decompression results nor accepted-byte receipts need writing.
   f.db.exec(
@@ -255,7 +260,7 @@ test('snapshot metadata may be renamed independently of its primary archive memb
   assert.equal(idle.phase, 'Up to date', idle.detail);
   f.db.exec('DROP TRIGGER no_hash; DROP TRIGGER no_receipt');
   const stored = join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path));
-  archive(stored, 'updated secondary');
+  writeFileSync(snapshotAsset(f), 'updated secondary');
   const uploaded = await f.run();
   assert.equal(uploaded.phase, 'Up to date', uploaded.detail);
   writeFileSync(zip, f.cloud.files.get(a)!);
@@ -266,14 +271,14 @@ test('snapshot metadata may be renamed independently of its primary archive memb
       { encoding: 'utf8' },
     );
   assert.match(members(zip), /renamed.html/);
-  assert.match(members(stored), /index.html/);
+  assert.equal(readFileSync(stored, 'utf8'), 'Primary');
   const receipt = f.db.prepare('SELECT archiveMD5 FROM zotero_sync_files WHERE key=?').get(a)!;
   assert.equal(receipt.archiveMD5, createHash('md5').update(f.cloud.files.get(a)!).digest('hex'));
   assert.notEqual(receipt.archiveMD5, createHash('md5').update(readFileSync(stored)).digest('hex'));
   await f.restart();
   assert.equal((await f.run()).phase, 'Up to date');
   assert.equal(f.cloud.bodyDownloads, 1);
-  assert.match(members(stored), /index.html/);
+  assert.equal(readFileSync(stored, 'utf8'), 'Primary');
 });
 test('a conflicting snapshot resource persists under one sibling through later online edits', async (t) => {
   const f = fixture(t, true), zip = join(f.dir, 'example.zip');
@@ -290,14 +295,13 @@ test('a conflicting snapshot resource persists under one sibling through later o
   f.cloud.compressed.add(a);
   f.cloud.files.set(a, readFileSync(zip));
   await f.first();
-  const local = join(f.dir, String(f.db.prepare('SELECT path FROM attachments').get()!.path));
-  archive(local, 'NAS');
+  writeFileSync(snapshotAsset(f), 'NAS');
   archive(zip, 'web');
   f.cloud.files.set(a, readFileSync(zip));
   f.cloud.save(a, { ...f.cloud.items.get(a)!.data, mtime: 200 });
   assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
   const copy = savedFile(f,a);
-  assert.equal(execFileSync('python3',['-c',"import sys,zipfile; print(zipfile.ZipFile(sys.argv[1]).read('asset').decode())",copy.path],{encoding:'utf8'}).trim(),'NAS');
+  assert.equal(readFileSync(snapshotAsset(f, copy.key), 'utf8'), 'NAS');
   archive(zip,'new online asset');
   f.cloud.files.set(a,readFileSync(zip));
   f.cloud.save(a,{...f.cloud.items.get(a)!.data,mtime:300});
@@ -569,7 +573,8 @@ test('a matching single-file snapshot discovers new archived resources and upgra
   await f.restart();
   assert.equal((await f.run()).phase, 'Up to date');
   const stored = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!;
-  assert.deepEqual(readFileSync(join(f.dir, String(stored.path))), readFileSync(zip));
+  assert.equal(readFileSync(join(f.dir, String(stored.path)), 'utf8'), 'Primary');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'style.css contents');
   await f.run();
   assert.equal(f.cloud.bodyDownloads, 1);
   assert.equal(f.cloud.storageCalls, 3); // The manual check reads the archive checksum without fetching its body.
@@ -592,7 +597,8 @@ test('first sync expands a matching HTML primary into the complete Zotero snapsh
   f.cloud.files.set(a, readFileSync(zip));
   assert.equal((await f.first()).phase, 'Up to date');
   const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
-  assert.deepEqual(readFileSync(join(f.dir, path)), readFileSync(zip));
+  assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'Primary');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'missing image');
   assert.equal(f.cloud.storageCalls, 1);
   assert.equal(f.cloud.bodyUploads, 0);
 });
@@ -617,23 +623,12 @@ test('a regular HTML file discovers an online archive even when the primary hash
   f.cloud.save(a, data);
   assert.equal((await f.run()).phase, 'Up to date');
   const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
-  assert.deepEqual(readFileSync(join(f.dir, path)), readFileSync(zip));
+  assert.equal(readFileSync(join(f.dir, path), 'utf8'), 'Primary');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'new assets');
 });
 
-test('an unreadable snapshot does not block the next pending file or erase the previous receipt', async (t) => {
-  const f = fixture(t, true), zip = join(f.dir, 'online.zip');
-  archive(zip, 'asset');
-  f.cloud.compressed.add(a);
-  f.cloud.save(a, {
-    itemType: 'attachment',
-    linkMode: 'imported_url',
-    filename: 'index.html',
-    contentType: 'text/html',
-    md5: checksum('Primary'),
-    mtime: 100,
-  });
-  f.cloud.files.set(a, readFileSync(zip));
-  assert.equal((await f.first()).phase, 'Up to date');
+test('an unreadable legacy snapshot does not block the next pending file or erase the previous receipt', async t => {
+  const { f } = await pairedSnapshot(t, true);
   const previous = f.db.prepare('SELECT * FROM zotero_sync_files WHERE key=?').get(a);
   const path = String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path);
   writeFileSync(join(f.dir, path), 'damaged archive');
@@ -748,10 +743,9 @@ test('a local HTML edit cannot overwrite newly packaged remote assets with the s
   assert.deepEqual(f.cloud.files.get(a),readFileSync(zip));
   await f.restart();
   assert.equal((await f.run()).phase,'Up to date');
-  assert.deepEqual(
-    readFileSync(join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path))),
-    readFileSync(zip),
-  );
+  const primary = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(a)!.path;
+  assert.equal(readFileSync(join(f.dir, String(primary)), 'utf8'), 'Primary');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'Added online');
 });
 
 test('a regular PDF discovers supplemental files on a new object revision even with the same mtime', async (t) => {
@@ -966,7 +960,7 @@ const f = fixture(t), uri = 'http://zotero.org/users/1/collections/' + b;
   assert.equal(f.cloud.collections.size, 3);
 });
 
-async function pairedSnapshot(t: Parameters<typeof fixture>[0]) {
+async function pairedSnapshot(t: Parameters<typeof fixture>[0], legacy = false) {
   const f = fixture(t, true);
   const zip = join(f.dir, 'cloud.zip');
   function online(asset: string) {
@@ -975,16 +969,17 @@ async function pairedSnapshot(t: Parameters<typeof fixture>[0]) {
     f.cloud.files.set(a, bytes);
     return bytes;
   }
-  online('base');
+  const bytes = online('base');
   f.cloud.compressed.add(a);
-  f.cloud.save(a, {
-    itemType: 'attachment',
-    linkMode: 'imported_url',
-    contentType: 'text/html',
-    filename: 'index.html',
-    md5: checksum('Primary'),
-    mtime: 100,
-  });
+  const data = { itemType: 'attachment', linkMode: 'imported_url', contentType: 'text/html', filename: 'index.html' };
+  f.cloud.save(a, { ...data, md5: checksum('Primary'), mtime: 100 });
+  if (legacy) {
+    await f.write({ ...data, key: a });
+    writeFileSync(join(f.dir, 'files/legacy.zip'), bytes);
+    f.db.prepare("INSERT INTO attachments VALUES(?,?,'index.html.zip','application/zip','files/legacy.zip')").run(a, a);
+    f.db.exec('CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY,primaryPath TEXT,contentType TEXT)');
+    f.db.prepare("INSERT INTO zotero_zip_formats VALUES(?,'index.html','text/html')").run(a);
+  }
   assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
   assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
   const stored = () =>
@@ -999,12 +994,13 @@ test('an archive-only storage update downloads after a library revision with ide
   f.svc.enable(true);
   await f.svc.settle();
   assert.equal(f.cloud.storageCalls, calls, 'an idle background pass should use the verified receipt');
-  const updated = online('new!');
+  online('new!');
   f.cloud.save(b, { itemType: 'book', title: 'Another change in the online library' });
   f.svc.enable(true);
   await f.svc.settle();
   assert.equal(f.svc.status.phase, 'Up to date', f.svc.status.detail);
-  assert.deepEqual(readFileSync(stored()), updated);
+  assert.equal(readFileSync(stored(), 'utf8'), 'Primary');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'new!');
   assert.equal(f.cloud.items.get(a)!.version, originalVersion);
   assert.equal(f.cloud.items.get(a)!.data.mtime, 100);
   assert.equal(f.cloud.bodyDownloads, downloads + 1);
@@ -1015,37 +1011,38 @@ test('an archive-only storage update downloads after a library revision with ide
 });
 
 test('ZIP conflicts preserve independent secondary-only edits across subsequent online versions', async (t) => {
-  const { f, online, stored } = await pairedSnapshot(t);
-  archive(stored(),'NAS!');
-  const nas = readFileSync(stored());
+  const { f, online } = await pairedSnapshot(t);
+  writeFileSync(snapshotAsset(f), 'NAS!');
   online('web1');
   assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
-  assert.deepEqual(savedFile(f,a).bytes,nas);
-  const newest = online('web2');
+  const key = savedFile(f,a).key;
+  assert.equal(readFileSync(snapshotAsset(f, key), 'utf8'), 'NAS!');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'web1');
+  online('web2');
   await f.restart();
   assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
-  assert.deepEqual(savedFile(f,a).bytes,nas);
-  assert.deepEqual(readFileSync(stored()),newest);
+  assert.equal(savedFile(f,a).key, key);
+  assert.equal(readFileSync(snapshotAsset(f, key), 'utf8'), 'NAS!');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'web2');
 });
 
 test('the upload registration rechecks an online ZIP modified while the local upload was in flight', async (t) => {
-  const { f, online, stored } = await pairedSnapshot(t);
-  archive(stored(), 'local');
-  const nas = readFileSync(stored());
+  const { f, online } = await pairedSnapshot(t);
+  writeFileSync(snapshotAsset(f), 'local');
   f.onResponse((url, init) => url.hostname === 'storage.example' && init.method === 'POST', () => {
     online('remote during transfer');
   });
   assert.match((await f.run()).detail, /online attachment changed/i);
-  assert.deepEqual(readFileSync(stored()), nas);
-  assert.notDeepEqual(f.cloud.files.get(a), nas);
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'local');
   assert.equal(f.cloud.bodyUploads, 1);
   await f.restart();
   assert.equal((await f.run()).phase,'Up to date',f.svc.status.detail);
-  assert.deepEqual(savedFile(f,a).bytes,nas);
+  assert.equal(readFileSync(snapshotAsset(f, savedFile(f, a).key), 'utf8'), 'local');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'remote during transfer');
 });
 
 test('a pre-upgrade ZIP receipt safely recognizes unchanged remote bytes before a local-only upload', async (t) => {
-  const { f, stored } = await pairedSnapshot(t);
+  const { f, stored } = await pairedSnapshot(t, true);
   f.db.exec(
     'ALTER TABLE zotero_sync_files DROP COLUMN archiveMD5;ALTER TABLE zotero_sync_files DROP COLUMN archiveRevision',
   );
@@ -1061,26 +1058,26 @@ test('a pre-upgrade ZIP receipt safely recognizes unchanged remote bytes before 
 });
 
 test('a missing archive checksum falls back to bounded byte verification and a corrupt ZIP is never published', async (t) => {
-  const { f, online, stored } = await pairedSnapshot(t);
-  const updated = online('asset without a header');
+  const { f, online } = await pairedSnapshot(t);
+  online('asset without a header');
   const fileRedirect = (url: URL) => url.hostname === 'api.zotero.org' && url.pathname.endsWith('/file');
   f.onResponse(fileRedirect, (response) => {
     response.headers.delete('Zotero-File-MD5');
   });
   assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
-  assert.deepEqual(readFileSync(stored()), updated);
-  const primaryOnly = online('primary-only header');
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'asset without a header');
+  online('primary-only header');
   f.onResponse(fileRedirect, (response) => {
     response.headers.set('Zotero-File-MD5', checksum('Primary'));
   });
   assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
-  assert.deepEqual(readFileSync(stored()), primaryOnly);
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'primary-only header');
   online('different asset');
   f.onResponse(fileRedirect, (response) => {
     response.headers.set('Zotero-File-MD5', '0'.repeat(32));
   });
   assert.match((await f.run()).detail, /checksum mismatch/);
-  assert.deepEqual(readFileSync(stored()), primaryOnly);
+  assert.equal(readFileSync(snapshotAsset(f), 'utf8'), 'primary-only header');
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM zotero_sync_parts').get()!.n, 0);
 });
 

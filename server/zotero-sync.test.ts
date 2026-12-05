@@ -2,7 +2,7 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { browserImport, fixture, python } from './test-support/zotero.ts';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { webWrite } from './web-write.ts';
@@ -213,6 +213,7 @@ test('plain, individually wrapped and multi-file transfers retain documents, med
     ['BBBB2222', 'Deck.PpTx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
     ['CCCC2222', 'Figure.PNG', 'image/png'], ['DDDD2222', 'Audio.MP3', 'audio/mpeg'],
     ['EEEE2222', 'Field.raw-format', 'application/x-lab'], ['FFFF2222', 'README', 'application/octet-stream'],
+    ['GGGG2222', 'Page.HTML', 'text/html'],
   ];
   const hash = (bytes: Buffer) => createHash('md5').update(bytes).digest('hex');
   function document(name: string, revision: number) {
@@ -687,42 +688,40 @@ test('storage authorization can reuse identical bytes for independent attachment
   assert.equal(f.cloud.bodyUploads, 1);
 });
 
-test('snapshot downloads verify the primary document and retain changes to the other archive members', async (t) => {
-  const f = fixture(t, true), key = 'AAAA2222', source = join(f.dir, 'fixture.zip');
-  function zip(path: string, asset: string) {
-    execFileSync('python3', [
-      '-c',
-      "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('index.html','Primary'); z.writestr('image.png',sys.argv[2]); z.close()",
-      path,
-      asset,
-    ]);
-  }
-  zip(source, 'original');
-  const md5 = createHash('md5').update('Primary').digest('hex');
-  f.cloud.save(key, {
-    itemType: 'attachment',
-    linkMode: 'imported_url',
-    contentType: 'text/html',
-    filename: 'index.html',
-    md5,
-    mtime: 1600000000000,
-  });
-  f.cloud.files.set(key, readFileSync(source));
+test('cloud HTML keeps nested relative references and rebuilds the snapshot from editable files', async t => {
+  const f = fixture(t, true), key = 'AAAA2222', name = 'Index.HTML', member = 'pages/' + name;
+  const primary = Buffer.from('<link rel="stylesheet" href="../style/Main.css"><img src="https://example.org/image.png">');
+  const entries = { [member]: primary, 'style/Main.css': Buffer.from('p { color: red }'), 'images/Figure.PNG': Buffer.from([0, 128, 255]) };
+  const md5 = createHash('md5').update(primary).digest('hex');
+  f.cloud.save(key, { itemType: 'attachment', linkMode: 'imported_url', contentType: 'text/html', filename: name,
+    url: 'https://example.org/saved', md5, mtime: 1600000000000 });
+  f.cloud.files.set(key, transportZip(entries));
   f.cloud.compressed.add(key);
-  const result = await f.first();
-  assert.equal(result.phase, 'Up to date', result.detail);
-  const path = join(f.dir, String(f.db.prepare('SELECT path FROM attachments WHERE id=?').get(key)!.path));
-  assert.deepEqual(readFileSync(path), readFileSync(source));
-  assert.equal(
-    f.db.prepare('SELECT primaryPath FROM zotero_zip_formats WHERE id=?').get(key)!.primaryPath,
-    'index.html',
-  );
-  assert.equal(webEntity(f.db, 'items', key)!.data.md5, md5);
-  zip(path, 'changed second member');
-  const second = await f.run();
-  assert.equal(second.phase, 'Up to date', second.detail);
-  assert.deepEqual(f.cloud.files.get(key), readFileSync(path));
+  assert.equal((await f.first()).phase, 'Up to date', f.svc.status.detail);
+  const row = f.db.prepare('SELECT name,mime,path FROM attachments WHERE id=?').get(key)!;
+  assert.deepEqual([row.name, row.mime, readFileSync(join(f.dir, String(row.path)))], [name, 'text/html', primary]);
+  assert.deepEqual([webEntity(f.db, 'items', key)!.data.md5, webEntity(f.db, 'items', key)!.data.url],
+    [md5, 'https://example.org/saved']);
+  assert.equal(f.db.prepare('SELECT primary_path FROM zotero_pdf_working WHERE id=?').get(key)?.primary_path, member);
+  assert.equal(f.db.prepare('SELECT 1 FROM zotero_zip_formats WHERE id=?').get(key), undefined);
+  const companions = f.db.prepare('SELECT member,path FROM zotero_pdf_members WHERE id=?').all(key);
+  assert.equal(companions.length, 2);
+  const files = readdirSync(join(f.dir, 'files'), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
+  assert.deepEqual(files.map(entry => join(entry.parentPath, entry.name)).sort(),
+    [row, ...companions].map(r => join(f.dir, String(r.path))).sort());
+  for (const m of companions) assert.deepEqual(readFileSync(join(f.dir, String(m.path))), entries[String(m.member)]);
+  // An equivalent upstream ZIP can have a different wire checksum and entry order.
+  const reordered = transportZip(Object.fromEntries(Object.entries(entries).reverse()));
+  assert.notDeepEqual(reordered, f.cloud.files.get(key));
+  f.cloud.files.set(key, reordered);
+  const css = companions.find(m => m.member === 'style/Main.css')!;
+  entries['style/Main.css'] = Buffer.from('p { color: green }');
+  writeFileSync(join(f.dir, String(css.path)), entries['style/Main.css']);
+  await f.restart();
+  assert.equal((await f.run()).phase, 'Up to date', f.svc.status.detail);
+  assert.deepEqual(unpackTransport(f.cloud.files.get(key)!), unpackTransport(transportZip(entries)));
   assert.equal(f.cloud.items.get(key)!.data.md5, md5);
+  assert.equal(f.db.prepare('SELECT 1 FROM zotero_sync_file_copies WHERE source=?').get(key), undefined);
 });
 
 test('matching stored file downloads reuse verified NAS bytes while keeping annotations and file edits independent', async (t) => {

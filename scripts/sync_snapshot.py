@@ -8,25 +8,19 @@ import json
 import os
 import sys
 import zipfile
-import unicodedata
 from pathlib import Path, PurePosixPath
 
-from desktop_data import safe_name, zip_members
+from desktop_data import safe_name
 from pdf_bundle import members, new_output, nfc, primary_name, sibling_names
 
 
-def primary_digest(path, filename, *, pdf=False, single_output=None):
+def primary_digest(path, filename, *, single_output=None):
     with zipfile.ZipFile(path) as archive:
-        entries = members(archive, preserve_names=True, transfer_only=True) if pdf or single_output else zip_members(archive)
-        if pdf or single_output:
-            filename = nfc(filename)
-            matches = [key for key in entries if nfc(key) == filename]
-            if not matches:
-                matches = [key for key in entries if nfc(PurePosixPath(key).name) == filename]
-        else:
-            matches = [key for key in entries if key == filename]
-            if not matches:
-                matches = [key for key in entries if PurePosixPath(key).name == filename]
+        entries = members(archive, preserve_names=True, transfer_only=True)
+        filename = nfc(filename)
+        matches = [key for key in entries if nfc(key) == filename]
+        if not matches:
+            matches = [key for key in entries if nfc(PurePosixPath(key).name) == filename]
         if len(matches) != 1 or entries[matches[0]].file_size > 1024**3:
             raise ValueError('Snapshot primary file is missing, ambiguous or too large.')
         digest = hashlib.md5()
@@ -43,17 +37,14 @@ def primary_digest(path, filename, *, pdf=False, single_output=None):
         return result
 
 
-def renamed_archive(source, primary, filename, destination, *, pdf=False):
+def renamed_archive(source, primary, filename, destination):
     if PurePosixPath(safe_name(filename)).name != filename:
         raise ValueError('Invalid snapshot filename.')
     with zipfile.ZipFile(source) as archive:
-        if pdf:
-            entries = members(archive, primary, preserve_names=True, transfer_only=True)
-            primary = primary_name(entries, primary)
-        else:
-            entries = zip_members(archive)
+        entries = members(archive, primary, preserve_names=True, transfer_only=True)
+        primary = primary_name(entries, primary)
         renamed = str(PurePosixPath(primary).with_name(filename))
-        if (primary not in entries or unicodedata.normalize('NFC', filename).casefold() in sibling_names(entries, primary)
+        if (nfc(filename).casefold() in sibling_names(entries, primary)
                 or sum(i.file_size for i in entries.values()) > 1024**3):
             raise ValueError('The snapshot cannot be packaged with this filename.')
         with new_output(Path(destination)) as writer, zipfile.ZipFile(writer, 'w', compression=zipfile.ZIP_DEFLATED) as out:
@@ -71,8 +62,7 @@ def renamed_archive(source, primary, filename, destination, *, pdf=False):
 
 if __name__ == '__main__':
     args = sys.argv[1:]
-    pdf = args[:1] == ['--pdf']
-    if pdf:
+    if args[:1] == ['--pdf']:  # Accepted by earlier sync workers.
         args = args[1:]
     if len(args) == 2 and args[0] == '--read-member':
         # Both descriptors are pinned by the HTTP server. No archive member is
@@ -85,6 +75,6 @@ if __name__ == '__main__':
     elif len(args) == 4 and args[0] == '--single':
         print(json.dumps(primary_digest(args[1], args[2], single_output=args[3])))
     elif len(args) == 4:
-        print(json.dumps(renamed_archive(*args, pdf=pdf)))
+        print(json.dumps(renamed_archive(*args)))
     else:
-        print(json.dumps(primary_digest(*args, pdf=pdf)))
+        print(json.dumps(primary_digest(*args)))

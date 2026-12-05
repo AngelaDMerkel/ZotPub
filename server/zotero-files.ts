@@ -57,9 +57,8 @@ async function snapshot(
   file: string,
   name: string,
   signal: AbortSignal,
-  keepAllMembers = false,
 ): Promise<{ primary: string; md5: string }> {
-  const result = await execute('python3', [snapshotScript, ...(keepAllMembers ? ['--pdf'] : []), file, name], {
+  const result = await execute('python3', [snapshotScript, file, name], {
     signal,
     env: { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1' },
   });
@@ -228,12 +227,11 @@ async function primaryHash(
   sha: string,
   member: string,
   signal: AbortSignal,
-  keepAllMembers: boolean,
 ) {
   const cached = db.prepare('SELECT md5 FROM zotero_sync_primary_hashes WHERE key=? AND sha=? AND member=?')
     .get(id, sha, member);
   if (cached) return String(cached.md5);
-  const result = await snapshot(file, member, signal, keepAllMembers);
+  const result = await snapshot(file, member, signal);
   db.prepare('INSERT OR REPLACE INTO zotero_sync_primary_hashes VALUES(?,?,?,?)').run(
     id,
     sha,
@@ -502,10 +500,10 @@ async function inspectRemoteBundle(
 ) {
   const path = await cacheRemoteArchive(client, row, storage, scratch);
   let pkg;
-  try { pkg = await snapshot(path, filename, client.signal, true); }
+  try { pkg = await snapshot(path, filename, client.signal); }
   catch (error) {
     if (filename === primary || client.signal.aborted) throw error;
-    pkg = await snapshot(path, primary, client.signal, true);
+    pkg = await snapshot(path, primary, client.signal);
   }
   if (pkg.md5 !== row.data.md5) throw new Error('Primary checksum mismatch for ' + row.key + '.');
   const logical = dirname(pkg.primary) === dirname(primary) && basename(pkg.primary) === filename ? primary : pkg.primary;
@@ -526,7 +524,7 @@ async function download(
   libraryVersion: number,
   replaced: { primary?: string; members?: ReadonlyMap<string, string> },
   inspected?: InspectedFile,
-  options: { beforeReplace?: () => Promise<void>; copy?: ReturnType<typeof planFileCopy>; working?: boolean } = {},
+  options: { beforeReplace?: () => Promise<void>; copy?: ReturnType<typeof planFileCopy>; preserveLegacyArchive?: boolean } = {},
 ) {
   const source = inspected?.bodyPath ? { ...inspected, response: new Response() } : inspected?.redirect
     ? { ...inspected, response: inspected.redirect }
@@ -568,8 +566,9 @@ async function download(
   const snapshotFile = isSnapshot(row.data.contentType, filename);
   const pdf = row.data.contentType === 'application/pdf' || !row.data.contentType && /\.pdf$/i.test(filename);
   const contentType = String(row.data.contentType || (pdf ? 'application/pdf' : snapshotFile ? 'text/html' : 'application/octet-stream'));
-  // Keep native snapshot ZIPs intact. A web upload may already own editable HTML and companions.
-  const working = options.working || !snapshotFile;
+  // An unmigrated local archive may be impossible to represent on this volume.
+  // Preserve its original bytes when forking a conflict. Cloud downloads use working files.
+  const keepArchive = options.preserveLegacyArchive === true;
   let primaryPart: string | undefined, stage: string | undefined, extracted: ExtractedBundle | undefined;
   let incoming: Awaited<ReturnType<typeof inspectBundle>> | undefined;
   try {
@@ -595,10 +594,10 @@ async function download(
       }
       if (compressed) {
         try {
-          pkg = await snapshot(dest, filename, client.signal, working);
+          pkg = await snapshot(dest, filename, client.signal);
         } catch (error) {
           if (!priorMember || priorMember === filename || client.signal.aborted) throw error;
-          pkg = await snapshot(dest, priorMember, client.signal, working);
+          pkg = await snapshot(dest, priorMember, client.signal);
         }
       }
       const hash = md5.digest('hex');
@@ -611,7 +610,7 @@ async function download(
     if (options.copy && inspected?.sha !== strong) throw new Error('The staged NAS copy failed SHA-256 verification.');
     own(verifiedStamp);
     if (currentStamp(dest) !== verifiedStamp) throw new LocalSyncChange('The staged download changed.');
-    if (pkg && working) {
+    if (pkg && !keepArchive) {
       const token = randomUUID();
       primaryPart = pdf ? 'files/import-pdf-' + token + '.pdf' : 'files/import-attachment-' + token;
       stage = 'files/companions/' + token;
@@ -823,7 +822,7 @@ async function preserveManagedVersion(db: DatabaseSync, dir: string, client: Zot
   const pkg = bundle ? {primaryPath:bundle.primary_path, contentType:stored.mime}
     : db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?').get(id);
   const localHash = prepared?.primaryMd5 || (pkg?.primaryPath
-    ? await primaryHash(db,id,file,sha,String(pkg.primaryPath),client.signal,!isSnapshot(pkg.contentType, String(pkg.primaryPath)))
+    ? await primaryHash(db,id,file,sha,String(pkg.primaryPath),client.signal)
     : raw!.md5);
   const verify = () => {
     guard();
@@ -856,7 +855,7 @@ async function preserveManagedVersion(db: DatabaseSync, dir: string, client: Zot
       contentType:pkg?.contentType || stored.mime,mtime:Number(lstatSync(file).mtimeMs)}};
     await download(client, db, dir, copy.sibling, row, name, copy.parent, verify, revision.published,
       pkg?.primaryPath ? String(pkg.primaryPath) : undefined, libraryVersion, {},
-      {compressed:!!pkg?.primaryPath,md5:payload?.md5 || raw!.md5,sha:payload?.sha256 || raw!.sha,bodyPath:payload?.path || file}, {copy, working: !!bundle});
+      {compressed:!!pkg?.primaryPath,md5:payload?.md5 || raw!.md5,sha:payload?.sha256 || raw!.sha,bodyPath:payload?.path || file}, {copy, preserveLegacyArchive: !bundle && !!pkg?.primaryPath});
     return true;
   } finally {
     await payload?.close();
@@ -944,7 +943,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
           continue;
         }
         const localHash = prepared ? prepared.primaryMd5 : file && pkg?.primaryPath
-          ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal, !isSnapshot(pkg.contentType, String(pkg.primaryPath)))
+          ? await primaryHash(db, id, file, info!.sha, String(pkg.primaryPath), client.signal)
           : info?.md5;
         const remoteHash = typeof row.data.md5 === 'string' && /^[a-f0-9]{32}$/.test(row.data.md5)
           ? row.data.md5
@@ -988,7 +987,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
         const equalHash = !!localHash && localHash === remoteHash;
         const archive = !!pkg?.primaryPath || isArchive(previous?.format);
         const pdf = row.data.contentType === 'application/pdf' || /\.pdf$/i.test(filename);
-        const ordinary = !pkg?.primaryPath && (!pdf || !!file) && !isSnapshot(row.data.contentType, filename);
+        const ordinary = !pkg?.primaryPath && (!pdf || !!file);
 
         // A storage registration advances the library revision even if the primary
         // file metadata is identical. A manual check also revalidates the archive.
@@ -1103,7 +1102,7 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
               libraryVersion,
               { primary: info?.stamp, members: prepared && new Map(prepared.members.map(m => [m.path, m.stamp])) },
               storage ?? undefined,
-              {beforeReplace: both ? preserveLocal : undefined, working: !!bundle},
+              {beforeReplace: both ? preserveLocal : undefined},
             );
             recordRole();
           } else {
@@ -1133,7 +1132,6 @@ export function attachmentSync(db: DatabaseSync, dir: string) {
                 source = join(temp, 'upload.zip');
                 const packaged = await execute('python3', [
                   snapshotScript,
-                  ...(!isSnapshot(pkg.contentType, String(pkg.primaryPath)) ? ['--pdf'] : []),
                   payload?.path ?? file!,
                   String(pkg.primaryPath),
                   filename,
