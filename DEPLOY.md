@@ -28,13 +28,51 @@ My Library owns `library.sqlite` and `files/` at the mount root. Each imported g
 
 ## Start on the NAS
 
-Place the release’s `compose.yaml` and a `.env` file in the same directory. Configure the existing bind mount or initialize a new library as described below before starting Compose. Set `LIBRARY_TOKEN` to a random secret of at least 32 characters. The browser login defaults to `library` and that token. You can set either `LIBRARY_USERNAME` or `LIBRARY_PASSWORD` independently. Run `docker compose up -d` to apply the settings, then open `http://SERVER-IP:51234`. The base address opens the Web Library directly.
+For a packaged install, download `compose.yaml` and the matching `zotero-connector.zip` from the same [GitHub release](https://github.com/AngelaDMerkel/ZotPub/releases). For a source install, use the repository’s `compose.yaml` and follow [Build the services from source](#build-the-services-from-source).
+
+Create a `.env` file beside `compose.yaml`. Replace the example path with your NAS data directory and paste the output of `openssl rand -hex 32` after `LIBRARY_TOKEN=`.
+
+```dotenv
+LIBRARY_DATA=/absolute/path/to/your/library
+LIBRARY_TOKEN=
+```
 
 Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
 
 Set `LIBRARY_DATA` to the existing directory on your NAS containing `library.sqlite` and `files/`. Compose refuses to create an absent host directory. ZotPub checks the catalog before opening it. The directory must support SQLite locking and hard links, and be writable by the configured container user. Stop the library or take a consistent filesystem snapshot to back up this directory.
 
 For a new installation, create the intended directory using your NAS file manager and place an empty file named `.zotpub-new-library` in it. ZotPub consumes the file on the first start. Selecting a different empty directory later produces a startup error. Existing ZotPub libraries are recognized from their catalog.
+
+Start the services with `docker compose up -d`. Open `http://SERVER-IP:51234` and sign in as `library` with the token. For remote access, configure [HTTPS](#remote-access-over-https) or [Tailscale Serve](#http-with-tailscale-serve).
+
+### Build the services from source
+
+From the repository root, build both service images for your Docker host.
+
+```sh
+docker build -t zotpub-library:local .
+docker build -t zotpub-translation:local ./translation
+```
+
+Add these two lines to your `.env` before starting Compose. Build the Chrome extension from the same checkout using the [Connector build instructions](connector/README.md#build-from-source).
+
+```dotenv
+LIBRARY_IMAGE=zotpub-library:local
+TRANSLATION_IMAGE=zotpub-translation:local
+```
+
+### Compose settings
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `LIBRARY_USERNAME`, `LIBRARY_PASSWORD` | `library`, value of `LIBRARY_TOKEN` | Override either browser login setting. The Connector uses the token. |
+| `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match the account that owns the NAS directory. |
+| `LIBRARY_BIND_ADDRESS`, `LIBRARY_PORT` | `0.0.0.0`, `51234` | Set the host address and port. Use `127.0.0.1` for host-only access. With port `0`, run `docker compose port library 8080` to find the assigned port. |
+| `APP_ORIGIN` | Empty | Set the base address users open, including scheme and port. |
+| `ZOTERO_API_KEY`, `ZOTERO_API_KEY_FILE` | Empty | Supply a dedicated key or a mounted secret for [account sync](#sync-with-zoteroorg). |
+| `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
+| `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Set the size in GiB and file count allowed per Desktop import. |
+| `LIBRARY_IMAGE`, `TRANSLATION_IMAGE` | Release digests in the download, `latest` tags in the checkout | Override the two service images. |
 
 ## Back up a bind-mounted library
 
