@@ -358,7 +358,8 @@ test('identifier lookup uses the private search endpoint and leaves item creatio
     for await (const chunk of req) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString();
     calls.push({path:req.url!, body, authorization:req.headers.authorization, key:req.headers['zotero-api-key'], origin:req.headers.origin});
-    if (body === 'missing') res.writeHead(501).end('No items returned from any translator');
+    if (body === 'missing') res.writeHead(501).end('No identifiers found');
+    else if (body === '10.2307/4486062') res.writeHead(501).end('No items returned from any translator');
     else if (body === 'offline') res.writeHead(500).end('Provider unavailable');
     else res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(body === 'malformed' ? [{}] : result));
   });
@@ -386,6 +387,7 @@ test('identifier lookup uses the private search endpoint and leaves item creatio
   const empty = await post('missing');
   assert.equal(empty.status,200);
   assert.deepEqual(await empty.json(),[]);
+  assert.equal((await post('10.2307/4486062')).status,503);
   assert.equal((await post('offline')).status,502);
   assert.equal((await post('malformed')).status,502);
   assert.deepEqual(await (await fetch(live.origin+'/zapi/users/1/items',{headers:{authorization}})).json(),[]);

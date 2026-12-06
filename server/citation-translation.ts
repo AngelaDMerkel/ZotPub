@@ -58,10 +58,18 @@ export async function translateCitationText(
       redirect: 'error', signal,
     });
     if (!response.ok) {
-      if (operation === 'search' || response.status === 413) await response.body?.cancel();
-      if (response.status === 413) throw new CitationTranslationError('CITATION_FILE_TOO_LARGE', 413);
-      if (operation === 'search' && response.status === 501) throw new CitationTranslationError('NO_CITATIONS_FOUND', 422);
-      if (operation === 'import' && (await response.text()).includes('No suitable translators found')) {
+      if (response.status === 413) {
+        await response.body?.cancel();
+        throw new CitationTranslationError('CITATION_FILE_TOO_LARGE', 413);
+      }
+      const reason = (await response.text()).trim();
+      if (operation === 'search' && response.status === 501) {
+        // With text=0 only this reply means the input contained no identifier.
+        // Zotero also reports 501 when every provider fails for a valid ID.
+        if (reason === 'No identifiers found') throw new CitationTranslationError('NO_CITATIONS_FOUND', 422);
+        throw new CitationTranslationError('IDENTIFIER_LOOKUP_INCONCLUSIVE', 503);
+      }
+      if (operation === 'import' && reason.includes('No suitable translators found')) {
         throw new CitationTranslationError('UNRECOGNIZED_CITATION_FILE', 422);
       }
       throw new CitationTranslationError('CITATION_TRANSLATION_FAILED', 502);

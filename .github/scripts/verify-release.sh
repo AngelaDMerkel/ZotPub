@@ -45,6 +45,8 @@ for (const file of ['zotero-web-library.js', 'zotero-web-library.css', 'reader/r
 const missing = await fetch(base + '/search', {method:'POST', headers:{...headers, 'Content-Type':'text/plain'}, body:'not an identifier'});
 assert.equal(missing.status, 200);
 assert.deepEqual(await missing.json(), []);
+const offline = await fetch(base + '/search', {method:'POST', headers:{...headers, 'Content-Type':'text/plain'}, body:'10.2307/4486062'});
+assert.equal(offline.status, 503);
 const imported = await fetch(base + '/connector/import?session=release-check', {
   method: 'POST', headers, body: 'TY  - JOUR\nTI  - Release check\nER  -\n',
 });
