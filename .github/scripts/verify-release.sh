@@ -130,7 +130,15 @@ for (const format of formats) {
   assert.match(contents, /orchard/i, format);
   assert.doesNotMatch(contents, /marsh/i, format);
   if (format === 'csv') assert.equal((contents.match(/2004-02-03 10:20:30/g) || []).length, 2);
-  if (format === 'csljson') assert.deepEqual(JSON.parse(contents).map(item => item.title).sort(), exportTitles.slice(0,2));
+  if (format === 'csljson') {
+    const records = JSON.parse(contents);
+    assert.deepEqual(records.map(item => item.title).sort(), exportTitles.slice(0,2));
+    for (const {id} of records) assert.match(id, /^http:\/\/zotero\.org\/users\/local\/[A-Z2-9]{8}\/items\/[A-Z2-9]{8}$/);
+    const empty = await fetch(base + '/zapi/users/1/items?' + query + '&start=2', {headers: browserHeaders});
+    assert.equal(empty.status, 200);
+    assert.equal(empty.headers.get('Total-Results'), '2');
+    assert.equal(await empty.text(), '');
+  }
 }
 
 const prepared = await fetch(base + '/api/desktop-exports', {method: 'POST', headers});

@@ -345,7 +345,7 @@ function ordered(items: Entity[], sort: string, direction: string) {
 }
 
 
-type ExportSelection = { format: string; items: Fields[]; version: number; versionCoversIdentity: boolean };
+type ExportSelection = { format: string; items: Fields[]; total: number; version: number; versionCoversIdentity: boolean };
 
 function read(req: Request, db: DatabaseSync, dataDir: string): Response | ExportSelection | undefined {
   if (!['GET', 'HEAD'].includes(req.method)) return;
@@ -557,7 +557,7 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | Expor
       relations: Object.fromEntries(Object.entries(data.relations || {}).map(([predicate, values]) =>
         [predicate, Array.isArray(values) ? values.map(relation) : relation(values)])),
     }));
-    return {format, items, version: revision, versionCoversIdentity};
+    return {format, items, total: source.length, version: revision, versionCoversIdentity};
   }
   if (format === 'versions') {
     return response(Object.fromEntries(selected.map((r) => [r.key, r.version])), revision, source.length);
@@ -576,7 +576,7 @@ export async function webRead(
 ): Promise<Response | undefined> {
   const snapshot = withLibrarySnapshot(db, () => read(req, db, dataDir));
   if (!snapshot) return;
-  const result = snapshot instanceof Response ? snapshot : response(null, snapshot.version, snapshot.items.length);
+  const result = snapshot instanceof Response ? snapshot : response(null, snapshot.version, snapshot.total);
   if (!(snapshot instanceof Response)) {
     const identities = snapshot.items.map(item => [item.uri, item.parentItem, item.collections, item.relations]);
     const digest = createHash('sha256').update(JSON.stringify([snapshot.format, identities])).digest('base64url');

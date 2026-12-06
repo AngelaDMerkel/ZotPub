@@ -98,6 +98,20 @@ test('selected exports keep group scope, full selections, and the native error/r
   assert.equal((await read('format=bibtex&itemKey=TRASHED2'))!.status, 409);
   assert.equal(await webRead(new Request('http://nas/users/1/items?' + full), db, dir), undefined);
   assert.equal(translator.mock.callCount(), 1);
+  const page = (await read(full + '&limit=1&start=1'))!;
+  assert.equal(page.status,200);
+  assert.equal(page.headers.get('Total-Results'),'100');
+  assert.equal(payload.length,1);
+  for (const query of ['&start=100','&start=101','&limit=0']) {
+    for (const method of ['GET','HEAD']) {
+      const empty = (await read(full + query,method))!;
+      assert.equal(empty.status,200);
+      assert.equal(empty.headers.get('Total-Results'),'100');
+      assert.equal(empty.headers.get('Content-Type'),'text/plain');
+      assert.equal(await empty.text(),'');
+    }
+  }
+  assert.equal(translator.mock.callCount(), 2);
   db.exec('CREATE TABLE zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote))');
   db.prepare("INSERT INTO zotero_sync_bindings VALUES('items',?,?)").run(keys[0], 'GROUPR22');
   assert.equal((await read(full))!.status,200);

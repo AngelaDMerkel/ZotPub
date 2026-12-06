@@ -22,6 +22,8 @@ function translationEndpoint(path: string) {
 }
 
 export async function exportCitationItems(format: string, items: Record<string, unknown>[], clientSignal: AbortSignal) {
+  // Zotero Data Server returns an empty text page without invoking the translator.
+  if (!items.length) return {bytes: new ArrayBuffer(0), contentType: 'text/plain'};
   const endpoint = translationEndpoint('/export');
   endpoint.searchParams.set('format', format);
   const signal = AbortSignal.any([clientSignal, AbortSignal.timeout(30000)]);
