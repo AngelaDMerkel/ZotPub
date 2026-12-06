@@ -890,10 +890,7 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
 
 
 def audit(report, category, key, status, **details):
-    if status == 'verified':
-        report['verified'][category] += 1
-    else:
-        report['preserved'][category] += 1
+    report[status][category] += 1
     report['records'].append(dict(kind=category, key=key, status=status, **details))
 
 
@@ -933,11 +930,12 @@ def verify_note_rows(dst, records, data_by_key, inserted, report, held):
         if kind not in ('note', 'annotation'):
             continue
         if key in held:
-            audit(report, 'notes' if kind == 'note' else 'annotations', key, 'preserved', reason=held[key])
+            audit(report, 'notes' if kind == 'note' else 'annotations', key, 'skipped', reason=held[key])
             continue
         row = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         dest = json.loads(row[0]) if row else {}
-        same = (row is not None and bool(dest.get('deleted')) == bool(records[key]['trashed'])
+        retained = dest.get('itemType') == kind
+        same = (retained and bool(dest.get('deleted')) == bool(records[key]['trashed'])
                 and check_data(kind, source) == check_data(kind, dest))
         parent = source.get('parentItem')
         if same and parent:
@@ -952,7 +950,7 @@ def verify_note_rows(dst, records, data_by_key, inserted, report, held):
             report,
             'notes' if kind == 'note' else 'annotations',
             key,
-            'verified' if same else 'preserved',
+            'verified' if same else 'preserved' if retained else 'skipped',
             parent=parent,
         )
 
@@ -1200,8 +1198,9 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         spec = files[key]
         file_hold = held.get(key) or spec.get('fileHold')
         if file_hold and key not in missing:
-            audit(report, 'files', key, 'preserved', name=spec['name'], reason=file_hold,
-                  **spec.get('fileComparison', {}))
+            comparison = spec.get('fileComparison', {})
+            status = 'preserved' if comparison.get('destinationSHA256') else 'skipped'
+            audit(report, 'files', key, status, name=spec['name'], reason=file_hold, **comparison)
             continue
         target = file_aliases.get(key, key)
         current = dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (target,)).fetchone()
@@ -1259,7 +1258,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                 report,
                 'files',
                 key,
-                'preserved',
+                'skipped',
                 name=spec['name'],
                 parent=source_parent,
                 reason='deleted on NAS',
@@ -1271,7 +1270,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                     report,
                     'files',
                     key,
-                    'preserved',
+                    'skipped',
                     name=spec['name'],
                     parent=source_parent,
                     reason='edited on NAS',
@@ -1378,7 +1377,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         if report['missing'] and manifest.get('allowMissing') is not True:
             raise Problem('unresolved', 'Locate all missing files before importing.')
         stats = {'notes': 0, 'files': 0, 'annotations': 0}
-        report.update(verified=dict(stats), preserved=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
+        report.update(verified=dict(stats), preserved=dict(stats), skipped=dict(stats), duplicateResults=dict(filled=0, skipped=0), records=list(report['excludedLibraries']))
         output = shared.confined(data, 'files')
         if expected is None:
             output.mkdir(exist_ok=True)
@@ -1539,7 +1538,7 @@ def main():
         return 1
     output_json(args.report, result)
     if args.command == 'import':
-        summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing', 'duplicateResults')}
+        summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'skipped', 'missing', 'duplicateResults')}
         summary['excludedLibraries'] = result.get('excludedLibraries', [])
         summary['skippedCollections'] = sum(1 for row in result['records']
                                             if row['kind'] == 'collection' and row['status'] in ('skipped', 'excluded'))

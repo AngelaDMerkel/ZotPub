@@ -720,11 +720,13 @@ export function createDirectoryImports(
       annotations: checked(v.annotations),
       missing: missing.length,
     };
-    const preserved = {
-      notes: checked(p.notes ?? 0),
-      files: checked(p.files ?? 0),
-      annotations: checked(p.annotations ?? 0),
-    };
+    const outcomeCounts = (values: Record<string, unknown>) => ({
+      notes: checked(values.notes ?? 0),
+      files: checked(values.files ?? 0),
+      annotations: checked(values.annotations ?? 0),
+    });
+    const preserved = outcomeCounts(p);
+    const skipped = outcomeCounts(obj(r.skipped ?? {}));
     const skippedCollections = number(r.skippedCollections ?? 0, inv.collections, 'Invalid skipped collection count.');
     const skippedLibraries = Array.isArray(r.excludedLibraries) ? r.excludedLibraries.length : 0;
     const duplicates = r.duplicateResults === undefined ? null : obj(r.duplicateResults);
@@ -735,9 +737,9 @@ export function createDirectoryImports(
       throw new Error('Invalid duplicate reference counts.');
     }
     if (
-      checks.notes + preserved.notes !== inv.notes ||
-      checks.annotations + preserved.annotations !== inv.annotations ||
-      checks.files + preserved.files + checks.missing !== inv.documents + inv.images
+      checks.notes + preserved.notes + skipped.notes !== inv.notes ||
+      checks.annotations + preserved.annotations + skipped.annotations !== inv.annotations ||
+      checks.files + preserved.files + skipped.files + checks.missing !== inv.documents + inv.images
     ) {
       throw new Error('Verification did not account for every source record.');
     }
@@ -748,7 +750,7 @@ export function createDirectoryImports(
         JSON.stringify(inv),
         JSON.stringify(missing),
         JSON.stringify({ inventory: inv, checks, preserved, missing, partial: missing.length > 0, duplicateResults,
-          skippedCollections, skippedLibraries }),
+          skipped: r.skipped === undefined ? undefined : skipped, skippedCollections, skippedLibraries }),
         id,
       );
       db.prepare('DELETE FROM files WHERE job=?').run(id);

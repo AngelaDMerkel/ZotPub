@@ -125,7 +125,7 @@ def scoped_manifest(manifest, group):
 
 
 def combine(total, result, group, name):
-    for field in ('counts','verified','preserved','duplicateResults'):
+    for field in ('counts','verified','preserved','skipped','duplicateResults'):
         for key, count in result.get(field, {}).items():
             total[field][key] += count
     paths = {r['path'] for r in total['needed']}

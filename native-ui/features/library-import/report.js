@@ -1,4 +1,4 @@
-export function importResultSummary({ checks, missing = [], preserved = {}, duplicateResults = {},
+export function importResultSummary({ checks, missing = [], preserved = {}, skipped, duplicateResults = {},
   skippedCollections = 0, skippedLibraries = 0 }) {
   let stored = 0, linked = 0, ambiguous = 0;
   for (const file of missing) {
@@ -15,9 +15,13 @@ export function importResultSummary({ checks, missing = [], preserved = {}, dupl
     ['Other unavailable files', total - stored - linked - ambiguous],
     ['Collections skipped', skippedCollections],
     ['Libraries skipped', skippedLibraries],
-    ['Notes preserved on NAS', preserved.notes],
-    ['Files preserved on NAS', preserved.files],
-    ['Annotations preserved on NAS', preserved.annotations],
+    ['Notes skipped', skipped?.notes],
+    ['Files skipped', skipped?.files],
+    ['Annotations skipped', skipped?.annotations],
+    ...['notes', 'files', 'annotations'].map(kind => [
+      kind[0].toUpperCase() + kind.slice(1) + (skipped ? ' preserved on NAS' : ' skipped or preserved'),
+      preserved[kind],
+    ]),
     ['Duplicate references skipped', duplicateResults.skipped],
     ['Duplicate references updated', duplicateResults.filled],
   ].filter(([, count]) => count > 0);
@@ -44,7 +48,7 @@ export function reportCSV(report) {
     'Status',
     'Found',
     'Verified',
-    'Preserved',
+    report.skipped ? 'Preserved' : 'Skipped or preserved',
     'Source SHA-256',
     'Destination SHA-256',
     'Detail',
@@ -78,7 +82,7 @@ export function reportCSV(report) {
       record.key,
       record.parent,
       record.name,
-      record.status,
+      record.status === 'preserved' && !report.skipped ? 'skipped or preserved' : record.status,
       '',
       '',
       '',

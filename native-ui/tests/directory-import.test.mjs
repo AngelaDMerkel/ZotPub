@@ -58,12 +58,13 @@ test('the result summary has one row per missing-file reason regardless of libra
 test('the result summary distinguishes skipped records, preserved data, and shared storage', () => {
   const result = importResultSummary({
     checks: {missing: 1}, missing: [{kind: 'webdav', sharedStorage: true}],
-    skippedCollections: 3, skippedLibraries: 1, preserved: {files: 2}, duplicateResults: {skipped: 4},
+    skippedCollections: 3, skippedLibraries: 1, skipped: {notes:1}, preserved: {files: 2}, duplicateResults: {skipped: 4},
   });
   assert.equal(result.title, 'Imported with 1 missing file');
+  assert.deepEqual(importResultSummary({checks:{missing:0}, preserved:{files:2}}).rows, [['Files skipped or preserved', '2']]);
   assert.deepEqual(result.rows, [
     ['Stored files shared by multiple libraries', '1'], ['Collections skipped', '3'],
-    ['Libraries skipped', '1'], ['Files preserved on NAS', '2'], ['Duplicate references skipped', '4'],
+    ['Libraries skipped', '1'], ['Notes skipped', '1'], ['Files preserved on NAS', '2'], ['Duplicate references skipped', '4'],
   ]);
 });
 

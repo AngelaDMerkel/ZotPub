@@ -248,7 +248,7 @@ class DirectoryImport(DesktopLibraryFixture):
         with self.dst:
             self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','PAPER001','nas.pdf','application/pdf','files/nas.pdf')")
         self.manifest['allowMissing'] = True
-        self.assertEqual(self.run_job('import')['preserved']['annotations'], 1)
+        self.assertEqual(self.run_job('import')['skipped']['annotations'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
     def test_import_respects_note_receipt_after_a_merge_rewrites_its_links(self):
@@ -285,7 +285,7 @@ class DirectoryImport(DesktopLibraryFixture):
         (self.data / path).unlink()
         report = self.run_job('import')
         self.assertTrue(report['verified']['notes'])
-        self.assertEqual(report['preserved']['annotations'], 1)
+        self.assertEqual(report['skipped']['annotations'], 1)
         self.assertFalse(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
 
     def test_new_reference_points_highlights_at_verified_file(self):
@@ -342,13 +342,13 @@ class DirectoryImport(DesktopLibraryFixture):
         self.manifest['files'].remove(entry)
         pdf.unlink()
         partial = self.run_job('import')
-        self.assertEqual(partial['preserved']['annotations'], 1)
-        self.assertEqual(partial['verified']['files'] + partial['preserved']['files'] + len(partial['missing']),
+        self.assertEqual(partial['skipped']['annotations'], 1)
+        self.assertEqual(partial['verified']['files'] + partial['preserved']['files'] + partial['skipped']['files'] + len(partial['missing']),
                          partial['counts']['documents'] + partial['counts']['embeddedImages'])
         self.manifest['files'].append(entry)
         pdf.write_bytes(b'%PDF-other')
         report = self.run_job('import')
-        self.assertEqual(report['preserved']['annotations'], 1)
+        self.assertEqual(report['skipped']['annotations'], 1)
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
         pdf.write_bytes(b'%PDF-local')
         self.run_job('import')
@@ -632,6 +632,9 @@ class DirectoryImport(DesktopLibraryFixture):
         self.manifest['allowMissing'] = True
         held = self.run_job('import')
         self.assertEqual(held['duplicateResults']['skipped'], 1)
+        self.assertEqual(held['skipped'], dict(notes=1, files=5, annotations=1))
+        self.assertEqual(held['preserved'], dict(notes=0, files=0, annotations=0))
+        self.assertFalse(self.dst.execute('SELECT 1 FROM attachments').fetchone())
         self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id IN ('PAPER001','CHILD001','ATTACH01')").fetchone())
         self.assertFalse(self.dst.execute("SELECT 1 FROM zotero_imported WHERE id='PAPER001'").fetchone())
         with self.dst:
