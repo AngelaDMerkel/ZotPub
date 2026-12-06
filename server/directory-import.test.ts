@@ -39,6 +39,7 @@ if a.mode=="import":
     if (a.data/"bad-count").exists():base["verified"]["files"]=3
     if (a.data/"bad-label").exists():base["missing"][0]["name"]="different.pdf"
     if (a.data/"bad-key").exists():base["missing"][0]["key"]="NEW00001"
+base["libraries"]=[dict(name="My Library", counts=counts, missing=len(base["missing"]), duplicates=len(base.get("duplicates",[])))]
 a.report.write_text(json.dumps(base))
 `;
 async function fixture(getDeduplicateImports = () => true, getRenameSourceFiles = () => true) {
@@ -276,6 +277,36 @@ test('reopen a staged import blocked by an older collection-key check', async t 
   }
   assert.equal((await f.post(path + '/start', {allowMissing: true})).status, 202);
   assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
+});
+
+test('a recovered job without per-library counts must rescan before publication', async t => {
+  const f = await fixture();
+  t.after(() => f.finish());
+  const { id } = await (await f.create()).json();
+  const path = '/' + id;
+  await f.put(id, 'zotero.sqlite', f.dbBytes);
+  await f.post(path + '/scan');
+  await f.wait(id, 'review');
+  await f.req('PUT', path + '/resolutions/MISSING1?kind=linked&name=linked.pdf', 'linked file');
+  await f.post(path + '/scan');
+  await f.wait(id, 'review');
+  await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+  const catalog = new DatabaseSync(join(f.root, 'directory-imports', 'jobs.sqlite'));
+  catalog.prepare("UPDATE jobs SET phase='error',fault=?,review_libraries=NULL,reviewed_groups=? WHERE id=?")
+    .run(JSON.stringify({code:'verification',message:'A NAS collection already uses source key COLLECT1.'}),
+      JSON.stringify([{id:8001}]), id);
+  catalog.close();
+  f.restart();
+  const interrupted = await (await f.req('GET', path)).json();
+  assert.equal(interrupted.error.code, 'interrupted');
+  assert.equal((await f.post(path + '/start')).status, 409);
+  await f.post(path + '/scan');
+  const fresh = await f.wait(id, 'review');
+  assert.deepEqual(fresh.remaining, []);
+  assert.deepEqual(fresh.missing, []);
+  assert.equal(fresh.libraries[0].name, 'My Library');
+  assert.equal((await f.post(path + '/start')).status, 202);
+  await f.wait(id, 'done');
 });
 
 test('restart reports interrupted workers and allows a retry without losing the source', async () => {

@@ -326,12 +326,17 @@ export function createDirectoryImports(
       UPDATE jobs SET phase='error',fault='{"code":"interrupted","message":"Rescan the folder to review each library."}'
       WHERE phase='review'`);
   }
-  // Older workers rejected duplicate collections after review and upload. Restore that
-  // review so retrying uses its staged files, group scope, and duplicate decisions.
-  db.exec(`UPDATE jobs SET phase='review',fault=NULL
-    WHERE phase='error' AND inventory IS NOT NULL AND reviewed_groups IS NOT NULL
-      AND fault->>'$.code'='verification'
-      AND fault->>'$.message' GLOB 'A NAS collection already uses source key ${'[A-Z0-9]'.repeat(8)}.'`);
+  // Restore a failed review only if its library breakdown can still be shown.
+  // Retrying an interrupted scan preserves staged bytes, including located files.
+  const oldCollectionConflict = `phase='error' AND fault->>'$.code'='verification'
+    AND fault->>'$.message' GLOB 'A NAS collection already uses source key ${'[A-Z0-9]'.repeat(8)}.'`;
+  db.exec(`UPDATE jobs SET phase='review',fault=NULL WHERE ${oldCollectionConflict}
+      AND inventory IS NOT NULL AND reviewed_groups IS NOT NULL AND json_type(review_libraries)='array';
+    UPDATE jobs SET phase='error',inventory=NULL,
+      fault='{"code":"interrupted","message":"Rescan the folder to review each library."}'
+      WHERE (${oldCollectionConflict}) OR
+        (phase='review' AND json_array_length(reviewed_groups)>0 AND json_type(review_libraries) IS NOT 'array')
+        OR (phase='error' AND fault->>'$.message'='Rescan the folder to review each library.');`);
   const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??
     fileURLToPath(new URL('../scripts/directory_import.py', import.meta.url));
