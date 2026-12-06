@@ -234,7 +234,9 @@ The bundled empty database comes from a fresh Zotero Desktop 10.0.9 profile. The
 
 ## Release verification and publication
 
-Pull requests and manual runs of **Weekly containers and Chrome connector** verify the selected revision on native Linux AMD64 and ARM64 runners. The AMD64 job also packages the shared Chrome extension. These runs have read-only repository permissions.
+Pull requests and default manual runs of **Weekly containers and Chrome connector** verify the selected revision on native Linux AMD64 and ARM64 runners with read-only repository permissions. The AMD64 job also packages the shared Chrome extension.
+
+For a one-time release, run `gh workflow run weekly-containers.yml --ref main -f publish=true`. After both architectures pass, the workflow publishes the tested images to GHCR and attaches the digest-pinned `compose.yaml` and `zotero-connector.zip` to the GitHub release. On first publication, check each package's visibility in GitHub Packages and set it to public for anonymous downloads.
 
 To enable scheduled publication, the repository owner sets the GitHub Actions repository variable `ZOTPUB_PUBLISH_RELEASES` to `true`. The weekly run checks `main` for eligible merges, tests that revision on both architectures, then publishes the tested images and the matching Compose and Connector downloads. Leave the variable unset during private rehearsal.
 

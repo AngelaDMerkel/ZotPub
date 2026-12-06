@@ -3,6 +3,11 @@ name: Weekly containers and Chrome connector
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release from main after both architectures pass
+        type: boolean
+        default: false
   schedule:
     - cron: '17 5 * * 1' # Mondays at 05:17 UTC
 
@@ -16,7 +21,9 @@ defaults:
 
 jobs:
   check:
-    if: github.event_name == 'schedule' && vars.ZOTPUB_PUBLISH_RELEASES == 'true'
+    if: >-
+      (github.event_name == 'schedule' && vars.ZOTPUB_PUBLISH_RELEASES == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -27,19 +34,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/main
+          ref: ${{ github.event_name == 'schedule' && 'refs/heads/main' || github.sha }}
           fetch-depth: 0
-      - name: Check main for unreleased merges
+          persist-credentials: ${{ github.event_name == 'schedule' }}
+      - name: Select the release revision
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/check-weekly-release.sh
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            bash .github/scripts/check-weekly-release.sh confirm
+            echo "revision=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          else
+            bash .github/scripts/check-weekly-release.sh
+          fi
 
   verify:
     needs: check
     if: >-
       always() && !cancelled() &&
-      (github.event_name != 'schedule' || (needs.check.result == 'success' && needs.check.outputs.publish == 'true'))
+      ((needs.check.result == 'skipped' && github.event_name != 'schedule') ||
+       (needs.check.result == 'success' && needs.check.outputs.publish == 'true'))
     strategy:
       fail-fast: false
       matrix:
@@ -92,13 +107,13 @@ jobs:
           test ! -e nas-endpoint.json
           zip -qr "$RUNNER_TEMP/zotero-connector.zip" .
       - name: Save the tested images
-        if: github.event_name == 'schedule'
+        if: needs.check.outputs.publish == 'true'
         run: |
           images=("$LIBRARY_IMAGE" "$TRANSLATION_IMAGE")
           if [[ "$ARCH" == amd64 ]]; then images+=("ghcr.io/${GITHUB_REPOSITORY,,}-connector:$REVISION"); fi
           docker image save "${images[@]}" | gzip -1 > "$RUNNER_TEMP/images.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'schedule'
+        if: needs.check.outputs.publish == 'true'
         with:
           name: service-images-${{ matrix.arch }}
           path: |
@@ -110,8 +125,11 @@ jobs:
           overwrite: true
 
   publish:
-    if: github.event_name == 'schedule' && vars.ZOTPUB_PUBLISH_RELEASES == 'true'
+    if: needs.check.outputs.publish == 'true'
     needs: [check, verify]
+    concurrency:
+      group: zotpub-release-publication
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
