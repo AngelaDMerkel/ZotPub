@@ -132,6 +132,10 @@ export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: '
   return { data, conflict: conflicts.length ? 'Different ' + conflicts.join(', ') : undefined };
 }
 
+export function libraryItemPrefix(user: number, groupID?: number) {
+  return 'http://zotero.org/' + (groupID ? 'groups/' + groupID : 'users/' + user) + '/items/';
+}
+
 // Share key reservations with native Desktop exports. Custom NAS keys cannot be
 // sent to Zotero; references and merges must use the same stable key on every retry.
 export class SyncKeys {
@@ -224,7 +228,7 @@ export class SyncKeys {
     return id;
   }
   itemPrefix(outbound: boolean) {
-    return 'http://zotero.org/' + (this.groupID ? 'groups/' + this.groupID : 'users/' + (outbound ? this.user : 1)) + '/items/';
+    return libraryItemPrefix(outbound ? this.user : 1, this.groupID);
   }
   convert(
     input: Fields,

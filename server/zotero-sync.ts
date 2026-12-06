@@ -1,8 +1,9 @@
 import { activeAttachment, hasVerifiedFileReceipts, PreservedFileCopies } from './zotero-files.ts';
 import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
+import { observeMergeHistory } from './zotero-merge-history.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
-import { type Entry, fingerprint, label, plan, recordConflicts } from './zotero-plan.ts';
+import { type Entry, fingerprint, label, plan, recordConflicts, rejectionRevision } from './zotero-plan.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { RequestError, RetryMergeError, transaction, verifyLibraryMount } from './library.ts';
@@ -13,7 +14,7 @@ import { type WebKind, webVersion } from './web-versions.ts';
 import { existingManagedFile, retryFileCleanup } from './managed-files.ts';
 import { currentIndex } from './web-read.ts';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
-import { changes, type Data, kinds, LocalSyncChange, project, same, SyncKeys } from './zotero-data.ts';
+import { changes, type Data, kinds, libraryItemPrefix, LocalSyncChange, project, same, SyncKeys } from './zotero-data.ts';
 import {
   CloudError,
   type Fields,
@@ -104,6 +105,9 @@ function tables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,PRIMARY KEY(source,annotation));
+    CREATE TABLE IF NOT EXISTS zotero_sync_merge_history(source TEXT,keeper TEXT,state TEXT NOT NULL,PRIMARY KEY(source,keeper));
+    CREATE TABLE IF NOT EXISTS zotero_sync_kept_parents(child TEXT,source TEXT,keeper TEXT,PRIMARY KEY(child,source,keeper),
+      FOREIGN KEY(source,keeper) REFERENCES zotero_sync_merge_history(source,keeper) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS zotero_sync_rejections(kind TEXT,key TEXT,signature TEXT,reason TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_snapshot_names(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,filename TEXT NOT NULL,contentType TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote));
@@ -227,7 +231,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         transaction(db, () => {
           checkOwner();
           db.exec(
-            'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings; DELETE FROM zotero_sync_checkpoint',
+            'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_merge_history; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings; DELETE FROM zotero_sync_checkpoint',
           );
           db.prepare('INSERT OR REPLACE INTO zotero_sync_cache_owner VALUES(1,?)').run(client.userID);
         });
@@ -275,6 +279,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
       const planSnapshot = transaction(db, () => {
         checkOwner();
         checkMountedImport(dir);
+        observeMergeHistory(db, libraryItemPrefix(client.userID, config!.groupID), prior, remote);
         saveCache(db, prior, remote);
         db.prepare('INSERT OR REPLACE INTO zotero_sync_checkpoint VALUES(?,?)').run(client.userID, version);
         const initialVersion = webVersion(db);
@@ -436,7 +441,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         return [...(d?.collections || []), d?.parentCollection].filter(Boolean).map((k) =>
           label('collections', k)
         )
-          .concat(d?.parentItem ? [label('items', d.parentItem)] : []);
+          .concat(d?.parentItem ? [label('items', d.parentItem)] : [])
+          .concat(e.awaitingKeeper ? [label('items', e.awaitingKeeper.key)] : []);
       }
       function rejectEntry(e: Entry, error: CloudError) {
         e.conflict = error.message;
@@ -446,7 +452,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           db.prepare('INSERT OR REPLACE INTO zotero_sync_rejections VALUES(?,?,?,?)').run(
             e.kind,
             e.key,
-            fingerprint(e.local, e.remote, e.row?.version),
+            rejectionRevision(e.local, e.remote, e.row?.version, e.mergeTarget),
             e.conflict!,
           );
           db.prepare('INSERT OR REPLACE INTO zotero_sync_conflicts VALUES(?,?,?,?,?,?,NULL)').run(
@@ -471,6 +477,13 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           held.add(label(e.kind, e.key));
           issues.push(e);
           continue;
+        }
+        if (e.awaitingKeeper) {
+          const keeper = remote.items.get(e.awaitingKeeper.key);
+          const actual = keeper && project('items', keeper.data);
+          if (!actual || !e.awaitingKeeper.fields.every(field => field === 'dateAdded' || same(actual[field], e.local?.[field]))) {
+            throw new LocalSyncChange('Refreshing the acknowledged merge survivor.');
+          }
         }
         const { kind, key, id } = e;
         let nas = e.next, online = e.next, returned = e.row;
@@ -596,6 +609,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
                 }
               }
               db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
+            }
+            if (e.keptParent) {
+              db.prepare('INSERT OR IGNORE INTO zotero_sync_kept_parents VALUES(?,?,?)').run(key, ...e.keptParent);
             }
             // Record what each side actually acknowledged, including server normalization.
             saveBase.run(kind, key, encode(actual), encode(returned ? project(kind, returned.data) : null));
