@@ -96,3 +96,13 @@ test('report CSV includes preserved records, original and copied hashes, and esc
   assert.match(csv, /"REF00002","absent.pdf","missing"/);
   assert.match(csv, /Forest survey/);
 });
+
+test('the CSV identifies which stored files share a storage key across libraries', () => {
+  const missing = [
+    {key:'AAAA2222', name:'shared.pdf', kind:'webdav', sharedStorage:true, groupID:7, libraryName:'Field team'},
+    {key:'BBBB3333', name:'absent.pdf', kind:'webdav'},
+  ];
+  const rows = reportCSV({missing}).split('\r\n');
+  assert.match(rows.find(row => row.includes('"shared.pdf"')), /Field team — webdav — Storage key shared by multiple libraries/);
+  assert.doesNotMatch(rows.find(row => row.includes('"absent.pdf"')), /shared by multiple libraries/);
+});

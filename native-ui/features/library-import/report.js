@@ -99,7 +99,7 @@ export function reportCSV(report) {
       '',
       '',
       '',
-      [file.libraryName,file.kind, file.item || file.parentTitle].filter(Boolean).join(' — '),
+      [file.libraryName, file.kind, file.sharedStorage && 'Storage key shared by multiple libraries', file.item || file.parentTitle].filter(Boolean).join(' — '),
     ]);
   }
   return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
