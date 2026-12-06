@@ -55,8 +55,13 @@ export async function translateCitationText(
     const endpoint = translationEndpoint('/' + operation);
     // Let Zotero parse identifiers. Disable its optional general-purpose text search.
     if (operation === 'search') endpoint.searchParams.set('text', '0');
+    // The legacy arXiv subject class is optional. The OAI lookup used by
+    // Zotero expects the archive/number form, including for parent lookups.
+    const body = operation === 'search'
+      ? text.trim().replace(/^(?:arxiv:\s*)?(math|cs|nlin|q-bio)\.[a-z]{2}\/(\d{7})(?:v\d+)?$/i, '$1/$2')
+      : text;
     const response = await fetch(endpoint, {
-      method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text,
+      method: 'POST', headers: { 'Content-Type': 'text/plain' }, body,
       redirect: 'error', signal,
     });
     if (!response.ok) {

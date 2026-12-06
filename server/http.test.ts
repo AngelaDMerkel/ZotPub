@@ -384,6 +384,8 @@ test('identifier lookup uses the private search endpoint and leaves item creatio
   assert.equal(found.status,200);
   assert.deepEqual(await found.json(),result);
   assert.deepEqual(calls,[{path:'/search?text=0',body:'9780141439518',authorization:undefined,key:undefined,origin:undefined}]);
+  assert.deepEqual(await (await post('arXiv:math.GT/0309136v2')).json(), result);
+  assert.equal(calls.at(-1)!.body, 'math/0309136');
   const empty = await post('missing');
   assert.equal(empty.status,200);
   assert.deepEqual(await empty.json(),[]);

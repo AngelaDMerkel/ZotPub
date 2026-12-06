@@ -20,7 +20,7 @@ function exactIdentifier(term, utilities, isLikeURL) {
 	if (kind === 'arXiv') {
 		// A dotted legacy archive class resembles a domain. Restrict this
 		// exception to named arXiv archives so a publisher URL cannot slip in.
-		if (isLikeURL(value) && !/^(astro-ph|cond-mat|cs|econ|eess|math|nlin|physics|q-bio|q-fin|stat)\./.test(value)) return null;
+		if (isLikeURL(value) && !/^(math|cs|nlin|q-bio)\.[A-Z]{2}\//.test(value)) return null;
 		return value.replace(/v\d+$/, '') === id ? id : null;
 	}
 	return value === id ? id : null;
