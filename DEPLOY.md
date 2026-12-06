@@ -37,13 +37,15 @@ LIBRARY_DATA=/absolute/path/to/your/library
 LIBRARY_TOKEN=
 ```
 
-Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
+Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and reapply any custom host port before running `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
 
 Set `LIBRARY_DATA` to the existing directory on your NAS containing `library.sqlite` and `files/`. Compose refuses to create an absent host directory. ZotPub checks the catalog before opening it. The directory must support SQLite locking and hard links, and be writable by the configured container user. Stop the library or take a consistent filesystem snapshot to back up this directory.
 
 For a new installation, create the intended directory using your NAS file manager and place an empty file named `.zotpub-new-library` in it. ZotPub consumes the file on the first start. Selecting a different empty directory later produces a startup error. Existing ZotPub libraries are recognized from their catalog.
 
-Start the services with `docker compose up -d`. Open `http://SERVER-IP:51234` and sign in as `library` with the token. For remote access, configure [HTTPS](#remote-access-over-https) or [Tailscale Serve](#http-with-tailscale-serve).
+The library publishes host port `51234` by default. To choose another port, edit `51234` in the library service’s `ports` entry in `compose.yaml`. The final `8080` is the port inside the container. To let Docker assign a host port, use `0` and run `docker compose port library 8080` after startup to find it.
+
+Start the services with `docker compose up -d`. Open `http://SERVER-IP:51234` (or use your chosen host port) and sign in as `library` with the token. For remote access, configure [HTTPS](#remote-access-over-https) or [Tailscale Serve](#http-with-tailscale-serve).
 
 ### Build the services from source
 
@@ -67,7 +69,7 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | --- | --- | --- |
 | `LIBRARY_USERNAME`, `LIBRARY_PASSWORD` | `library`, value of `LIBRARY_TOKEN` | Override either browser login setting. The Connector uses the token. |
 | `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match the account that owns the NAS directory. |
-| `LIBRARY_BIND_ADDRESS`, `LIBRARY_PORT` | `0.0.0.0`, `51234` | Set the host address and port. Use `127.0.0.1` for host-only access. With port `0`, run `docker compose port library 8080` to find the assigned port. |
+| `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set the host address on which Docker publishes the library port. Use `127.0.0.1` for host-only access. |
 | `APP_ORIGIN` | Empty | Set the base address users open, including scheme and port. |
 | `ZOTERO_API_KEY`, `ZOTERO_API_KEY_FILE` | Empty | Supply a dedicated key or a mounted secret for [account sync](#sync-with-zoteroorg). |
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
@@ -102,7 +104,9 @@ The tool copies into a temporary directory, preserves hard links, and verifies f
 
 ## Upgrading a bind-mounted library
 
-Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Keep your `LIBRARY_UID` and `LIBRARY_GID` values. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect. To retain the old host-only endpoint, set `LIBRARY_BIND_ADDRESS=127.0.0.1` and `LIBRARY_PORT=8080`, or keep your existing overrides.
+Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Keep your `LIBRARY_UID` and `LIBRARY_GID` values. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect.
+
+If your `.env` sets `LIBRARY_PORT`, move its value into `compose.yaml` by replacing `51234` in the library service’s `ports` entry. You can then remove `LIBRARY_PORT` from `.env`. To retain the old host-only endpoint at `127.0.0.1:8080`, set `LIBRARY_BIND_ADDRESS=127.0.0.1` in `.env` and use `8080` as the host port.
 
 ## Remote access over HTTPS
 
