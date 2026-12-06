@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
+import { effectiveSyncKeysSQL } from './library-scope.ts';
 import { currentIndex, schema } from './web-read.ts';
 import { mapNoteMarkup, NoteLinks } from './note-links.ts';
 import { type Fields, type RemoteLibrary, validKey } from './zotero-client.ts';
@@ -174,20 +175,11 @@ export class SyncKeys {
     db.exec(
       'CREATE TABLE IF NOT EXISTS zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT NOT NULL,PRIMARY KEY(kind,source),UNIQUE(kind,desktop))',
     );
-    for (const row of db.prepare('SELECT * FROM zotero_desktop_keys').iterate()) {
+    for (const row of db.prepare(effectiveSyncKeysSQL).iterate()) {
       const kind = row.kind as WebKind;
-      this.maps[kind].set(String(row.source), String(row.desktop));
-      this.reverse[kind].set(String(row.desktop), String(row.source));
+      this.maps[kind].set(String(row.local), String(row.remote));
+      this.reverse[kind].set(String(row.remote), String(row.local));
     }
-    // Explicit sync bindings override Desktop export reservations in both directions.
-    const bindings = db.prepare('SELECT kind,local,remote FROM zotero_sync_bindings').all();
-    for (const r of bindings) {
-      const kind = r.kind as WebKind, local = String(r.local);
-      const old = this.maps[kind].get(local);
-      if (old && this.reverse[kind].get(old) === local) this.reverse[kind].delete(old);
-      this.maps[kind].delete(local);
-    }
-    for (const r of bindings) this.bind(r.kind as WebKind, String(r.local), String(r.remote));
     const index = currentIndex(db);
     for (const kind of kinds) {
       const keys = [...index[kind].keys()];

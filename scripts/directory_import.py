@@ -24,6 +24,7 @@ import pdf_bundle
 import import_scratch
 
 WRITER_SCHEMA = (Path(__file__).resolve().parents[1] / 'server' / 'library-writer.sql').read_text()
+EFFECTIVE_SYNC_KEYS = (Path(__file__).resolve().parents[1] / 'server' / 'effective-sync-keys.sql').read_text()
 MAX_BYTES = pdf_bundle.MAX_BYTES
 MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
 ANNOTATION_TYPES = {1: 'highlight', 2: 'note', 3: 'image', 4: 'ink', 5: 'underline', 6: 'text'}
@@ -488,17 +489,17 @@ def migrate_embedded(db, data_by_key, owned):
 def collection_reservations(dst, scope):
     # Desktop exports reserve keys for custom local IDs. For a paired account,
     # explicit cloud bindings supersede export reservations in both directions.
-    exports = (dict(dst.execute("SELECT source,desktop FROM zotero_desktop_keys WHERE kind='collections'"))
-               if pdf_naming.has_table(dst, 'zotero_desktop_keys') else {})
+    has_exports = pdf_naming.has_table(dst, 'zotero_desktop_keys')
+    exports = dict(dst.execute("SELECT desktop,source FROM zotero_desktop_keys WHERE kind='collections'")) if has_exports else {}
     online = scope.startswith('groups/') and not scope.endswith('/desktop')
     if scope.startswith('users/') and pdf_naming.has_table(dst, 'zotero_sync_state'):
         online = bool(dst.execute("SELECT 1 FROM zotero_sync_state WHERE id=1 AND approved=1 AND 'users/'||account=?",
                                   (scope,)).fetchone())
-    bindings = (dict(dst.execute("SELECT local,remote FROM zotero_sync_bindings WHERE kind='collections'"))
-                if online and pdf_naming.has_table(dst, 'zotero_sync_bindings') else {})
-    reserved = {desktop: local for local, desktop in exports.items() if local not in bindings}
-    reserved.update({remote: local for local, remote in bindings.items()})
-    return reserved, set(exports) | set(bindings)
+    if not online or not pdf_naming.has_table(dst, 'zotero_sync_bindings'):
+        return exports, set(exports.values())
+    mappings = EFFECTIVE_SYNC_KEYS if has_exports else 'SELECT kind,local,remote FROM zotero_sync_bindings'
+    reserved = dict(dst.execute("SELECT remote,local FROM (" + mappings + ") WHERE kind='collections'"))
+    return reserved, set(exports.values()) | set(reserved.values())
 
 
 def imported_collections(dst, collections, owned, report, scope):

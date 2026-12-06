@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { validKey } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';
+
+export const effectiveSyncKeysSQL = readFileSync(new URL('./effective-sync-keys.sql', import.meta.url), 'utf8');
 
 export type LocalLibrary = { id: number; type: 'user' | 'group'; name: string };
 const personal: LocalLibrary = { id: 1, type: 'user', name: 'My Library' };
@@ -40,17 +43,17 @@ export function citationIdentity(db: DatabaseSync) {
   const owner = scope.type === 'group' ? apiPrefix(scope) : account ? '/users/' + account : undefined;
   const bindings = owner && table.get('zotero_sync_bindings');
   const reservations = owner && table.get('zotero_desktop_keys');
-  const bound = bindings ? db.prepare('SELECT remote FROM zotero_sync_bindings WHERE kind=? AND local=?') : undefined;
-  const reserved = reservations ? db.prepare('SELECT desktop FROM zotero_desktop_keys WHERE kind=? AND source=?') : undefined;
-  const boundOwner = bindings ? db.prepare('SELECT local FROM zotero_sync_bindings WHERE kind=? AND remote=?') : undefined;
-  const reservedOwner = reservations ? db.prepare('SELECT source FROM zotero_desktop_keys WHERE kind=? AND desktop=?') : undefined;
+  const mapping = bindings && reservations ? effectiveSyncKeysSQL
+    : bindings ? 'SELECT kind,local,remote FROM zotero_sync_bindings'
+    : reservations ? 'SELECT kind,source AS local,desktop AS remote FROM zotero_desktop_keys' : undefined;
+  const lookup = mapping && db.prepare(`SELECT remote FROM (${mapping}) WHERE kind=? AND local=?`);
+  const boundOwner = bindings ? db.prepare('SELECT 1 FROM zotero_sync_bindings WHERE kind=? AND remote=?') : undefined;
+  const reserved = reservations ? db.prepare('SELECT 1 FROM zotero_desktop_keys WHERE kind=? AND (source=? OR desktop=?)') : undefined;
   const resolve = (kind: WebKind, local: string) => {
-    const explicit = bound?.get(kind, local)?.remote;
-    const mapped = explicit ?? reserved?.get(kind, local)?.desktop;
+    const mapped = lookup?.get(kind, local)?.remote;
     const candidate = typeof mapped === 'string' ? mapped : local;
-    // Explicit sync bindings supersede Desktop reservations in both directions.
-    const occupied = !explicit && (boundOwner?.get(kind, candidate)?.local ?? reservedOwner?.get(kind, candidate)?.source);
-    const remote = owner && (mapped || (scope.type === 'group' && validKey(candidate))) && (!occupied || occupied === local);
+    const remote = owner && (mapped || (scope.type === 'group' && validKey(local) &&
+      !boundOwner?.get(kind, local) && !reserved?.get(kind, local, local)));
     const key = remote ? candidate : local;
     return {key, uri: 'http://zotero.org' + (remote ? owner : localOwner) + '/' + kind + '/' + encodeURIComponent(key)};
   };
