@@ -27,11 +27,14 @@ export function groupPermissions(access: Fields | undefined, group: Fields, user
 
 export function syncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig | undefined {
   let apiKey = env.ZOTERO_API_KEY?.trim();
-  if (!apiKey && env.ZOTERO_API_KEY_FILE?.trim()) {
+  if (!apiKey) {
+    const customPath = env.ZOTERO_API_KEY_FILE?.trim();
     try {
-      apiKey = readFileSync(env.ZOTERO_API_KEY_FILE.trim(), 'utf8').trim();
-    } catch {
-      console.warn('Zotero sync key file could not be read.');
+      apiKey = readFileSync(customPath || '/run/secrets/zotero-api-key', 'utf8').trim();
+    } catch (error) {
+      if (customPath || (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn('Zotero sync key file could not be read.');
+      }
     }
   }
   if (!apiKey) return;

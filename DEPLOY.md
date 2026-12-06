@@ -37,13 +37,15 @@ LIBRARY_DATA=/absolute/path/to/your/library
 LIBRARY_TOKEN=
 ```
 
-Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and run `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
+Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and reapply any custom host port before running `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
 
 Set `LIBRARY_DATA` to the existing directory on your NAS containing `library.sqlite` and `files/`. Compose refuses to create an absent host directory. ZotPub checks the catalog before opening it. The directory must support SQLite locking and hard links, and be writable by the configured container user. Stop the library or take a consistent filesystem snapshot to back up this directory.
 
 For a new installation, create the intended directory using your NAS file manager and place an empty file named `.zotpub-new-library` in it. ZotPub consumes the file on the first start. Selecting a different empty directory later produces a startup error. Existing ZotPub libraries are recognized from their catalog.
 
-Start the services with `docker compose up -d`. Open `http://SERVER-IP:51234` and sign in as `library` with the token. For remote access, configure [HTTPS](#remote-access-over-https) or [Tailscale Serve](#http-with-tailscale-serve).
+The library publishes host port `51234` by default. To choose another port, edit `51234` in the library service’s `ports` entry in `compose.yaml`. The final `8080` is the port inside the container. To let Docker assign a host port, use `0` and run `docker compose port library 8080` after startup to find it.
+
+Start the services with `docker compose up -d`. Open `http://SERVER-IP:51234` (or use your chosen host port) and sign in as `library` with the token. For remote access, configure [HTTPS](#remote-access-over-https) or [Tailscale Serve](#http-with-tailscale-serve).
 
 ### Build the services from source
 
@@ -54,7 +56,7 @@ docker build -t zotpub-library:local .
 docker build -t zotpub-translation:local ./translation
 ```
 
-Add these two lines to your `.env` before starting Compose. Build the Chrome extension from the same checkout using the [Connector build instructions](connector/README.md#build-from-source).
+The repository’s Compose file defaults to the published `latest` images. To use the images you just built, add these two lines to your `.env` before starting Compose. Build the Chrome extension from the same checkout using the [Connector build instructions](connector/README.md#build-from-source).
 
 ```dotenv
 LIBRARY_IMAGE=zotpub-library:local
@@ -66,13 +68,12 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `LIBRARY_USERNAME`, `LIBRARY_PASSWORD` | `library`, value of `LIBRARY_TOKEN` | Override either browser login setting. The Connector uses the token. |
-| `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match the account that owns the NAS directory. |
-| `LIBRARY_BIND_ADDRESS`, `LIBRARY_PORT` | `0.0.0.0`, `51234` | Set the host address and port. Use `127.0.0.1` for host-only access. With port `0`, run `docker compose port library 8080` to find the assigned port. |
+| `LIBRARY_USER` | `1000:1000` | Set the numeric user and group IDs that can write to the NAS directory, for example `1026:100`. |
+| `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set the host address on which Docker publishes the library port. Use `127.0.0.1` for host-only access. |
 | `APP_ORIGIN` | Empty | Set the base address users open, including scheme and port. |
-| `ZOTERO_API_KEY`, `ZOTERO_API_KEY_FILE` | Empty | Supply a dedicated key or a mounted secret for [account sync](#sync-with-zoteroorg). |
+| `ZOTERO_API_KEY` | Read from `/run/secrets/zotero-api-key` if mounted | Supply a dedicated key for [account sync](#sync-with-zoteroorg). |
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Set the size in GiB and file count allowed per Desktop import. |
-| `LIBRARY_IMAGE`, `TRANSLATION_IMAGE` | Release digests in the download, `latest` tags in the checkout | Override the two service images. |
 
 ## Back up a bind-mounted library
 
@@ -102,7 +103,9 @@ The tool copies into a temporary directory, preserves hard links, and verifies f
 
 ## Upgrading a bind-mounted library
 
-Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Keep your `LIBRARY_UID` and `LIBRARY_GID` values. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect. To retain the old host-only endpoint, set `LIBRARY_BIND_ADDRESS=127.0.0.1` and `LIBRARY_PORT=8080`, or keep your existing overrides.
+Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Compose continues to use `LIBRARY_UID` and `LIBRARY_GID` unless you set `LIBRARY_USER`. For example, you can replace `LIBRARY_UID=1026` and `LIBRARY_GID=100` with `LIBRARY_USER=1026:100`. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect.
+
+If your `.env` sets `LIBRARY_PORT`, move its value into `compose.yaml` by replacing `51234` in the library service’s `ports` entry. You can then remove `LIBRARY_PORT` from `.env`. To retain the old host-only endpoint at `127.0.0.1:8080`, set `LIBRARY_BIND_ADDRESS=127.0.0.1` in `.env` and use `8080` as the host port.
 
 ## Remote access over HTTPS
 
@@ -132,13 +135,13 @@ Use the [Connector build and pairing instructions](connector/README.md). Pair it
 
 For a standalone attachment, **Create Parent Item** can look up bibliographic metadata from a DOI, ISBN, PubMed ID, arXiv ID, or ADS bibcode. The Web Library saves the parent in the current library and keeps the attachment key. **Manual Entry** is also available. The translator uses its outbound Compose network to contact public metadata providers with the identifier. The Compose service publishes no translator port. Personal lookups work without a Zotero account or sync API key.
 
-The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
+For citation-file imports, the library contacts the bundled translator at `http://translation:1969` on the private Compose network. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
 ## Sync with zotero.org
 
 The library container connects to Zotero over outbound HTTPS. To sync My Library, use a dedicated key with personal library, notes and write access. Grant file access if you intend to transfer stored files. The server verifies the account and permissions and binds the first confirmed sync to the returned Zotero user ID. You can rotate the key for the same account. A key for another account pauses sync. [Zotero account keys](https://www.zotero.org/settings/keys) · [Zotero sync protocol](https://www.zotero.org/support/dev/web_api/v3/syncing)
 
-Put the key in `ZOTERO_API_KEY` in the library service's `.env`. Alternatively, mount a read-only secret and point `ZOTERO_API_KEY_FILE` at its path inside the container. A nonempty `ZOTERO_API_KEY` takes precedence. Only the availability flag is sent to the browser. With neither source configured, Settings, the toolbar, and the narrow menu omit sync.
+Mount the key read-only at `/run/secrets/zotero-api-key` inside the library container, or set `ZOTERO_API_KEY` in `.env`. A nonempty `ZOTERO_API_KEY` takes precedence. If you mount the secret elsewhere, set `ZOTERO_API_KEY_FILE` to that path inside the container. Only the availability flag is sent to the browser. With no key configured, Settings, the toolbar, and the narrow menu omit sync.
 
 Enable **Sync with zotero.org** in the Web Library and confirm the account and comparison in the existing first-sync dialog. The NAS then syncs in the background. The sync action also starts an immediate check. The existing status displays progress and account, quota, or permission issues.
 
@@ -260,7 +263,7 @@ The release gate exercises native Web API reads and writes, a bundled PDF folder
 
 To exercise merges at scale, run `node .github/scripts/verify-bulk-merge.mjs 1000`. An optional second argument selects a closed copy of a NAS library database as the starting point. The check creates a disposable working copy and verifies merge decisions, retry behavior, child keys and file hashes after restart.
 
-Set `TRANSLATION_SERVER_URL` when running the Node tests to include RIS, BibTeX, and Refer imports against a running translation server.
+When running the Node server outside Docker, it uses `http://127.0.0.1:1969` for translation by default. Set `TRANSLATION_SERVER_URL` to use a different translator during development. To include the RIS, BibTeX, and Refer integration tests, set the variable to the running translator’s URL, even when using the default address.
 
 For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
 
