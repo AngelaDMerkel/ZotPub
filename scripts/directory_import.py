@@ -263,11 +263,14 @@ def plan(src, files, resolutions, library=None, prefix='', contested=()):
 
 
 def collection_scope(group, owners, source, manifest):
+    account = next((owner for owner in owners if owner.isdecimal()), None)
     if group is not None:
-        return f'groups/{group}'
+        # A NAS group export carries a local user key and Desktop reservations.
+        # A signed-in Desktop uses the group's cloud key namespace.
+        namespace = '/desktop' if owners and not account else ''
+        return f'groups/{group}{namespace}'
     if owners:
-        # The account identifies one library across multiple installations.
-        return 'users/' + min(owners, key=lambda owner: owner.startswith('local/'))
+        return 'users/' + (account or sorted(owners)[0])
     # An anonymous database can reuse its receipts only for the same snapshot.
     return 'snapshot/' + (manifest.get('sourceSHA256') or digest_file(source / 'zotero.sqlite'))
 
@@ -278,8 +281,21 @@ def previously_imported(dst, records, collections, attachments, scope):
     ).fetchone():
         return False
     known = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+    has_scoped_receipts = pdf_naming.has_table(dst, 'zotero_directory_collections')
     tracked_collections = ({r[0] for r in dst.execute('SELECT source FROM zotero_directory_collections WHERE scope=?', (scope,))}
-                           if pdf_naming.has_table(dst, 'zotero_directory_collections') else set())
+                           if has_scoped_receipts else set())
+    # A legacy receipt has no owner. Recognize it until it is claimed by a
+    # specific source, and only while the original keys and hierarchy agree.
+    legacy = {key for kind, key in known if kind in ('collection', 'matched-collection') and key in collections} - tracked_collections
+    if legacy and has_scoped_receipts:
+        legacy.difference_update(key for key, in dst.execute('SELECT DISTINCT source FROM zotero_directory_collections'))
+    if legacy:
+        local = {key: (name, parent) for key, name, parent in dst.execute('SELECT id,name,parent_id FROM collections')}
+        reserved, allocated = collection_reservations(dst, scope)
+        for key, shape in collections.items():
+            if (key in legacy and local.get(key) == shape and reserved.get(key, key) == key and
+                    (key not in allocated or key in reserved) and (not shape[1] or shape[1] in tracked_collections)):
+                tracked_collections.add(key)
     return (
         bool(records or collections)
         and all(('item', k) in known for k in records)
@@ -474,7 +490,7 @@ def collection_reservations(dst, scope):
     # explicit cloud bindings supersede export reservations in both directions.
     exports = (dict(dst.execute("SELECT source,desktop FROM zotero_desktop_keys WHERE kind='collections'"))
                if pdf_naming.has_table(dst, 'zotero_desktop_keys') else {})
-    online = scope.startswith('groups/')
+    online = scope.startswith('groups/') and not scope.endswith('/desktop')
     if scope.startswith('users/') and pdf_naming.has_table(dst, 'zotero_sync_state'):
         online = bool(dst.execute("SELECT 1 FROM zotero_sync_state WHERE id=1 AND approved=1 AND 'users/'||account=?",
                                   (scope,)).fetchone())
@@ -501,7 +517,7 @@ def imported_collections(dst, collections, owned, report, scope):
     available, managed, created = {}, set(), set()
     for key, (name, parent) in collections.items():
         receipt = prior.get(key)
-        target = reserved.get(key, key)
+        target = reserved.get(key, receipt[0] if receipt else key)
         local_parent = available.get(parent)
         status, reason = 'already present', ''
         legacy = ('collection', key) in owned or ('matched-collection', key) in owned
@@ -860,11 +876,14 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
         if item in inserted:
             duplicates.add_collection(dst, item, item, collection)
         elif pair in pending and matches.get(item, {}).get('target', item) == item:
-            local = dst.execute("""SELECT 1 FROM items WHERE id=? AND data->>'$.itemType'=?
-                AND coalesce(data->>'$.parentItem','')='' AND NOT coalesce(data->>'$.deleted',0)""",
+            local = dst.execute("""SELECT coalesce(data->>'$.deleted',0) FROM items
+                WHERE id=? AND data->>'$.itemType'=? AND coalesce(data->>'$.parentItem','')=''""",
                 (item, records[item]['itemType'])).fetchone()
             if local and not records[item]['parent']:
-                duplicates.add_collection(dst, item, item, collection)
+                if local[0] and not records[item]['trashed']:
+                    remaining.add(pair)
+                else:
+                    duplicates.add_collection(dst, item, item, collection)
         elif reviewed is not None and item not in reviewed:
             continue
         elif item in matches and matches[item].get('baseline'):
@@ -1352,9 +1371,9 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         dst.execute('BEGIN')
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}), library,
                                                         f'g{group}.' if group else '', contested)
-        source_owners = set() if group else duplicates.desktop_owners(src)
+        source_owners = duplicates.desktop_owners(src)
         scope = collection_scope(group, source_owners, source, manifest)
-        owners = source_owners if group else source_owners or {'1'}
+        owners = set() if group else source_owners or {'1'}
         report['previouslyImported'] = previously_imported(dst, records, collections, attachments, scope)
         duplicate_mode, enabled = duplicates.policy(dst, duplicate_mode, enabled)
         enrich = enabled is True and duplicate_mode == 'fill-missing'

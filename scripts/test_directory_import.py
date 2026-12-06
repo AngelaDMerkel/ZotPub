@@ -1063,7 +1063,7 @@ class DirectoryImport(DesktopLibraryFixture):
             self.dst.execute("INSERT INTO collections VALUES(?,'Papers',NULL)", (exported,))
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('UPDATE collections SET key=? WHERE collectionID=1', (exported,))
-            src.execute('INSERT INTO collectionItems VALUES(1,1)')
+            src.execute('INSERT INTO collectionItems(collectionID,itemID) VALUES(1,1)')
             src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
             src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
             src.execute("INSERT OR IGNORE INTO relationPredicates(predicate) VALUES('dc:relation')")
@@ -1099,7 +1099,7 @@ class DirectoryImport(DesktopLibraryFixture):
             src.execute("UPDATE settings SET value='222' WHERE key='userID'")
             src.execute("UPDATE collections SET collectionName='Local name' WHERE collectionID=1")
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(61,1,1,'NEWREF22','2025-01-01','2025-01-02')")
-            src.execute('INSERT INTO collectionItems VALUES(1,61)')
+            src.execute('INSERT INTO collectionItems(collectionID,itemID) VALUES(1,61)')
         self.review_duplicates()
         report = self.run_job('import')
         row = next(r for r in report['records'] if r['kind'] == 'collection' and r['key'] == 'COLLECT1')
@@ -1109,7 +1109,7 @@ class DirectoryImport(DesktopLibraryFixture):
     def test_retry_files_standalone_items_once_when_their_collection_becomes_available(self):
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID=6')
-            src.executemany('INSERT INTO collectionItems VALUES(2,?)', [(10,), (6,)])
+            src.executemany('INSERT INTO collectionItems(collectionID,itemID) VALUES(2,?)', [(10,), (6,)])
         with self.dst:
             self.dst.execute("INSERT INTO collections VALUES('COLLECT1','Other',NULL)")
         self.resolve()
@@ -1119,6 +1119,14 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(set(self.dst.execute('SELECT item FROM zotero_directory_pending_memberships')), expected)
         with self.dst:
             self.dst.execute("UPDATE collections SET name='Papers' WHERE id='COLLECT1'")
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='SOLE0001'")
+        self.review_duplicates()
+        self.run_job('import')
+        self.assertEqual(set(self.dst.execute("SELECT item_id FROM memberships WHERE collection_id='COLLECT2'")),
+                         expected - {('SOLE0001',)})
+        self.assertEqual(self.dst.execute('SELECT item FROM zotero_directory_pending_memberships').fetchall(), [('SOLE0001',)])
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_remove(data,'$.deleted') WHERE id='SOLE0001'")
         self.review_duplicates()
         self.run_job('import')
         self.assertEqual(set(self.dst.execute("SELECT item_id FROM memberships WHERE collection_id='COLLECT2'")), expected)
@@ -1130,6 +1138,16 @@ class DirectoryImport(DesktopLibraryFixture):
         self.review_duplicates()
         self.run_job('import')
         self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='SOLE0001'").fetchone())
+
+    def test_upgrade_recognizes_unchanged_legacy_collection_receipts(self):
+        self.resolve()
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("INSERT INTO zotero_imported SELECT 'collection',source FROM zotero_directory_collections")
+            self.dst.execute('DROP TABLE zotero_directory_collections')
+        self.assertTrue(self.run_job('scan')['previouslyImported'])
+        self.run_job('import')
+        self.assertEqual(self.dst.execute('SELECT count(*) FROM zotero_directory_collections WHERE managed=1').fetchone(), (4,))
 
     def test_partial_import_reuses_duplicate_collection_without_taking_ownership(self):
         self.resolve()

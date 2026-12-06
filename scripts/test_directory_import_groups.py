@@ -91,6 +91,38 @@ class GroupImport(DesktopLibraryFixture):
             self.assertEqual(db.execute("SELECT path FROM attachments WHERE id='DATA8888'").fetchone()[0], path)
         self.assertEqual((self.group / path).read_bytes(), b'group bytes')
 
+    def test_group_exports_and_cloud_snapshots_use_their_own_collection_keys(self):
+        # Initialize the group through its normal permission and publication path.
+        importer.execute('import', self.source, self.data, self.manifest, group_access=lambda:self.access)
+        with contextlib.closing(sqlite3.connect(self.group / 'library.sqlite')) as dst, dst:
+            dst.execute("INSERT INTO collections VALUES('desktop-shelf','Shelf',NULL)")
+            dst.execute("INSERT INTO collections VALUES('cloud-shelf','Shelf',NULL)")
+            dst.execute("""CREATE TABLE IF NOT EXISTS zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT,
+                           PRIMARY KEY(kind,source),UNIQUE(kind,desktop))""")
+            dst.execute("INSERT INTO zotero_desktop_keys VALUES('collections','desktop-shelf','SHELF222')")
+            dst.execute("""CREATE TABLE IF NOT EXISTS zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,
+                           PRIMARY KEY(kind,local),UNIQUE(kind,remote))""")
+            dst.execute("INSERT INTO zotero_sync_bindings VALUES('collections','cloud-shelf','SHELF222')")
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            src.execute("INSERT INTO settings(setting,key,value) VALUES('account','localUserKey','LOCAL222')")
+            src.execute("INSERT INTO collections(collectionID,libraryID,collectionName,key) VALUES(25,2,'Shelf','SHELF222')")
+        for item, target in [(45, 'desktop-shelf'), (46, 'cloud-shelf')]:
+            key = 'GRPREF' + str(item)
+            with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+                if target == 'cloud-shelf':
+                    src.execute("INSERT INTO settings(setting,key,value) VALUES('account','userID','7')")
+                    src.execute('DELETE FROM collectionItems WHERE collectionID=25')
+                src.execute("""INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+                    VALUES(?,1,2,?,'2025-01-01','2025-01-01')""",(item,key))
+                src.execute('INSERT INTO collectionItems(collectionID,itemID) VALUES(25,?)',(item,))
+            next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.input.stat().st_size
+            review = importer.execute('scan', self.source, self.data, self.manifest, group_access=lambda:self.access)
+            importer.execute('import', self.source, self.data, self.manifest, group_access=lambda:self.access,
+                             reviewed_groups=review['groupReview'])
+            with contextlib.closing(sqlite3.connect(self.group / 'library.sqlite')) as dst:
+                self.assertEqual(dst.execute('SELECT collection_id FROM memberships WHERE item_id=?',(key,)).fetchall(), [(target,)])
+
     def test_colliding_storage_keys_need_scoped_resolutions(self):
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute("UPDATE items SET key='ATTACH01' WHERE itemID=31")
