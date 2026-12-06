@@ -1103,6 +1103,31 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(row['status'], 'skipped')
         self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='NEWREF22'").fetchone())
 
+    def test_retry_files_standalone_items_once_when_their_collection_becomes_available(self):
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID=6')
+            src.executemany('INSERT INTO collectionItems VALUES(2,?)', [(10,), (6,)])
+        with self.dst:
+            self.dst.execute("INSERT INTO collections VALUES('COLLECT1','Other',NULL)")
+        self.resolve()
+        self.review_duplicates()
+        self.run_job('import')
+        expected = {('SOLE0001',), ('LINKED01',), ('PAPER001',)}
+        self.assertEqual(set(self.dst.execute('SELECT item FROM zotero_directory_pending_memberships')), expected)
+        with self.dst:
+            self.dst.execute("UPDATE collections SET name='Papers' WHERE id='COLLECT1'")
+        self.review_duplicates()
+        self.run_job('import')
+        self.assertEqual(set(self.dst.execute("SELECT item_id FROM memberships WHERE collection_id='COLLECT2'")), expected)
+        stored, = self.dst.execute("SELECT path FROM attachments WHERE id=item_id AND id='LINKED01'").fetchone()
+        self.assertEqual((self.data / stored).read_bytes(), b'linked file')
+        self.assertFalse(self.dst.execute('SELECT 1 FROM zotero_directory_pending_memberships').fetchone())
+        with self.dst:
+            self.dst.execute("DELETE FROM memberships WHERE item_id='SOLE0001'")
+        self.review_duplicates()
+        self.run_job('import')
+        self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='SOLE0001'").fetchone())
+
     def test_partial_import_reuses_duplicate_collection_without_taking_ownership(self):
         self.resolve()
         self.manifest.update(allowMissing=True, resolutions={'ATTACH02': self.manifest['resolutions']['ATTACH02']})

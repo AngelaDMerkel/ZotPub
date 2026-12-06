@@ -432,6 +432,9 @@ def ensure_tracking(db):
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_collections(
         scope TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,managed INTEGER NOT NULL,
         PRIMARY KEY(scope,source))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_pending_memberships(
+        scope TEXT NOT NULL,item TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,collection TEXT NOT NULL,
+        PRIMARY KEY(scope,item,collection))""")
     # Keep the Desktop agreement independent of cloud transfers and Web Library replacements.
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_agreements(
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, contents TEXT NOT NULL)""")
@@ -701,7 +704,7 @@ def protect_retired_sources(db, records, matches, held, aliases):
     return held_records(records, held)
 
 
-def materialize(src, dst, records, collections, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
+def materialize(src, dst, records, collections, scope, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
     known_files = dict(dst.execute('SELECT id,item_id FROM attachments'))
     seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
     embedded = migrate_embedded(dst, {k: v for k, v in data_by_key.items() if k not in held} if held else data_by_key, owned)
@@ -842,16 +845,26 @@ def materialize(src, dst, records, collections, owned, data_by_key, report, matc
         save(key)
         if key in inserted and data_by_key[key]['itemType'] not in duplicates.CHILD_TYPES:
             duplicates.remember_metadata(dst, key, data_by_key[key])
-    for (
-        collection,
-        item,
-    ) in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
+    # A new item's membership can outlive a skipped collection. Retry only an
+    # association that is still requested by this source and still valid locally.
+    pending = set(dst.execute('SELECT item,collection FROM zotero_directory_pending_memberships WHERE scope=?', (scope,)))
+    remaining = set()
+    for source_collection, item in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
         JOIN items i USING(itemID) WHERE i.libraryID=c.libraryID AND c.libraryID=?""", (library,)):
-        if item in held or collection not in collections:
+        pair = item, source_collection
+        if item in held or source_collection not in collections:
+            if pair in pending or (item in inserted and not records[item]['parent']):
+                remaining.add(pair)
             continue
-        collection = collections[collection]
+        collection = collections[source_collection]
         if item in inserted:
             duplicates.add_collection(dst, item, item, collection)
+        elif pair in pending and matches.get(item, {}).get('target', item) == item:
+            local = dst.execute("""SELECT 1 FROM items WHERE id=? AND data->>'$.itemType'=?
+                AND coalesce(data->>'$.parentItem','')='' AND NOT coalesce(data->>'$.deleted',0)""",
+                (item, records[item]['itemType'])).fetchone()
+            if local and not records[item]['parent']:
+                duplicates.add_collection(dst, item, item, collection)
         elif reviewed is not None and item not in reviewed:
             continue
         elif item in matches and matches[item].get('baseline'):
@@ -859,6 +872,10 @@ def materialize(src, dst, records, collections, owned, data_by_key, report, matc
         elif enrich and item in matches and duplicates.add_collection(dst, item, matches[item]['target'], collection):
             if 'collections' not in changes[item]:
                 changes[item].append('collections')
+    dst.executemany('DELETE FROM zotero_directory_pending_memberships WHERE scope=? AND item=? AND collection=?',
+                    ((scope, item, col) for item, col in pending - remaining))
+    dst.executemany('INSERT INTO zotero_directory_pending_memberships VALUES(?,?,?)',
+                    ((scope, item, col) for item, col in remaining - pending))
     for key, fields in changes.items():
         match = matches[key]
         status = 'filled' if fields else 'skipped'
@@ -1437,7 +1454,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
                 available_collections, managed_collections, created_collections = imported_collections(dst, collections, owned, report, scope)
                 inserted, preserved_deletes = materialize(
-                    src, dst, records, available_collections, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
+                    src, dst, records, available_collections, scope, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
