@@ -41,6 +41,10 @@ for (const file of ['zotero-web-library.js', 'zotero-web-library.css', 'reader/r
   assert.equal(res.status, 200, file);
   assert.ok(Number(res.headers.get('Content-Length')) > 0, file);
 }
+// Exercise the packaged identifier route offline. Zotero's general text search is disabled.
+const missing = await fetch(base + '/search', {method:'POST', headers:{...headers, 'Content-Type':'text/plain'}, body:'not an identifier'});
+assert.equal(missing.status, 200);
+assert.deepEqual(await missing.json(), []);
 const imported = await fetch(base + '/connector/import?session=release-check', {
   method: 'POST', headers, body: 'TY  - JOUR\nTI  - Release check\nER  -\n',
 });

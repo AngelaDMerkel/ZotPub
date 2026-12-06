@@ -34,7 +34,9 @@ services:
     restart: unless-stopped
     networks:
       - import-service
+      - lookup-egress
 
 networks:
   import-service:
     internal: true
+  lookup-egress: {}

@@ -88,15 +88,15 @@ function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
-async function translateCitationFile(req: IncomingMessage, res: ServerResponse) {
+async function translateWebInput(req: IncomingMessage, res: ServerResponse, operation: 'import' | 'search') {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'text/plain') {
-    throw new RequestError(415, 'Send the citation file as plain text.');
+    throw new RequestError(415, operation === 'search' ? 'Send the identifier as plain text.' : 'Send the citation file as plain text.');
   }
   const client = new AbortController();
   res.once('close', () => client.abort());
-  const body = await readBody(req, citationFileLimit);
+  const body = await readBody(req, operation === 'search' ? 4096 : citationFileLimit);
   try {
-    const records = await translateCitationText(new TextDecoder().decode(body), client.signal);
+    const records = await translateCitationText(new TextDecoder().decode(body), client.signal, operation);
     return json(res, 200, records);
   } catch (error) {
     if (!(error instanceof CitationTranslationError)) throw error;
@@ -202,7 +202,9 @@ const server = createServer(async (req, res) => {
         return;
       } else throw new RequestError(404,'Unknown group operation.');
     }
-    if (path === '/import' && method === 'POST') return await translateCitationFile(req, res);
+    if (method === 'POST' && (path === '/import' || path === '/search')) {
+      return await translateWebInput(req, res, path === '/search' ? 'search' : 'import');
+    }
     if (zoteroSync && path === '/api/zotero-sync') {
       if (method === 'PUT') {
         const body = await readJsonObject(req, 4096);

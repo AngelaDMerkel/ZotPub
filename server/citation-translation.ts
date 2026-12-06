@@ -42,20 +42,26 @@ export async function exportCitationItems(format: string, items: Record<string, 
   }
 }
 
-export async function translateCitationText(text: string, clientSignal: AbortSignal): Promise<Record<string, unknown>[]> {
-  if (!text.trim()) throw new CitationTranslationError('EMPTY_CITATION_FILE', 400);
+export async function translateCitationText(
+  text: string, clientSignal: AbortSignal, operation: 'import' | 'search' = 'import',
+): Promise<Record<string, unknown>[]> {
+  if (!text.trim()) throw new CitationTranslationError(operation === 'search' ? 'EMPTY_IDENTIFIER' : 'EMPTY_CITATION_FILE', 400);
 
   const signal = AbortSignal.any([clientSignal, AbortSignal.timeout(30000)]);
   let records: unknown;
   try {
-    const endpoint = translationEndpoint('/import');
+    const endpoint = translationEndpoint('/' + operation);
+    // Let Zotero parse identifiers. Disable its optional general-purpose text search.
+    if (operation === 'search') endpoint.searchParams.set('text', '0');
     const response = await fetch(endpoint, {
       method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text,
       redirect: 'error', signal,
     });
     if (!response.ok) {
+      if (operation === 'search' || response.status === 413) await response.body?.cancel();
       if (response.status === 413) throw new CitationTranslationError('CITATION_FILE_TOO_LARGE', 413);
-      if ((await response.text()).includes('No suitable translators found')) {
+      if (operation === 'search' && response.status === 501) throw new CitationTranslationError('NO_CITATIONS_FOUND', 422);
+      if (operation === 'import' && (await response.text()).includes('No suitable translators found')) {
         throw new CitationTranslationError('UNRECOGNIZED_CITATION_FILE', 422);
       }
       throw new CitationTranslationError('CITATION_TRANSLATION_FAILED', 502);
@@ -71,6 +77,9 @@ export async function translateCitationText(text: string, clientSignal: AbortSig
   if (!records.length) throw new CitationTranslationError('NO_CITATIONS_FOUND', 422);
   if (records.some(record => !record || typeof record !== 'object' || Array.isArray(record))) {
     throw new CitationTranslationError('OBJECT_REQUIRED', 400);
+  }
+  if (operation === 'search' && records.some(record => typeof record.itemType !== 'string')) {
+    throw new CitationTranslationError('INVALID_TRANSLATOR_RESPONSE', 502);
   }
   return records;
 }
