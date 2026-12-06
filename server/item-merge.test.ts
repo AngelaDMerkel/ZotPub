@@ -1156,3 +1156,69 @@ test('chapter ordinals compare numerically across title and URL spellings', asyn
   assert.deepEqual(preview.skipped.map(p => p.keys), [['A','B']]);
   assert.equal(preview.eligible.length, 0);
 });
+
+test('protected attachments must have their files even though their keys cannot be consolidated', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  for (const parent of ['A','B']) {
+    add(parent, article);
+    add('F'+parent, { itemType:'attachment', parentItem:parent, linkMode:'imported_file', title:'Full text' });
+    db.prepare("INSERT INTO attachments VALUES(?,?,'full.pdf','application/pdf',?)").run('F'+parent, parent, 'files/'+parent);
+  }
+  db.exec("INSERT INTO zotero_sync_preserved_items VALUES('FB')");
+  writeFileSync(join(dir,'files/A'), 'PDF');
+  const merge = () => mergeItems(db, { items: selection('A','B') }, dir, 'strict');
+  assert.match((await previewDuplicates(db,dir)).skipped[0].reason, /missing/);
+  await assert.rejects(merge(), /missing/);
+  writeFileSync(join(dir,'files/B'), 'PDF');
+  db.prepare("INSERT INTO zotero_pdf_bundles VALUES('FB','full.pdf','files/transport.zip',?,?)").run('0'.repeat(64), '0'.repeat(32));
+  await assert.rejects(merge(), /missing/);
+  assert.ok(!item('B').deleted);
+  db.exec("DELETE FROM zotero_pdf_bundles WHERE id='FB'");
+  assert.equal((await previewDuplicates(db,dir)).eligible.length, 1);
+  await merge();
+  for (const key of ['A','B']) {
+    assert.equal(item('F'+key).parentItem,'A');
+    assert.equal(readFileSync(join(dir,'files',key),'utf8'),'PDF');
+  }
+});
+
+for (const mode of ['strict', 'manual'] as const) {
+  test(mode + ' merge keeps the separately licensed PDF and combines the two matching copies', async t => {
+    const { db, dir, add, item, selection } = fixture(t);
+    add('A',article); add('B',article);
+    for (const [key, parent, rights] of [['F1','A','CC BY'],['F2','A','CC0'],['F3','B','CC0']]) {
+      add(key,{ itemType:'attachment', parentItem:parent, linkMode:'imported_file', title:'PDF', rights });
+      writeFileSync(join(dir,'files',key),'identical');
+      db.prepare("INSERT INTO attachments VALUES(?,?,'paper.pdf','application/pdf',?)").run(key, parent, 'files/'+key);
+    }
+    add('MARK1',{itemType:'annotation', parentItem:'F1', annotationText:'Licensed copy'});
+    add('MARK3',{itemType:'annotation', parentItem:'F3', annotationText:'Other annotation'});
+    const request = mode === 'manual' ? { items:selection('A','B'), preserveAttachmentMetadata:true } : { items:selection('A','B') };
+    await mergeItems(db,request,dir,mode);
+    const children = await webRead(new Request('http://test/users/1/items/A/children?format=keys'),db,dir);
+    assert.deepEqual((await children!.text()).split('\n').sort(), ['F1','F2']);
+    assert.equal(item('F1').rights,'CC BY');
+    assert.equal(item('F2').rights,'CC0');
+    assert.equal(item('MARK1').parentItem,'F1');
+    assert.equal(item('MARK3').parentItem,'F2');
+    assert.equal(item('F2').relations['dc:replaces'],'http://zotero.org/users/1/items/F3');
+    cleanDeletedFiles(db,dir);
+    assert.deepEqual(readdirSync(join(dir,'files')).sort(),['F1','F2']);
+    for (const key of ['F1','F2']) assert.equal(readFileSync(join(dir,'files',key),'utf8'),'identical');
+  });
+}
+
+test('pending replacement checks honor the effective owner of a registered attachment', async t => {
+  const { db, dir, add } = fixture(t);
+  for (const key of ['A','B']) add(key,article);
+  add('C',{ ...article, title:'Unrelated', DOI:'10.1234/other' });
+  add('FILE',{ itemType:'attachment', parentItem:'B', linkMode:'imported_file' });
+  db.exec(`INSERT INTO attachments VALUES('FILE','B','source.pdf','application/pdf','files/source.pdf');
+    INSERT INTO web_file_data VALUES('FILE','{"parentItem":"C"}');
+    CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER);
+    INSERT INTO web_uploads VALUES('FILE','pending',unixepoch()+3600)`);
+  writeFileSync(join(dir,'files/source.pdf'),'stored bytes');
+  assert.equal((await previewDuplicates(db,dir)).eligible.length,1);
+  db.exec("UPDATE web_file_data SET data='{}' WHERE key='FILE'");
+  assert.match((await previewDuplicates(db,dir)).skipped[0].reason,/replacement/);
+});

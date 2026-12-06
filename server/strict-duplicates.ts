@@ -142,50 +142,68 @@ export function checkPendingReplacements(db: DatabaseSync, groups: FileGroups) {
 export function checkSourceUploads(db: DatabaseSync, keys: string[]) {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='web_uploads'").get()) return;
   const pending = db.prepare(`SELECT 1 FROM web_uploads u
-    LEFT JOIN web_attachment_owners a ON a.id=u.item LEFT JOIN items i ON i.id=u.item
     WHERE u.phase!='committed' AND u.expires>=unixepoch()
-      AND coalesce(a.owner,i.data->>'$.parentItem') IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(keys));
+      AND coalesce((SELECT owner FROM web_attachment_owners WHERE id=u.item),
+                   (SELECT data->>'$.parentItem' FROM items WHERE id=u.item)) IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(keys));
   if (pending) throw new RetryMergeError('An attachment replacement is still in progress.');
 }
 
-export function attachmentConflict(db: DatabaseSync, groups: FileGroups, requireEqual = false) {
-  if (!groups.length) return '';
+// A manual merge may fill an empty scalar from another copy. Preserve this
+// behavior when every copy in the original byte group is compatible.
+function compatibleManualMetadata(copies: ReturnType<typeof attachmentCopies>) {
+  const [keep, ...others] = copies;
+  for (const field of ['url', 'rights', 'accessDate']) {
+    // The merger keeps the first truthy value, including whitespace in older records.
+    const retained = copies.find(copy => copy.data[field])?.data[field];
+    if (copies.some(copy => !empty(copy.data[field]) && copy.data[field] !== retained)) {
+      return false;
+    }
+  }
+  for (const copy of others) {
+    for (const [field, value] of Object.entries(copy.data)) {
+      if (managedFields.has(field) || ['url', 'rights', 'accessDate', 'note'].includes(field) || empty(value)) continue;
+      if (!isDeepStrictEqual(keep.data[field], value)) return false;
+    }
+  }
+  return true;
+}
+
+function metadataKey(data: Data) {
+  const fields = Object.fromEntries(Object.entries(data).filter(([field, value]) =>
+    !attachmentIgnoredFields.has(field) && !empty(value)));
+  // Object key order varies across importers. Array order is significant.
+  return JSON.stringify(fields, (_field, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
+export function compatibleAttachmentGroups<T extends { id: string }>(db: DatabaseSync, groups: T[][], requireEqual: boolean): T[][] {
+  if (!groups.length) return [];
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const originalName = has.get('pdf_naming_originals') ? '(SELECT name FROM pdf_naming_originals WHERE id=a.id)' : 'NULL';
   const stored = db.prepare(`SELECT mime, coalesce(${originalName},name) AS original FROM attachments a WHERE id=?`);
   const snapshot = has.get('zotero_zip_formats') ? db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?') : null;
+  const result: T[][] = [];
   for (const group of groups) {
     const copies = attachmentCopies(db, group);
-    const [keep, ...others] = copies;
-    if (copies.some(copy => copy.data.accessDate === 'CURRENT_TIMESTAMP')) return 'An attachment access date needs review.';
-    if (requireEqual) {
-      for (const copy of others) {
-        const field = differingField(keep.data, copy.data, attachmentIgnoredFields);
-        if (field) return 'Identical attachments differ in ' + field + '.';
-      }
+    const partitions = new Map<string, T[]>();
+    const formats = new Set<string>();
+    for (const [index, copy] of copies.entries()) {
+      if (copy.data.accessDate === 'CURRENT_TIMESTAMP') continue;
+      const format = JSON.stringify([stored.get(copy.key), snapshot?.get(copy.key)]);
+      formats.add(format);
+      const signature = JSON.stringify([format, metadataKey(copy.data)]);
+      const partition = partitions.get(signature);
+      if (partition) partition.push(group[index]); else partitions.set(signature, [group[index]]);
     }
-    for (const field of ['url', 'rights', 'accessDate']) {
-      // The merger keeps the first truthy value, including whitespace in older records.
-      const retained = copies.find(copy => copy.data[field])?.data[field];
-      if (copies.some(copy => !empty(copy.data[field]) && copy.data[field] !== retained)) {
-        return 'Identical attachments differ in ' + field + '.';
-      }
-    }
-    for (const copy of others) {
-      for (const [field, value] of Object.entries(copy.data)) {
-        if (managedFields.has(field) || ['url', 'rights', 'accessDate', 'note'].includes(field) || empty(value)) continue;
-        if (!isDeepStrictEqual(keep.data[field], value)) return 'Identical attachments differ in ' + field + '.';
-      }
-    }
-    const retained = stored.get(keep.key)!;
-    for (const copy of others) {
-      const file = stored.get(copy.key)!;
-      if (file.mime !== retained.mime) return 'Identical attachments have different media types.';
-      if (file.original !== retained.original) return 'Identical attachments have different original filenames.';
-      if (snapshot && !isDeepStrictEqual(snapshot.get(copy.key), snapshot.get(keep.key))) return 'Snapshot formats differ.';
+    if (!requireEqual && formats.size === 1 && copies.every(c => c.data.accessDate !== 'CURRENT_TIMESTAMP') && compatibleManualMetadata(copies)) {
+      result.push(group);
+    } else {
+      for (const partition of partitions.values()) if (partition.length > 1) result.push(partition);
     }
   }
-  return '';
+  return result;
 }
 
 export async function compareStrictFiles(db: DatabaseSync, dir: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
