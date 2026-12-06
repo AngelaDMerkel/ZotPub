@@ -7,7 +7,7 @@ import { RequestError, RetryMergeError } from './library.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { schema } from './web-schema.ts';
 import { refreshIdentifiers, uniqueIdentifierPair } from './duplicate-identifiers.ts';
-import { bookISBN, isSource, normalizedDOI, sourceDate, sourceTitle } from './duplicate-matching.ts';
+import { bookISBN, citationText as text, isSource, normalizedCreators, normalizedDOI, sourceDate, sourceTitle } from './duplicate-matching.ts';
 
 type Data = Record<string, any>;
 type Source = { key: string; data: Data };
@@ -16,11 +16,20 @@ type FileGroups = { id: string }[][];
 type Review = { doi: string; isbn?: string; title: string; keys: string[]; reason: string };
 const managedFields = new Set(['key', 'version', 'dateAdded', 'dateModified', 'itemType', 'parentItem',
   'deleted', 'tags', 'relations', 'notes', 'annotations']);
-const text = (v: unknown) => typeof v === 'string' ? v.normalize('NFC').trim().replace(/\s+/gu, ' ') : '';
 const empty = (v: unknown) => v == null || (typeof v === 'string' && !v.trim()) || (Array.isArray(v) && !v.length);
 
+const captureIgnoredFields = new Set([...managedFields, 'creators', 'collections', 'inPublications']);
+const attachmentIgnoredFields = new Set([...managedFields, 'note']);
+
+function differingField(a: Data, b: Data, ignored: Set<string>) {
+  for (const field of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (ignored.has(field) || (empty(a[field]) && empty(b[field]))) continue;
+    if (!isDeepStrictEqual(a[field], b[field])) return field;
+  }
+}
+
 // Recognize a single year, a numeric date, or a date with a spelled-out month.
-// Unknown formats, ranges and approximate dates go to manual review.
+// Use for comparisons that need a parsed year or a validated native date.
 const month = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\b/i;
 function publicationYear(data: Data) {
   let value = text(sourceDate(data));
@@ -50,33 +59,40 @@ function publicationYear(data: Data) {
   return numeric.test(format) || monthFirst.test(format) || written.test(format) ? year[0] : '';
 }
 
-function creators(value: unknown, roles: string[]) {
-  if (!Array.isArray(value) || !value.length) return null;
-  const list = [];
-  for (const person of value) {
-    if (!person || !roles.includes(person.creatorType)) return null;
-    if (Object.keys(person).some(k => !['creatorType', 'name', 'firstName', 'lastName'].includes(k) ||
-        typeof person[k] !== 'string')) return null;
-    const name = text(person.name), first = text(person.firstName), last = text(person.lastName);
-    if ((!name && !last) || (name && (first || last))) return null;
-    list.push([person.creatorType, name, first, last]);
-  }
-  return list;
-}
-
-function sourceConflict(sources: Source[]) {
+function sourceConflict(sources: Source[], exactCapture: boolean) {
   const [a, b] = sources.map(s => s.data);
   if (!isSource(a) || !isSource(b) || a.itemType !== b.itemType) return 'Only active records of the same item type qualify.';
   const spec = schema.itemTypes[a.itemType], citationFields = new Set(spec.fields);
   const titleField = spec.titleField || 'title';
   if (!text(sourceTitle(a)) || text(sourceTitle(a)) !== text(sourceTitle(b)) ||
       [a, b].some(d => text(d.title) && text(d[titleField]) && text(d.title) !== text(d[titleField]))) return 'Titles differ or are missing.';
-  const contributors = creators(a.creators, spec.creators);
-  if (!contributors || !isDeepStrictEqual(contributors, creators(b.creators, spec.creators))) return 'Creators differ or are incomplete.';
-  const year = publicationYear(a);
-  if (!year || year !== publicationYear(b)) return 'Publication years differ or are unclear.';
+  const doi = normalizedDOI(a.DOI);
+  const sharedDOI = !!doi && doi === normalizedDOI(b.DOI);
+  const contributors = normalizedCreators(a.creators, spec.creators);
+  const bothOmitted = [a, b].every(d => d.creators == null || (Array.isArray(d.creators) && !d.creators.length));
+  if (!(exactCapture && sharedDOI && bothOmitted) &&
+      (!contributors || !isDeepStrictEqual(contributors, normalizedCreators(b.creators, spec.creators)))) {
+    return 'Creators differ or are incomplete.';
+  }
+  const date = text(sourceDate(a));
+  const identicalDate = !!date && date === text(sourceDate(b));
+  // Native sortable dates also carry a separate display date whose year must agree.
+  const nativePrefix = spec.nativeDates && /^\d{4}-\d{2}-\d{2} /.test(date);
+  if (exactCapture && !identicalDate) return 'Publication dates differ or are missing.';
+  if (!(identicalDate && !nativePrefix && (exactCapture || sharedDOI))) {
+    const year = publicationYear(a);
+    if (!year || year !== publicationYear(b)) return 'Publication years differ or are unclear.';
+  }
   // The Web Library resolves this legacy marker against the source's own dateAdded.
   if ([a, b].some(data => data.accessDate === 'CURRENT_TIMESTAMP')) return 'The stored access date needs review.';
+  if (exactCapture) {
+    const ignored = new Set(captureIgnoredFields);
+    if (sharedDOI) ignored.add('DOI');
+    if (bookISBN(a) && bookISBN(a) === bookISBN(b)) ignored.add('ISBN');
+    const field = differingField(a, b, ignored);
+    if (field) return 'The ' + field + ' field differs.';
+    return '';
+  }
   for (const field of citationFields) {
     if (field === titleField || empty(a[field]) || empty(b[field])) continue;
     if (field === 'DOI' && normalizedDOI(a.DOI) && normalizedDOI(a.DOI) === normalizedDOI(b.DOI)) continue;
@@ -122,43 +138,77 @@ export function checkPendingReplacements(db: DatabaseSync, groups: FileGroups) {
   }
 }
 
-export function attachmentConflict(db: DatabaseSync, groups: FileGroups) {
-  if (!groups.length) return '';
+// First-time uploads may have an attachment item but no registered file yet.
+export function checkSourceUploads(db: DatabaseSync, keys: string[]) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='web_uploads'").get()) return;
+  const pending = db.prepare(`SELECT 1 FROM web_uploads u
+    WHERE u.phase!='committed' AND u.expires>=unixepoch()
+      AND coalesce((SELECT owner FROM web_attachment_owners WHERE id=u.item),
+                   (SELECT data->>'$.parentItem' FROM items WHERE id=u.item)) IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(keys));
+  if (pending) throw new RetryMergeError('An attachment replacement is still in progress.');
+}
+
+// A manual merge may fill an empty scalar from another copy. Preserve this
+// behavior when every copy in the original byte group is compatible.
+function compatibleManualMetadata(copies: ReturnType<typeof attachmentCopies>) {
+  const [keep, ...others] = copies;
+  for (const field of ['url', 'rights', 'accessDate']) {
+    // The merger keeps the first truthy value, including whitespace in older records.
+    const retained = copies.find(copy => copy.data[field])?.data[field];
+    if (copies.some(copy => !empty(copy.data[field]) && copy.data[field] !== retained)) {
+      return false;
+    }
+  }
+  for (const copy of others) {
+    for (const [field, value] of Object.entries(copy.data)) {
+      if (managedFields.has(field) || ['url', 'rights', 'accessDate', 'note'].includes(field) || empty(value)) continue;
+      if (!isDeepStrictEqual(keep.data[field], value)) return false;
+    }
+  }
+  return true;
+}
+
+function metadataKey(data: Data) {
+  const fields = Object.fromEntries(Object.entries(data).filter(([field, value]) =>
+    !attachmentIgnoredFields.has(field) && !empty(value)));
+  // Object key order varies across importers. Array order is significant.
+  return JSON.stringify(fields, (_field, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
+export function compatibleAttachmentGroups<T extends { id: string }>(db: DatabaseSync, groups: T[][], requireEqual: boolean): T[][] {
+  if (!groups.length) return [];
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const originalName = has.get('pdf_naming_originals') ? '(SELECT name FROM pdf_naming_originals WHERE id=a.id)' : 'NULL';
   const stored = db.prepare(`SELECT mime, coalesce(${originalName},name) AS original FROM attachments a WHERE id=?`);
   const snapshot = has.get('zotero_zip_formats') ? db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?') : null;
+  const result: T[][] = [];
   for (const group of groups) {
     const copies = attachmentCopies(db, group);
-    const [keep, ...others] = copies;
-    if (copies.some(copy => copy.data.accessDate === 'CURRENT_TIMESTAMP')) return 'An attachment access date needs review.';
-    for (const field of ['url', 'rights', 'accessDate']) {
-      // The merger keeps the first truthy value, including whitespace in older records.
-      const retained = copies.find(copy => copy.data[field])?.data[field];
-      if (copies.some(copy => !empty(copy.data[field]) && copy.data[field] !== retained)) {
-        return 'Identical attachments differ in ' + field + '.';
-      }
+    const partitions = new Map<string, T[]>();
+    const formats = new Set<string>();
+    for (const [index, copy] of copies.entries()) {
+      if (copy.data.accessDate === 'CURRENT_TIMESTAMP') continue;
+      const format = JSON.stringify([stored.get(copy.key), snapshot?.get(copy.key)]);
+      formats.add(format);
+      const signature = JSON.stringify([format, metadataKey(copy.data)]);
+      const partition = partitions.get(signature);
+      if (partition) partition.push(group[index]); else partitions.set(signature, [group[index]]);
     }
-    for (const copy of others) {
-      for (const [field, value] of Object.entries(copy.data)) {
-        if (managedFields.has(field) || ['url', 'rights', 'accessDate', 'note'].includes(field) || empty(value)) continue;
-        if (!isDeepStrictEqual(keep.data[field], value)) return 'Identical attachments differ in ' + field + '.';
-      }
-    }
-    const retained = stored.get(keep.key)!;
-    for (const copy of others) {
-      const file = stored.get(copy.key)!;
-      if (file.mime !== retained.mime) return 'Identical attachments have different media types.';
-      if (file.original !== retained.original) return 'Identical attachments have different original filenames.';
-      if (snapshot && !isDeepStrictEqual(snapshot.get(copy.key), snapshot.get(keep.key))) return 'Snapshot formats differ.';
+    if (!requireEqual && formats.size === 1 && copies.every(c => c.data.accessDate !== 'CURRENT_TIMESTAMP') && compatibleManualMetadata(copies)) {
+      result.push(group);
+    } else {
+      for (const partition of partitions.values()) if (partition.length > 1) result.push(partition);
     }
   }
-  return '';
+  return result;
 }
 
 export async function compareStrictFiles(db: DatabaseSync, dir: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
   try {
-    return await compareMergeFiles(db, dir, keys, signal, cache);
+    return await compareMergeFiles(db, dir, keys, signal, cache, true);
   } catch (err) {
     if ((err instanceof RequestError && err.status === 403) ||
         ['EACCES', 'EPERM', 'EIO', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code || '')) {
@@ -185,49 +235,79 @@ function deliberatelySeparate(db: DatabaseSync, sources: Source[]) {
   });
 }
 
-export function assertStrictPair(db: DatabaseSync, sources: Source[], files: FileGroups) {
-  refreshIdentifiers(db);
-  if (sources.length !== 2 || oldestFirst(sources[0], sources[1]) > 0 || !uniqueIdentifierPair(db, sources.map(s => s.key).sort())) {
-    throw new RequestError(409, 'The identifier no longer uniquely identifies this pair.');
+// Preview and commit resolve the same evidence. A capture can qualify on its
+// own, or the original identifier rule can fill complementary citation fields.
+function assessPair(db: DatabaseSync, sources: Source[], keys: string[], overlapping?: Set<string>) {
+  if (deliberatelySeparate(db, sources)) return { eligible: false, reason: 'These records preserve distinct sync versions.' };
+  let conflict = 'No unique source capture, DOI, or whole-book ISBN identifies this pair.';
+  if (uniqueIdentifierPair(db, keys, true, overlapping)) {
+    conflict = sourceConflict(sources, true);
+    if (!conflict) return { eligible: true, reason: 'Same source URL and matching citation fields.' };
   }
-  if (deliberatelySeparate(db, sources)) throw new RequestError(409, 'These records preserve distinct sync versions.');
-  const reason = sourceConflict(sources) || attachmentConflict(db, files);
-  if (reason) throw new RequestError(409, reason);
+  if (uniqueIdentifierPair(db, keys, false, overlapping)) {
+    conflict = sourceConflict(sources, false);
+    if (!conflict) return { eligible: true, reason: 'Shared identifier and compatible citation fields.' };
+  }
+  if (overlapping?.size) conflict = 'Additional plausible records require review.';
+  return { eligible: false, reason: conflict };
+}
+
+export function assertStrictPair(db: DatabaseSync, sources: Source[]) {
+  refreshIdentifiers(db);
+  if (sources.length !== 2 || oldestFirst(sources[0], sources[1]) > 0) {
+    throw new RequestError(409, 'Expected an ordered pair of source records.');
+  }
+  const review = assessPair(db, sources, sources.map(s => s.key).sort());
+  if (!review.eligible) throw new RequestError(409, review.reason);
 }
 
 export function strictCandidates(db: DatabaseSync) {
   refreshIdentifiers(db);
-  const groups = db.prepare(`SELECT identifier,json_group_array(item ORDER BY item) AS members FROM temp.duplicate_ids
-    GROUP BY identifier HAVING count(*)>1 ORDER BY min(item),identifier`).all();
+  const groups = db.prepare(`SELECT identifier,count(DISTINCT itemType) AS types,json_group_array(item ORDER BY item) AS members FROM temp.duplicate_ids
+    GROUP BY identifier,chapter HAVING count(*)>1 ORDER BY min(item),identifier`).all();
   const get = db.prepare(`SELECT i.data,coalesce(v.version,1) AS version FROM items i
     LEFT JOIN web_versions v ON v.kind='items' AND v.key=i.id WHERE i.id=?`);
-  const eligible: { doi: string; isbn?: string; title: string; items: Selection[] }[] = [];
-  const skipped: Review[] = [], seen = new Set<string>();
+  const readSource = (key: string) => {
+    const row = get.get(key);
+    return row && { key, data: JSON.parse(String(row.data)), version: Number(row.version) };
+  };
+  const eligible: { doi: string; isbn?: string; title: string; reason: string; items: Selection[] }[] = [];
+  const skipped = new Map<string, Review>(), seen = new Set<string>();
+  const skip = (group: Review) => {
+    const members = JSON.stringify(group.keys);
+    if (!skipped.has(members)) skipped.set(members, group);
+  };
   for (const row of groups) {
     const id = String(row.identifier), keys: string[] = JSON.parse(String(row.members));
     const group = JSON.stringify(keys);
     if (seen.has(group)) continue;
     seen.add(group);
+    const first = readSource(keys[0]);
+    if (!first) continue;
+    const title = text(sourceTitle(first.data));
+    const capture = id.startsWith('capture:');
     const doi = id.startsWith('10.') ? id : '';
-    const identifier = doi ? { doi } : { doi, isbn: id };
-    if (!uniqueIdentifierPair(db, keys)) {
-      skipped.push({ ...identifier, keys, title: '', reason: 'More than two records share or overlap these identifiers.' });
+    const identifier = capture || doi ? { doi } : { doi, isbn: id };
+    if (keys.length !== 2) {
+      const reason = Number(row.types) > 1
+        ? 'More than two records share this identifier across item types. Review the different types separately.'
+        : 'More than two records share or overlap these identifiers.';
+      skip({ ...identifier, keys, title, reason });
       continue;
     }
-    const records = keys.map(key => {
-      const row = get.get(key);
-      return row && { key, data: JSON.parse(String(row.data)), version: Number(row.version) };
-    });
-    const [a, b] = records;
-    if (!a || !b) continue;
-    const title = text(sourceTitle(a.data));
-    const sources = [a, b];
+    const second = readSource(keys[1]);
+    if (!second) continue;
+    if (capture && normalizedDOI(first.data.DOI) === normalizedDOI(second.data.DOI)) {
+      identifier.doi = normalizedDOI(first.data.DOI);
+    }
+    const sources = [first, second];
     sources.sort(oldestFirst);
-    const reason = deliberatelySeparate(db, sources) ? 'These records preserve distinct sync versions.' : sourceConflict(sources);
-    if (reason) skipped.push({ ...identifier, keys, title, reason });
-    else eligible.push({ ...identifier, title, items: sources.map(({ key, version }) => ({ key, version })) });
+    const overlapping = new Set<string>();
+    const review = assessPair(db, sources, keys, overlapping);
+    if (review.eligible) eligible.push({ ...identifier, title, reason: review.reason, items: sources.map(({ key, version }) => ({ key, version })) });
+    else skip({ ...identifier, keys: [...keys, ...overlapping].sort(), title, reason: review.reason });
   }
-  return { eligible, skipped };
+  return { eligible, skipped: [...skipped.values()] };
 }
 
 export async function previewDuplicates(db: DatabaseSync, dir: string, signal?: AbortSignal) {
@@ -238,9 +318,7 @@ export async function previewDuplicates(db: DatabaseSync, dir: string, signal?: 
     try {
       const files = await compareStrictFiles(db, dir, keys, signal);
       files.verify();
-      checkPendingReplacements(db, files.duplicates);
-      const reason = attachmentConflict(db, files.duplicates);
-      if (reason) throw new RequestError(409, reason);
+      checkSourceUploads(db, keys);
       eligible.push(pair);
     } catch (err) {
       if (!(err instanceof RequestError)) throw err;

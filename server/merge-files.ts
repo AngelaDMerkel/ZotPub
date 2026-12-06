@@ -23,6 +23,7 @@ type FileRow = {
   legacyHash: string | null;
   members: Member[];
   related: string[];
+  preserved: boolean;
 };
 type PinnedFile = { absolute: string; stamp: string };
 type Candidate = FileRow & PinnedFile & {
@@ -38,13 +39,13 @@ function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
   // One snapshot covers each source, its attachments, and all registered companion paths.
   const rows = db.prepare(`SELECT a.id,a.path,a.owner,coalesce(w.primary_path,b.primary_path) AS primaryMember,
     w.id AS workingID,b.path AS legacyPath,b.sha256 AS legacyHash,m.member,m.path AS memberPath,
+    EXISTS(SELECT 1 FROM zotero_sync_preserved_items p WHERE p.key=a.id) AS preserved,
     coalesce(overlay.data->'$."relations"."dc:relation"',metadata.data->'$."relations"."dc:relation"') AS related
     FROM json_each(?) s JOIN web_attachment_owners a ON a.owner=s.value
     JOIN attachments stored ON stored.id=a.id
     LEFT JOIN items metadata ON metadata.id=a.id LEFT JOIN web_file_data overlay ON overlay.key=a.id
     LEFT JOIN zotero_pdf_working w ON w.id=a.id LEFT JOIN zotero_pdf_members m ON m.id=w.id
     LEFT JOIN zotero_pdf_bundles b ON b.id=a.id WHERE a.deleted=0
-      AND NOT EXISTS(SELECT 1 FROM zotero_sync_preserved_items p WHERE p.key=a.id)
     ORDER BY s.key,stored.rowid,m.member`).iterate(JSON.stringify(keys));
   const files = new Map<string, FileRow>();
   for (const r of rows) {
@@ -56,6 +57,7 @@ function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
         id, path: String(r.path), owner: String(r.owner),
         primary: r.primaryMember === null ? null : String(r.primaryMember),
         legacyHash: r.legacyHash === null ? null : String(r.legacyHash), members: [],
+        preserved: !!r.preserved,
         related: [JSON.parse(String(r.related ?? '[]'))].flat().filter(uri => typeof uri === 'string'),
       };
       if (r.legacyPath !== null) file.members.push({ name: '', path: String(r.legacyPath) });
@@ -90,10 +92,11 @@ async function digest(file: PinnedFile, buffer: Buffer, signal?: AbortSignal) {
 
 // Read bytes before taking the SQLite write lock. A changed file or selection
 // invalidates the comparison before any metadata or filesystem cleanup commits.
-export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
+export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal, cache?: FileDigests, requireComplete = false) {
   const rows = filesFor(db, keys, root);
   const sizes = new Map<bigint, Candidate[]>();
   for (const row of rows) {
+    if (row.preserved && !requireComplete) continue;
     try {
       const absolute = existingManagedFile(root, row.path);
       const info = statSync(absolute, { bigint: true });
@@ -109,7 +112,8 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
       sizes.set(info.size, group);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      // No verified bytes: preserve the attachment as a separate record.
+      if (requireComplete) throw new RetryMergeError('A registered attachment file is missing.');
+      // A manual merge preserves the attachment as a separate record.
     }
   }
   const duplicates: Candidate[][] = [];
@@ -123,7 +127,8 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
     cache?.current.set(file.absolute, { stamp: file.stamp, hash });
     return hash;
   }
-  for (const candidates of sizes.values()) {
+  for (const sameSize of sizes.values()) {
+    const candidates = sameSize.filter(file => !file.preserved);
     if (candidates.length < 2) continue;
     const byHash = new Map<string, Candidate[]>();
     for (const file of candidates) {
