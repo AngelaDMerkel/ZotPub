@@ -56,7 +56,7 @@ docker build -t zotpub-library:local .
 docker build -t zotpub-translation:local ./translation
 ```
 
-Add these two lines to your `.env` before starting Compose. Build the Chrome extension from the same checkout using the [Connector build instructions](connector/README.md#build-from-source).
+The repository’s Compose file defaults to the published `latest` images. To use the images you just built, add these two lines to your `.env` before starting Compose. Build the Chrome extension from the same checkout using the [Connector build instructions](connector/README.md#build-from-source).
 
 ```dotenv
 LIBRARY_IMAGE=zotpub-library:local
@@ -74,7 +74,6 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | `ZOTERO_API_KEY`, `ZOTERO_API_KEY_FILE` | Empty | Supply a dedicated key or a mounted secret for [account sync](#sync-with-zoteroorg). |
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Set the size in GiB and file count allowed per Desktop import. |
-| `LIBRARY_IMAGE`, `TRANSLATION_IMAGE` | Release digests in the download, `latest` tags in the checkout | Override the two service images. |
 
 ## Back up a bind-mounted library
 
@@ -136,7 +135,7 @@ Use the [Connector build and pairing instructions](connector/README.md). Pair it
 
 For a standalone attachment, **Create Parent Item** can look up bibliographic metadata from a DOI, ISBN, PubMed ID, arXiv ID, or ADS bibcode. The Web Library saves the parent in the current library and keeps the attachment key. **Manual Entry** is also available. The translator uses its outbound Compose network to contact public metadata providers with the identifier. The Compose service publishes no translator port. Personal lookups work without a Zotero account or sync API key.
 
-The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
+For citation-file imports, the library contacts the bundled translator at `http://translation:1969` on the private Compose network. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
 ## Sync with zotero.org
 
@@ -264,7 +263,7 @@ The release gate exercises native Web API reads and writes, a bundled PDF folder
 
 To exercise merges at scale, run `node .github/scripts/verify-bulk-merge.mjs 1000`. An optional second argument selects a closed copy of a NAS library database as the starting point. The check creates a disposable working copy and verifies merge decisions, retry behavior, child keys and file hashes after restart.
 
-Set `TRANSLATION_SERVER_URL` when running the Node tests to include RIS, BibTeX, and Refer imports against a running translation server.
+When running the Node server outside Docker, it uses `http://127.0.0.1:1969` for translation by default. Set `TRANSLATION_SERVER_URL` to use a different translator during development. To include the RIS, BibTeX, and Refer integration tests, set the variable to the running translator’s URL, even when using the default address.
 
 For a Web Library update, change its revision in `native-ui/build.sh`, then rebuild. Git checks all patches against that revision before the feature modules are copied. If the pinned Zotero schema also changes, refresh the local metadata template using `python3 scripts/update-web-schema.py /path/to/web-library/modules/zotero-schema` and review the resulting diff. To update the Connector, change its pin in `connector/Dockerfile` and rebuild it separately.
 
