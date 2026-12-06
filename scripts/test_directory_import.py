@@ -1052,6 +1052,60 @@ class DirectoryImport(DesktopLibraryFixture):
             self.dst.execute("SELECT item_id FROM attachments WHERE id='IMG00001'").fetchone()[0], 'CHILD001'
         )
 
+    def test_partial_import_reuses_duplicate_collection_without_taking_ownership(self):
+        self.resolve()
+        self.manifest.update(allowMissing=True, resolutions={'ATTACH02': self.manifest['resolutions']['ATTACH02']})
+        with self.dst:
+            self.dst.executemany('INSERT INTO collections VALUES(?,?,?)', [
+                ('COLLECT1', 'Papers', None), ('COLLECT2', 'Subfolder', 'COLLECT1'), ('COLLECT3', 'Trash', None)])
+        for renamed in (False, True):
+            if renamed:
+                with self.dst:
+                    self.dst.execute("UPDATE collections SET name='My folder',parent_id=NULL WHERE id='COLLECT2'")
+            self.assertEqual({r['key'] for r in self.run_job('scan')['missing']}, {'ATTACH03', 'LINKED01'})
+            report = self.run_job('import')
+            self.assertEqual(report['verified']['files'], 3)
+            self.assertEqual({r['key'] for r in report['missing']}, {'ATTACH03', 'LINKED01'})
+            collections = {r['key']: r['status'] for r in report['records'] if r['kind'] == 'collection'}
+            self.assertEqual(collections['COLLECT2'], 'already present')
+            self.assertEqual(self.dst.execute("SELECT name,parent_id FROM collections WHERE id='COLLECT2'").fetchone(),
+                             ('My folder', None) if renamed else ('Subfolder', 'COLLECT1'))
+            # Source collection COLLECT3 is trashed. Its NAS counterpart is active.
+            self.assertIsNone(self.dst.execute("SELECT data FROM web_collection_data WHERE key='COLLECT3'").fetchone())
+            self.assertEqual(set(self.dst.execute("SELECT collection_id FROM memberships WHERE item_id='PAPER001'")),
+                             {('COLLECT2',), ('COLLECT3',)})
+            for key, contents in [('ATTACH01', b'%PDF-local'), ('ATTACH02', b'%PDF-remote')]:
+                parent, path = self.dst.execute('SELECT item_id,path FROM attachments WHERE id=?', (key,)).fetchone()
+                self.assertEqual(parent, 'PAPER001')
+                self.assertEqual((self.data / path).read_bytes(), contents)
+
+    def test_collection_key_collision_skips_only_uncertain_filing(self):
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
+            src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
+            src.execute("INSERT OR IGNORE INTO relationPredicates(predicate) VALUES('dc:relation')")
+            src.execute("""INSERT INTO itemRelations(itemID,predicateID,object)
+                SELECT 1,predicateID,'http://zotero.org/users/1/collections/COLLECT1'
+                FROM relationPredicates WHERE predicate='dc:relation'""")
+        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.input.stat().st_size
+        with self.dst:
+            self.dst.executemany('INSERT INTO collections VALUES(?,?,?)', [
+                ('COLLECT1', 'Independent', None), ('COLLECT3', 'Trash', 'COLLECT1')])
+        self.manifest['allowMissing'] = True
+        for _ in range(2):
+            report = self.run_job('import')
+            self.assertEqual({r['key']: r['status'] for r in report['records'] if r['kind'] == 'collection'},
+                             dict.fromkeys(['COLLECT1', 'COLLECT2', 'COLLECT3', 'COLLECT4'], 'skipped'))
+            self.assertEqual(self.dst.execute('SELECT id,name,parent_id FROM collections ORDER BY id').fetchall(),
+                             [('COLLECT1', 'Independent', None), ('COLLECT3', 'Trash', 'COLLECT1')])
+            self.assertEqual(self.dst.execute('SELECT * FROM memberships').fetchall(), [])
+            self.assertEqual(self.dst.execute('SELECT * FROM web_collection_data').fetchall(), [])
+            paper, = self.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()
+            self.assertFalse(json.loads(paper).get('relations'))
+            self.assertEqual(self.dst.execute("SELECT item_id FROM attachments WHERE id='ATTACH01'").fetchone(), ('PAPER001',))
+            self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(),
+                             ('ATTACH01',))
+
     def test_rollback_keeps_existing_library_on_conflict(self):
         with self.dst:
             self.dst.execute("INSERT INTO items(id,data,updated) VALUES('SOLE0001','{}','prior')")

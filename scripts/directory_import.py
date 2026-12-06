@@ -270,7 +270,7 @@ def previously_imported(dst, records, collections, attachments):
     return (
         bool(records or collections)
         and all(('item', k) in known for k in records)
-        and all(('collection', k) in known for k in collections)
+        and all(('collection', k) in known or ('matched-collection', k) in known for k in collections)
         and all(('attachment', k) in known for k in attachments)
     )
 
@@ -450,15 +450,40 @@ def migrate_embedded(db, data_by_key, owned):
     return old
 
 
-def imported_collections(dst, collections, owned):
+def imported_collections(dst, collections, owned, report):
+    """Resolve parents before children. Only imported collections receive Desktop metadata."""
+    local = {key: (name, parent) for key, name, parent in dst.execute('SELECT id,name,parent_id FROM collections')}
+    deleted = ({key for key, in dst.execute("SELECT key FROM web_deleted WHERE kind='collections'")}
+               if pdf_naming.has_table(dst, 'web_deleted') else set())
+    available, managed = set(), set()
     for key, (name, parent) in collections.items():
-        if ('collection', key) in owned:
-            continue
-        if dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
-            raise Problem('verification', 'A NAS collection already uses source key ' + key + '.')
-        if not parent or dst.execute('SELECT 1 FROM collections WHERE id=?', (parent,)).fetchone():
+        imported = ('collection', key) in owned
+        matched = ('matched-collection', key) in owned
+        status, reason = 'already present', ''
+        if key not in local and (imported or matched or key in deleted):
+            status, reason = 'excluded', 'Preserved local deletion'
+        elif imported or matched:
+            available.add(key)
+            if imported:
+                managed.add(key)
+        elif parent and parent not in available:
+            status, reason = 'skipped', 'Source parent collection was skipped or deleted'
+        elif key in local:
+            if local[key] == (name, parent):
+                # Reuse its key for memberships without taking ownership of NAS metadata.
+                shared.mark(dst, 'matched-collection', key)
+                available.add(key)
+            else:
+                status, reason = 'skipped', 'Existing NAS collection has a different name or parent'
+        else:
             dst.execute('INSERT INTO library_collection_write VALUES(?,?,?,1)', (key, name, parent))
-        shared.mark(dst, 'collection', key)
+            shared.mark(dst, 'collection', key)
+            available.add(key)
+            managed.add(key)
+            status = 'imported'
+        report['records'].append(dict(kind='collection', key=key, parent=parent, name=name,
+                                      status=status, reason=reason))
+    return available, managed
 
 
 def restore_trash(src, dst, records, collections, owned, inserted, held, aliases, matches, library):
@@ -509,7 +534,7 @@ def restore_trash(src, dst, records, collections, owned, inserted, held, aliases
         apply('collection',key,incoming,bool(current.get('deleted')),('collection',key) not in owned,write_collection)
 
 
-def import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, aliases, enrich, history):
+def import_native_fields(src, dst, library, records, managed_collections, skipped_collections, owners, redirects, matches, held, aliases, enrich, history):
     """Preserve Desktop-only table values in the corresponding Web API fields."""
     incoming = defaultdict(list)
     scope = duplicates.uri_scope()
@@ -527,6 +552,8 @@ def import_native_fields(src, dst, library, records, collections, owners, redire
                 owner, resource, remote_key = target.groups()
                 own = owner == scope if scope.startswith('groups/') else owner.startswith('users/') and owner[6:] in owners
                 if own:
+                    if resource == 'collections' and remote_key in skipped_collections:
+                        continue
                     if kind == 'items' and predicate == 'dc:replaces':
                         if remote_key not in history.get(key, ()):
                             continue
@@ -553,7 +580,7 @@ def import_native_fields(src, dst, library, records, collections, owners, redire
                 continue
             row = dst.execute('SELECT data FROM items WHERE id=?', (dest,)).fetchone()
         else:
-            if key not in collections or not dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
+            if key not in managed_collections:
                 continue
             dest = key
             row = dst.execute("SELECT coalesce((SELECT data FROM web_collection_data WHERE key=?),'{}')", (key,)).fetchone()
@@ -626,10 +653,7 @@ def protect_retired_sources(db, records, matches, held, aliases):
     return held_records(records, held)
 
 
-def materialize(src, dst, records, collections, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
-    ensure_tracking(dst)
-    owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
-    imported_collections(dst, collections, owned)
+def materialize(src, dst, records, collections, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
     known_files = dict(dst.execute('SELECT id,item_id FROM attachments'))
     seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
     embedded = migrate_embedded(dst, {k: v for k, v in data_by_key.items() if k not in held} if held else data_by_key, owned)
@@ -796,7 +820,7 @@ def materialize(src, dst, records, collections, data_by_key, report, matches, mo
         report['records'].append(dict(kind='reference', key=key, name=match['title'], status=status,
                                       targetKey=match['target'], fields=fields, match=match['reason'], reason=reason))
     dst.executemany('INSERT OR IGNORE INTO zotero_directory_seen VALUES(?)', ((k,) for k in records if k not in held))
-    return owned, inserted, preserved_deletes
+    return inserted, preserved_deletes
 
 
 def audit(report, category, key, status, **details):
@@ -807,18 +831,11 @@ def audit(report, category, key, status, **details):
     report['records'].append(dict(kind=category, key=key, status=status, **details))
 
 
-def complete_inventory(db, report, records, collections, attachments, owned, inserted, held, retired, aliases):
+def complete_inventory(report, records, attachments, inserted, held, retired, aliases):
     """Add catalog and member outcomes to the existing detailed import report."""
     rows = report['records']
     documented = {(r['kind'], r['key']) for r in rows if 'key' in r}
     file_results = {r['key']: r for r in rows if r['kind'] == 'files'}
-    stored_collections = {key for key, in db.execute('SELECT id FROM collections')}
-    for key, (name, parent) in collections.items():
-        status = 'already present' if ('collection', key) in owned else 'imported'
-        if key not in stored_collections:
-            status = 'excluded'
-        rows.append(dict(kind='collection', key=key, parent=parent, name=name, status=status,
-                         reason='Preserved local deletion' if status == 'excluded' else ''))
     for key, row in records.items():
         kind = {'note':'notes', 'annotation':'annotations', 'attachment':'attachment'}.get(row['itemType'], 'reference')
         if (kind, key) not in documented and not (kind == 'attachment' and key in file_results):
@@ -1366,17 +1383,20 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 if enabled is not False:
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
                 redirects = index.redirects(matches, file_aliases, owners)
-                owned, inserted, preserved_deletes = materialize(
-                    src, dst, records, collections, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
+                owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+                available_collections, managed_collections = imported_collections(dst, collections, owned, report)
+                inserted, preserved_deletes = materialize(
+                    src, dst, records, available_collections, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
-                restore_trash(src, dst, records, collections, owned, inserted, held, file_aliases, matches, library)
-                import_native_fields(src, dst, library, records, collections, owners, redirects, matches, held, file_aliases, enrich, history)
+                restore_trash(src, dst, records, managed_collections, owned, inserted, held, file_aliases, matches, library)
+                import_native_fields(src, dst, library, records, managed_collections, collections.keys() - available_collections,
+                                     owners, redirects, matches, held, file_aliases, enrich, history)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
-                complete_inventory(dst, report, records, collections, attachments, owned, inserted, held, preserved_deletes, file_aliases)
+                complete_inventory(report, records, attachments, inserted, held, preserved_deletes, file_aliases)
                 for spec in available.values():
                     if spec.get('replaceFile') and any(
                         pdf_bundle.current_stamp(data, path) != stamp for path, stamp in spec['workingStamps'].items()
