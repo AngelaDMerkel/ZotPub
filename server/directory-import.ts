@@ -330,12 +330,17 @@ export function createDirectoryImports(
   // Retrying an interrupted scan preserves staged bytes, including located files.
   const oldCollectionConflict = `phase='error' AND fault->>'$.code'='verification'
     AND fault->>'$.message' GLOB 'A NAS collection already uses source key ${'[A-Z0-9]'.repeat(8)}.'`;
+  const completeReview = `json_type(reviewed_groups)='array' AND json_type(review_libraries)='array'
+    AND EXISTS (SELECT 1 FROM json_each(review_libraries)
+      WHERE value->>'$.groupID' IS NULL AND json_type(value,'$.counts')='object')
+    AND NOT EXISTS (SELECT value->>'$.id' FROM json_each(reviewed_groups)
+      EXCEPT SELECT value->>'$.groupID' FROM json_each(review_libraries) WHERE json_type(value,'$.counts')='object')`;
   db.exec(`UPDATE jobs SET phase='review',fault=NULL WHERE ${oldCollectionConflict}
-      AND inventory IS NOT NULL AND reviewed_groups IS NOT NULL AND json_type(review_libraries)='array';
+      AND inventory IS NOT NULL AND (${completeReview});
     UPDATE jobs SET phase='error',inventory=NULL,
       fault='{"code":"interrupted","message":"Rescan the folder to review each library."}'
       WHERE (${oldCollectionConflict}) OR
-        (phase='review' AND json_array_length(reviewed_groups)>0 AND json_type(review_libraries) IS NOT 'array')
+        (phase='review' AND json_array_length(reviewed_groups)>0 AND (${completeReview}) IS NOT TRUE)
         OR (phase='error' AND fault->>'$.message'='Rescan the folder to review each library.');`);
   const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??

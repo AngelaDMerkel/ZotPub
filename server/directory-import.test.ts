@@ -292,14 +292,20 @@ test('a recovered job without per-library counts must rescan before publication'
   await f.wait(id, 'review');
   await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
   const catalog = new DatabaseSync(join(f.root, 'directory-imports', 'jobs.sqlite'));
-  catalog.prepare("UPDATE jobs SET phase='error',fault=?,review_libraries=NULL,reviewed_groups=? WHERE id=?")
-    .run(JSON.stringify({code:'verification',message:'A NAS collection already uses source key COLLECT1.'}),
-      JSON.stringify([{id:8001}]), id);
-  catalog.close();
-  f.restart();
-  const interrupted = await (await f.req('GET', path)).json();
-  assert.equal(interrupted.error.code, 'interrupted');
-  assert.equal((await f.post(path + '/start')).status, 409);
+  try {
+    const failed = catalog.prepare("UPDATE jobs SET phase='error',inventory=?,fault=?,review_libraries=?,reviewed_groups=? WHERE id=?");
+    const job = await (await f.req('GET', path)).json();
+    for (const breakdown of [null, JSON.stringify(job.libraries)]) {
+      failed.run(JSON.stringify(job.inventory), JSON.stringify({code:'verification',message:'A NAS collection already uses source key COLLECT1.'}),
+        breakdown, JSON.stringify([{id:8001}]), id);
+      f.restart();
+      const interrupted = await (await f.req('GET', path)).json();
+      assert.equal(interrupted.error.code, 'interrupted');
+      assert.equal((await f.post(path + '/start')).status, 409);
+    }
+  } finally {
+    catalog.close();
+  }
   await f.post(path + '/scan');
   const fresh = await f.wait(id, 'review');
   assert.deepEqual(fresh.remaining, []);
