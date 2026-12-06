@@ -251,6 +251,33 @@ test('directory job validates source inventory and stages only requested bytes',
     await f.finish();
   }
 });
+test('reopen a staged import blocked by an older collection-key check', async t => {
+  const f = await fixture();
+  t.after(() => f.finish());
+  const { id } = await (await f.create()).json();
+  const path = '/' + id;
+  await f.put(id, 'zotero.sqlite', f.dbBytes);
+  await f.post(path + '/scan');
+  const review = await f.wait(id, 'review');
+  await f.put(id, 'storage/ABCD1234/paper.pdf', Buffer.from('%PDF-test'));
+  const catalog = new DatabaseSync(join(f.root, 'directory-imports', 'jobs.sqlite'));
+  try {
+    const fail = catalog.prepare("UPDATE jobs SET phase='error',fault=? WHERE id=?");
+    for (const kind of ['item', 'collection']) {
+      fail.run(JSON.stringify({code: 'verification', message: `A NAS ${kind} already uses source key COLLECT1.`}), id);
+      f.restart();
+      const job = await (await f.req('GET', path)).json();
+      assert.equal(job.phase, kind === 'collection' ? 'review' : 'error');
+      assert.deepEqual(job.missing, review.missing);
+      assert.deepEqual(job.remaining, []);
+    }
+  } finally {
+    catalog.close();
+  }
+  assert.equal((await f.post(path + '/start', {allowMissing: true})).status, 202);
+  assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
+});
+
 test('restart reports interrupted workers and allows a retry without losing the source', async () => {
   const f = await fixture();
   try {
