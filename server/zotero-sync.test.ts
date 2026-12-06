@@ -2,7 +2,8 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { browserImport, fixture, mockZotero, python } from './test-support/zotero.ts';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { webWrite } from './web-write.ts';
@@ -10,8 +11,24 @@ import { webEntity } from './web-read.ts';
 import { mergeItems } from './item-merge.ts';
 import { syncConfig } from './zotero-client.ts';
 
+test('sync keys honor a custom secret path and a direct key takes precedence', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'zotpub-sync-key-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'secret');
+  const env = { ZOTERO_API_KEY: ' ', ZOTERO_API_KEY_FILE: path };
+  writeFileSync(path, '\n');
+  assert.equal(syncConfig(env), undefined);
+  writeFileSync(path, ' mounted-key\n');
+  assert.equal(syncConfig(env)?.apiKey, 'mounted-key');
+  assert.equal(syncConfig({ ...env, ZOTERO_API_KEY: 'direct-key' })?.apiKey, 'direct-key');
+
+  unlinkSync(path);
+  const warning = t.mock.method(console, 'warn', () => {});
+  assert.equal(syncConfig(env), undefined);
+  assert.equal(warning.mock.callCount(), 1);
+});
+
 test('configured file access enables transfer by default and honors an explicit opt-out', () => {
-  assert.equal(syncConfig({ ZOTERO_API_KEY: ' ' }), undefined);
   assert.deepEqual(syncConfig({ ZOTERO_API_KEY: ' a ' }), { apiKey: 'a', files: true });
   assert.equal(syncConfig({ ZOTERO_API_KEY: 'a', ZOTERO_SYNC_ATTACHMENT_FILES: 'true' })?.files, true);
   assert.equal(syncConfig({ ZOTERO_API_KEY: 'a', ZOTERO_SYNC_ATTACHMENT_FILES: '0' })?.files, false);

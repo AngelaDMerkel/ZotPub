@@ -71,7 +71,7 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | `LIBRARY_USER` | `1000:1000` | Set the numeric user and group IDs that can write to the NAS directory, for example `1026:100`. |
 | `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set the host address on which Docker publishes the library port. Use `127.0.0.1` for host-only access. |
 | `APP_ORIGIN` | Empty | Set the base address users open, including scheme and port. |
-| `ZOTERO_API_KEY`, `ZOTERO_API_KEY_FILE` | Empty | Supply a dedicated key or a mounted secret for [account sync](#sync-with-zoteroorg). |
+| `ZOTERO_API_KEY` | Read from `/run/secrets/zotero-api-key` if mounted | Supply a dedicated key for [account sync](#sync-with-zoteroorg). |
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Set the size in GiB and file count allowed per Desktop import. |
 
@@ -141,7 +141,7 @@ For citation-file imports, the library contacts the bundled translator at `http:
 
 The library container connects to Zotero over outbound HTTPS. To sync My Library, use a dedicated key with personal library, notes and write access. Grant file access if you intend to transfer stored files. The server verifies the account and permissions and binds the first confirmed sync to the returned Zotero user ID. You can rotate the key for the same account. A key for another account pauses sync. [Zotero account keys](https://www.zotero.org/settings/keys) · [Zotero sync protocol](https://www.zotero.org/support/dev/web_api/v3/syncing)
 
-Put the key in `ZOTERO_API_KEY` in the library service's `.env`. Alternatively, mount a read-only secret and point `ZOTERO_API_KEY_FILE` at its path inside the container. A nonempty `ZOTERO_API_KEY` takes precedence. Only the availability flag is sent to the browser. With neither source configured, Settings, the toolbar, and the narrow menu omit sync.
+Mount the key read-only at `/run/secrets/zotero-api-key` inside the library container, or set `ZOTERO_API_KEY` in `.env`. A nonempty `ZOTERO_API_KEY` takes precedence. If you mount the secret elsewhere, set `ZOTERO_API_KEY_FILE` to that path inside the container. Only the availability flag is sent to the browser. With no key configured, Settings, the toolbar, and the narrow menu omit sync.
 
 Enable **Sync with zotero.org** in the Web Library and confirm the account and comparison in the existing first-sync dialog. The NAS then syncs in the background. The sync action also starts an immediate check. The existing status displays progress and account, quota, or permission issues.
 
