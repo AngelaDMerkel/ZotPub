@@ -1160,7 +1160,7 @@ def replace_import_file(db, root, key, old, spec, created, rename_pdfs):
     return relative, actual
 
 
-def match_import_files(dst, root, available, records, matches, aliases):
+def match_import_files(dst, root, available, records, matches, aliases, data_by_key, separate, related):
     owners = {m['target'] for m in matches.values() if m['target']}
     if not owners:
         return
@@ -1168,14 +1168,24 @@ def match_import_files(dst, root, available, records, matches, aliases):
     reserved.update(r[0] for r in dst.execute("SELECT id FROM zotero_imported WHERE kind='attachment'"))
     if pdf_naming.has_table(dst, 'web_deleted'):
         reserved.update(r[0] for r in dst.execute("SELECT key FROM web_deleted WHERE kind='items'"))
-    staged = {}
+    staged, editions, contributors = defaultdict(list), {}, defaultdict(set)
     claimed = {aliases.get(k, k): spec.get('bundleSignature') for k, spec in available.items()
                if spec.get('verifiedFile')}
-    copies = duplicates.FileCopies(dst, owners, lambda relative: shared.confined(root, relative))
+    copies = duplicates.FileCopies(dst, owners, lambda relative: shared.confined(root, relative), related)
+    def compatible(candidate, incoming, links):
+        if candidate in separate or candidate in links or not links.isdisjoint(contributors[candidate]):
+            return False
+        if candidate not in editions:
+            editions[candidate] = copies.edition(candidate)
+        known = editions[candidate]
+        # A custom title cannot be contributed to a differently titled keeper.
+        return (all(known[field] == incoming[field] for field in known.keys() & incoming.keys())
+                and ('title' not in incoming or incoming['title'] == known.get('title')))
+
     for key in sorted(available, key=lambda k: records[k]['parent'] in matches):
         original = records[key]['parent']
         parent = matches.get(original, {}).get('target', original)
-        if parent not in owners or key in reserved or key in aliases:
+        if parent not in owners or key in reserved or key in aliases or key in separate:
             continue
         local = dst.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
         if local:
@@ -1187,11 +1197,19 @@ def match_import_files(dst, root, available, records, matches, aliases):
         spec = available[key]
         signature = spec.get('bundleSignature')
         identity = (parent, spec['sha256'], signature)
-        target = staged.get(identity)
+        incoming = duplicates.file_edition(data_by_key[key])
+        if local:
+            placeholder = duplicates.file_edition(data)
+            if any(placeholder[f] != incoming[f] for f in placeholder.keys() & incoming.keys()):
+                continue
+            # Preserve local scalar contributions if the placeholder is folded.
+            incoming.update({f: placeholder[f] for f in duplicates.FILE_SCALARS if f in placeholder})
+        links = related[key]
+        target = next((k for k in staged[identity] if compatible(k, incoming, links)), None)
         if not target:
             upgrade = None
             for candidate, _path, _stamp in copies.matching(parent, spec['temp'].stat().st_size, spec['sha256']):
-                if candidate in claimed and claimed[candidate] != signature:
+                if (candidate in claimed and claimed[candidate] != signature) or not compatible(candidate, incoming, links):
                     continue
                 current = pdf_bundle.current_signature(dst, root, candidate)
                 if current == signature:
@@ -1204,7 +1222,11 @@ def match_import_files(dst, root, available, records, matches, aliases):
                 claimed[target] = signature
         if target:
             aliases[key] = target
-        staged[identity] = target or key
+        survivor = target or key
+        if survivor not in staged[identity]:
+            staged[identity].append(survivor)
+        editions.setdefault(survivor, {}).update(incoming)
+        contributors[survivor].add(key)
 
 
 def remember_verified_format(dst, key, spec):
@@ -1387,7 +1409,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         for key, retired in history.items():
             if key in refs:
                 duplicates.include_history(refs[key], {old for old in retired if old not in records or records[old]['inTrash']})
-        matches = duplicates.MatchIndex(dst, enabled).plan(refs, history=history)
+        related = duplicates.desktop_related_items(src, library, owners, refs.keys() | attachments.keys())
+        matches = duplicates.MatchIndex(dst, enabled, related).plan(refs, history=history)
         held = held_records(records, {key: match['holdReason'] for key, match in matches.items() if not match['target']})
         if held:
             needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
@@ -1478,7 +1501,9 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                             held[key] = 'Annotation held because the Desktop and NAS documents have different contents'
                 held = protect_retired_sources(dst, records, matches, held, file_aliases)
                 if enabled is not False:
-                    match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
+                    candidates = {k: v for k, v in available.items() if k not in held}
+                    match_import_files(dst, data, candidates, records, matches, file_aliases, data_by_key,
+                                       pending_uploads | index.protected, index.related)
                 redirects = index.redirects(matches, file_aliases, owners)
                 owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
                 available_collections, managed_collections, created_collections = imported_collections(dst, collections, owned, report, scope)

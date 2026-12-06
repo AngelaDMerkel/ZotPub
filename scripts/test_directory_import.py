@@ -497,6 +497,104 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertIn('%2Fitems%2FDEST0001',text)
         self.assertIn('/groups/1/items/PAPER001',text)
 
+    def test_doi_alone_does_not_merge_a_desktop_reference_into_a_protected_sync_edition(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        with self.dst:
+            self.dst.execute("INSERT INTO zotero_sync_preserved_items VALUES('DEST0001')")
+        self.manifest['allowMissing'] = True
+        self.assertEqual(self.review_duplicates(), [])
+        self.run_job('import')
+        self.assertEqual(self.dst.execute("SELECT item_id FROM attachments WHERE id='ATTACH01'").fetchone(), ('PAPER001',))
+        self.assertTrue(self.dst.execute("SELECT 1 FROM items WHERE id='DEST0001'").fetchone())
+
+    def test_explicitly_related_references_keep_both_source_keys_despite_a_shared_doi(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy', relations={'dc:relation':'http://zotero.org/users/1/items/PAPER001'})
+        self.manifest['allowMissing'] = True
+        self.assertEqual(self.review_duplicates(), [])
+        self.run_job('import')
+        self.assertTrue(self.dst.execute("SELECT 1 FROM items WHERE id='PAPER001'").fetchone())
+        self.assertEqual(self.dst.execute("SELECT item_id FROM attachments WHERE id='ATTACH01'").fetchone(), ('PAPER001',))
+
+    def test_new_file_keeps_its_key_alongside_protected_pending_and_differently_licensed_copies(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
+            src.execute("INSERT INTO itemDataValues(valueID,value) VALUES(21,'Desktop license')")
+            src.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(2,11,21)')
+        files = self.data / 'files'
+        files.mkdir(exist_ok=True)
+        metadata = [('KEEPCOPY','Desktop license'), ('INUPLOAD','Desktop license'), ('LICENSE1','Other license')]
+        with self.dst:
+            self.dst.execute('CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER,previous TEXT,path TEXT,version INTEGER)')
+            self.dst.execute("INSERT INTO web_uploads(item,phase,expires) VALUES('INUPLOAD','ready',unixepoch()+600)")
+            self.dst.execute("INSERT INTO zotero_sync_preserved_items VALUES('KEEPCOPY')")
+            for key, rights in metadata:
+                data = dict(itemType='attachment', parentItem='DEST0001', rights=rights)
+                self.dst.execute('INSERT INTO items(id,data,updated) VALUES(?,?,?)',(key,json.dumps(data),'2025'))
+                self.dst.execute("INSERT INTO attachments VALUES(?,'DEST0001','paper.pdf','application/pdf',?)",(key,'files/'+key))
+                (files / key).write_bytes(b'%PDF-local')
+        self.manifest['allowMissing'] = True
+        self.review_duplicates()
+        self.run_job('import')
+        for key, rights in metadata + [('ATTACH01','Desktop license')]:
+            row = self.dst.execute("SELECT data->>'$.rights',path FROM items JOIN attachments USING(id) WHERE id=?", (key,)).fetchone()
+            self.assertIsNotNone(row, key)
+            self.assertEqual(row[0], rights)
+            self.assertEqual((self.data / row[1]).read_bytes(), b'%PDF-local')
+        self.assertEqual(self.dst.execute("SELECT data->>'$.parentItem' FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
+
+    def test_related_desktop_attachments_remain_separate_when_their_reference_matches(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
+            src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
+            src.execute("INSERT OR IGNORE INTO relationPredicates(predicate) VALUES('dc:relation')")
+            src.execute("""INSERT INTO itemRelations(itemID,predicateID,object) SELECT 2,predicateID,
+                'http://zotero.org/users/1/items/ATTACH02' FROM relationPredicates WHERE predicate='dc:relation'""")
+        directory = self.source/'storage'/'ATTACH02'
+        directory.mkdir()
+        (directory/'remote.pdf').write_bytes(b'%PDF-local')
+        self.manifest.update(allowMissing=True, files=[dict(path=p.relative_to(self.source).as_posix(),size=p.stat().st_size)
+            for p in self.source.rglob('*') if p.is_file()])
+        self.review_duplicates()
+        self.run_job('import')
+        copies = self.dst.execute("""SELECT id,path FROM attachments WHERE item_id='DEST0001' AND mime='application/pdf'""").fetchall()
+        self.assertEqual({key for key,_ in copies}, {'ATTACH01','ATTACH02'})
+        for _, path in copies:
+            self.assertEqual((self.data / path).read_bytes(), b'%PDF-local')
+        data, = self.dst.execute("SELECT data FROM items WHERE id='ATTACH01'").fetchone()
+        self.assertEqual(json.loads(data)['relations']['dc:relation'], ['http://zotero.org/users/1/items/ATTACH02'])
+
+    def test_staged_equal_files_keep_conflicting_source_licenses(self):
+        self.set_source_doi()
+        self.local_reference('DEST0001', DOI='10.1234/canopy')
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("INSERT INTO fields(fieldID,fieldName) VALUES(11,'rights')")
+            for id_, key, license_ in [(41,'LICENSEA','A'), (42,'LICENSEB','B')]:
+                src.execute("""INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+                    VALUES(?,2,1,?,'2025-01-01','2025-01-01')""", (id_, key))
+                src.execute("""INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType)
+                    VALUES(?,1,'storage:paper.pdf',0,'application/pdf')""", (id_,))
+                src.execute('INSERT INTO itemDataValues(valueID,value) VALUES(?,?)',(id_, license_))
+                src.execute('INSERT INTO itemData(itemID,fieldID,valueID) VALUES(?,11,?)',(id_,id_))
+                (self.source / 'storage' / key).mkdir()
+                (self.source / 'storage' / key / 'paper.pdf').write_bytes(b'%PDF-local')
+        self.manifest.update(allowMissing=True, files=[dict(path=p.relative_to(self.source).as_posix(),size=p.stat().st_size)
+            for p in self.source.rglob('*') if p.is_file()])
+        for _ in range(2):
+            self.review_duplicates()
+            self.run_job('import')
+            copies = self.dst.execute("""SELECT data->>'$.rights',path FROM items JOIN attachments USING(id)
+                WHERE attachments.item_id='DEST0001' AND mime='application/pdf'""").fetchall()
+            self.assertEqual({license_ for license_,_ in copies}, {'A','B'})
+            self.assertEqual(len(copies), 2)
+            for _, path in copies:
+                self.assertEqual((self.data / path).read_bytes(), b'%PDF-local')
+
     def test_duplicate_reuses_content_and_routes_annotation(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')

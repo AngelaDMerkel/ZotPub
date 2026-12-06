@@ -202,9 +202,12 @@ def include_history(data, keys):
 
 
 class MatchIndex:
-    def __init__(self, db, enabled=None):
+    def __init__(self, db, enabled=None, related=None):
         self.enabled = enabled
+        self.related = defaultdict(set, {key: set(links) for key, links in (related or {}).items()})
         self.proposed = {}
+        self.protected = ({key for key, in db.execute('SELECT key FROM zotero_sync_preserved_items')}
+                          if has_table(db, 'zotero_sync_preserved_items') else set())
         self.db = db
         self.refs = {}
         self.ref_doi = {}
@@ -214,12 +217,15 @@ class MatchIndex:
         self.aliases = (dict(db.execute('SELECT source,target FROM zotero_import_matches'))
                         if has_table(db, 'zotero_import_matches') else {})
         active = """SELECT id,json_extract(data,'$.itemType'),json_extract(data,'$.DOI'),
-                    data->'$.relations."dc:replaces"' FROM items
+                    data->'$.relations."dc:replaces"',data->'$.relations."dc:relation"' FROM items
                     WHERE NOT coalesce(json_extract(data,'$.deleted'),0)
                     AND coalesce(json_extract(data,'$.parentItem'),'') IN ('',0)
                     AND json_extract(data,'$.itemType') NOT IN ('attachment','note','annotation')"""
-        for key, kind, raw_doi, replaced in db.execute(active):
+        for key, kind, raw_doi, replaced, related_links in db.execute(active):
             self.refs[key] = kind
+            links = json.loads(related_links) if related_links else []
+            for uri in links if isinstance(links, list) else [links]:
+                collect_related(self.related, key, uri, (uri_scope(),))
             identifier = doi(raw_doi)
             if identifier:
                 self.ref_doi[key] = identifier
@@ -341,6 +347,9 @@ class MatchIndex:
                             incomingTitle=incoming.get('title') or key, identifier=identifier,
                             holdReason='Multiple existing records share DOI ' + identifier, fields={})
             target, reason = next(iter(candidates)), 'doi'
+            if target in self.protected or target in self.related.get(key, ()):
+                # An identifier cannot override explicit separation of two editions.
+                return None
         if target in self.proposed:
             local = self.proposed[target]
         elif self.refs[target] == kind or reason in ('previous', 'merge') or (
@@ -710,12 +719,45 @@ def rewrite_stored_note(db, data, redirects, owner, *, embedded=False):
     return True
 
 
+FILE_SCALARS = ('rights', 'url', 'accessDate')
+
+
+def file_edition(data):
+    fields = {field: data[field] for field in (*FILE_SCALARS, 'contentType') if data.get(field)}
+    if data.get('title') and data['title'] not in (data.get('filename'), data.get('key')):
+        fields['title'] = data['title']
+    return fields
+
+
+def collect_related(related, key, uri, scopes):
+    if isinstance(uri, str):
+        for scope in scopes:
+            match = scoped_uri(scope).fullmatch(uri)
+            if match and match[1] != key:
+                other = match[1]
+                related[key].add(other)
+                related[other].add(key)
+                break
+
+
+def desktop_related_items(src, library, owners, keys):
+    related = defaultdict(set)
+    if keys and has_table(src, 'itemRelations'):
+        scopes = {uri_scope()} if uri_scope().startswith('groups/') else {'users/' + owner for owner in owners}
+        for key, uri in src.execute("""SELECT i.key,r.object FROM itemRelations r JOIN items i USING(itemID)
+                JOIN relationPredicates p USING(predicateID) WHERE i.libraryID=? AND p.predicate='dc:relation'""", (library,)):
+            if key in keys:
+                collect_related(related, key, uri, scopes)
+    return related
+
+
 class FileCopies:
     """Find equal files for merged parents without scanning the library for each incoming file."""
-    def __init__(self, db, owners, resolve):
+    def __init__(self, db, owners, resolve, related):
         self.db = db
         self.owners = set(owners)
         self.resolve = resolve
+        self.related = related
         self.by_owner = defaultdict(list)
         self.hashes = {}
         self.version = None
@@ -724,23 +766,28 @@ class FileCopies:
         if parent in self.owners:
             self.by_owner[parent].append((key, relative))
 
+    def edition(self, key):
+        name, mime, raw, overlay = self.db.execute("""SELECT a.name,a.mime,i.data,f.data FROM attachments a
+            LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?""", (key,)).fetchone()
+        data = {'key': key, 'filename': name, 'contentType': mime, **json.loads(raw or '{}'), **json.loads(overlay or '{}')}
+        return file_edition(data)
+
     def matching(self, parent, size, sha256):
         if parent not in self.owners:
             return
         version = self.db.execute('PRAGMA data_version').fetchone()[0]
         if self.version != version:
             self.by_owner.clear()
-            rows = self.db.execute("""
-                SELECT a.id,a.path,CASE WHEN json_type(f.data,'$.parentItem') IS NOT NULL
-                                      THEN coalesce(nullif(nullif(json_extract(f.data,'$.parentItem'),0),''),a.id)
-                                WHEN json_type(i.data,'$.parentItem') IS NOT NULL
-                                      THEN coalesce(nullif(nullif(json_extract(i.data,'$.parentItem'),0),''),a.id)
-                                ELSE a.item_id END AS owner
-                FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id
-                WHERE NOT coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0)
-                ORDER BY a.rowid""")
-            for key, relative, owner in rows:
+            rows = self.db.execute("""SELECT o.id,o.path,o.owner,
+                    coalesce(f.data->'$."relations"."dc:relation"',i.data->'$."relations"."dc:relation"')
+                FROM web_attachment_owners o JOIN attachments a ON a.id=o.id
+                LEFT JOIN items i ON i.id=o.id LEFT JOIN web_file_data f ON f.key=o.id
+                WHERE NOT o.deleted AND o.owner IN (SELECT value FROM json_each(?)) ORDER BY a.rowid""", (json.dumps(sorted(self.owners)),))
+            for key, relative, owner, raw in rows:
                 self.added(owner, key, relative)
+                urls = json.loads(raw) if raw else []
+                for uri in urls if isinstance(urls, list) else [urls]:
+                    collect_related(self.related, key, uri, (uri_scope(),))
             self.version = version
         for key, relative in self.by_owner[parent]:
             if not relative.startswith('files/'):
@@ -794,7 +841,7 @@ def contains_contribution(stored, note, stored_flags, addition):
 
 def add_file_metadata(db, key, data, incoming, redirects, addition, stored_flags, *, from_source=True):
     received = previous(db, key, 'scalars') if from_source else set()
-    for field in ('url', 'accessDate', 'rights'):
+    for field in FILE_SCALARS:
         value = incoming.get(field)
         if value:
             receipt = scalar_receipt(field, value)

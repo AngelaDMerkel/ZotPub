@@ -1,5 +1,17 @@
 -- Connection-local commands for the HTTP server and Desktop import worker.
 -- Callers hold the write transaction across their records, files and retry receipts.
+CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
+CREATE VIEW IF NOT EXISTS web_attachment_owners AS
+  SELECT a.id, a.item_id AS stored_owner, a.path,
+    CASE WHEN json_type(f.data,'$.parentItem') IS NOT NULL
+           THEN coalesce(nullif(nullif(json_extract(f.data,'$.parentItem'),0),''),a.id)
+         WHEN json_type(i.data,'$.parentItem') IS NOT NULL
+           THEN coalesce(nullif(nullif(json_extract(i.data,'$.parentItem'),0),''),a.id)
+         ELSE a.item_id END AS owner,
+    coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0) AS deleted
+  FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id;
+
 CREATE TEMP VIEW library_item_write(id, data, updated, creating, collections) AS
   SELECT NULL, NULL, NULL, NULL, NULL WHERE 0;
 CREATE TEMP TRIGGER library_write_item INSTEAD OF INSERT ON library_item_write BEGIN

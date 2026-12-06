@@ -23,7 +23,6 @@ export function storedTagNames(data: 'data' | 'NEW.data', embedded: boolean) {
 export function ensureWebVersions(db: DatabaseSync) {
   if (initialized.has(db)) return;
   db.exec(`
-    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS zotpub_catalog_identity(id INTEGER PRIMARY KEY CHECK(id=1),localUserKey TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_clock(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, batch INTEGER);
     INSERT OR IGNORE INTO web_clock VALUES(1,1,NULL);
@@ -37,16 +36,6 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_file_hashes(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL,md5 TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_file_observations(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
       path TEXT NOT NULL, stamp TEXT NOT NULL, contents TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
-    CREATE VIEW IF NOT EXISTS web_attachment_owners AS
-      SELECT a.id, a.item_id AS stored_owner, a.path,
-        CASE WHEN json_type(f.data,'$.parentItem') IS NOT NULL
-               THEN coalesce(nullif(nullif(json_extract(f.data,'$.parentItem'),0),''),a.id)
-             WHEN json_type(i.data,'$.parentItem') IS NOT NULL
-               THEN coalesce(nullif(nullif(json_extract(i.data,'$.parentItem'),0),''),a.id)
-             ELSE a.item_id END AS owner,
-        coalesce(json_extract(f.data,'$.deleted'),json_extract(i.data,'$.deleted'),0) AS deleted
-      FROM attachments a LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id;
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
       primary_path TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,primary_md5 TEXT NOT NULL);
@@ -63,6 +52,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_write_tokens(token TEXT PRIMARY KEY,created INTEGER NOT NULL);
   `);
+  db.exec(writerSchema);
   const tick = 'UPDATE web_clock SET version=coalesce(batch,version+1) WHERE id=1;';
   const version = '(SELECT version FROM web_clock WHERE id=1)';
   function mark(kind: WebKind, key: string, condition = '1') {
@@ -118,7 +108,6 @@ export function ensureWebVersions(db: DatabaseSync) {
     'delete',
     mark('items', 'old.item_id', 'EXISTS(SELECT 1 FROM items WHERE id=old.item_id)'),
   );
-  db.exec(writerSchema);
   db.prepare('INSERT OR IGNORE INTO zotpub_catalog_identity VALUES(1,?)').run(randomZoteroKey());
   initialized.add(db);
 }
