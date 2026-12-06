@@ -1,0 +1,15 @@
+--- a/src/http.js
++++ b/src/http.js
+@@ -549,6 +549,12 @@
+ 					return resolve({ response, body: null });
+ 				}
+ 				
++				// ADS can return a valid JSON RIS export without a Content-Type header.
++				if (!response.headers['content-type'] && response.statusCode === 200
++						&& method === 'POST' && requestURL.href === 'https://api.adsabs.harvard.edu/v1/export/ris'
++						&& options.responseType === 'json') {
++					response.headers['content-type'] = 'application/json';
++				}
+ 				if (!response.headers['content-type']) {
+ 					returned = true;
+ 					return reject(new Zotero.HTTP.UnsupportedFormatError(requestURL, 'Missing Content-Type header'));
