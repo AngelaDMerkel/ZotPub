@@ -10,6 +10,7 @@ import columnProperties from '../../constants/column-properties';
 import { setModalFocusRestore } from '../../common/modal-focus-restore';
 import Modal from '../ui/modal';
 import Comparison, { displayValue, hasValue } from './comparison';
+import { selectDuplicateSet } from '../nas-duplicate-selection';
 import { request } from '../nas-http.js';
 
 export const MERGE_ITEMS = 'NAS_MERGE_ITEMS';
@@ -28,8 +29,8 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
     });
   });
   function openReview(event) {
-    setModalFocusRestore(event.currentTarget);
     const state = store.getState();
+    setModalFocusRestore(state.current.isDuplicates ? null : event.currentTarget);
     const keys = state.current.itemKeys;
     const sourceKeys = get(state, [...getItemKeysPath(state.current), 'keys'], []);
     const sortColumn = state.preferences.columns.find(column => column.sort);
@@ -42,6 +43,10 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
     };
     dispatch(toggleModal(MERGE_ITEMS, true, {
       libraryKey: state.current.libraryKey, keys: queryOrder ? keys : listed, queryOrder, inDuplicates: state.current.isDuplicates,
+      duplicateSet: state.current.isDuplicates ? state.current.duplicateSet || {
+        anchor: keys.at(-1),
+        next: { position: Math.max(0, sourceKeys.indexOf(listed[0])) },
+      } : null,
     }));
   }
 
@@ -63,8 +68,9 @@ function fieldOptions(records, field) {
   return values;
 }
 
-function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
+function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet, close }) {
   const dispatch = useDispatch();
+  const store = useStore();
   const compact = useSelector(state => state.device.isTouchOrSmall);
   const { itemTypeFields, mappings } = useSelector(state => state.meta);
   const [records, setRecords] = useState([]);
@@ -121,7 +127,14 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
     setChoices(previous => ({ ...previous, [field]: key }));
   }
 
+  function cancel() {
+    if (inDuplicates) dispatch({ type: 'NAS_DUPLICATE_SELECTION', selection: duplicateSet, focus: true });
+    close();
+  }
+
   async function merge() {
+    const path = window.location.pathname;
+    const review = store.getState().modal;
     setSaving(true);
     setError('');
     try {
@@ -130,11 +143,19 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
         ...(inDuplicates && { preserveAttachmentMetadata: true }),
       }, undefined, libraryKey);
       dispatch(remoteLibraryUpdate(libraryKey, result.version));
+      if (store.getState().modal !== review) return;
+      if (window.location.pathname !== path) {
+        close();
+        return;
+      }
       dispatch(triggerSelectMode(false));
-      if (inDuplicates) dispatch({ type: 'NAS_REFRESH_DUPLICATES' });
-      dispatch(navigate({ items: inDuplicates ? [] : [result.key], noteKey: null, attachmentKey: null,
-        view: inDuplicates ? 'item-list' : 'item-details' }));
       close();
+      if (inDuplicates) {
+        dispatch({ type: 'NAS_REFRESH_DUPLICATES' });
+        dispatch(selectDuplicateSet(duplicateSet.next, { advance: true }));
+      } else {
+        dispatch(navigate({ items: [result.key], noteKey: null, attachmentKey: null, view: 'item-details' }));
+      }
     } catch (err) {
       setError(err.message);
       setRecords([]);
@@ -145,7 +166,7 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
 
   return (
     <Modal isOpen className={compact ? "modal-touch" : "nas-merge-desktop" + (keys.length > 2 ? " merge-many" : "")} overlayClassName="modal-centered modal-scrollable"
-      contentLabel="Merge source records" onRequestClose={() => { if (!saving) close(); }}>
+      contentLabel="Merge source records" onRequestClose={() => { if (!saving) cancel(); }}>
       <FocusTrap>
         <div className="modal-header"><h4 className="modal-title">Merge source records</h4></div>
         <div className="modal-body">
@@ -175,7 +196,7 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
           {error && <p role="alert">{error}</p>}
         </div>
         <div className="modal-footer justify-content-end">
-          <Button className={compact ? "btn-secondary" : "btn-default"} onClick={close} disabled={saving}>Cancel</Button>
+          <Button className={compact ? "btn-secondary" : "btn-default"} onClick={cancel} disabled={saving}>Cancel</Button>
           {error ? <Button className="btn-secondary" onClick={() => setAttempt(attempt + 1)}>Review again</Button> :
             <Button className="btn-secondary" disabled={!records.length || saving} onClick={merge}>
               {saving ? 'Merging…' : 'Merge records'}
@@ -189,5 +210,5 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, close }) {
 export default function MergeDialog() {
   const dispatch = useDispatch();
   const modal = useSelector(state => state.modal);
-  return modal.id === MERGE_ITEMS && <MergeReview libraryKey={modal.libraryKey} keys={modal.keys} queryOrder={modal.queryOrder} inDuplicates={modal.inDuplicates} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
+  return modal.id === MERGE_ITEMS && <MergeReview libraryKey={modal.libraryKey} keys={modal.keys} queryOrder={modal.queryOrder} inDuplicates={modal.inDuplicates} duplicateSet={modal.duplicateSet} close={() => dispatch(toggleModal(MERGE_ITEMS, false))} />;
 }

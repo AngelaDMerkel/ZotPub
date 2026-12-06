@@ -715,6 +715,27 @@ test('the Duplicates source exposes near matches through normal search, sorting 
   assert.equal((await webRead(new Request(url), db, dir))!.headers.get('Total-Results'), '0');
 });
 
+test('duplicate review selects direct matches beyond a page and advances within the sorted view', async t => {
+  const { db, dir, add } = fixture(t);
+  const set = (query: string) => webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates' +
+    '&format=nas-duplicate-set&sort=title&direction=asc&' + query), db, dir).then(r => r!.json());
+  add('A', { ...article, DOI: '10.1234/first', title: 'Alpha' });
+  add('B', { ...article, DOI: '10.1234/second', title: 'Beta' });
+  add('C', { ...article, DOI: '10.1234/second', title: 'Charlie' });
+  add('D', { ...article, DOI: '10.1234/first', title: 'Delta' });
+  add('E', { ...article, DOI: '10.1234/third', title: 'Delta' });
+  add('F', { ...article, DOI: '', title: 'Delta' });
+  const first = await set('anchor=A&limit=1');
+  assert.deepEqual(new Set(first.keys), new Set(['A', 'D']));
+  assert.deepEqual(first.next, { anchor: 'B', position: 0 });
+  assert.deepEqual(new Set((await set('anchor=D')).keys), new Set(['A','D','F']));
+  assert.deepEqual(new Set((await set('anchor=A&q=Alpha')).keys), new Set(['A','D']));
+  assert.equal(await set('anchor=missing'), null);
+  const second = await set('anchor=B&position=0');
+  assert.deepEqual(new Set(second.keys), new Set(['B', 'C']));
+  assert.equal((await set('anchor=missing&position=999')).anchor, 'A');
+});
+
 test('automatic merging can be switched off while identical files are being checked', async t => {
   const { db, dir, add, item, selection } = fixture(t);
   db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");

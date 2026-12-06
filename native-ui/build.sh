@@ -24,6 +24,8 @@ git apply "$tools_dir/nas-web-library.patch" "$tools_dir/directory-import.patch"
 git apply "$tools_dir/cloud-sync.patch"
 git apply "$tools_dir/item-actions.patch" "$tools_dir/tag-deletion.patch"
 git apply "$tools_dir/item-list-shortcuts.patch"
+git apply "$tools_dir/duplicate-selection.patch"
+cp "$tools_dir/features/duplicate-selection.js" src/js/component/nas-duplicate-selection.js
 cp "$tools_dir/features/item-list-shortcuts.js" src/js/component/nas-item-list-shortcuts.js
 cp -R "$tools_dir/icons/." src/static/icons/
 cp "$tools_dir/features/nas-http.js" src/js/component/nas-http.js
