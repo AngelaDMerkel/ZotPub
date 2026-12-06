@@ -100,6 +100,33 @@ assert.match(note.data.note, /Release note/);
 assert.equal(attachment.data.linkMode, 'linked_url');
 assert.equal(attachment.data.url, 'https://example.org/article.pdf');
 
+// Exercise the same selected-key request used by desktop and touch clients.
+const exportTitles = ['Canopy survey', 'Orchard survey', 'Marsh survey'];
+const exportItems = exportTitles.map((title, i) => ({
+  itemType: 'book', title, date: '2024', dateAdded: '2004-02-03T10:20:30Z', url: 'https://example.org/study/' + i,
+  creators: [{creatorType: 'author', firstName: 'Ada', lastName: 'Chen'}],
+}));
+const seeded = await fetch(base + '/zapi/users/1/items', {
+  method: 'POST', headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(exportItems),
+});
+assert.equal(seeded.status, 200);
+const keys = (await seeded.json()).success;
+assert.ok(keys[0] && keys[1] && keys[2]);
+const formats = ['biblatex', 'rdf_bibliontology', 'bibtex', 'coins', 'csljson', 'csv', 'endnote_xml', 'mods',
+  'bookmarks', 'refer', 'refworks_tagged', 'ris', 'tei', 'rdf_dc', 'wikipedia', 'rdf_zotero'];
+for (const format of formats) {
+  const query = new URLSearchParams({itemKey: [keys[0],keys[1]].join(','), includeTrashed: '1', format});
+  const download = await fetch(base + '/zapi/users/1/items?' + query, {headers: browserHeaders});
+  assert.equal(download.status, 200, format);
+  assert.equal(download.headers.get('Total-Results'), '2', format);
+  const contents = await download.text();
+  assert.match(contents, /canopy/i, format);
+  assert.match(contents, /orchard/i, format);
+  assert.doesNotMatch(contents, /marsh/i, format);
+  if (format === 'csv') assert.equal((contents.match(/2004-02-03 10:20:30/g) || []).length, 2);
+  if (format === 'csljson') assert.deepEqual(JSON.parse(contents).map(item => item.title).sort(), exportTitles.slice(0,2));
+}
+
 const prepared = await fetch(base + '/api/desktop-exports', {method: 'POST', headers});
 assert.equal(prepared.status, 201);
 const archive = await fetch(new URL((await prepared.json()).url, base), {headers});

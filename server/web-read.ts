@@ -5,6 +5,7 @@ import { basename } from 'node:path';
 import { existingManagedFile } from './managed-files.ts';
 import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
 
+import { citationExportFormats, CitationTranslationError, exportCitationItems } from './citation-translation.ts';
 import { schema } from './web-schema.ts';
 import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
 export { schema };
@@ -343,7 +344,9 @@ function ordered(items: Entity[], sort: string, direction: string) {
 }
 
 
-function read(req: Request, db: DatabaseSync, dataDir: string): Response | undefined {
+type ExportSelection = { format: string; items: Fields[]; version: number };
+
+function read(req: Request, db: DatabaseSync, dataDir: string): Response | ExportSelection | undefined {
   if (!['GET', 'HEAD'].includes(req.method)) return;
   const url = new URL(req.url),
     path = url.pathname.replace(/^\/zapi(?=\/)/, '').replace(/\/$/, ''),
@@ -446,7 +449,8 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   const paging = page(params);
   if (!paging) return error(400, 'Invalid pagination.');
   const format = params.get('format') || 'json';
-  if (!['json', 'keys', 'versions'].includes(format)) {
+  const exporting = scoped === '/items' && citationExportFormats.has(format);
+  if (!exporting && !['json', 'keys', 'versions'].includes(format)) {
     return error(501, 'This export format is unavailable on this server.');
   }
 
@@ -489,6 +493,9 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   }
   const keys = params.get(resource === 'items' ? 'itemKey' : 'collectionKey');
   const wanted = keys !== null ? new Set(keys.split(',')) : null;
+  if (exporting && (!wanted?.size || wanted.has('') || wanted.size > 100)) {
+    return error(400, 'Select between 1 and 100 items to export.');
+  }
   const search = (params.get(tagsRoute ? 'itemQ' : 'q') || '').trim().toLowerCase();
   const allFields = params.get(tagsRoute ? 'itemQMode' : 'qmode') === 'everything';
   const tagClauses = params.getAll(tagsRoute ? 'itemTag' : 'tag'), typeClauses = params.getAll('itemType');
@@ -538,6 +545,15 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | undef
   const selected = (format !== 'json' && !params.has('limit') && !params.has('start'))
     ? source
     : source.slice(paging.start, paging.start + paging.limit);
+  if (exporting) {
+    if (source.length !== wanted?.size) return error(409, 'A selected item is unavailable. Refresh the library and retry.');
+    // Match the Data Server's export input: Web API item data plus its library-scoped URI.
+    const prefix = 'http://zotero.org' + apiPrefix(localLibrary(db)) + '/items/';
+    const items = selected.map(({data, key, version}) => ({
+      creators: [], notes: [], attachments: [], seeAlso: [], ...data, key, version, uri: prefix + encodeURIComponent(key),
+    }));
+    return {format, items, version: revision};
+  }
   if (format === 'versions') {
     return response(Object.fromEntries(selected.map((r) => [r.key, r.version])), revision, source.length);
   }
@@ -553,16 +569,29 @@ export async function webRead(
   db: DatabaseSync,
   dataDir: string,
 ): Promise<Response | undefined> {
-  const result = withLibrarySnapshot(db, () => read(req, db, dataDir));
-  if (!result) return;
+  const snapshot = withLibrarySnapshot(db, () => read(req, db, dataDir));
+  if (!snapshot) return;
+  const result = snapshot instanceof Response ? snapshot : response(null, snapshot.version, snapshot.items.length);
   const version = Number(result.headers.get('Last-Modified-Version'));
   const since = req.headers.get('If-Modified-Since-Version');
   const tags = req.headers.get('If-None-Match')?.split(',').map((value) => value.trim());
   const unchanged = result.status === 200 &&
     ((since !== null && /^\d+$/.test(since) && version <= Number(since)) ||
       (tags && (tags.includes('*') || tags.includes(result.headers.get('ETag')!))));
-  if (unchanged || req.method === 'HEAD') {
-    return new Response(null, { status: unchanged ? 304 : result.status, headers: result.headers });
+  if (unchanged) return new Response(null, {status: 304, headers: result.headers});
+  if (!(snapshot instanceof Response)) {
+    // Translate the captured data after releasing the SQLite snapshot.
+    try {
+      const {bytes, contentType} = await exportCitationItems(snapshot.format, snapshot.items, req.signal);
+      const headers = new Headers(result.headers);
+      headers.set('Content-Type', contentType);
+      headers.set('Content-Disposition', 'attachment');
+      headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
+      return new Response(req.method === 'HEAD' ? null : bytes, {headers});
+    } catch (error) {
+      if (!(error instanceof CitationTranslationError)) throw error;
+      return response({error: error.message}, snapshot.version, undefined, error.status);
+    }
   }
-  return result;
+  return req.method === 'HEAD' ? new Response(null, {status: result.status, headers: result.headers}) : result;
 }

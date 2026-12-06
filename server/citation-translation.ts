@@ -11,13 +11,44 @@ export class CitationTranslationError extends Error {
   }
 }
 
+// The formats exposed by the pinned Web Library's Export menu.
+export const citationExportFormats = new Set([
+  'biblatex', 'rdf_bibliontology', 'bibtex', 'coins', 'csljson', 'csv', 'endnote_xml', 'mods',
+  'bookmarks', 'refer', 'refworks_tagged', 'ris', 'tei', 'rdf_dc', 'wikipedia', 'rdf_zotero',
+]);
+
+function translationEndpoint(path: string) {
+  return new URL(path, process.env.TRANSLATION_SERVER_URL || 'http://127.0.0.1:1969');
+}
+
+export async function exportCitationItems(format: string, items: Record<string, unknown>[], clientSignal: AbortSignal) {
+  const endpoint = translationEndpoint('/export');
+  endpoint.searchParams.set('format', format);
+  const signal = AbortSignal.any([clientSignal, AbortSignal.timeout(30000)]);
+  try {
+    const result = await fetch(endpoint, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(items), redirect: 'error', signal,
+    });
+    if (!result.ok) {
+      await result.body?.cancel();
+      if (result.status === 413) throw new CitationTranslationError('The selected records exceed the translator’s size limit.', 413);
+      throw new CitationTranslationError('The citation translator could not export this selection.', 502);
+    }
+    return { bytes: await result.arrayBuffer(), contentType: result.headers.get('Content-Type') || 'application/octet-stream' };
+  } catch (error) {
+    if (error instanceof CitationTranslationError) throw error;
+    throw new CitationTranslationError('The citation translator is unavailable. Retry the export.', 503);
+  }
+}
+
 export async function translateCitationText(text: string, clientSignal: AbortSignal): Promise<Record<string, unknown>[]> {
   if (!text.trim()) throw new CitationTranslationError('EMPTY_CITATION_FILE', 400);
 
   const signal = AbortSignal.any([clientSignal, AbortSignal.timeout(30000)]);
   let records: unknown;
   try {
-    const endpoint = new URL('/import', process.env.TRANSLATION_SERVER_URL || 'http://127.0.0.1:1969');
+    const endpoint = translationEndpoint('/import');
     const response = await fetch(endpoint, {
       method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text,
       redirect: 'error', signal,

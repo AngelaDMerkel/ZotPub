@@ -257,7 +257,9 @@ const server = createServer(async (req, res) => {
         return;
       }
       const limit = /^\/(?:users\/1|groups\/[0-9]+)\/items\/[\w-]+\/file$/.test(normalized.pathname) ? 8192 : 8 * 1024 * 1024;
-      const apiReq = await toWebRequest(req, normalized, limit);
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      const apiReq = await toWebRequest(req, normalized, limit, client.signal);
       let result;
       if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir);
       else {
