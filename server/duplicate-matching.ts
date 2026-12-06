@@ -28,6 +28,49 @@ export function bookISBN(data: Fields) {
   return /^97[89]\d{10}$/.test(id) && check13(id) % 10 === 0 ? id : '';
 }
 
+// Some Desktop imports describe a chapter as a whole book. Only qualify a
+// chapter number when a second field identifies it as part of a larger work.
+export function numberedChapter(data: Fields) {
+  if (data.itemType !== 'book') return '';
+  const title = sourceTitle(data);
+  if (typeof title !== 'string') return '';
+  const number = /^(?:chapter\s+(\d+)\b|(\d+)\s*[.:]\s+\S)/i.exec(title.trim());
+  if (!number) return '';
+  const chapter = number[1] || number[2];
+  const url = typeof data.url === 'string' && URL.canParse(data.url) ? new URL(data.url) : undefined;
+  const part = url?.pathname.match(/(?:^|[-/_.])chapter[-_/]?(\d+)(?:$|[-/_.])/i);
+  if (part) return part[1] === chapter ? chapter : '';
+  const extra = typeof data.extra === 'string' ? data.extra : '';
+  const pages = data.pages || /^Pages:\s*(.+)$/mi.exec(extra)?.[1];
+  const hasBookTitle = data.bookTitle || /^Publication Title:\s*\S/mi.test(extra);
+  return hasBookTitle && /^\d+\s*[-–—]\s*\d+$/.test(pages || '') ? chapter : '';
+}
+
+// Compare the original URL including its query and fragment. A URL and title
+// find candidates; the full citation is checked separately before merging.
+export function captureIdentity(data: Fields) {
+  const url = typeof data.url === 'string' ? data.url.trim() : '';
+  const title = sourceTitle(data);
+  if (typeof title !== 'string' || !title.trim() || !/^https?:\/\//i.test(url) || !URL.canParse(url)) return '';
+  return JSON.stringify([data.itemType, title.trim(), url]);
+}
+
+export const citationText = (v: unknown) => typeof v === 'string' ? v.normalize('NFC').trim().replace(/\s+/gu, ' ') : '';
+
+export function normalizedCreators(value: unknown, roles: string[]) {
+  if (!Array.isArray(value) || !value.length) return null;
+  const list = [];
+  for (const person of value) {
+    if (!person || !roles.includes(person.creatorType)) return null;
+    if (Object.keys(person).some(k => !['creatorType', 'name', 'firstName', 'lastName'].includes(k) ||
+        typeof person[k] !== 'string')) return null;
+    const name = citationText(person.name), first = citationText(person.firstName), last = citationText(person.lastName);
+    if ((!name && !last) || (name && (first || last))) return null;
+    list.push([person.creatorType, name, first, last]);
+  }
+  return list;
+}
+
 const fold = (value: unknown) => typeof value === 'string' ? value.normalize('NFKD').toLowerCase()
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim() : '';
 
@@ -35,7 +78,7 @@ type Match = { key: string; constraints: string[]; mask: number };
 const cache = new WeakMap<Map<string, { data: Fields }>, Set<string>>();
 
 // Empty identifiers/edition fields are wildcards for review. Partition by which values
-// exist (at most 16 masks for a book); within two partitions, compatibility is equality
+// exist (at most 32 masks for a book); within two partitions, compatibility is equality
 // on their shared fields. Count signatures instead of enumerating every matching pair.
 function markMatches(group: Match[], found: Set<string>) {
   if (group.length < 2 || group.every(record => found.has(record.key))) return;
@@ -73,10 +116,16 @@ export function nearDuplicateKeys(records: Map<string, { data: Fields }>) {
     if (!isSource(data)) continue;
     const doi = normalizedDOI(data.DOI), isbn = bookISBN(data);
     const constraints = [doi || fold(data.DOI)];
-    if (data.itemType === 'book') constraints.push(isbn || fold(data.ISBN), fold(data.edition), fold(data.volume));
+    if (data.itemType === 'book') constraints.push(isbn || fold(data.ISBN), fold(data.edition), fold(data.volume), numberedChapter(data));
     const mask = constraints.reduce((bits, value, i) => value ? bits | (1 << i) : bits, 0);
     const item = { key, constraints, mask };
-    if (doi) group([data.itemType, 'doi', doi], item);
+    if (doi) group(['doi', doi], item);
+    const capture = captureIdentity(data);
+    if (capture && !doi) {
+      const date = citationText(sourceDate(data));
+      const creators = normalizedCreators(data.creators, schema.itemTypes[data.itemType].creators);
+      if (date && creators) group(['capture', capture, date, JSON.stringify(creators)], item);
+    }
     if (isbn) group([data.itemType, 'isbn', isbn], item);
     const title = fold(sourceTitle(data));
     const years = new Set(String(sourceDate(data) || '').match(/(?<!\d)(?:1\d{3}|20\d{2})(?!\d)/g));

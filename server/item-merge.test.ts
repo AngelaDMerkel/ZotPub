@@ -564,7 +564,7 @@ test('strict preview is read-only and only reviewed article pairs can be applied
   const { eligible, skipped } = await previewDuplicates(db, dir);
   assert.equal(webVersion(db), before);
   assert.deepEqual(skipped, []);
-  assert.deepEqual(eligible, [{ doi: '10.1234/ocean', title: 'Ocean circulation', items: selection('A', 'B') }]);
+  assert.deepEqual(eligible, [{ doi: '10.1234/ocean', title: 'Ocean circulation', reason: 'Shared identifier and compatible citation fields.', items: selection('A', 'B') }]);
   const items = eligible[0].items;
   await assert.rejects(mergeItems(db, { items: [...items].reverse() }, dir, 'strict'), { status: 409 });
   await assert.rejects(mergeItems(db, { items, fields: { title: 'B' } }, dir, 'strict'), { status: 400 });
@@ -587,7 +587,7 @@ test('strict preview explains ambiguous groups, incomplete identities and citati
     ['role', {}, { creators: [{ ...author, creatorType: 'editor' }] }, /Creators/],
     ['empty', { creators: [{ lastName: 'A' }] }, { creators: [{ lastName: 'A' }] }, /Creators/],
     ['order', { creators: [author, { ...author, lastName: 'B' }] }, { creators: [{ ...author, lastName: 'B' }, author] }, /Creators/],
-    ['range', { date: '2023–24' }, { date: '2023–24' }, /years/],
+    ['range', { date: '2023–24' }, { date: '2023–25' }, /years/],
     ['date', {}, { date: '2024' }, /date/],
     ['pages', { pages: '8' }, { pages: '9' }, /pages/],
     ['access', {}, { accessDate: 'CURRENT_TIMESTAMP' }, /access date/],
@@ -641,20 +641,12 @@ test('identical files with conflicting metadata stay intact, including concurren
   const { eligible } = await previewDuplicates(db, dir);
   const merging = mergeItems(db, { items: eligible[0].items }, dir, 'strict');
   db.exec("UPDATE web_file_data SET data=json_set(data,'$.rights','CC BY') WHERE key='BF'");
-  await assert.rejects(merging, /rights/);
-  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 2);
-  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /rights/);
-  db.exec("UPDATE web_file_data SET data=json_set(data,'$.rights','CC0','$.title','Annotated') WHERE key='BF'");
-  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /title/);
-  db.exec("UPDATE web_file_data SET data=json_remove(data,'$.title') WHERE key='BF'");
-  db.exec(`CREATE TABLE pdf_naming_originals(id TEXT PRIMARY KEY,name TEXT NOT NULL);
-    INSERT INTO pdf_naming_originals VALUES('AF','main.pdf'),('BF','supplement.pdf')`);
-  assert.match((await previewDuplicates(db, dir)).skipped[0].reason, /original filenames/);
-  db.exec("UPDATE pdf_naming_originals SET name='main.pdf' WHERE id='BF'");
-  add('MARK', { itemType: 'annotation', parentItem: 'BF', annotationText: 'important' });
-  await mergeItems(db, { items: selection('A','B') }, dir, 'strict');
-  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
-  assert.equal(item('MARK').parentItem, 'AF');
+  await merging;
+  assert.equal(item('B').deleted, 1);
+  assert.equal(item('AF').rights, 'CC0');
+  assert.equal(item('BF').rights, 'CC BY');
+  for (const key of ['AF','BF']) assert.equal(item(key).parentItem, 'A');
+  for (const key of ['A','B']) assert.equal(readFileSync(join(dir, 'files', key), 'utf8'), '%PDF same');
 });
 
 test('different attachment bytes preserve both files despite different rights metadata', async t => {
@@ -901,7 +893,8 @@ test('automatic file comparisons reuse digests, recheck stamps and still read cu
   const initialReads = reads.mock.callCount();
   assert.ok(initialReads > 0);
   db.exec("INSERT INTO web_file_data VALUES('AF','{\"rights\":\"CC0\"}'),('BF','{\"rights\":\"CC BY\"}')");
-  await assert.rejects(mergeItems(db,{ items:selection('A','B') },dir,'strict',digests),/rights/);
+  await mergeItems(db,{ items:selection('A','B') },dir,'strict',digests);
+  assert.equal(db.prepare("SELECT count(*) n FROM attachments WHERE item_id='A'").get()!.n,2);
   assert.equal(digests.current.get(renamed)!.hash,original.hash);
   assert.equal(reads.mock.callCount(), initialReads);
   writeFileSync(renamed,'PDF2');
@@ -975,4 +968,125 @@ test('same-library relationships keep version copies distinct on a client withou
   }
   await mergeItems(db,{items:selection('ONE','TWO')},dir);
   assert.deepEqual(db.prepare('SELECT id FROM attachments ORDER BY id').all().map(r=>r.id),['FILE1','FILE2']);
+});
+
+test('six Oxford chapter captures leave three independent chapters and their own files', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const titles = ['18. Novelty', '19. Inventive step', '20. Internal requirements for patentability'];
+  for (const [i, title] of titles.entries()) {
+    const n = 18 + i;
+    for (const suffix of ['A', 'B']) {
+      const key = 'CH' + n + suffix;
+      add(key, { ...article, itemType: 'book', DOI: '', ISBN: '9780191822735', title,
+        url: 'https://example.test/text/chapter-' + n, extra: 'Publication Title: Intellectual Property Law' });
+      add(key + 'F', { itemType: 'attachment', title: 'Snapshot', parentItem: key, linkMode: 'imported_file' });
+      writeFileSync(join(dir, 'files', key), title);
+      db.prepare("INSERT INTO attachments VALUES(?,?,'source.html','text/html',?)").run(key + 'F', key, 'files/' + key);
+    }
+  }
+  const listing = () => webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates&format=keys'), db, dir);
+  assert.equal((await listing())!.headers.get('Total-Results'), '6');
+  const preview = await previewDuplicates(db, dir);
+  assert.equal(preview.eligible.length, 3);
+  for (const pair of preview.eligible) {
+    assert.equal(pair.items[0].key.slice(0, 4), pair.items[1].key.slice(0, 4));
+    await mergeItems(db, { items: pair.items }, dir, 'strict');
+  }
+  assert.equal((await listing())!.headers.get('Total-Results'), '0');
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  for (const [i, title] of titles.entries()) {
+    const key = 'CH' + (18+i);
+    assert.equal(item(key+'A').title, title);
+    assert.equal(item(key+'B').deleted, 1);
+    assert.equal(item(key+'AF').parentItem, key+'A');
+    assert.equal(item(key+'AF').title, 'Snapshot');
+    assert.equal(readFileSync(join(dir, 'files', key+'A'), 'utf8'), title);
+  }
+});
+
+test('automatic worker merges exact captures and retains distinct DOI representations for review', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const { automaticMerges } = await import('./automatic-merge.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const data = { ...article, date: '1998/ed', url: 'https://example.test/journal/1' };
+  for (const suffix of ['A','B']) {
+    add('journal'+suffix, { ...data, creators: [] });
+    add('reader'+suffix, { ...data, itemType: 'webpage', title: 'Ocean | Reader', url: 'https://example.test/reader/1', creators: [] });
+    for (const [format, mime, bytes] of [['PDF', 'application/pdf', 'PDF '+suffix], ['HTML', 'text/html', 'Snapshot']]) {
+      const child = 'reader'+format+suffix;
+      add(child, { itemType:'attachment', title:format, parentItem:'reader'+suffix, linkMode:'imported_file' });
+      writeFileSync(join(dir, 'files', child), bytes);
+      db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(child, 'reader'+suffix, format, mime, 'files/'+child);
+    }
+    add('ihl'+suffix, { ...data, itemType: 'book', DOI: '10.1234/ihl', title: 'IHL', creators: [], url: 'https://example.test/chapter/ihl' });
+    add('blog'+suffix, { ...data, itemType: 'blogPost', title: 'Rolling the Marble', DOI: '', url: 'https://example.test/news?id=1#story' });
+    add('blogFile'+suffix, { itemType: 'attachment', title: 'Snapshot', parentItem: 'blog'+suffix, linkMode: 'imported_url' });
+    writeFileSync(join(dir, 'files', 'snapshot'+suffix), 'Snapshot '+suffix);
+    db.prepare("INSERT INTO attachments VALUES(?,?,'story.html','text/html',?)").run('blogFile'+suffix,'blog'+suffix,'files/snapshot'+suffix);
+  }
+  add('publisher', { ...data, title: 'Defect reduction', DOI:'10.1234/defect', date:'2023' });
+  add('researchgate', { ...data, title:'(PDF) Defect reduction', DOI:'10.1234/defect', creators:[], date:'2026', url:'https://example.test/rg' });
+  const reviewKeys = async () => (await (await webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates&format=keys'),db,dir))!.text()).split('\n').sort();
+  const preview = await previewDuplicates(db,dir);
+  assert.deepEqual(preview.eligible.map(p=>p.items[0].key).sort(), ['blogA','ihlA','journalA','readerA']);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  const worker = automaticMerges(db, dir, async () => {}, 10);
+  try {
+    const deadline = Date.now()+3000;
+    while (!item('readerB').deleted && Date.now()<deadline) await delay(15);
+  } finally { await worker.close(); }
+  for (const base of ['blog','ihl','journal','reader']) {
+    assert.equal(item(base+'B').deleted,1);
+    assert.equal(item(base+'A').relations['dc:replaces'],'http://zotero.org/users/1/items/'+base+'B');
+  }
+  for (const suffix of ['A','B']) {
+    assert.equal(item('blogFile'+suffix).parentItem, 'blogA');
+    assert.equal(readFileSync(join(dir,'files','snapshot'+suffix),'utf8'),'Snapshot '+suffix);
+  }
+  const files = db.prepare('SELECT id,mime,path FROM attachments WHERE item_id=? ORDER BY id').all('readerA');
+  assert.deepEqual(files.map(f=>[f.id, f.mime, readFileSync(join(dir,String(f.path)),'utf8')]), [
+    ['readerHTMLA','text/html','Snapshot'],
+    ['readerPDFA','application/pdf','PDF A'],
+    ['readerPDFB','application/pdf','PDF B'],
+  ]);
+  assert.deepEqual(await reviewKeys(), ['journalA','publisher','readerA','researchgate']);
+  assert.equal((await previewDuplicates(db,dir)).eligible.length,0);
+});
+
+test('URL matches retain meaningful citation differences and recheck ambiguity before commit', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const data = { ...article, DOI: '', url:'https://example.test/doc?id=1#part' };
+  add('A', data);
+  for (const changes of [{url:'https://example.test/doc?id=2#part'}, {url:'https://example.test/doc?id=1#other'},
+    {pages:'1–4'}, {extra:'different'}, {date:''}, {creators:[]}, {title:'Another work'}]) {
+    add('B', {...data,...changes});
+    assert.equal((await previewDuplicates(db,dir)).eligible.length,0);
+    await assert.rejects(mergeItems(db,{ items:selection('A','B') },dir,'strict'),{status:409});
+    db.exec("DELETE FROM items WHERE id='B'");
+  }
+  add('B',data);
+  assert.equal((await previewDuplicates(db,dir)).eligible.length,1);
+  const applying=mergeItems(db,{ items:selection('A','B') },dir,'strict');
+  add('C',data);
+  await assert.rejects(applying,{status:409});
+  assert.equal((await previewDuplicates(db,dir)).eligible.length,0);
+  assert.ok(!item('B').deleted);
+});
+
+test('first-time uploads and missing registered files defer source merges until the files are ready', async t => {
+  const { db, dir, add, selection, item } = fixture(t);
+  const capture = { ...article, DOI: '', url: 'https://example.test/paper' };
+  add('A', capture); add('B', capture);
+  add('FILE', { itemType:'attachment', parentItem:'B', linkMode:'imported_file', filename:'paper.pdf' });
+  db.exec("CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER); INSERT INTO web_uploads VALUES('FILE','pending',unixepoch()+3600)");
+  const merge = () => mergeItems(db, {items:selection('A','B')}, dir, 'strict');
+  await assert.rejects(merge(), /replacement/);
+  assert.match((await previewDuplicates(db,dir)).skipped[0].reason, /replacement/);
+  db.exec("DELETE FROM web_uploads; INSERT INTO attachments VALUES('FILE','B','paper.pdf','application/pdf','files/paper.pdf')");
+  await assert.rejects(merge(), /missing/);
+  assert.ok(!item('B').deleted);
+  writeFileSync(join(dir,'files/paper.pdf'),'PDF bytes');
+  await merge();
+  assert.equal(item('FILE').parentItem,'A');
+  assert.equal(readFileSync(join(dir,'files/paper.pdf'),'utf8'),'PDF bytes');
 });

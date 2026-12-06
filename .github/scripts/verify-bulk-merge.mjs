@@ -155,7 +155,7 @@ async function verifyMerges() {
       attachment(copy, b, sameF(i), { note: scopedDraft(uri(b), 'Copy foreign') });
       links.save(copy, scopedDraft(uri(b), 'Copy foreign'), [false]);
       attachment(epub, b, suppF(i), { title: 'Supplement' }, 'epub');
-      if (absent) attachment(absent, b, null, { title: 'Metadata only' });
+      if (absent) add(absent, { itemType: 'attachment', parentItem: b, linkMode: 'linked_url', title: 'Metadata only' });
       add(mark, { itemType: 'annotation', parentItem: copy, annotationType: 'highlight', annotationText: 'Keep this highlight' });
       const body = scopedDraft(uri(b), 'Local citation') + scopedDraft(uri(b), 'Foreign citation');
       add(note, { itemType: 'note', parentItem: b, note: body, tags: [{ tag: 'stress' }] });
@@ -171,13 +171,13 @@ async function verifyMerges() {
         {},
         { pages: '25–39' },
       ];
-      const expected = [/Titles/, /Creators/, /More than two/, /rights/, /pages/][j % 5];
+      const expected = [/Titles/, /Creators/, /More than two/, /missing/, /pages/][j % 5];
       add(a, article(i, { pages: '12–19' }));
       add(b, article(i, { pages: '12–19', ...modifications[j % 5] }));
       if (c) add(c, article(i));
       if (j % 5 === 3) {
         attachment(key('FA', i), a, sameF(i), { rights: 'CC0' });
-        attachment(key('FB', i), b, sameF(i), { rights: 'CC BY' });
+        attachment(key('FB', i), b, null, { rights: 'CC BY' });
       }
       rejected.push({ i, a, b, c, expected });
     }

@@ -90,7 +90,7 @@ async function digest(file: PinnedFile, buffer: Buffer, signal?: AbortSignal) {
 
 // Read bytes before taking the SQLite write lock. A changed file or selection
 // invalidates the comparison before any metadata or filesystem cleanup commits.
-export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal, cache?: FileDigests) {
+export async function compareMergeFiles(db: DatabaseSync, root: string, keys: string[], signal?: AbortSignal, cache?: FileDigests, requireComplete = false) {
   const rows = filesFor(db, keys, root);
   const sizes = new Map<bigint, Candidate[]>();
   for (const row of rows) {
@@ -109,7 +109,8 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
       sizes.set(info.size, group);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      // No verified bytes: preserve the attachment as a separate record.
+      if (requireComplete) throw new RetryMergeError('A registered attachment file is missing.');
+      // A manual merge preserves the attachment as a separate record.
     }
   }
   const duplicates: Candidate[][] = [];

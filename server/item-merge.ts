@@ -5,7 +5,7 @@ import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
-import { attachmentConflict, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, compareStrictFiles } from './strict-duplicates.ts';
+import { attachmentConflict, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, checkSourceUploads, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueBundleRemoval } from './pdf-bundle.ts';
 import { queueFileRemoval } from './managed-files.ts';
@@ -340,10 +340,11 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     files.verify();
     checkMountedImport(dataDir);
     if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
-    if (mode !== 'manual') assertStrictPair(db, current, files.duplicates);
-    const duplicates = mode === 'manual' && input.preserveAttachmentMetadata === true
-      ? files.duplicates.filter(group => !attachmentConflict(db, [group])) : files.duplicates;
-    checkPendingReplacements(db, duplicates);
+    if (mode !== 'manual') assertStrictPair(db, current);
+    const duplicates = mode !== 'manual' || input.preserveAttachmentMetadata === true
+      ? files.duplicates.filter(group => !attachmentConflict(db, [group], mode !== 'manual')) : files.duplicates;
+    if (mode === 'manual') checkPendingReplacements(db, duplicates);
+    else checkSourceUploads(db, sources.map(s => s.key));
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);
