@@ -1199,7 +1199,8 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
         file_hold = held.get(key) or spec.get('fileHold')
         if file_hold and key not in missing:
             comparison = spec.get('fileComparison', {})
-            status = 'preserved' if comparison.get('destinationSHA256') else 'skipped'
+            tracked = ('item', key) in owned or ('attachment', key) in owned
+            status = 'preserved' if (tracked or spec.get('fileHold')) and comparison.get('destinationSHA256') else 'skipped'
             audit(report, 'files', key, status, name=spec['name'], reason=file_hold, **comparison)
             continue
         target = file_aliases.get(key, key)
