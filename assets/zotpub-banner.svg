@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 224" role="img" aria-labelledby="title desc">
+  <title id="title">ZotPub</title><desc id="desc">Self-hosted Zotero Web Library. Two books form the letter Z beside a shelf of bound volumes.</desc>
+  <rect x="1" y="1" width="958" height="222" rx="17" fill="#143E35" stroke="#547C68" stroke-width="2"/>
+  <g transform="translate(41 44) scale(1.06)"><rect x="2" y="2" width="124" height="124" rx="27" fill="#16483D" stroke="#819F85" stroke-width="1.8"/><g>
+    <path fill="#A5CAB2" d="M78 43h25L49 85H24z"/>
+    <path fill="#FFF4D9" d="M34 26h69v17H34c-6 0-10-3.5-10-8.5S28 26 34 26Z"/>
+    <path fill="#FFF4D9" d="M34 81h69v17H34c-6 0-10-3.5-10-8.5S28 81 34 81Z"/>
+    <path fill="none" stroke="#16483D" stroke-linecap="round" stroke-width="2.3" d="M34 35h54M34 90h36"/>
+    <path fill="#F79563" d="M78 81h13v26l-6.5-5-6.5 5z"/>
+  </g></g>
+  <text x="203" y="126" font-family="Baskerville, Georgia, serif" font-size="99" font-weight="bold" letter-spacing="-5" fill="#FFF4D9">ZotPub</text>
+  <text x="209" y="165" font-family="Verdana, Arial, sans-serif" font-size="20" fill="#CEE1CE">Self-hosted Zotero Web Library</text>
+  <g stroke="#ADD0B8" stroke-width="1.8" stroke-linejoin="round" fill="none">
+    <path d="M690 186h238" stroke="#80AA94"/>
+    <g transform="translate(710 63)"><rect width="31" height="122" rx="2" fill="#285B4D"/><path d="M5 0v122M9 11h16M9 15h16M9 104h16M9 108h16"/><path d="M16 35v35" stroke="#F1AA78" stroke-width="3"/></g>
+    <g transform="translate(747 38)"><rect width="51" height="147" rx="3" fill="#B4C8A5" stroke="#B4C8A5"/><g stroke="#285448"><path d="M7 1v145M13 12h30M13 17h30M13 126h30M13 131h30"/><path d="M28 43c-8 12-8 15 0 24 8-9 8-12 0-24Z"/><path d="M28 47v16"/></g></g>
+    <g transform="translate(803 79)"><rect width="25" height="106" rx="1" fill="#285B4D"/><path d="M5 0v106M9 13h10M9 17h10M9 88h10"/></g>
+    <g transform="translate(834 185) rotate(14) translate(0 -130)"><rect width="38" height="130" rx="2" fill="#DB956C" stroke="#DB956C"/><g stroke="#294B40"><path d="M6 0v130M11 12h21M11 16h21M11 110h21M11 114h21"/><path d="M21 36v38"/></g></g>
+  </g>
+</svg>

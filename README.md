@@ -1,6 +1,8 @@
-# ZotPub
+<h1 align="center"><img src="assets/zotpub-banner.svg" alt="ZotPub · Self-hosted Zotero Web Library" width="100%"></h1>
 
-ZotPub is a single-user server for running Zotero’s Web Library on your NAS. Its modified Zotero Connector saves papers and attachments from Chrome directly to your personal library. References live in SQLite and attachments are ordinary files on disk. You can use the library without Zotero Desktop or a Zotero account.
+<p align="center"><a href="DEPLOY.md#start-on-the-nas"><strong>Deploy on a NAS</strong></a> &nbsp;·&nbsp; <a href="connector/README.md">Chrome Connector</a> &nbsp;·&nbsp; <a href="#architecture">Architecture</a> &nbsp;·&nbsp; <a href="https://github.com/AngelaDMerkel/ZotPub/releases">Releases</a></p>
+
+ZotPub runs a single-user research library on your NAS. Capture papers from Chrome, manage them in Zotero’s Web Library, and edit attachment files directly on disk. Zotero Desktop and a zotero.org account are optional for a personal library.
 
 ## Architecture
 
@@ -16,6 +18,12 @@ flowchart TD
         Library <-->|Citation import, lookup and export| Translator
     end
     Library <-->|Optional sync| Cloud["zotero.org"]
+    classDef client fill:#e2f0e5,stroke:#738b78,color:#203d33
+    classDef service fill:#174b40,stroke:#79a78e,color:#fff8e7
+    classDef store fill:#fdebd8,stroke:#b98f6e,color:#482f25
+    class Web,Chrome client
+    class Library,Translator service
+    class Storage store
 ```
 
 Zotero’s Web Library supplies the editor, collections, reader, identifier lookup and citation import/export controls.
