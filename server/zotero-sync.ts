@@ -8,11 +8,11 @@ import { type Entry, label, plan, recordConflicts, rejectionRevision } from './z
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { RequestError, RetryMergeError, transaction, verifyLibraryMount } from './library.ts';
-import { checkMountedImport, hasPendingFileWrites } from './strict-duplicates.ts';
+import { checkMountedImport } from './strict-duplicates.ts';
 import { collectionWrite, itemWrite, transferPendingMemberships } from './library-writer.ts';
 import { removeObject } from './web-write.ts';
 import { type WebKind, webVersion } from './web-versions.ts';
-import { existingManagedFile, retryFileCleanup } from './managed-files.ts';
+import { hasPendingFileWrites, existingManagedFile, retryFileCleanup } from './managed-files.ts';
 import { currentIndex } from './web-read.ts';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { changes, type Data, fingerprint, kinds, libraryItemPrefix, LocalSyncChange, project, same, SyncKeys } from './zotero-data.ts';

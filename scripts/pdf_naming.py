@@ -38,6 +38,17 @@ def has_table(db, name):
     )
 
 
+_ACTIVE_UPLOADS = (Path(__file__).resolve().parents[1] / 'server' / 'active-file-uploads.sql').read_text()
+
+
+def pending_file_writes(db, key=None):
+    if not has_table(db, 'web_uploads'):
+        return set()
+    if key is not None:
+        return {row[0] for row in db.execute('SELECT item FROM (' + _ACTIVE_UPLOADS + ') WHERE item=? LIMIT 1', (key,))}
+    return {row[0] for row in db.execute(_ACTIVE_UPLOADS)}
+
+
 # Generic transport types are common for bibliographies, office files and research data.
 # Recover their document format from the supplied filename, never from a private staging suffix.
 DOCUMENT_SUFFIXES = {

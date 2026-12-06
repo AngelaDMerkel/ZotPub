@@ -468,3 +468,31 @@ for (const where of ['Web Library', 'online']) {
     assert.deepEqual(item(nas, keep).collections, []);
   });
 }
+
+test('a Desktop replay waits for an authorized Web Library upload and keeps the registered edition', async t => {
+  const desktop = fixture(t), nas = fixture(t,true);
+  await desktop.write({key:keep, ...capture});
+  await desktop.write({key:pdf, ...stored, parentItem:keep});
+  writeFileSync(join(desktop.dir,'files/paper.pdf'), bytes);
+  desktop.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(pdf, keep, 'paper.pdf','application/pdf','files/paper.pdf');
+  const copy = join(desktop.dir,'Desktop');
+  python('export_zotero.py',['--data',desktop.dir,'--output',copy]);
+  await browserImport(nas,copy,false,false);
+  const naming = await createPdfNaming(nas.db,nas.dir);
+  const replacement = Buffer.from('%PDF-1.7 Browser changes\n%%EOF');
+  const post = (fields: Record<string,string>) => webUpload(new Request('http://nas/users/1/items/'+pdf+'/file', {
+    method:'POST', headers:{'If-Match':md5(bytes)}, body:new URLSearchParams(fields),
+  }),nas.db,nas.dir,naming.flush);
+  const grant = await (await post({filename:'paper.pdf',mtime:'5000',filesize:String(replacement.length),md5:md5(replacement)}))!.json();
+  const body = Object.assign(Readable.from([replacement]),{headers:{}}) as unknown as IncomingMessage;
+  assert.equal((await webUploadContent(body,nas.db,nas.dir,pdf,grant.uploadKey)).status,201);
+  await assert.rejects(browserImport(nas,copy,false,false));
+  assert.equal(JSON.parse(readFileSync(join(nas.dir,'report.json'),'utf8')).code,'interrupted');
+  assert.deepEqual(readFileSync(path(nas,pdf)),bytes);
+  assert.equal((await post({upload:grant.uploadKey}))!.status,204);
+  await browserImport(nas,copy,false,false);
+  assert.equal(JSON.parse(readFileSync(join(nas.dir,'report.json'),'utf8')).preserved.files,1);
+  assert.deepEqual(readFileSync(path(nas,pdf)),replacement);
+  assert.equal((await nas.first()).phase,'Up to date');
+  assert.deepEqual(nas.cloud.files.get(pdf),replacement);
+});

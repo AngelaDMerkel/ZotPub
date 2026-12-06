@@ -1428,12 +1428,18 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 versioned = pdf_naming.has_table(dst, 'web_clock')
                 if versioned:
                     dst.execute('UPDATE web_clock SET batch=version+1 WHERE id=1')
-                index = duplicates.MatchIndex(dst, enabled)
+                index = duplicates.MatchIndex(dst, enabled, related)
                 current = index.plan(refs, history=history)
                 check_review(current, matches)
                 matches = current
                 ensure_tracking(dst)
                 file_aliases = duplicates.attachment_redirects(dst)
+                pending_uploads = pdf_naming.pending_file_writes(dst)
+                affected = attachments.keys() - held.keys()
+                busy = (affected | {file_aliases[k] for k in affected & file_aliases.keys()}) & pending_uploads
+                if busy:
+                    raise Problem('interrupted', 'An attachment upload is in progress for ' + min(busy) +
+                                  '. Retry the import after the upload finishes.')
                 paths = duplicates.managed_paths(dst)
                 for key in attachments.keys() & (file_aliases.keys() | paths.keys()):
                     if key in held:

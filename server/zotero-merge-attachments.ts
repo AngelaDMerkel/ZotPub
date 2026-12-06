@@ -1,7 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { existingManagedFile, currentStamp } from './managed-files.ts';
+import { hasPendingFileWrites, existingManagedFile, currentStamp } from './managed-files.ts';
 import { MissingCompanionError, bundleFiles, pdfBundle } from './pdf-bundle.ts';
-import { hasPendingFileWrites } from './strict-duplicates.ts';
 import { currentIndex } from './web-read.ts';
 import type { Fields, RemoteLibrary } from './zotero-client.ts';
 import { type Baseline, changes, fingerprint, project, reconcile, same, type SyncKeys } from './zotero-data.ts';

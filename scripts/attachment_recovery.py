@@ -80,8 +80,7 @@ def registered(db, key):
     owner, relative, _, _, parent, deleted = row
     if deleted or db.execute("SELECT 1 FROM items WHERE id IN (?,?) AND data->>'$.deleted'", (owner, parent)).fetchone():
         raise ValueError('Attachment or its parent is in the trash.')
-    if pdf_naming.has_table(db, 'web_uploads') and db.execute(
-            "SELECT 1 FROM web_uploads WHERE item=? AND phase!='committed' AND expires>=unixepoch()", (key,)).fetchone():
+    if pdf_naming.pending_file_writes(db, key):
         raise ValueError('An attachment replacement is in progress.')
     versions = db.execute("SELECT key,version FROM web_versions WHERE kind='items' AND key IN (?,?,?) ORDER BY key",
                           (key, owner, parent)).fetchall()

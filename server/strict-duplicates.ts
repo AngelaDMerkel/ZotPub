@@ -4,6 +4,7 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { RequestError, RetryMergeError } from './library.ts';
+import { hasPendingFileWrites, hasPendingSourceUploads } from './managed-files.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { schema } from './web-schema.ts';
 import { refreshIdentifiers, uniqueIdentifierPair } from './duplicate-identifiers.ts';
@@ -126,12 +127,6 @@ export function checkMountedImport(root: string) {
   }
 }
 
-export function hasPendingFileWrites(db: DatabaseSync, ids: string[]) {
-  if (!ids.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='web_uploads'").get()) return false;
-  return !!db.prepare(`SELECT 1 FROM web_uploads WHERE phase!='committed' AND expires>=unixepoch()
-      AND item IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids));
-}
-
 export function checkPendingReplacements(db: DatabaseSync, groups: FileGroups) {
   if (hasPendingFileWrites(db, groups.flatMap(group => group.map(file => file.id)))) {
     throw new RetryMergeError('An attachment replacement is still in progress.');
@@ -140,12 +135,7 @@ export function checkPendingReplacements(db: DatabaseSync, groups: FileGroups) {
 
 // First-time uploads may have an attachment item but no registered file yet.
 export function checkSourceUploads(db: DatabaseSync, keys: string[]) {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='web_uploads'").get()) return;
-  const pending = db.prepare(`SELECT 1 FROM web_uploads u
-    WHERE u.phase!='committed' AND u.expires>=unixepoch()
-      AND coalesce((SELECT owner FROM web_attachment_owners WHERE id=u.item),
-                   (SELECT data->>'$.parentItem' FROM items WHERE id=u.item)) IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(keys));
-  if (pending) throw new RetryMergeError('An attachment replacement is still in progress.');
+  if (hasPendingSourceUploads(db, keys)) throw new RetryMergeError('An attachment replacement is still in progress.');
 }
 
 // A manual merge may fill an empty scalar from another copy. Preserve this

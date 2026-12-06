@@ -20,12 +20,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
-import { currentStamp, existingManagedFile, fileIdentity, fileStamp, isManagedFileReferenced, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
+import { hasPendingFileWrites, currentStamp, existingManagedFile, fileIdentity, fileStamp, isManagedFileReferenced, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
 import { ensureAttachmentOwner, RetryMergeError, transaction } from './library.ts';
 import { initializeFileCopies, planFileCopy } from './zotero-file-copies.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion, setWebFileHash } from './web-versions.ts';
-import { hasPendingFileWrites } from './strict-duplicates.ts';
 import {
   CloudError,
   validKey,

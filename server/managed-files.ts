@@ -1,7 +1,21 @@
-import { closeSync, constants, fsyncSync, openSync, lstatSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fsyncSync, openSync, readFileSync, lstatSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { RequestError, RetryMergeError, transaction } from './library.ts';
+
+const activeUploads = readFileSync(new URL('./active-file-uploads.sql', import.meta.url), 'utf8');
+
+export function hasPendingFileWrites(db: DatabaseSync, ids: string[]) {
+  if (!ids.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='web_uploads'").get()) return false;
+  return !!db.prepare(`SELECT 1 FROM (${activeUploads}) WHERE item IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids));
+}
+
+export function hasPendingSourceUploads(db: DatabaseSync, keys: string[]) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='web_uploads'").get()) return false;
+  return !!db.prepare(`SELECT 1 FROM (${activeUploads}) u
+    WHERE coalesce((SELECT owner FROM web_attachment_owners WHERE id=u.item),
+                   (SELECT data->>'$.parentItem' FROM items WHERE id=u.item)) IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(keys));
+}
 
 /** Persist a new filename before committing the SQLite row that refers to it. */
 export function syncDirectory(directory: string) {

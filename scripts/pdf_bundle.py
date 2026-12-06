@@ -931,8 +931,7 @@ def migrate_primary(db, key, dest, result, mime, old_name, snapshot):
 
 
 def migrate_one(db, root, key, token):
-    if pdf_naming.has_table(db, 'web_uploads') and db.execute(
-            "SELECT 1 FROM web_uploads WHERE item=? AND phase!='committed' AND expires>=unixepoch()", (key,)).fetchone():
+    if pdf_naming.pending_file_writes(db, key):
         # Let the pending file registration finish against its captured path and checksum.
         return False
     old = db.execute('SELECT primary_path,path,sha256,primary_md5 FROM zotero_pdf_bundles WHERE id=?', (key,)).fetchone()
