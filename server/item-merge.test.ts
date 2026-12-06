@@ -1222,3 +1222,26 @@ test('pending replacement checks honor the effective owner of a registered attac
   db.exec("UPDATE web_file_data SET data='{}' WHERE key='FILE'");
   assert.match((await previewDuplicates(db,dir)).skipped[0].reason,/replacement/);
 });
+
+test('a different volume on the same book landing page does not block two matching copies', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const volume = { ...article, DOI:'', itemType:'book', title:'Collected letters', volume:'1', url:'https://example.test/letters' };
+  add('A', volume);
+  add('B', volume);
+  add('C', { ...volume, volume:'2' });
+  const preview = await previewDuplicates(db,dir);
+  assert.deepEqual(preview.eligible.map(p=>p.items.map(i=>i.key)), [['A','B']]);
+  assert.deepEqual(preview.skipped, []);
+  await mergeItems(db, { items:preview.eligible[0].items }, dir, 'strict');
+  assert.equal(item('C').volume, '2');
+  assert.ok(!item('C').deleted);
+});
+
+test('a punctuation-only title cannot establish an exact capture without an identifier', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  const placeholder = { ...article, title:'…', DOI:'', url:'https://example.test/publications' };
+  add('A', placeholder);
+  add('B', placeholder);
+  assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
+  await assert.rejects(mergeItems(db, {items:selection('A','B')}, dir, 'strict'), {status:409});
+});

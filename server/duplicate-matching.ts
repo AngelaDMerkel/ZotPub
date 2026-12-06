@@ -52,14 +52,13 @@ export function numberedChapter(data: Fields) {
 export function captureIdentity(data: Fields) {
   const url = typeof data.url === 'string' ? data.url.trim() : '';
   const title = sourceTitle(data);
-  if (typeof title !== 'string' || !title.trim() || !/^https?:\/\//i.test(url) || !URL.canParse(url)) return '';
+  if (typeof title !== 'string' || !fold(title) || !/^https?:\/\//i.test(url) || !URL.canParse(url)) return '';
   const date = citationText(sourceDate(data));
   const doi = normalizedDOI(data.DOI);
   const contributors = normalizedCreators(data.creators, schema.itemTypes[data.itemType].creators);
   const omitted = data.creators == null || (Array.isArray(data.creators) && !data.creators.length);
   if (!date || (!contributors && !(doi && omitted))) return '';
-  return JSON.stringify([data.itemType, title.trim(), url, date, contributors, doi || fold(data.DOI),
-    bookISBN(data) || fold(data.ISBN)]);
+  return JSON.stringify([data.itemType, title.trim(), url, date, contributors, ...reviewConstraints(data)]);
 }
 
 export const citationText = (v: unknown) => typeof v === 'string' ? v.normalize('NFC').trim().replace(/\s+/gu, ' ') : '';
