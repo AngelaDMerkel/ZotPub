@@ -36,10 +36,11 @@ export function numberedChapter(data: Fields) {
   if (typeof title !== 'string') return '';
   const number = /^(?:chapter\s+(\d+)\b|(\d+)\s*[.:]\s+\S)/i.exec(title.trim());
   if (!number) return '';
-  const chapter = number[1] || number[2];
+  const ordinal = (digits: string) => digits.replace(/^0+(?=\d)/, '');
+  const chapter = ordinal(number[1] || number[2]);
   const url = typeof data.url === 'string' && URL.canParse(data.url) ? new URL(data.url) : undefined;
   const part = url?.pathname.match(/(?:^|[-/_.])chapter[-_/]?(\d+)(?:$|[-/_.])/i);
-  if (part) return part[1] === chapter ? chapter : '';
+  if (part) return ordinal(part[1]) === chapter ? chapter : '';
   const extra = typeof data.extra === 'string' ? data.extra : '';
   const pages = data.pages || /^Pages:\s*(.+)$/mi.exec(extra)?.[1];
   const hasBookTitle = data.bookTitle || /^Publication Title:\s*\S/mi.test(extra);
@@ -52,7 +53,13 @@ export function captureIdentity(data: Fields) {
   const url = typeof data.url === 'string' ? data.url.trim() : '';
   const title = sourceTitle(data);
   if (typeof title !== 'string' || !title.trim() || !/^https?:\/\//i.test(url) || !URL.canParse(url)) return '';
-  return JSON.stringify([data.itemType, title.trim(), url]);
+  const date = citationText(sourceDate(data));
+  const doi = normalizedDOI(data.DOI);
+  const contributors = normalizedCreators(data.creators, schema.itemTypes[data.itemType].creators);
+  const omitted = data.creators == null || (Array.isArray(data.creators) && !data.creators.length);
+  if (!date || (!contributors && !(doi && omitted))) return '';
+  return JSON.stringify([data.itemType, title.trim(), url, date, contributors, doi || fold(data.DOI),
+    bookISBN(data) || fold(data.ISBN)]);
 }
 
 export const citationText = (v: unknown) => typeof v === 'string' ? v.normalize('NFC').trim().replace(/\s+/gu, ' ') : '';
@@ -73,6 +80,37 @@ export function normalizedCreators(value: unknown, roles: string[]) {
 
 const fold = (value: unknown) => typeof value === 'string' ? value.normalize('NFKD').toLowerCase()
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim() : '';
+
+// Use these same review buckets in the transactional third-owner check.
+export function titleReviewBuckets(data: Fields): string[][] {
+  const title = fold(sourceTitle(data));
+  const buckets: string[][] = [];
+  if (!title || !Array.isArray(data.creators)) return buckets;
+  const date = citationText(sourceDate(data));
+  const contributors = normalizedCreators(data.creators, schema.itemTypes[data.itemType].creators);
+  if (date && contributors) buckets.push([data.itemType, 'citation', title, date, JSON.stringify(contributors)]);
+  const years = new Set(date.match(/(?<!\d)(?:1\d{3}|20\d{2})(?!\d)/g));
+  if (years.size !== 1) return buckets;
+  const year = Number([...years][0]);
+  const authors = new Set<string>();
+  for (const person of data.creators) {
+    if (person?.creatorType !== 'author') continue;
+    const name = fold(person.name), last = fold(person.lastName), first = fold(person.firstName);
+    if (name) authors.add('org:' + name);
+    else if (last && first) authors.add(last + ':' + [...first][0]);
+  }
+  for (const author of authors) {
+    // Two years share a bucket exactly when they are at most one year apart.
+    for (const bucket of [year, year + 1]) buckets.push([data.itemType, 'title', title, author, String(bucket)]);
+  }
+  return buckets;
+}
+
+export function reviewConstraints(data: Fields) {
+  const fields = [normalizedDOI(data.DOI) || fold(data.DOI)];
+  if (data.itemType === 'book') fields.push(bookISBN(data) || fold(data.ISBN), fold(data.edition), fold(data.volume), numberedChapter(data));
+  return fields;
+}
 
 type Match = { key: string; constraints: string[]; mask: number };
 const cache = new WeakMap<Map<string, { data: Fields }>, Set<string>>();
@@ -115,33 +153,12 @@ export function nearDuplicateKeys(records: Map<string, { data: Fields }>) {
   for (const [key, { data }] of records) {
     if (!isSource(data)) continue;
     const doi = normalizedDOI(data.DOI), isbn = bookISBN(data);
-    const constraints = [doi || fold(data.DOI)];
-    if (data.itemType === 'book') constraints.push(isbn || fold(data.ISBN), fold(data.edition), fold(data.volume), numberedChapter(data));
+    const constraints = reviewConstraints(data);
     const mask = constraints.reduce((bits, value, i) => value ? bits | (1 << i) : bits, 0);
     const item = { key, constraints, mask };
     if (doi) group(['doi', doi], item);
-    const capture = captureIdentity(data);
-    if (capture && !doi) {
-      const date = citationText(sourceDate(data));
-      const creators = normalizedCreators(data.creators, schema.itemTypes[data.itemType].creators);
-      if (date && creators) group(['capture', capture, date, JSON.stringify(creators)], item);
-    }
     if (isbn) group([data.itemType, 'isbn', isbn], item);
-    const title = fold(sourceTitle(data));
-    const years = new Set(String(sourceDate(data) || '').match(/(?<!\d)(?:1\d{3}|20\d{2})(?!\d)/g));
-    if (!title || years.size !== 1 || !Array.isArray(data.creators)) continue;
-    const year = Number([...years][0]);
-    const authors = new Set<string>();
-    for (const person of data.creators) {
-      if (person?.creatorType !== 'author') continue;
-      const name = fold(person.name), last = fold(person.lastName), first = fold(person.firstName);
-      if (name) authors.add('org:' + name);
-      else if (last && first) authors.add(last + ':' + [...first][0]);
-    }
-    for (const author of authors) {
-      // Two years share a bucket exactly when they are at most one year apart.
-      for (const bucket of [year, year + 1]) group([data.itemType, 'title', title, author, String(bucket)], item);
-    }
+    for (const bucket of titleReviewBuckets(data)) group(bucket, item);
   }
   for (const bucket of groups.values()) markMatches(bucket, found);
   cache.set(records, found);

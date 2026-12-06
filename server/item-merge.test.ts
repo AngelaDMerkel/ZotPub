@@ -1090,3 +1090,69 @@ test('first-time uploads and missing registered files defer source merges until 
   assert.equal(item('FILE').parentItem,'A');
   assert.equal(readFileSync(join(dir,'files/paper.pdf'),'utf8'),'PDF bytes');
 });
+
+test('a third plausible capture at another URL blocks preview and a previously eligible commit', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  const data = { ...article, DOI: '', url: 'https://journal.test/paper' };
+  add('A', data);
+  add('B', data);
+  const pair = (await previewDuplicates(db, dir)).eligible[0];
+  const merging = mergeItems(db, { items: pair.items }, dir, 'strict');
+  add('C', { ...data, url: 'https://archive.test/paper' });
+  await assert.rejects(merging, { status: 409 });
+  const check = async () => {
+    const preview = await previewDuplicates(db, dir);
+    assert.equal(preview.eligible.length, 0);
+    assert.deepEqual(preview.skipped.map(g => g.keys), [['A', 'B', 'C']]);
+    assert.match(preview.skipped[0].reason, /plausible/);
+    const list = await webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates&format=keys'), db, dir);
+    assert.deepEqual((await list!.text()).split('\n').sort(), ['A', 'B', 'C']);
+    assert.ok(!item('B').deleted);
+  };
+  await check();
+  // Exact bibliographic matches also need review for an unparsed date and a
+  // creator role that is absent from the broader author/year title search.
+  db.exec(`UPDATE items SET data=json_set(data,'$.date','n.d.','$.creators[0].creatorType','editor')`);
+  await check();
+  db.exec("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='C'");
+  await mergeItems(db, { items: selection('A','B') }, dir, 'strict');
+  assert.equal(item('B').deleted, 1);
+});
+
+test('a shared landing page does not veto a unique DOI or hide an unrelated annual report', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const report = { ...article, itemType: 'report', title: 'Annual report', url: 'https://example.test/reports' };
+  add('A', report);
+  add('B', report);
+  add('C', { ...report, DOI: '10.1234/different', date: '1994', creators: [{ creatorType:'author', name:'Other press' }] });
+  const preview = await previewDuplicates(db, dir);
+  assert.deepEqual(preview.eligible.map(p => p.items.map(i => i.key)), [['A','B']]);
+  assert.deepEqual(preview.skipped, []);
+  await mergeItems(db, { items: preview.eligible[0].items }, dir, 'strict');
+  assert.ok(!item('C').deleted);
+});
+
+test('authorless captures accept equivalent DOI spellings and retain the keeper citation', async t => {
+  const { db, dir, add, item } = fixture(t);
+  const data = { ...article, creators: [], DOI: '10.1234/report', url: 'https://example.test/report' };
+  add('A', data);
+  add('B', { ...data, DOI: 'https://doi.org/10.1234/REPORT' });
+  const preview = await previewDuplicates(db, dir);
+  assert.equal(preview.eligible.length, 1);
+  await mergeItems(db, { items: preview.eligible[0].items }, dir, 'strict');
+  assert.equal(item('A').DOI, '10.1234/report');
+  assert.equal(item('B').deleted, 1);
+});
+
+test('chapter ordinals compare numerically across title and URL spellings', async t => {
+  const { db, dir, add } = fixture(t);
+  for (const [key, titleNumber, urlNumber] of [['A','01','01'], ['B','1','1'], ['C','02','2']]) {
+    add(key, { ...article, itemType: 'book', DOI: '', ISBN: '9780191822735',
+      title: titleNumber + '. Novelty', url: 'https://example.test/chapter-' + urlNumber });
+  }
+  const list = await webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates&format=keys'), db, dir);
+  assert.deepEqual((await list!.text()).split('\n').sort(), ['A','B']);
+  const preview = await previewDuplicates(db, dir);
+  assert.deepEqual(preview.skipped.map(p => p.keys), [['A','B']]);
+  assert.equal(preview.eligible.length, 0);
+});

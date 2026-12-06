@@ -86,7 +86,10 @@ function sourceConflict(sources: Source[], exactCapture: boolean) {
   // The Web Library resolves this legacy marker against the source's own dateAdded.
   if ([a, b].some(data => data.accessDate === 'CURRENT_TIMESTAMP')) return 'The stored access date needs review.';
   if (exactCapture) {
-    const field = differingField(a, b, captureIgnoredFields);
+    const ignored = new Set(captureIgnoredFields);
+    if (sharedDOI) ignored.add('DOI');
+    if (bookISBN(a) && bookISBN(a) === bookISBN(b)) ignored.add('ISBN');
+    const field = differingField(a, b, ignored);
     if (field) return 'The ' + field + ' field differs.';
     return '';
   }
@@ -216,17 +219,18 @@ function deliberatelySeparate(db: DatabaseSync, sources: Source[]) {
 
 // Preview and commit resolve the same evidence. A capture can qualify on its
 // own, or the original identifier rule can fill complementary citation fields.
-function assessPair(db: DatabaseSync, sources: Source[], keys: string[]) {
+function assessPair(db: DatabaseSync, sources: Source[], keys: string[], overlapping?: Set<string>) {
   if (deliberatelySeparate(db, sources)) return { eligible: false, reason: 'These records preserve distinct sync versions.' };
   let conflict = 'No unique source capture, DOI, or whole-book ISBN identifies this pair.';
-  if (uniqueIdentifierPair(db, keys, true)) {
+  if (uniqueIdentifierPair(db, keys, true, overlapping)) {
     conflict = sourceConflict(sources, true);
     if (!conflict) return { eligible: true, reason: 'Same source URL and matching citation fields.' };
   }
-  if (uniqueIdentifierPair(db, keys)) {
+  if (uniqueIdentifierPair(db, keys, false, overlapping)) {
     conflict = sourceConflict(sources, false);
     if (!conflict) return { eligible: true, reason: 'Shared identifier and compatible citation fields.' };
   }
+  if (overlapping?.size) conflict = 'Additional plausible records require review.';
   return { eligible: false, reason: conflict };
 }
 
@@ -250,7 +254,11 @@ export function strictCandidates(db: DatabaseSync) {
     return row && { key, data: JSON.parse(String(row.data)), version: Number(row.version) };
   };
   const eligible: { doi: string; isbn?: string; title: string; reason: string; items: Selection[] }[] = [];
-  const skipped: Review[] = [], seen = new Set<string>();
+  const skipped = new Map<string, Review>(), seen = new Set<string>();
+  const skip = (group: Review) => {
+    const members = JSON.stringify(group.keys);
+    if (!skipped.has(members)) skipped.set(members, group);
+  };
   for (const row of groups) {
     const id = String(row.identifier), keys: string[] = JSON.parse(String(row.members));
     const group = JSON.stringify(keys);
@@ -266,7 +274,7 @@ export function strictCandidates(db: DatabaseSync) {
       const reason = Number(row.types) > 1
         ? 'More than two records share this identifier across item types. Review the different types separately.'
         : 'More than two records share or overlap these identifiers.';
-      skipped.push({ ...identifier, keys, title, reason });
+      skip({ ...identifier, keys, title, reason });
       continue;
     }
     const second = readSource(keys[1]);
@@ -276,11 +284,12 @@ export function strictCandidates(db: DatabaseSync) {
     }
     const sources = [first, second];
     sources.sort(oldestFirst);
-    const review = assessPair(db, sources, keys);
+    const overlapping = new Set<string>();
+    const review = assessPair(db, sources, keys, overlapping);
     if (review.eligible) eligible.push({ ...identifier, title, reason: review.reason, items: sources.map(({ key, version }) => ({ key, version })) });
-    else skipped.push({ ...identifier, keys, title, reason: review.reason });
+    else skip({ ...identifier, keys: [...keys, ...overlapping].sort(), title, reason: review.reason });
   }
-  return { eligible, skipped };
+  return { eligible, skipped: [...skipped.values()] };
 }
 
 export async function previewDuplicates(db: DatabaseSync, dir: string, signal?: AbortSignal) {
