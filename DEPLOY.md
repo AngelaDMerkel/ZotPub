@@ -68,7 +68,7 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `LIBRARY_USERNAME`, `LIBRARY_PASSWORD` | `library`, value of `LIBRARY_TOKEN` | Override either browser login setting. The Connector uses the token. |
-| `LIBRARY_UID`, `LIBRARY_GID` | `1000`, `1000` | Match the account that owns the NAS directory. |
+| `LIBRARY_USER` | `1000:1000` | Set the numeric user and group IDs that can write to the NAS directory, for example `1026:100`. |
 | `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set the host address on which Docker publishes the library port. Use `127.0.0.1` for host-only access. |
 | `APP_ORIGIN` | Empty | Set the base address users open, including scheme and port. |
 | `ZOTERO_API_KEY`, `ZOTERO_API_KEY_FILE` | Empty | Supply a dedicated key or a mounted secret for [account sync](#sync-with-zoteroorg). |
@@ -103,7 +103,7 @@ The tool copies into a temporary directory, preserves hard links, and verifies f
 
 ## Upgrading a bind-mounted library
 
-Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Keep your `LIBRARY_UID` and `LIBRARY_GID` values. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect.
+Before starting the new Compose file, set `LIBRARY_DATA=./data` in your existing `.env` (or keep your custom data path). Compose continues to use `LIBRARY_UID` and `LIBRARY_GID` unless you set `LIBRARY_USER`. For example, you can replace `LIBRARY_UID=1026` and `LIBRARY_GID=100` with `LIBRARY_USER=1026:100`. Copy the token from `secrets/library-token` or your custom token file into `LIBRARY_TOKEN` in `.env` so paired browsers can reconnect.
 
 If your `.env` sets `LIBRARY_PORT`, move its value into `compose.yaml` by replacing `51234` in the library service’s `ports` entry. You can then remove `LIBRARY_PORT` from `.env`. To retain the old host-only endpoint at `127.0.0.1:8080`, set `LIBRARY_BIND_ADDRESS=127.0.0.1` in `.env` and use `8080` as the host port.
 
