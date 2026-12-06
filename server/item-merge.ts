@@ -1,4 +1,5 @@
 import { apiPrefix, localLibrary } from './library-scope.ts';
+import { transferPendingMemberships } from './library-writer.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
@@ -351,6 +352,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     }
     db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)
       .run(keep.key, ids);
+    transferPendingMemberships(db, retired, keep.key);
     reparentChildren(db, ids, keep.key, now);
     const links = new NoteLinks(db);
     const redirects = new Map(retired.map(key => [key, keep.key]));

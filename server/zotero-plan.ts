@@ -27,6 +27,7 @@ export type Entry = {
   signature?: string;
   overlap?: 'reference' | 'attachment';
   mergeTarget?: string;
+  pendingMembershipTarget?: string;
   watchedUploads?: string[];
   verifyMergeFile?: () => boolean;
   keeperChecks?: KeeperCheck[];
@@ -196,6 +197,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
   const sourceKeys = new Set(survivors.keys());
   const { removedParentsWithEdits, retiredWithLocalEdits, editedFiles, watchedUploads, proofs, fileHolds, waitingForFile, fileReceipt } =
     planMergeAttachments(db, dir, keys, remote, local.items, bases, targets, filesEnabled);
+  const pendingMembership = db.prepare('SELECT 1 FROM zotero_directory_pending_memberships WHERE item=? LIMIT 1');
   // Citation links can form cycles. Publish the prerequisite records and their
   // structural parents first, then rewrite links that needed those writes.
   const publishing = new Set<string>();
@@ -313,10 +315,12 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       }
       const linkedLocal = rewriteLinks(l), linkedRemote = rewriteLinks(r);
       const changedLinks = linkedLocal !== l || linkedRemote !== r;
-      const reviewItem = kind === 'items' && (deferred.size || changedLinks || mergeParent || ambiguousNotes.has(id) ||
+      const confirmed = kind === 'items' && l && !l.parentItem ? survivors.get(key) : undefined;
+      const filingTarget = confirmed && pendingMembership.get(id) ? confirmed : undefined;
+      const reviewItem = kind === 'items' && (deferred.size || changedLinks || mergeParent || filingTarget || ambiguousNotes.has(id) ||
         editedFiles.has(key) || removedParentsWithEdits.has(key));
       if (base && !reviewItem && same(base.local, l) && same(base.remote, r)) continue;
-      if (!r && l?.deleted && (!base || !base.remote && base.local?.deleted)) continue; // Never publish previously unlinked trash.
+      if (!filingTarget && !r && l?.deleted && (!base || !base.remote && base.local?.deleted)) continue; // Never publish previously unlinked trash.
       let localStorage: Fields | undefined, remoteStorage: Fields | undefined;
       const storageFields = ['linkMode', 'filename', 'path'];
       const strip = (data: Data) =>
@@ -483,6 +487,11 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         }
         const checks = [...prerequisites].flatMap(old => awaitingKeeper.get(old) || []);
         entry.keeperChecks = checks.filter(check => check.key !== key);
+      }
+      if (filingTarget && !held.has(key) && !held.has(filingTarget) && !entry.counterpart && (!entry.next || entry.next.deleted)) {
+        entry.pendingMembershipTarget = keys.local('items', filingTarget);
+        const checks = entry.keeperChecks ??= [];
+        if (!checks.some(check => check.key === filingTarget)) checks.push({key:filingTarget, expected:{}});
       }
       if (deferred.size) entry.deferredLinks = [...deferred];
       entry.redirectedNote = typeof l?.note === 'string' && linkedLocal?.note !== l.note;

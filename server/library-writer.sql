@@ -43,6 +43,14 @@ CREATE TEMP TRIGGER library_write_item INSTEAD OF INSERT ON library_item_write B
     SELECT NEW.id,value FROM json_each(NEW.collections);
 END;
 
+-- The import worker records filing that could not yet be applied. The live
+-- item FK retires it on explicit deletion. Confirmed merges move it first.
+CREATE TABLE IF NOT EXISTS zotero_directory_pending_memberships(
+  scope TEXT NOT NULL, item TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, collection TEXT NOT NULL,
+  PRIMARY KEY(scope,item,collection)
+);
+CREATE INDEX IF NOT EXISTS directory_pending_membership_item ON zotero_directory_pending_memberships(item);
+
 CREATE TEMP VIEW library_membership_write(item_id,collection_id) AS SELECT NULL,NULL WHERE 0;
 CREATE TEMP TRIGGER library_add_membership INSTEAD OF INSERT ON library_membership_write BEGIN
   SELECT CASE WHEN EXISTS (SELECT 1 FROM items WHERE id=NEW.item_id AND

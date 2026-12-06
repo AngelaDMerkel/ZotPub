@@ -9,7 +9,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { RequestError, RetryMergeError, transaction, verifyLibraryMount } from './library.ts';
 import { checkMountedImport, hasPendingFileWrites } from './strict-duplicates.ts';
-import { collectionWrite, itemWrite } from './library-writer.ts';
+import { collectionWrite, itemWrite, transferPendingMemberships } from './library-writer.ts';
 import { removeObject } from './web-write.ts';
 import { type WebKind, webVersion } from './web-versions.ts';
 import { existingManagedFile, retryFileCleanup } from './managed-files.ts';
@@ -569,6 +569,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             if (e.verifyMergeFile && !e.verifyMergeFile()) throw new LocalSyncChange('The merged file edition changed.');
             if (e.watchedUploads && hasPendingFileWrites(db, e.watchedUploads)) {
               throw new LocalSyncChange('A browser upload started during the merge.');
+            }
+            if (e.pendingMembershipTarget && (!nas || nas.deleted) && (!online || online.deleted)) {
+              transferPendingMemberships(db, [id], e.pendingMembershipTarget);
             }
             let actual = nas;
             if (!same(e.local, nas)) {

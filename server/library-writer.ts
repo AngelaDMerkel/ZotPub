@@ -46,6 +46,15 @@ function jsonRow(
   return row ? JSON.parse(String(row.data)) : {};
 }
 
+// Run in the transaction that publishes the chosen survivor. Several sources
+// can have the same pending collection in one Desktop library.
+export function transferPendingMemberships(db: DatabaseSync, sources: string[], keeper: string) {
+  const ids = JSON.stringify(sources);
+  db.prepare(`UPDATE OR IGNORE zotero_directory_pending_memberships SET item=?
+    WHERE item IN (SELECT value FROM json_each(?))`).run(keeper, ids);
+  db.prepare('DELETE FROM zotero_directory_pending_memberships WHERE item IN (SELECT value FROM json_each(?))').run(ids);
+}
+
 export function collectionWrite(db: DatabaseSync, key: string, change: Data, replace: boolean) {
   const previous = db.prepare('SELECT name,parent_id FROM collections WHERE id=?').get(key);
   const current = replace ? undefined : previous;

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { IncomingMessage } from 'node:http';
 import test, { type TestContext } from 'node:test';
-import { fixture } from './test-support/zotero.ts';
+import { browserImport, fixture, python } from './test-support/zotero.ts';
 import { mergeItems } from './item-merge.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { createPdfNaming } from './pdf-naming.ts';
@@ -420,3 +420,51 @@ test('overlapping merges keep their live sources until their histories agree', a
   assert.equal(item(f,note).parentItem,other);
   assert.deepEqual(new Set(f.cloud.items.get(other)!.data.relations['dc:replaces']),new Set([uri(keep),uri(old)]));
 });
+
+for (const where of ['Web Library', 'online']) {
+  test('a deferred Desktop collection membership follows the ' + where + ' merge survivor', async t => {
+    const desktop = fixture(t), nas = fixture(t, true);
+    const shelf = 'SSSS2222';
+    await desktop.write({key:shelf, name:'Field notes'}, 'collections');
+    await desktop.write({key:old, ...capture, collections:[shelf]});
+    await desktop.write({key:pdf, ...stored, parentItem:old});
+    writeFileSync(join(desktop.dir, 'files/paper.pdf'), bytes);
+    desktop.db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(pdf, old, 'paper.pdf', 'application/pdf', 'files/paper.pdf');
+    await desktop.write({key:note, ...highlight, parentItem:pdf, annotationSortIndex:'00000|000001|00000',
+      annotationPosition:'{"pageIndex":0,"rects":[[1,1,2,2]]}', annotationColor:'#ffd400', annotationPageLabel:'1'});
+    const copy = join(desktop.dir, 'Desktop');
+    python('export_zotero.py', ['--data', desktop.dir, '--output', copy]);
+
+    await nas.write({key:shelf, name:'Another shelf'}, 'collections');
+    await browserImport(nas, copy, false, false);
+    assert.deepEqual(item(nas, old).collections, []);
+    assert.equal((await nas.first()).phase, 'Up to date');
+    if (where === 'Web Library') {
+      await nas.write({key:keep, ...capture});
+      await mergeItems(nas.db, {items:[keep,old].map(key => ({
+        key, version:webEntity(nas.db,'items',key)!.version,
+      }))}, nas.dir);
+    } else {
+      nas.cloud.save(keep, {...capture, relations:{'dc:replaces':uri(old)}});
+      nas.cloud.save(pdf, {...nas.cloud.items.get(pdf)!.data, parentItem:keep});
+      nas.cloud.remove(old);
+    }
+    await synced(nas);
+    assert.equal(item(nas, pdf).parentItem, keep);
+    const purge = await webWrite(new Request('http://test/users/1/items/' + old, {
+      method:'DELETE', headers:{'If-Unmodified-Since-Version':String(webEntity(nas.db,'items',old)!.version)},
+    }), nas.db, nas.dir);
+    assert.equal(purge?.status, 204);
+    await nas.write({key:shelf, name:'Field notes'}, 'collections');
+    await browserImport(nas, copy, false, false);
+    assert.deepEqual(item(nas, keep).collections, [shelf]);
+    await synced(nas);
+    assert.deepEqual(nas.cloud.items.get(keep)!.data.collections, [shelf]);
+    assert.equal(item(nas, note).parentItem, pdf);
+    assert.deepEqual(readFileSync(path(nas,pdf)), bytes);
+    assert.deepEqual(nas.cloud.files.get(pdf), bytes);
+    await nas.write({key:keep, collections:[]});
+    await browserImport(nas, copy, false, false);
+    assert.deepEqual(item(nas, keep).collections, []);
+  });
+}

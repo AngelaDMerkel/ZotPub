@@ -449,9 +449,6 @@ def ensure_tracking(db):
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_collections(
         scope TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,managed INTEGER NOT NULL,
         PRIMARY KEY(scope,source))""")
-    db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_pending_memberships(
-        scope TEXT NOT NULL,item TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,collection TEXT NOT NULL,
-        PRIMARY KEY(scope,item,collection))""")
     # Keep the Desktop agreement independent of cloud transfers and Web Library replacements.
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_agreements(
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, contents TEXT NOT NULL)""")
@@ -868,7 +865,13 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
     remaining = set()
     for source_collection, item in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
         JOIN items i USING(itemID) WHERE i.libraryID=c.libraryID AND c.libraryID=?""", (library,)):
-        pair = item, source_collection
+        # Pending filing belongs to the live NAS item chosen by a confirmed
+        # merge. Bibliographic similarity alone cannot transfer that intent.
+        match = matches.get(item, {})
+        target = file_aliases.get(item, item)
+        if match.get('reason') in ('previous', 'merge') and match.get('target'):
+            target = match['target']
+        pair = target, source_collection
         if item in held or source_collection not in collections:
             if pair in pending or (item in inserted and not records[item]['parent']):
                 remaining.add(pair)
@@ -876,15 +879,15 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
         collection = collections[source_collection]
         if item in inserted:
             duplicates.add_collection(dst, item, item, collection)
-        elif pair in pending and matches.get(item, {}).get('target', item) == item:
+        elif pair in pending:
             local = dst.execute("""SELECT coalesce(data->>'$.deleted',0) FROM items
                 WHERE id=? AND data->>'$.itemType'=? AND coalesce(data->>'$.parentItem','')=''""",
-                (item, records[item]['itemType'])).fetchone()
+                (target, records[item]['itemType'])).fetchone()
             if local and not records[item]['parent']:
                 if local[0] and not records[item]['trashed']:
                     remaining.add(pair)
                 else:
-                    duplicates.add_collection(dst, item, item, collection)
+                    duplicates.add_collection(dst, item, target, collection)
         elif reviewed is not None and item not in reviewed:
             continue
         elif item in matches and matches[item].get('baseline'):
