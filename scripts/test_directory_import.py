@@ -184,6 +184,8 @@ class DirectoryImport(DesktopLibraryFixture):
         for query, other in [("SELECT data FROM items WHERE id='OTHER001'", 'KEEPFILE'),
                              ("SELECT data FROM web_file_data WHERE key='KEEPFILE'", 'OTHER001')]:
             self.assertEqual(json.loads(self.dst.execute(query).fetchone()[0])['relations']['dc:relation'], uri + other)
+        row, = self.dst.execute("SELECT data FROM web_file_data WHERE key='KEEPFILE'").fetchone()
+        self.assertEqual(json.loads(row)['title'], 'Local title')
 
     def test_attachment_baseline_preserves_removals_on_enable_and_upgrade(self):
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:

@@ -1178,9 +1178,7 @@ def match_import_files(dst, root, available, records, matches, aliases, data_by_
         if candidate not in editions:
             editions[candidate] = copies.edition(candidate)
         known = editions[candidate]
-        # A custom title cannot be contributed to a differently titled keeper.
-        return (all(known[field] == incoming[field] for field in known.keys() & incoming.keys())
-                and ('title' not in incoming or incoming['title'] == known.get('title')))
+        return all(known[field] == incoming[field] for field in known.keys() & incoming.keys())
 
     for key in sorted(available, key=lambda k: records[k]['parent'] in matches):
         original = records[key]['parent']
@@ -1203,12 +1201,12 @@ def match_import_files(dst, root, available, records, matches, aliases, data_by_
             if any(placeholder[f] != incoming[f] for f in placeholder.keys() & incoming.keys()):
                 continue
             # Preserve local scalar contributions if the placeholder is folded.
-            incoming.update({f: placeholder[f] for f in duplicates.FILE_SCALARS if f in placeholder})
+            incoming.update(placeholder)
         links = related[key]
         target = next((k for k in staged[identity] if compatible(k, incoming, links)), None)
         if not target:
             upgrade = None
-            for candidate, _path, _stamp in copies.matching(parent, spec['temp'].stat().st_size, spec['sha256']):
+            for candidate, _path, _stamp in copies.matching(parent, spec['temp'].stat().st_size, spec['sha256'], separate):
                 if (candidate in claimed and claimed[candidate] != signature) or not compatible(candidate, incoming, links):
                     continue
                 current = pdf_bundle.current_signature(dst, root, candidate)
@@ -1225,7 +1223,12 @@ def match_import_files(dst, root, available, records, matches, aliases, data_by_
         survivor = target or key
         if survivor not in staged[identity]:
             staged[identity].append(survivor)
-        editions.setdefault(survivor, {}).update(incoming)
+        edition = editions.setdefault(survivor, {})
+        if not target:
+            title = (data if local else data_by_key[key]).get('title')
+            if title:
+                edition['title'] = title
+        edition.update(incoming)
         contributors[survivor].add(key)
 
 

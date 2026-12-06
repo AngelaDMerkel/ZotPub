@@ -722,10 +722,17 @@ def rewrite_stored_note(db, data, redirects, owner, *, embedded=False):
 FILE_SCALARS = ('rights', 'url', 'accessDate')
 
 
-def file_edition(data):
-    fields = {field: data[field] for field in (*FILE_SCALARS, 'contentType') if data.get(field)}
+def file_scalars(data):
+    fields = {field: data[field] for field in FILE_SCALARS if data.get(field)}
     if data.get('title') and data['title'] not in (data.get('filename'), data.get('key')):
         fields['title'] = data['title']
+    return fields
+
+
+def file_edition(data):
+    fields = file_scalars(data)
+    if data.get('contentType'):
+        fields['contentType'] = data['contentType']
     return fields
 
 
@@ -770,9 +777,14 @@ class FileCopies:
         name, mime, raw, overlay = self.db.execute("""SELECT a.name,a.mime,i.data,f.data FROM attachments a
             LEFT JOIN items i ON i.id=a.id LEFT JOIN web_file_data f ON f.key=a.id WHERE a.id=?""", (key,)).fetchone()
         data = {'key': key, 'filename': name, 'contentType': mime, **json.loads(raw or '{}'), **json.loads(overlay or '{}')}
-        return file_edition(data)
+        edition = file_edition(data)
+        # The writer fills an empty title. It preserves even a filename used as
+        # an explicit NAS title, so retain that value for candidate comparison.
+        if data.get('title'):
+            edition['title'] = data['title']
+        return edition
 
-    def matching(self, parent, size, sha256):
+    def matching(self, parent, size, sha256, excluded):
         if parent not in self.owners:
             return
         version = self.db.execute('PRAGMA data_version').fetchone()[0]
@@ -790,6 +802,8 @@ class FileCopies:
                     collect_related(self.related, key, uri, (uri_scope(),))
             self.version = version
         for key, relative in self.by_owner[parent]:
+            if key in excluded:
+                continue
             if not relative.startswith('files/'):
                 raise ValueError('Invalid managed attachment path.')
             try:
@@ -841,14 +855,12 @@ def contains_contribution(stored, note, stored_flags, addition):
 
 def add_file_metadata(db, key, data, incoming, redirects, addition, stored_flags, *, from_source=True):
     received = previous(db, key, 'scalars') if from_source else set()
-    for field in FILE_SCALARS:
-        value = incoming.get(field)
-        if value:
-            receipt = scalar_receipt(field, value)
-            if not data.get(field) and receipt not in received:
-                data[field] = value
-            if data.get(field) == value:
-                remember(db, key, 'scalars', [receipt])
+    for field, value in file_scalars(incoming).items():
+        receipt = scalar_receipt(field, value)
+        if not data.get(field) and receipt not in received:
+            data[field] = value
+        if data.get(field) == value:
+            remember(db, key, 'scalars', [receipt])
     note = incoming.get('note')
     if note:
         # Identify the contribution by the source text, even if this library repairs its links.

@@ -1,4 +1,4 @@
--- Connection-local commands for the HTTP server and Desktop import worker.
+-- Shared catalog definitions and connection-local writes for the server and Desktop worker.
 -- Callers hold the write transaction across their records, files and retry receipts.
 CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
