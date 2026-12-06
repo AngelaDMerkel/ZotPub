@@ -2,13 +2,20 @@ import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey } from './library.ts';
 import { collectionWrite, itemWrite } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
-import { changes, same, type SyncKeys } from './zotero-data.ts';
-import { fingerprint, type Entry } from './zotero-plan.ts';
+import { changes, fingerprint, project, same, type SyncKeys } from './zotero-data.ts';
+import { replacements } from './zotero-merge-history.ts';
+import type { Entry } from './zotero-plan.ts';
 
 export function rememberAnnotationEdits(db: DatabaseSync, keys: SyncKeys, entries: Entry[]) {
   const save = db.prepare('INSERT OR IGNORE INTO zotero_sync_local_annotations VALUES(?,?)');
+  const forget = db.prepare('DELETE FROM zotero_sync_local_annotations WHERE source=? AND annotation=?');
   for (const e of entries) {
     if (e.kind !== 'items' || e.local?.itemType !== 'annotation' || !e.local.parentItem || e.local.deleted) continue;
+    if (e.remote && !e.remote.deleted && e.remote.parentItem !== e.local.parentItem &&
+        e.next?.parentItem === e.remote.parentItem && e.counterpart?.data.parentItem !== e.local.parentItem) {
+      forget.run(keys.local('items', e.local.parentItem), e.id);
+      continue;
+    }
     if (!same(e.local, e.remote) && !same(e.local, e.base?.local) && (e.base || !e.remote)) {
       save.run(keys.local('items', e.local.parentItem), e.id);
     }
@@ -27,9 +34,59 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
     if (!e.counterpart || !e.signature) continue;
     // A lost cloud acknowledgment can add our accepted independent fields to
     // the remote snapshot. Identify the edition by the values it preserves.
-    const signature = fingerprint(e.counterpart.side, e.counterpart.data);
+    const { side, data, mergeFrom } = e.counterpart;
+    // Keep the NAS edition's identity stable if the online destination changes
+    // between reservation and publication. Also recognize destination-based
+    // receipts written by earlier releases.
+    const signature = fingerprint(side, mergeFrom ? { ...data, parentItem: mergeFrom } : data);
     const known = receipt.get(e.kind, e.id, signature);
     let copy = known && String(known.copy);
+    if (!copy && mergeFrom) {
+      const previous = receipt.get(e.kind, e.id, fingerprint(side, data));
+      if (previous) copy = String(previous.copy);
+    }
+    if (!copy && side === 'local' && data.itemType === 'attachment') {
+      const pending = db.prepare(`SELECT r.signature,f.sibling FROM zotero_sync_attachment_forks f
+        JOIN zotero_sync_conflict_copies r ON r.kind='items' AND r.original=f.source AND r.copy=f.sibling
+        WHERE f.source=?`).get(e.id);
+      if (pending) {
+        // A previous release could have signed with an intermediate keeper.
+        // Reuse those bytes only for an exact metadata match modulo that move.
+        const parents = replacements(keys.remote.items.get(data.parentItem)?.data, keys.itemPrefix(true));
+        // A local merge can reparent this attachment before the cloud sees
+        // any replacement link. The reservation predates that parent change.
+        for (const parent of [e.base?.local?.parentItem, e.base?.remote?.parentItem, e.remote?.parentItem]) {
+          if (parent) parents.add(parent);
+        }
+        const sibling = String(pending.sibling), staged = index.items.get(sibling)?.data;
+        if (staged?.parentItem) parents.add(keys.cloud('items', staged.parentItem));
+        // A local merge also rewrites the reserved sibling's owned citations.
+        // Compare the current staged edition, discounting only the Related Item
+        // link we added to identify its original.
+        let ambiguous = false;
+        const stagedData = staged && project('items', keys.convert(staged, sibling, true, 'items', () => { ambiguous = true; }));
+        const originalURI = keys.itemPrefix(true) + e.key;
+        if (stagedData?.relations?.['dc:relation'] && !data.relations?.['dc:relation']?.includes(originalURI)) {
+          const related = stagedData.relations['dc:relation'].filter((uri: string) => uri !== originalURI);
+          if (related.length) stagedData.relations['dc:relation'] = related;
+          else delete stagedData.relations['dc:relation'];
+          if (!Object.keys(stagedData.relations).length) delete stagedData.relations;
+        }
+        if ((!ambiguous && same(stagedData, data)) ||
+            [...parents].some(parentItem => fingerprint(side, { ...data, parentItem }) === pending.signature)) {
+          copy = String(pending.sibling);
+        } else {
+          // Finish the pending byte copy before reserving a different edition
+          // of this attachment. The file worker then requests a fresh plan.
+          e.conflict = 'Waiting for the previous attachment copy';
+          continue;
+        }
+      }
+    }
+    if (copy && !known) {
+      db.prepare('UPDATE zotero_sync_conflict_copies SET signature=? WHERE kind=? AND original=? AND copy=?')
+        .run(signature, e.kind, e.id, copy);
+    }
     if (!copy) {
       do { copy = newKey(db); } while (keys.remote[e.kind].has(copy) || keys.reverse[e.kind].has(copy) ||
           allocated.has(copy));
@@ -71,6 +128,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
     }
     const data = keys.convert(part.data, e.id, false, e.kind);
     if (part.side === 'local') {
+      if (part.stagingParent) data.parentItem = keys.local('items', part.stagingParent);
       if (data.parentItem) data.parentItem = copies.get('items/' + data.parentItem) || data.parentItem;
       if (data.parentCollection) data.parentCollection = copies.get('collections/' + data.parentCollection) || data.parentCollection;
     }

@@ -866,12 +866,12 @@ async function download(
   }
 }
 
+export function isStoredAttachment(data: Fields | undefined) {
+  return data?.itemType === 'attachment' && ['imported_file', 'imported_url', 'embedded_image'].includes(data.linkMode);
+}
+
 export function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, key: string, blocked?: Set<string>) {
-  const item = items.get(key)?.data;
-  if (
-    item?.itemType !== 'attachment' ||
-    !['imported_file', 'imported_url', 'embedded_image'].includes(item.linkMode)
-  ) return false;
+  if (!isStoredAttachment(items.get(key)?.data)) return false;
   const seen = new Set<string>();
   while (key) {
     const data = items.get(key)?.data;

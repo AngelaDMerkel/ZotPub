@@ -1,0 +1,116 @@
+--- a/src/js/component/item/current-items.jsx
++++ b/src/js/component/item/current-items.jsx
+@@ -6,11 +6,13 @@
+ import ItemsList from './items/list';
+ import TouchHeaderWrap from '../../component/touch-header-wrap';
+ import TouchFooter from '../../component/touch-footer';
+-import { useSourceSignature } from '../../hooks';
++import { useItemActionHandlers, useSourceSignature } from '../../hooks';
++import { handleItemListShortcut } from '../nas-item-list-shortcuts';
+ 
+ const CurrentItems = props => {
+ 	const { isSearchModeTransitioning } = props;
+ 	const sourceSignature = useSourceSignature();
++	const { handleNewItemModalOpen, handleAddByIdentifierModalOpen } = useItemActionHandlers();
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+ 	const isLarge = useSelector(state => state.device.lg);
+ 	const isEmbedded = useSelector(state => state.config.isEmbedded);
+@@ -34,7 +36,9 @@
+ 	};
+ 
+ 	return (
+-		<div className="items-container">
++		<div className="items-container" onKeyDown={isEmbedded ? undefined : ev =>
++			handleItemListShortcut(ev, handleNewItemModalOpen, handleAddByIdentifierModalOpen)
++		}>
+ 			{isTouchOrSmall ? (
+ 				<Fragment>
+ 					{(isLarge && !isEmbedded) && <TouchHeaderWrap
+--- a/src/js/component/item/actions/new-item.jsx
++++ b/src/js/component/item/actions/new-item.jsx
+@@ -81,6 +81,7 @@
+ 				disabled={ disabled }
+ 				onKeyDown={ handleKeyDown }
+ 				tabIndex={ tabIndex }
++				aria-keyshortcuts="N"
+ 				title="New Item"
+ 			>
+ 				<Icon type={ '16/plus' } width="16" height="16" />
+--- a/src/js/component/item/actions/add-by-identifier.jsx
++++ b/src/js/component/item/actions/add-by-identifier.jsx
+@@ -124,6 +124,7 @@
+ 				icon
+ 				onKeyDown={ onKeyDown }
+ 				tabIndex={ -2 }
++				aria-keyshortcuts="I"
+ 				title="Add By Identifier"
+ 				ref={ ref }
+ 			>
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -86,14 +86,14 @@
+ 					{isNewItemAllowed && (
+ 						<Fragment>
+ 							<DropdownItem divider />
+-							<DropdownItem onClick={handleNewItemModalOpen} >
++							<DropdownItem aria-keyshortcuts="N" onClick={handleNewItemModalOpen} >
+ 								New Item
+ 							</DropdownItem>
+ 							<DropdownItem onClick={handleNewStandaloneNote} >
+ 								New Standalone Note
+ 							</DropdownItem>
+ 							{isFileUploadAllowed && <UploadAction />}
+-							<DropdownItem onClick={handleAddByIdentifierModalOpen} >
++							<DropdownItem aria-keyshortcuts="I" onClick={handleAddByIdentifierModalOpen} >
+ 								Add By Identifier
+ 							</DropdownItem>
+ 							<ImportAction />
+--- a/src/js/component/search.jsx
++++ b/src/js/component/search.jsx
+@@ -175,6 +175,7 @@
+ 			/>
+ 			<input
+ 				aria-label={ modes[qmodeValue] }
++				aria-keyshortcuts={ props['aria-keyshortcuts'] }
+ 				autoFocus={ autoFocus }
+ 				className="form-control search-input with-dropdown"
+ 				onBlur={ handleBlur }
+--- a/src/js/component/main-search.jsx
++++ b/src/js/component/main-search.jsx
+@@ -49,6 +49,7 @@
+ 	}, [collection, prevCollection]);
+ 
+ 	return <Search
++		aria-keyshortcuts="/"
+ 		isAdvancedSearch={ isAdvancedSearch }
+ 		onResetQuery={ handleResetQuery }
+ 		onSearch={ handleSearch }
+--- a/src/js/component/item/items/list.jsx
++++ b/src/js/component/item/items/list.jsx
+@@ -121,7 +121,7 @@
+ 	return (
+ 		<List
+ 			isReady={hasChecked}
+-			extraItemData={{ libraryKey, collectionKey, itemsSource, selectedItemKeys, q, qmode, isSelectMode, pickerNavigate, pickerPick, pickerMode }}
++			extraItemData={{ libraryKey, collectionKey, itemsSource, selectedItemKeys, q, qmode, view, isSelectMode, pickerNavigate, pickerPick, pickerMode }}
+ 			getItemData={getItemData}
+ 			isItemLoaded={isItemLoaded}
+ 			itemCount={itemCount}
+--- a/src/js/component/ui/navbar.jsx
++++ b/src/js/component/ui/navbar.jsx
+@@ -18,6 +18,7 @@
+ 	const dispatch = useDispatch();
+ 
+ 	const { receiveFocus, receiveBlur, focusNext, focusPrev, registerAutoFocus } = useFocusManager(ref);
++	const isSearchMode = useSelector(state => state.current.isSearchMode);
+ 	const isLibrariesView = useSelector(state => state.current.view === 'libraries');
+ 	const isSingleColumn = useSelector(state => state.device.isSingleColumn);
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+@@ -105,6 +106,7 @@
+ 						onClick={ handleSearchButtonClick }
+ 						icon
+ 						className="search-toggle hidden-sm-up"
++						aria-keyshortcuts={ isSearchMode ? undefined : "/" }
+ 						aria-label="Toggle search"
+ 					>
+ 						<Icon type={ '24/search' } width="24" height="24" />

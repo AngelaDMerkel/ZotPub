@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { currentIndex, schema } from './web-read.ts';
-import { NoteLinks } from './note-links.ts';
+import { mapNoteMarkup, NoteLinks } from './note-links.ts';
 import { type Fields, type RemoteLibrary, validKey } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';
+
+export function fingerprint(...values: unknown[]) {
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
 
 export const kinds = ['collections', 'items'] as const;
 export type Data = Fields | null;
@@ -91,6 +95,17 @@ export class LocalSyncChange extends Error {
 
 export type Baseline = { local: Data; remote: Data };
 export type Decision = { data: Data; conflict?: string };
+// Independent source merges may add overlapping replacement histories to a
+// single keeper. Accept the superset only when neither side removed a link.
+function encompassingHistory(left: Fields | undefined, right: Fields | undefined, a?: Fields, b?: Fields) {
+  if (!left || !right) return;
+  const { 'dc:replaces': l, ...lr } = left, { 'dc:replaces': r, ...rr } = right;
+  if (!Array.isArray(l) || !Array.isArray(r) || !same(lr, rr)) return;
+  const contains = (set: string[], subset: string[]) => subset.every(uri => set.includes(uri));
+  if (!contains(l, a?.['dc:replaces'] || []) || !contains(r, b?.['dc:replaces'] || [])) return;
+  if (contains(l, r)) return left;
+  if (contains(r, l)) return right;
+}
 export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: 'local' | 'remote'): Decision {
   if (same(local, remote)) return { data: local };
   if (!base && (!local || !remote)) return { data: local || remote };
@@ -125,11 +140,19 @@ export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: '
       value = [...new Set([...ls, ...rs])].filter((v) => !prior.has(v) || ls.has(v) && rs.has(v)).sort().map(
         (v) => JSON.parse(String(v)),
       );
+    } else if (key === 'relations' && local.itemType === remote.itemType && local.itemType) {
+      value = encompassingHistory(l, r, a, b);
+      if (!value && prefer) value = prefer === 'local' ? l : r;
+      else if (!value) conflicts.push(key);
     } else if (prefer) value = prefer === 'local' ? l : r;
     else conflicts.push(key);
     if (!empty(value)) data[key] = value;
   }
   return { data, conflict: conflicts.length ? 'Different ' + conflicts.join(', ') : undefined };
+}
+
+export function libraryItemPrefix(user: number, groupID?: number) {
+  return 'http://zotero.org/' + (groupID ? 'groups/' + groupID : 'users/' + user) + '/items/';
 }
 
 // Share key reservations with native Desktop exports. Custom NAS keys cannot be
@@ -224,7 +247,7 @@ export class SyncKeys {
     return id;
   }
   itemPrefix(outbound: boolean) {
-    return 'http://zotero.org/' + (this.groupID ? 'groups/' + this.groupID : 'users/' + (outbound ? this.user : 1)) + '/items/';
+    return libraryItemPrefix(outbound ? this.user : 1, this.groupID);
   }
   convert(
     input: Fields,
@@ -304,58 +327,8 @@ export class SyncKeys {
       );
     }
     if (typeof data.note === 'string') {
-      // Consume ownership receipts in note order, including links inside encoded
-      // provenance. A bare annotation key belongs to the library of its attachment.
-      const remap = (value: any): any => {
-        if (typeof value === 'string') return translate(value, true);
-        if (Array.isArray(value)) return value.map(remap);
-        if (!value || typeof value !== 'object') return value;
-        const mapped: Fields = { ...value };
-        let own = !Object.hasOwn(value, 'attachmentURI');
-        for (const [field, v] of Object.entries(value)) {
-          if (field === 'attachmentURI' && typeof v === 'string') {
-            mapped[field] = translate(v, true, (local) => {
-              own = local;
-            });
-          } else mapped[field] = remap(v);
-        }
-        if (own) {
-          for (const field of ['attachmentKey', 'annotationKey']) {
-            if (typeof mapped[field] === 'string') mapped[field] = key('items', mapped[field]);
-          }
-        }
-        return mapped;
-      };
-      const note = data.note;
-      let result = '', end = 0;
-      for (const match of note.matchAll(/(data-(?:annotation|citation|citation-items)=)(["'])(.*?)\2/gi)) {
-        result += translate(note.slice(end, match.index), true);
-        end = match.index + match[0].length;
-        let value;
-        try {
-          value = JSON.parse(decodeURIComponent(match[3]));
-        } catch {
-          result += translate(match[0], true);
-          continue;
-        }
-        const mapped = remap(value);
-        result += same(value, mapped)
-          ? match[0]
-          : match[1] + match[2] + encodeURIComponent(JSON.stringify(mapped)).replaceAll("'", '%27') +
-            match[2];
-      }
-      data.note = (result + translate(note.slice(end), true))
-        .replace(
-          /(zotero:\/\/open-pdf\/library\/items\/[\w-]+\?[^"'<>\s]*?\bannotation=)([\w-]+)/gi,
-          (whole: string, a: string, k: string) => this.groupID ? whole : a + key('items', k),
-        ).replace(
-          /(zotero:\/\/open-pdf\/groups\/(\d+)\/items\/[\w-]+\?[^"'< >\s]*?\bannotation=)([\w-]+)/gi,
-          (whole: string, prefix: string, group: string, id: string) =>
-            Number(group) === this.groupID ? prefix + key('items', id) : whole,
-        ).replace(
-          /(data-attachment-key=["'])([\w-]+)(["'])/gi,
-          (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,
-        );
+      data.note = mapNoteMarkup(data.note, (text, onOwner) => translate(text, true, onOwner),
+        id => key('items', id), this.groupID);
     }
     return data;
   }

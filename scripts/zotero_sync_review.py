@@ -41,7 +41,7 @@ def main():
                 if args.action == 'resolve':
                     if row['signature'] != args.revision:
                         parser.error('The conflict changed. Review the current copies again.')
-                    if row['reason'].startswith('Edit the note ') or row['reason'].startswith('Move the child '):
+                    if row['reason'].startswith(('Edit the note ', 'Move the child ', 'Opposing merges:', 'Cannot verify the replacement file ')):
                         parser.error(row['reason'])
                     if row['reason'].startswith('Waiting for '):
                         parser.error('Resolve the parent first.')
