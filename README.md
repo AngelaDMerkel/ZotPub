@@ -35,6 +35,8 @@ Zotero’s Web Library supplies the editor, collections, reader, identifier look
 - **Merge duplicate references.** Choose fields from each record and keep the annotations from identical attachments. Optional automatic merging matches records of the same type by DOI or whole books by edition ISBN.
 - **Sync personal and group libraries.** Sync with zotero.org using a dedicated key. Each imported group has its own catalog and files and requires read/write access to both records and files.
 
+With the Web Library item list focused, press `/` to search, `N` for New Item, or `I` for Add by Identifier. Select two or more eligible records and press `M` to review a merge.
+
 ![ZotPub Web Library showing collections, references and the selected paper.](assets/library-dark.png)
 
 ## Docker Compose

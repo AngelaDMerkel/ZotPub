@@ -47,7 +47,7 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
 
   return (
     <Button icon className="nas-merge-button" disabled={!allowed} title="Merge Source Records" aria-label="Merge Source Records"
-      aria-haspopup="dialog" onClick={openReview} onKeyDown={onKeyDown} tabIndex={tabIndex}>
+      aria-keyshortcuts="M" aria-haspopup="dialog" onClick={openReview} onKeyDown={onKeyDown} tabIndex={tabIndex}>
       <Icon type={`${size}/merge-source-records`} width={size} height={size} />
     </Button>
   );
