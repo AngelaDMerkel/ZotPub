@@ -1,0 +1,85 @@
+--- a/src/js/actions/tags.js
++++ b/src/js/actions/tags.js
+@@ -3,7 +3,7 @@
+ import { MANAGE_TAGS } from '../constants/modals';
+ import { maxColoredTags } from '../constants/constants';
+ import { escapeBooleanSearches } from '../common/actions';
+-import { deleteLibrarySettings, requestWithBackoff, updateLibrarySettings } from '.';
++import { deleteLibrarySettings, fetchLibrarySettings, navigate, requestWithBackoff, updateLibrarySettings } from '.';
+ 
+ const getApi = ({ config, libraryKey }, requestType, queryConfig) => {
+ 	switch(requestType) {
+@@ -226,11 +226,10 @@
+ 		});
+ 
+ 		try {
+-			const response = await api(config.apiKey, config.apiConfig)
+-				.library(libraryKey)
+-				.version(version)
+-				.tags()
+-				.delete(tags);
++			const endpoint = api(config.apiKey, config.apiConfig).library(libraryKey).version(version).tags();
++			const response = tags.some(name => name.includes(' || '))
++				? await endpoint.delete(undefined, { contentType: 'application/json', body: tags })
++				: await endpoint.delete(tags);
+ 
+ 				dispatch({
+ 					type: RECEIVE_DELETE_TAGS,
+@@ -287,9 +286,15 @@
+ }
+ 
+ const removeColorAndDeleteTag = tag => {
+-	return async(dispatch) => {
+-		await dispatch(removeTagColor(tag));
+-		return await dispatch(deleteTags([tag]));
++	return async(dispatch, getState) => {
++		const { libraryKey } = getState().current;
++		await dispatch(deleteTags([tag]));
++		const current = getState().current;
++		if (current.libraryKey === libraryKey && current.tags.includes(tag)) {
++			dispatch(navigate({ tags: current.tags.filter(name => name !== tag) }));
++		}
++		// ZotPub commits the assignments and the palette together.
++		return dispatch(fetchLibrarySettings(libraryKey, 'tagColors'));
+ 	}
+ }
+ 
+--- a/src/js/component/tag-selector/tag-list.jsx
++++ b/src/js/component/tag-selector/tag-list.jsx
+@@ -8,7 +8,7 @@
+ import {isTriggerEvent, noop, omit, pick} from 'web-common/utils';
+ import {useInfiniteLoader} from "react-window-infinite-loader";
+ 
+-import {checkColoredTags, fetchTags, navigate, removeColorAndDeleteTag, removeTagColor} from '../../actions';
++import {checkColoredTags, fetchTags, removeColorAndDeleteTag, removeTagColor} from '../../actions';
+ import {maxColoredTags} from '../../constants/constants';
+ import {useTags} from '../../hooks';
+ import {makeRequestsUpTo} from '../../utils';
+@@ -19,7 +19,6 @@
+ const TagDotMenu = memo(({onDotMenuToggle, onToggleTagManager, hasColor, isDotMenuOpen, tagName}) => {
+ 	const dispatch = useDispatch()
+ 	const tagColorsLength = useSelector(state => state.libraries?.[state.current.libraryKey]?.tagColors?.value?.length ?? 0);
+-	const currentlySelectedTags = useSelector(state => state.current.tags);
+ 
+ 	const handleRemoveColorClick = useCallback(() => {
+ 		dispatch(removeTagColor(tagName));
+@@ -29,12 +28,13 @@
+ 		onToggleTagManager(tagName);
+ 	}, [onToggleTagManager, tagName]);
+ 
+-	const handleDeleteTagClick = useCallback(() => {
+-		dispatch(removeColorAndDeleteTag(tagName));
+-		if (tagName && currentlySelectedTags.includes(tagName)) {
+-			dispatch(navigate({tags: currentlySelectedTags.filter(t => t !== tagName)}));
+-		}
+-	}, [currentlySelectedTags, dispatch, tagName]);
++	const handleDeleteTagClick = useCallback(async () => {
++		try {
++			await dispatch(removeColorAndDeleteTag(tagName));
++		} catch {
++			// The action reports the failed request through the native error notification.
++		}
++	}, [dispatch, tagName]);
+ 
+ 	return (
+ 		<Dropdown

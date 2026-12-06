@@ -1,11 +1,11 @@
 import { libraryRoute } from './library-scope.ts';
 import { queueBundleRemoval } from './pdf-bundle.ts';
 import { ensureAttachmentOwner, key as newItemKey, storedItemData } from './library.ts';
-import { collectionWrite, itemWrite, keyString, record, reject, WriteError } from './library-writer.ts';
+import { collectionWrite, itemWrite, keyString, record, reject, writeItemRecord, WriteError } from './library-writer.ts';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { currentIndex, webEntity } from './web-read.ts';
-import { ensureWebVersions, objectVersion, type WebKind, webVersion } from './web-versions.ts';
+import { ensureWebVersions, objectVersion, storedTagNames, type WebKind, webVersion } from './web-versions.ts';
 
 type Data = Record<string, unknown>;
 function checkedVersion(value: unknown): number | undefined {
@@ -186,13 +186,70 @@ function settingsWrite(db: DatabaseSync, key: string, method: string, input: unk
   return response(db, 204);
 }
 
+function deleteTags(db: DatabaseSync, names: unknown) {
+  if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== 'string' || !name.length)) {
+    reject(400, 'Specify the tag names to delete');
+  }
+  const requested = new Set<string>(names), encoded = JSON.stringify([...requested]);
+  const removed = new Set<string>(), now = new Date().toISOString();
+  for (const [table, column] of [['items', 'id'], ['web_file_data', 'key']]) {
+    const embedded = table === 'items';
+    const matches = db.prepare(`SELECT ${column} AS id FROM ${table} WHERE EXISTS (
+      SELECT 1 FROM (${storedTagNames('data', embedded)}) WHERE name IN (SELECT value FROM json_each(?)))`).all(encoded);
+    const read = db.prepare(`SELECT data FROM ${table} WHERE ${column}=?`);
+    for (const {id} of matches) {
+      const data = JSON.parse(String(read.get(id)!.data));
+      const notes = embedded && Array.isArray(data.notes) ? data.notes : [];
+      const annotations = embedded && Array.isArray(data.annotations) ? data.annotations : [];
+      const records = [data, ...notes, ...annotations];
+      for (const record of records) {
+        if (!Array.isArray(record?.tags)) continue;
+        const remaining = record.tags.filter((entry: unknown) => {
+          const name = typeof entry === 'string' ? entry : (entry as {tag?: string} | null)?.tag;
+          if (name === undefined || !requested.has(name)) return true;
+          removed.add(name);
+          return false;
+        });
+        if (remaining.length !== record.tags.length) {
+          record.tags = remaining;
+          record.dateModified = now;
+        }
+      }
+      if (embedded) writeItemRecord(db, String(id), data, now, false);
+      else db.prepare('INSERT INTO library_file_metadata_write VALUES(?,?)').run(id, JSON.stringify(data));
+    }
+  }
+
+  // A subsequent destination or note update in an open Connector session must
+  // not put a tag removed in the Web Library back on the captured item.
+  for (const [table, column] of [['connector_sessions', 'tags'], ['connector_items', 'added_tags']]) {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) continue;
+    db.prepare(`UPDATE ${table} SET ${column}=(SELECT json_group_array(value) FROM json_each(${column})
+      WHERE value NOT IN (SELECT value FROM json_each(?)))
+      WHERE EXISTS (SELECT 1 FROM json_each(${column}) WHERE value IN (SELECT value FROM json_each(?)))`).run(encoded, encoded);
+  }
+
+  const setting = db.prepare("SELECT data FROM web_settings WHERE key='tagColors'").get();
+  if (setting) {
+    const colors = JSON.parse(String(setting.data));
+    if (!Array.isArray(colors)) reject(409, 'The saved tag colors could not be read');
+    const remaining = colors.filter(color => !requested.has(color?.name));
+    if (remaining.length !== colors.length) {
+      settingsWrite(db, 'tagColors', remaining.length ? 'PUT' : 'DELETE', {value: remaining});
+    }
+  }
+  const tombstone = db.prepare("INSERT INTO web_deleted VALUES('tags',?,(SELECT batch FROM web_clock)) ON CONFLICT(kind,key) DO UPDATE SET version=excluded.version");
+  for (const name of removed) tombstone.run(name);
+  return response(db, 204);
+}
+
 export async function webWrite(
   req: Request,
   db: DatabaseSync,
   dataDir: string,
 ): Promise<Response | undefined> {
   const url = new URL(req.url);
-  const match = /^\/(items|collections|settings)(?:\/([\w.-]+))?\/?$/.exec(libraryRoute(db, url.pathname) ?? '');
+  const match = /^\/(items|collections|settings|tags)(?:\/([\w.-]+))?\/?$/.exec(libraryRoute(db, url.pathname) ?? '');
   if (!match || !['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) return;
   const [, resource, key] = match;
   ensureWebVersions(db);
@@ -202,7 +259,10 @@ export async function webWrite(
   }
   try {
     let data: unknown;
-    if (req.method !== 'DELETE') {
+    if (resource === 'tags' && (req.method !== 'DELETE' || key)) reject(405, 'Use DELETE on the library tags endpoint');
+    const literalTags = resource === 'tags' && !url.searchParams.has('tag')
+      && req.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json';
+    if (req.method !== 'DELETE' || literalTags) {
       if (!req.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
         reject(415, 'Send JSON');
       }
@@ -228,7 +288,14 @@ export async function webWrite(
       const base = webVersion(db);
       db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
       let result: Response;
-      if (resource === 'settings') {
+      if (resource === 'tags') {
+        condition(expected, base, true);
+        const clauses = url.searchParams.getAll('tag');
+        if (clauses.length > 1) reject(400, 'Specify one tag expression');
+        // Zotero v3 joins names with " || ". The Web Library sends a JSON array
+        // when a literal name contains that delimiter, so it cannot delete its neighbors.
+        result = deleteTags(db, clauses.length ? clauses[0].split(' || ') : data);
+      } else if (resource === 'settings') {
         if (!key || !['PUT', 'DELETE'].includes(req.method)) reject(405, 'Unsupported settings operation');
         result = settingsWrite(db, key, req.method, data, expected);
       } else {

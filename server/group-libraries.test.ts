@@ -113,7 +113,29 @@ test('group discovery, settings, files, range reads and upload capabilities stay
   assert.equal(done.status,204);
   assert.deepEqual(Buffer.from(await (await get('/groups/71/files/'+upload)).arrayBuffer()),bytes);
   assert.equal((await get('/groups/72/files/'+upload)).status,404);
+  const tag = 'Shared label', color = [{name:tag,color:'#123456'}];
+  for (const scope of ['users/1','groups/71','groups/72']) {
+    const url = '/zapi/'+scope+'/items/'+item;
+    const {version} = await (await get(url)).json();
+    assert.equal((await get(url,{method:'PATCH',headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(version)},
+      body:JSON.stringify({tags:[{tag}]})})).status,204);
+    assert.equal((await get('/zapi/'+scope+'/settings/tagColors',{method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({value:color})})).status,204);
+  }
+  async function deleteGroupTag(id: number) {
+    const url='/zapi/groups/'+id+'/tags';
+    const version=(await get(url)).headers.get('Last-Modified-Version')!;
+    return get(url+'?'+new URLSearchParams({tag}),{method:'DELETE',headers:{'If-Unmodified-Since-Version':version}});
+  }
+  assert.equal((await deleteGroupTag(71)).status,204);
+  assert.deepEqual((await (await get('/zapi/groups/71/items/'+item)).json()).data.tags,[]);
+  assert.equal((await get('/zapi/groups/71/settings/tagColors')).status,404);
   grant(account,false);
+  assert.equal((await deleteGroupTag(72)).status,403);
+  for (const scope of ['users/1','groups/72']) {
+    assert.deepEqual((await (await get('/zapi/'+scope+'/items/'+item)).json()).data.tags,[{tag}]);
+    assert.deepEqual((await (await get('/zapi/'+scope+'/settings/tagColors')).json()).value,color);
+  }
   assert.equal((await get('/groups/71/api/collections',format)).status,403);
   assert.equal((await get('/zapi/groups/71/items/'+item)).status,200);
   assert.equal((await (await get('/zapi/groups/71')).json()).data.libraryEditing,'none');
