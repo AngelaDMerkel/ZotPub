@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes } from 'node:crypto';
+import { randomZoteroKey } from './zotero-client.ts';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { currentIndex, withLibrarySnapshot } from './web-read.ts';
@@ -114,7 +114,6 @@ export function object(value: unknown): JsonObject {
 
 export function key(db: DatabaseSync, knownItemKeys?: ReadonlySet<string>) {
   ensureWebVersions(db);
-  const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
   const exists = db.prepare(`SELECT id FROM items WHERE id=? UNION ALL SELECT id FROM attachments WHERE id=?
     UNION ALL SELECT id FROM collections WHERE id=?
     UNION ALL SELECT key FROM web_deleted WHERE kind IN ('items','collections') AND key=?`);
@@ -124,7 +123,7 @@ export function key(db: DatabaseSync, knownItemKeys?: ReadonlySet<string>) {
         OR EXISTS (SELECT 1 FROM json_each(i.data,'$.annotations') a WHERE CASE WHEN a.type='object' THEN a.value->>'$.key' END=?))
     LIMIT 1`);
   for (;;) {
-    const id = Array.from(randomBytes(8), byte => alphabet[byte % alphabet.length]).join('');
+    const id = randomZoteroKey();
     if (!exists.get(id, id, id, id) && !knownItemKeys?.has(id) && !embedded?.get(id, id)) return id;
   }
 }

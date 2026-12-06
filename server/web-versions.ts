@@ -1,16 +1,30 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import { readFileSync } from 'node:fs';
+import { randomZoteroKey } from './zotero-client.ts';
 
 const writerSchema = readFileSync(new URL('./library-writer.sql', import.meta.url), 'utf8');
 
 export type WebKind = 'items' | 'collections';
 const initialized = new WeakSet<DatabaseSync>();
 
+// Read exact tag names from current tag objects and older string tags. Embedded
+// children on legacy item rows also own tags, including children without a key.
+export function storedTagNames(data: 'data' | 'NEW.data', embedded: boolean) {
+  const arrays = [`SELECT ${data}->'$.tags' AS tags`];
+  if (embedded) for (const field of ['notes', 'annotations']) {
+    arrays.push(`SELECT CASE WHEN child.type='object' THEN child.value->'$.tags' END
+      FROM json_each(${data}, '$.${field}') child`);
+  }
+  return `SELECT CASE t.type WHEN 'text' THEN t.value WHEN 'object' THEN t.value->>'$.tag' END AS name
+    FROM (${arrays.join(' UNION ALL ')}) lists, json_each(lists.tags) t WHERE json_type(lists.tags)='array'`;
+}
+
 export function ensureWebVersions(db: DatabaseSync) {
   if (initialized.has(db)) return;
   db.exec(`
     CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS zotpub_catalog_identity(id INTEGER PRIMARY KEY CHECK(id=1),localUserKey TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_clock(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, batch INTEGER);
     INSERT OR IGNORE INTO web_clock VALUES(1,1,NULL);
     CREATE TABLE IF NOT EXISTS web_versions(kind TEXT NOT NULL,key TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(kind,key));
@@ -76,6 +90,12 @@ export function ensureWebVersions(db: DatabaseSync) {
     );
     trigger('web_collection_data', op, mark('collections', 'new.key'));
     trigger('web_file_data', op, mark('items', 'new.key'));
+    for (const table of ['items', 'web_file_data']) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS web_restore_tags_${table}_${op} AFTER ${op} ON ${table}
+        WHEN EXISTS (SELECT 1 FROM web_deleted WHERE kind='tags') BEGIN
+        DELETE FROM web_deleted WHERE kind='tags' AND key IN (${storedTagNames('NEW.data', table === 'items')});
+        END;`);
+    }
     trigger('web_file_hashes', op, mark('items', 'new.item'));
     trigger('zotero_pdf_bundles', op, mark('items', 'new.id'));
     trigger('zotero_pdf_working', op, mark('items', 'new.id'));
@@ -99,6 +119,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     mark('items', 'old.item_id', 'EXISTS(SELECT 1 FROM items WHERE id=old.item_id)'),
   );
   db.exec(writerSchema);
+  db.prepare('INSERT OR IGNORE INTO zotpub_catalog_identity VALUES(1,?)').run(randomZoteroKey());
   initialized.add(db);
 }
 

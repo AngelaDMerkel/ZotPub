@@ -22,9 +22,13 @@ git submodule update --init --depth 1 --jobs 4
 git submodule update --init --recursive --depth 1 --jobs 4 modules/web-common
 git apply "$tools_dir/nas-web-library.patch" "$tools_dir/directory-import.patch" "$tools_dir/pdf-naming.patch" "$tools_dir/item-merge.patch" "$tools_dir/duplicates-filter.patch"
 git apply "$tools_dir/cloud-sync.patch"
+git apply "$tools_dir/item-actions.patch" "$tools_dir/tag-deletion.patch"
 cp -R "$tools_dir/icons/." src/static/icons/
 cp "$tools_dir/features/nas-http.js" src/js/component/nas-http.js
 cp "$tools_dir/features/snapshot-reader.js" src/js/common/nas-snapshot-reader.js
+cp "$tools_dir/features/identifiers.js" src/js/common/nas-identifiers.js
+ZOTERO_UTILITIES_PATH="$PWD/modules/web-common/modules/zotero-utilities/utilities.js" \
+    node --test "$tools_dir/tests/identifiers.test.mjs"
 for feature in library-import pdf-naming item-merge cloud-sync; do
     cp -R "$tools_dir/features/$feature" "src/js/component/nas-$feature"
 done

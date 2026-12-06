@@ -1,0 +1,222 @@
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -10,7 +10,7 @@
+ import columnProperties from '../../constants/column-properties';
+ import AddByIdentifier from './actions/add-by-identifier';
+ import { useCanRecognize, useCanReparent, useItemActionHandlers } from '../../hooks';
+-import { currentGoToSubscribeUrl, toggleSelectMode } from '../../actions';
++import { toggleSelectMode } from '../../actions';
+ import { MergeButton } from '../nas-item-merge';
+ import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
+ 
+@@ -47,10 +47,6 @@
+ 
+ 	const handleSelectModeToggle = useCallback(() => {
+ 		dispatch(toggleSelectMode());
+-	}, [dispatch]);
+-
+-	const handleSubscribeClick = useCallback(() => {
+-		dispatch(currentGoToSubscribeUrl());
+ 	}, [dispatch]);
+ 
+ 	return (
+@@ -103,14 +99,6 @@
+ 							<ImportAction />
+ 						</Fragment>
+ 					)}
+-					{!isEmbedded && (
+-						<Fragment>
+-							<DropdownItem divider />
+-							<DropdownItem onClick={handleSubscribeClick}>
+-								Subscribe To Feed
+-							</DropdownItem>
+-						</Fragment>
+-					)}
+ 				</DropdownMenu>
+ 			</Dropdown>
+ 			{!isSingleColumn && (
+--- a/src/js/component/item/actions/more-actions.jsx
++++ b/src/js/component/item/actions/more-actions.jsx
+@@ -3,7 +3,7 @@
+ import { useDispatch, useSelector } from 'react-redux';
+ 
+ import { getDOIURL } from '../../../utils';
+-import { currentGoToSubscribeUrl, pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
++import { pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
+ import { useItemActionHandlers, useItemsActions } from '../../../hooks';
+ import { READER_CONTENT_TYPES, READER_CONTENT_TYPES_HUMAN_READABLE } from '../../../constants/reader';
+ import { setModalFocusRestore } from '../../../common/modal-focus-restore';
+@@ -67,7 +67,7 @@
+ 	].map(group => group.filter(Boolean)).filter(group => group.length > 0);
+ };
+ 
+-const MoreActionsItems = ({ divider = false, leadingDivider = false, toggleRef }) => {
++const MoreActionsItems = ({ leadingDivider = false, toggleRef }) => {
+ 	const groups = useMoreActionsGroups(toggleRef);
+ 
+ 	if (groups.length === 0) {
+@@ -87,15 +87,14 @@
+ 					))}
+ 				</Fragment>
+ 			))}
+-			{divider && <DropdownItem divider />}
+ 		</Fragment>
+ 	);
+ }
+ 
+ const MoreActionsDropdownDesktop = memo(props => {
+ 	const { tabIndex, onFocusNext, onFocusPrev } = props;
+-	const dispatch = useDispatch();
+ 	const toggleRef = useRef(null);
++	const hasAnyAction = useMoreActionsGroups(toggleRef).length > 0;
+ 	const [isOpen, setIsOpen] = useState(false);
+ 
+ 	const handleToggleDropdown = useCallback(() => {
+@@ -114,10 +113,6 @@
+ 		}
+ 	}, [onFocusNext, onFocusPrev]);
+ 
+-	const handleSubscribeClick = useCallback(() => {
+-		dispatch(currentGoToSubscribeUrl());
+-	}, [dispatch]);
+-
+ 	return (
+ 		<Dropdown
+ 			isOpen={isOpen}
+@@ -126,6 +121,7 @@
+ 		>
+ 			<DropdownToggle
+ 				ref={toggleRef}
++				disabled={!hasAnyAction}
+ 				className="btn-icon dropdown-toggle"
+ 				onKeyDown={handleKeyDown}
+ 				tabIndex={tabIndex}
+@@ -137,12 +133,9 @@
+ 				// For performance reasons MoreActionsMenu is only mounted when "more actions" is
+ 				// open otherwise it would re-render every time item selection is changed adding
+ 				// unnecesary overhead
+-				isOpen && (
++				isOpen && hasAnyAction && (
+ 					<DropdownMenu>
+-						<MoreActionsItems divider toggleRef={toggleRef} />
+-						<DropdownItem onClick={handleSubscribeClick}>
+-							Subscribe To Feed
+-						</DropdownItem>
++						<MoreActionsItems toggleRef={toggleRef} />
+ 					</DropdownMenu>
+ 				)
+ 			}
+--- a/src/js/component/item/actions/export.jsx
++++ b/src/js/component/item/actions/export.jsx
+@@ -12,6 +12,7 @@
+ 	const dispatch = useDispatch();
+ 	const handleSelect = useCallback(async () => {
+ 		const exportData = await dispatch(currentExportItems(format.key));
++		if (!exportData) return;
+ 		const fileName = ['export-data', format.extension].filter(Boolean).join('.');
+ 		saveAs(exportData, fileName);
+ 	}, [dispatch, format]);
+--- a/src/js/component/modal/export.jsx
++++ b/src/js/component/modal/export.jsx
+@@ -36,8 +36,9 @@
+ 			dispatch(exportItems(itemKeys, libraryKey, format))
+ 		);
+ 
++		setIsBusy(false);
++		if (!exportData) return;
+ 		saveAs(exportData, fileName);
+-		setIsBusy(false);
+ 		dispatch(toggleModal(EXPORT, false));
+ 		dispatch(triggerSelectMode(false, true));
+ 	}, [collectionKey, dispatch, format, itemKeys, libraryKey]);
+--- a/src/js/actions/identifier.js
++++ b/src/js/actions/identifier.js
+@@ -2,6 +2,7 @@
+ import { getZotero } from 'web-common/zotero';
+ 
+ import { isLikeURL } from '../utils';
++import { lookupIdentifiers } from '../common/nas-identifiers';
+ import { pluralize } from '../common/format';
+ import { getTranslationMessage } from '../common/identifiers';
+ import { BEGIN_SEARCH_MULTIPLE_IDENTIFIERS, COMPLETE_SEARCH_MULTIPLE_IDENTIFIERS,
+@@ -18,32 +19,17 @@
+ 		const { config } = getState();
+ 		const { translateUrl } = config;
+ 
+-		let identifierIsUrl = false;
+-		let endpoint;
+-
+-		if(!shouldImport) {
+-			identifier = identifier.trim();
+-			const matchDOI = decodeURIComponent(identifier)
+-				.match(/^https?:\/\/doi.org\/(10(?:\.[0-9]{4,})?\/[^\s]*[^\s.,])$/);
+-			if(matchDOI) {
+-				identifier = matchDOI[1];
++		if (!shouldImport) {
++			const identifiers = lookupIdentifiers(identifier, getZotero().Utilities, isLikeURL);
++			if (!identifiers.length) {
++				dispatch(reportIdentifierNoResults('Enter a bibliographic identifier or a doi.org link.'));
++				return;
+ 			}
+-			identifierIsUrl = isLikeURL(identifier);
+-			if(!identifierIsUrl) {
+-				const identifierObjects = getZotero().Utilities.extractIdentifiers(identifier);
+-				if(identifierObjects.length === 0) {
+-					// invalid identifier, if we don't return, it will run search for a generic term like zbib
+-					dispatch(reportIdentifierNoResults());
+-					return;
+-				} else {
+-					return dispatch(currentAddMultipleTranslatedItems(identifierObjects.map(io => Object.values(io)[0])));
+-				}
+-			}
+-			endpoint = identifierIsUrl ? 'web' : 'search';
+-		} else {
+-			endpoint = 'import';
++			return dispatch(currentAddMultipleTranslatedItems(identifiers));
+ 		}
+ 
++		const identifierIsUrl = false;
++		const endpoint = 'import';
+ 		dispatch({ type: REQUEST_ADD_BY_IDENTIFIER, identifier, identifierIsUrl, import: shouldImport });
+ 
+ 		const outcome = await requestTranslation(`${translateUrl}/${endpoint}`, identifier);
+--- a/src/js/component/item/actions/add-by-identifier.jsx
++++ b/src/js/component/item/actions/add-by-identifier.jsx
+@@ -82,7 +82,7 @@
+ 
+ 		ev.preventDefault();
+ 		setIdentifier(pastedData);
+-		dispatch(searchIdentifier(pastedData, { shouldImport: true }));
++		dispatch(searchIdentifier(pastedData));
+ 	}, [dispatch]);
+ 
+ 	useEffect(() => {
+@@ -132,7 +132,7 @@
+ 			<PopoverDialog aria-label="Add By Identifier">
+ 				<PopoverHeader>
+ 					<label htmlFor={ `${id}-input` }>
+-						Enter a URL, ISBNs, DOIs, PMIDs, arXiv IDs, or ADS Bibcodes to add to your library:
++						Enter ISBNs, DOIs (including doi.org links), PMIDs, arXiv IDs, or ADS bibcodes:
+ 					</label>
+ 				</PopoverHeader>
+ 				<PopoverBody>
+--- a/src/js/component/modal/add-by-identifier.jsx
++++ b/src/js/component/modal/add-by-identifier.jsx
+@@ -83,7 +83,7 @@
+ 
+ 		ev.preventDefault();
+ 		setIdentifier(pastedData);
+-		dispatch(searchIdentifier(pastedData, { shouldImport: true }));
++		dispatch(searchIdentifier(pastedData));
+ 	}, [dispatch]);
+ 
+ 	useEffect(() => {
+@@ -151,7 +151,7 @@
+ 							onChange={ handleInputChange }
+ 							onCommit={ handleInputCommit }
+ 							onPaste={ handlePaste }
+-							placeholder="URL, ISBNs, DOIs, PMIDs, arXiv IDs, or ADS Bibcodes"
++							placeholder="ISBN, DOI, PMID, arXiv ID, or ADS bibcode"
+ 							ref={ inputEl }
+ 							tabIndex={ 0 }
+ 							value={ identifier }

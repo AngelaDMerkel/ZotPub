@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { WebKind } from './web-versions.ts';
 
@@ -39,6 +40,11 @@ export function syncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig | u
 
 export const validKey = (key: unknown): key is string =>
   typeof key === 'string' && /^[23456789ABCDEFGHIJKLMNPQRSTUVWXYZ]{8}$/.test(key);
+
+export function randomZoteroKey() {
+  const alphabet = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ';
+  return Array.from(randomBytes(8), byte => alphabet[byte % alphabet.length]).join('');
+}
 
 export class CloudError extends Error {
   status: number;

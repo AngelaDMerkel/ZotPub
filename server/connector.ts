@@ -534,7 +534,9 @@ function updateSession(db: DatabaseSync, data: Fields) {
     ) {
       throw new BadRequest('COLLECTION_NOT_FOUND');
     }
-    const requestedTags: string[] = data.tags === undefined ? JSON.parse(s.tags) : tags(data.tags);
+    const lastClientTags: string[] = JSON.parse(s.tags);
+    const requestedTags = data.tags === undefined ? lastClientTags : tags(data.tags);
+    const newlyRequested = new Set(requestedTags.filter(tag => !lastClientTags.includes(tag)));
     const note = data.note === undefined ? s.note : data.note;
     if (typeof note !== 'string') throw new BadRequest('INVALID_NOTE');
     const rows = db.prepare('SELECT * FROM connector_items WHERE session_id=?').all(id) as SavedItem[];
@@ -566,7 +568,11 @@ function updateSession(db: DatabaseSync, data: Fields) {
         !previous.has(String(tagName(tag))) || peerTags.has(String(tagName(tag)))
       );
       const retained = new Set(base.map(tagName));
-      const addedTags = requestedTags.filter((tag) => !retained.has(tag) || peerTags.has(tag));
+      // The popup resends all tags on note and destination edits. Only a new
+      // request or an existing ownership receipt can claim an assignment.
+      const addedTags = requestedTags.filter(tag =>
+        (newlyRequested.has(tag) || previous.has(tag)) && (!retained.has(tag) || peerTags.has(tag))
+      );
       if (previous.size || addedTags.length) item.tags = [...base, ...addedTags.filter(tag => !retained.has(tag)).map(tag => ({ tag }))];
       const nextNote = note === s.note ? row.added_note : note;
       const noteKey = nextNote === row.added_note ? row.added_note_key :

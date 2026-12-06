@@ -38,10 +38,21 @@ async function rejectedCreate(data) {
 }
 
 const collection = await create('collections', { name: 'Web API conformance' });
+const discardedTag = 'conformance-' + collection.key;
 const book = await create('items', {
   itemType: 'book', title: 'Field observations', collections: [collection.key],
   creators: [{ creatorType: 'author', firstName: 'Dana', lastName: 'Lee' }],
+  tags: [{tag: discardedTag, type: 1}, {tag:'Field notes'}],
 });
+const deleteTag = '/tags?' + new URLSearchParams({tag: discardedTag});
+await request('DELETE', deleteTag, undefined, 428);
+await request('DELETE', deleteTag, undefined, 412, ifVersion(book.version - 1));
+await request('DELETE', deleteTag, undefined, 204, ifVersion(book.version));
+const retagged = await request('GET', item(book.key));
+assert.deepEqual(retagged.data.tags, [{tag:'Field notes'}]);
+assert(retagged.version > book.version);
+assert((await request('GET','/deleted?since='+book.version)).tags.includes(discardedTag));
+
 const note = await create('items', { itemType: 'note', parentItem: book.key, note: '<p>Notebook</p>' });
 const pdf = await create('items', {
   itemType: 'attachment', linkMode: 'linked_file', parentItem: book.key,

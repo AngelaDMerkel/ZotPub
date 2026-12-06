@@ -1,0 +1,11 @@
+--- a/src/exportEndpoint.js
++++ b/src/exportEndpoint.js
+@@ -63,7 +63,7 @@
+ 			if (legacy) {
+ 				// SQL instead of ISO 8601
+ 				if (item.dateAdded) item.dateAdded = Zotero.Date.isoToSQL(item.dateAdded);
+-				if (item.dateModified) item.dateAdded = Zotero.Date.isoToSQL(item.dateModified);
++				if (item.dateModified) item.dateModified = Zotero.Date.isoToSQL(item.dateModified);
+ 				if (item.accessDate) item.accessDate = Zotero.Date.isoToSQL(item.accessDate);
+ 			}
+ 		}

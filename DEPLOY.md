@@ -1,6 +1,6 @@
 # Running the library
 
-The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service converts citation files for the Connector and Web Library. The library service owns a SQLite database and attachment files on the configured NAS bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. Optional account sync connects the NAS to zotero.org.
+The NAS runs Zotero's native Web Library and a single-user TypeScript service. A private Zotero translation service imports citation text and exports selected Web Library records. The library service owns a SQLite database and attachment files on the configured NAS bind mount. Chrome saves directly to that service. No Zotero account or desktop process is required. Optional account sync connects the NAS to zotero.org.
 
 ## Architecture
 
@@ -22,7 +22,7 @@ flowchart TB
     API <-->|Optional record and file sync| Cloud["zotero.org"]
 ```
 
-The Connector captures sources and the Web Library handles review and editing. The library service assigns keys, checks versions and coordinates transfers. The Desktop worker uses the same SQLite write operations during folder import. The private translator converts citation text and returns records to the caller. Only the library service is published by Compose.
+The Connector captures sources and the Web Library handles review and editing. The library service assigns keys, checks versions and coordinates transfers. The Desktop worker uses the same SQLite write operations during folder import. The private translator returns records for imported citations and formatted downloads for selected-item exports. Only the library service is published by Compose.
 
 My Library owns `library.sqlite` and `files/` at the mount root. Each imported group owns the corresponding paths under `groups/<groupID>/`. Each catalog records parentage, memberships, file locations and its own cloud sync checkpoint. The files on the mount are editable working copies. ZotPub assembles transfer archives as needed.
 
@@ -91,6 +91,8 @@ Copy the NAS’s full MagicDNS name from the Machines page in the Tailscale admi
 ## Pair Chrome
 
 Use the [Connector build and pairing instructions](connector/README.md). Pair it with the same base address and your library token. One NAS installation serves multiple browsers. In the library, make a collection, capture a paper with the Chrome toolbar, select the collection, and open the attachment through the native reader. The Web Library’s attachment action accepts ordinary local files up to 128 MiB per upload, including Office documents, HTML, media, archives and files without a recognized extension. Use the same token from `.env` when moving the installation or pairing another device. The unpaired extension build contains no credential.
+
+For a standalone attachment, **Create Parent Item** can look up bibliographic metadata from a DOI, ISBN, PubMed ID, arXiv ID, or ADS bibcode. The Web Library saves the parent in the current library and keeps the attachment key. **Manual Entry** is also available. The translator uses its outbound Compose network to contact public metadata providers with the identifier. The Compose service publishes no translator port. Personal lookups work without a Zotero account or sync API key.
 
 The library image uses `http://translation:1969` for citation-file imports. Docker resolves `translation` on the private Compose network. When running the Node server outside Docker, the default is `http://127.0.0.1:1969`. Set `TRANSLATION_SERVER_URL` in the library process environment to use another endpoint. The library sends the citation text to its `/import` endpoint and stores the translated records in the collection selected when the import started. The translation image preserves HTTP(S) attachment links from upstream translators as linked URLs.
 
@@ -224,4 +226,4 @@ For a Web Library update, change its revision in `native-ui/build.sh`, then rebu
 
 Use Node 24 for the TypeScript tests. `GET /health` checks service and database availability. `docker compose logs library` shows startup and server errors. Use `docker compose down` to stop the service. The configured host data directory persists across container recreation.
 
-This release supports My Library and separately authorized imported Zotero group libraries. The NAS implements the Web API operations used for library browsing, editing, collections, tags, notes, PDF annotations, local bibliographies, and managed attachments. Some commands exposed by the upstream frontend require other Zotero services, including identifier translation, advanced export formats, and cloud sharing. Each synced library has an independent cloud checkpoint. Desktop word-processor integration remains outside this release.
+This release supports My Library and separately authorized imported Zotero group libraries. The NAS implements the Web API operations used for library browsing, editing, collections, tags, notes, PDF annotations, local bibliographies, and managed attachments. Selected-item export supports the 16 formats in the Web Library menu for up to 100 records per request. File downloads and complete Desktop library exports use their own controls. Each synced library has an independent cloud checkpoint. Desktop word-processor integration remains outside this release.

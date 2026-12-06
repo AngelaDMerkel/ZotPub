@@ -348,6 +348,53 @@ test('Web Library file conversion uses the private translator and leaves writes 
   }
 });
 
+test('identifier lookup uses the private search endpoint and leaves item creation to the client', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-lookup-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const calls: {path: string; body: string; authorization?: string; key?: string | string[]; origin?: string}[] = [];
+  const result = [{key:'SAMPLE22', itemType:'book', title:'Sample book'}];
+  const translator = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString();
+    calls.push({path:req.url!, body, authorization:req.headers.authorization, key:req.headers['zotero-api-key'], origin:req.headers.origin});
+    if (body === 'missing') res.writeHead(501).end('No identifiers found');
+    else if (body === '10.2307/4486062') res.writeHead(501).end('No items returned from any translator');
+    else if (body === 'offline') res.writeHead(500).end('Provider unavailable');
+    else res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(body === 'malformed' ? [{}] : result));
+  });
+  translator.listen(0,'127.0.0.1');
+  await once(translator,'listening');
+  t.after(() => translator.close());
+  const port = (translator.address() as {port:number}).port;
+  const token = randomBytes(32).toString('hex');
+  const live = await start(root, token, '', '', {TRANSLATION_SERVER_URL:'http://127.0.0.1:'+port});
+  t.after(live.stop);
+  const authorization = 'Basic '+Buffer.from('library:'+token).toString('base64');
+  const headers = {authorization, origin:live.origin, 'Content-Type':'text/plain'};
+  const post = (body: string, h: Record<string,string> = headers) =>
+    fetch(live.origin+'/search', {method:'POST',headers:h,body});
+  assert.equal((await post('9780141439518', {'Content-Type':'text/plain'})).status,401);
+  assert.equal((await post('9780141439518', {...headers,origin:'https://elsewhere.example'})).status,403);
+  assert.equal((await post('9780141439518', {...headers,'Content-Type':'application/json'})).status,415);
+  assert.equal((await post('x'.repeat(4097))).status,413);
+  assert.equal((await post('  ')).status,400);
+  assert.equal(calls.length,0);
+  const found = await post('9780141439518');
+  assert.equal(found.status,200);
+  assert.deepEqual(await found.json(),result);
+  assert.deepEqual(calls,[{path:'/search?text=0',body:'9780141439518',authorization:undefined,key:undefined,origin:undefined}]);
+  assert.deepEqual(await (await post('arXiv:math.GT/0309136v2')).json(), result);
+  assert.equal(calls.at(-1)!.body, 'math/0309136');
+  const empty = await post('missing');
+  assert.equal(empty.status,200);
+  assert.deepEqual(await empty.json(),[]);
+  assert.equal((await post('10.2307/4486062')).status,503);
+  assert.equal((await post('offline')).status,502);
+  assert.equal((await post('malformed')).status,502);
+  assert.deepEqual(await (await fetch(live.origin+'/zapi/users/1/items',{headers:{authorization}})).json(),[]);
+});
+
 test('browser credentials can be changed independently of the Connector token', async () => {
   const root = mkdtempSync(join(tmpdir(), 'nas-browser-login-'));
   const token = randomBytes(32).toString('hex');
