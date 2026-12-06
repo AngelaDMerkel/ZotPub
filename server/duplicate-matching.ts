@@ -112,7 +112,9 @@ export function reviewConstraints(data: Fields) {
 }
 
 type Match = { key: string; constraints: string[]; mask: number };
-const cache = new WeakMap<Map<string, { data: Fields }>, Set<string>>();
+type Records = Map<string, { data: Fields }>;
+type Membership = { item: Match; buckets: Match[][] };
+const cache = new WeakMap<Records, { found: Set<string>; memberships: Map<string, Membership> }>();
 
 // Empty identifiers/edition fields are wildcards for review. Partition by which values
 // exist (at most 32 masks for a book); within two partitions, compatibility is equality
@@ -140,7 +142,7 @@ function markMatches(group: Match[], found: Set<string>) {
   }
 }
 
-export function nearDuplicateKeys(records: Map<string, { data: Fields }>) {
+function duplicateIndex(records: Records) {
   const cached = cache.get(records);
   if (cached) return cached;
   const found = new Set<string>(), groups = new Map<string, Match[]>();
@@ -160,6 +162,39 @@ export function nearDuplicateKeys(records: Map<string, { data: Fields }>) {
     for (const bucket of titleReviewBuckets(data)) group(bucket, item);
   }
   for (const bucket of groups.values()) markMatches(bucket, found);
-  cache.set(records, found);
-  return found;
+  // Most items have no matches. Retain only buckets that can be revisited by a selection.
+  const memberships = new Map<string, Membership>();
+  for (const bucket of groups.values()) {
+    if (bucket.length < 2) continue;
+    for (const item of bucket) {
+      if (!found.has(item.key)) continue;
+      const membership = memberships.get(item.key);
+      if (membership) membership.buckets.push(bucket);
+      else memberships.set(item.key, { item, buckets: [bucket] });
+    }
+  }
+  const index = { found, memberships };
+  cache.set(records, index);
+  return index;
+}
+
+export function nearDuplicateKeys(records: Records) {
+  return duplicateIndex(records).found;
+}
+
+// A record can match through several authors or identifiers. Only inspect its own
+// buckets so a third record cannot bridge two contradictory editions or DOIs.
+export function duplicateMatches(records: Records, key: string) {
+  const { found, memberships } = duplicateIndex(records);
+  const matches = new Set<string>();
+  if (!found.has(key)) return matches;
+  const { item, buckets } = memberships.get(key)!;
+  for (const bucket of buckets) {
+    for (const other of bucket) {
+      if (item.constraints.every((value, i) => !value || !other.constraints[i] || value === other.constraints[i])) {
+        matches.add(other.key);
+      }
+    }
+  }
+  return matches;
 }
