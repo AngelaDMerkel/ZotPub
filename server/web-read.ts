@@ -1,5 +1,6 @@
-import { localLibrary, libraryRoute, apiPrefix, filePrefix, libraryPage, type LocalLibrary } from './library-scope.ts';
+import { localLibrary, libraryRoute, apiPrefix, citationIdentity, filePrefix, libraryPage, type LocalLibrary } from './library-scope.ts';
 import type { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { existingManagedFile } from './managed-files.ts';
@@ -344,7 +345,7 @@ function ordered(items: Entity[], sort: string, direction: string) {
 }
 
 
-type ExportSelection = { format: string; items: Fields[]; version: number };
+type ExportSelection = { format: string; items: Fields[]; version: number; versionCoversIdentity: boolean };
 
 function read(req: Request, db: DatabaseSync, dataDir: string): Response | ExportSelection | undefined {
   if (!['GET', 'HEAD'].includes(req.method)) return;
@@ -548,11 +549,15 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | Expor
   if (exporting) {
     if (source.length !== wanted?.size) return error(409, 'A selected item is unavailable. Refresh the library and retry.');
     // Match the Data Server's export input: Web API item data plus its library-scoped URI.
-    const prefix = 'http://zotero.org' + apiPrefix(localLibrary(db)) + '/items/';
+    const {resolve, relation, versionCoversIdentity} = citationIdentity(db);
     const items = selected.map(({data, key, version}) => ({
-      creators: [], notes: [], attachments: [], seeAlso: [], ...data, key, version, uri: prefix + encodeURIComponent(key),
+      creators: [], notes: [], attachments: [], seeAlso: [], ...data, version, ...resolve('items', key),
+      ...(data.parentItem && {parentItem: resolve('items', data.parentItem).key}),
+      ...(data.collections && {collections: data.collections.map((id: string) => resolve('collections', id).key)}),
+      relations: Object.fromEntries(Object.entries(data.relations || {}).map(([predicate, values]) =>
+        [predicate, Array.isArray(values) ? values.map(relation) : relation(values)])),
     }));
-    return {format, items, version: revision};
+    return {format, items, version: revision, versionCoversIdentity};
   }
   if (format === 'versions') {
     return response(Object.fromEntries(selected.map((r) => [r.key, r.version])), revision, source.length);
@@ -572,12 +577,18 @@ export async function webRead(
   const snapshot = withLibrarySnapshot(db, () => read(req, db, dataDir));
   if (!snapshot) return;
   const result = snapshot instanceof Response ? snapshot : response(null, snapshot.version, snapshot.items.length);
+  if (!(snapshot instanceof Response)) {
+    const identities = snapshot.items.map(item => [item.uri, item.parentItem, item.collections, item.relations]);
+    const digest = createHash('sha256').update(JSON.stringify([snapshot.format, identities])).digest('base64url');
+    result.headers.set('ETag', 'W/"' + snapshot.version + '-' + digest + '"');
+  }
   const version = Number(result.headers.get('Last-Modified-Version'));
   const since = req.headers.get('If-Modified-Since-Version');
   const tags = req.headers.get('If-None-Match')?.split(',').map((value) => value.trim());
-  const unchanged = result.status === 200 &&
-    ((since !== null && /^\d+$/.test(since) && version <= Number(since)) ||
-      (tags && (tags.includes('*') || tags.includes(result.headers.get('ETag')!))));
+  const versionMatches = since !== null && /^\d+$/.test(since) && version <= Number(since);
+  const etagMatches = tags?.includes('*') || tags?.includes(result.headers.get('ETag')!);
+  const unchanged = result.status === 200 && (etagMatches ||
+    (versionMatches && (snapshot instanceof Response || (!tags && snapshot.versionCoversIdentity))));
   if (unchanged) return new Response(null, {status: 304, headers: result.headers});
   if (!(snapshot instanceof Response)) {
     // Translate the captured data after releasing the SQLite snapshot.

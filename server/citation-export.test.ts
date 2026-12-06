@@ -7,6 +7,57 @@ import { openLibrary } from './library.ts';
 import { webRead } from './web-read.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
+test('citation IDs follow the catalog through restart and use the paired library and mapped keys', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'zotpub-citation-id-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  let db = openLibrary(root);
+  t.after(() => db.close());
+  ensureWebVersions(db);
+  const local = 'legacy-item', child = 'NATT2222', cloud = 'REFERR22';
+  const own = 'http://zotero.org/users/1/items/' + local;
+  const foreign = 'http://www.zotero.org/users/1/items/' + local;
+  const insert = db.prepare("INSERT INTO items(id,data,updated) VALUES(?,?,'2025-01-01')");
+  insert.run(local, JSON.stringify({itemType:'book', title:'Parent', relations:{'dc:relation':[foreign]}}));
+  insert.run(child, JSON.stringify({itemType:'note',parentItem:local,note:'Child',relations:{'dc:relation':[own]}}));
+  t.mock.method(globalThis, 'fetch', async (_url: URL, init: RequestInit) =>
+    new Response(String(init.body), {headers:{'Content-Type':'application/json'}}));
+  const exported = async (key: string) => {
+    const response = await webRead(new Request('http://nas/users/1/items?format=csljson&itemKey='+key), db, root);
+    assert.equal(response!.status,200);
+    return (await response!.json())[0];
+  };
+  const standalone = (await exported(local)).uri;
+  assert.match(standalone, /^http:\/\/zotero\.org\/users\/local\/[A-Z2-9]{8}\/items\/legacy-item$/);
+  assert.deepEqual((await exported(child)).relations['dc:relation'], [standalone]);
+  db.close();
+  db = openLibrary(root);
+  assert.equal((await exported(local)).uri, standalone);
+  db.exec("CREATE TABLE zotero_sync_state(id INTEGER PRIMARY KEY,account INTEGER,approved INTEGER);" +
+    "INSERT INTO zotero_sync_state VALUES(1,42,0);" +
+    "CREATE TABLE zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT,PRIMARY KEY(kind,source),UNIQUE(kind,desktop));" +
+    "CREATE TABLE zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote));");
+  db.prepare("INSERT INTO zotero_desktop_keys VALUES('items',?,?)").run(local,'RESERV22');
+  db.prepare("INSERT INTO zotero_desktop_keys VALUES('items',?,?)").run(child,cloud);
+  db.prepare("INSERT INTO zotero_sync_bindings VALUES('items',?,?)").run(local,cloud);
+  assert.equal((await exported(local)).uri, standalone);
+  const request = 'http://nas/users/1/items?format=csljson&itemKey='+local;
+  const before = await webRead(new Request(request),db,root);
+  const validators = {'If-None-Match':before!.headers.get('etag')!, 'If-Modified-Since-Version':before!.headers.get('last-modified-version')!};
+  db.exec('UPDATE zotero_sync_state SET approved=1');
+  const after = await webRead(new Request(request,{headers:validators}),db,root);
+  assert.equal(after!.status,200);
+  assert.equal((await webRead(new Request(request,{headers:{'If-None-Match':after!.headers.get('etag')!}}),db,root))!.status,304);
+  const parent = await exported(local), note = await exported(child);
+  assert.equal(parent.uri, 'http://zotero.org/users/42/items/' + cloud);
+  assert.equal(parent.key,cloud);
+  assert.deepEqual(parent.relations['dc:relation'],[foreign.replace('www.','')]);
+  assert.equal(note.parentItem, cloud);
+  assert.deepEqual(note.relations['dc:relation'], [parent.uri]);
+  assert.equal(note.uri, standalone.replace(local,child)); // displaced reservation belongs to the parent
+  db.prepare("UPDATE zotero_desktop_keys SET desktop=? WHERE source=?").run('CHILDD22',child);
+  assert.equal((await exported(child)).uri, 'http://zotero.org/users/42/items/CHILDD22');
+});
+
 test('selected exports keep group scope, full selections, and the native error/retry contract', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'zotpub-selection-'));
   const db = openLibrary(dir);
@@ -14,7 +65,7 @@ test('selected exports keep group scope, full selections, and the native error/r
   db.exec("CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY, name TEXT); INSERT INTO zotpub_library_scope VALUES(72,'Field team')");
   ensureWebVersions(db);
   const put = db.prepare("INSERT INTO items(id,data,updated) VALUES(?,?,'2025-01-01')");
-  const keys = Array.from({length: 100}, (_, i) => 'BOOK' + String(i).padStart(4, '0'));
+  const keys = Array.from({length: 100}, (_, i) => 'PAPER2' + String.fromCharCode(65 + Math.floor(i / 10), 65 + i % 10));
   for (const key of keys) put.run(key, JSON.stringify({itemType: 'book', title: key}));
   put.run('OMITTED2', JSON.stringify({itemType: 'book', title: 'Other record'}));
   put.run('TRASHED2', JSON.stringify({itemType: 'book', title: 'Trashed record', deleted: 1}));
@@ -47,6 +98,10 @@ test('selected exports keep group scope, full selections, and the native error/r
   assert.equal((await read('format=bibtex&itemKey=TRASHED2'))!.status, 409);
   assert.equal(await webRead(new Request('http://nas/users/1/items?' + full), db, dir), undefined);
   assert.equal(translator.mock.callCount(), 1);
+  db.exec('CREATE TABLE zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote))');
+  db.prepare("INSERT INTO zotero_sync_bindings VALUES('items',?,?)").run(keys[0], 'GROUPR22');
+  assert.equal((await read(full))!.status,200);
+  assert.ok(payload.some(item => item.uri === 'http://zotero.org/groups/72/items/GROUPR22'));
   const trashed = (await read('format=bibtex&itemKey=TRASHED2&includeTrashed=1', 'HEAD'))!;
   assert.equal(trashed.status, 200);
   assert.equal(await trashed.text(), '');
