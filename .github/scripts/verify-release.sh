@@ -2,6 +2,7 @@
 set -euo pipefail
 
 : "${LIBRARY_IMAGE:?Set the built library image}" "${TRANSLATION_IMAGE:?Set the built translation image}"
+bash .github/scripts/verify-sync-secret.sh
 translator=
 library=
 data=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zotpub-release-data.XXXXXXXX")
