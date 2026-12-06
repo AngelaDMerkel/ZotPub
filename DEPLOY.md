@@ -161,6 +161,10 @@ ZotPub compares stable object keys and the last acknowledged versions. Independe
 
 When zotero.org merges two sources, ZotPub uses the merge history to find the surviving reference. Notes and attachments move under that reference, and highlights stay with their PDF. If both PDFs were edited, the survivor can hold both editions. Notes that were only in unpublished NAS Trash stay there. Trashing a restored source later keeps its children with it. If the online history identifies several possible survivors or the retired source has conflicting NAS citation edits, ZotPub preserves the local edition separately.
 
+If two libraries merged the same records and chose opposite survivors, ZotPub keeps the online key when the surviving editions agree. Conflicting editions stay on their respective sides for review. The sync status identifies both keys so you can save any distinct material and reconcile the two editions. A staged Web Library upload can finish before sync retires its attachment.
+
+An explicit attachment replacement can move highlights and owned citation links to the surviving file. ZotPub checks the document version and the available local file receipts. A metadata-only peer can use the previously observed PDF or EPUB checksum. If the edition is uncertain and the NAS has no file to preserve, sync holds the affected records for review. Links to other libraries retain their original targets.
+
 Similar references with distinct identities can sync as separate items. Use **Duplicates** or **Merge Source Records** in the Web Library to combine them. The strict automatic merge setting remains optional. A NAS merge syncs the surviving reference, children, replacement history and retired reference’s Trash state. An intentional conflict copy is protected from automatic consolidation. A package update that omits a registered companion cannot silently remove it. See [Restoring missing working files](#restoring-missing-working-files).
 
 ### Restoring missing working files

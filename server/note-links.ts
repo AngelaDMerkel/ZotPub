@@ -1,4 +1,5 @@
-import { localLibrary } from './library-scope.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { localLibrary, type LocalLibrary } from './library-scope.ts';
 import { createHash } from 'node:crypto';
 import { RequestError } from './library.ts';
 import type { DatabaseSync } from 'node:sqlite';
@@ -59,6 +60,111 @@ function alignBits(saved: Anchored, blocks: string[]) {
     if (remaining.size === 1) return bits.map(x => x === '?' ? [...remaining][0] : x).join('');
   }
   return bits.join('');
+}
+
+// Keep bare keys inside encoded annotation provenance in the same library as
+// their attachment URI. Both key translation and merge redirects use this path.
+export function mapNoteMarkup(note: string, translate: (text: string, onOwner?: (own: boolean) => void) => string,
+  mapKey: (key: string) => string, groupID?: number): string {
+  const remap = (value: any): any => {
+    if (typeof value === 'string') return translate(value);
+    if (Array.isArray(value)) return value.map(remap);
+    if (!value || typeof value !== 'object') return value;
+    const mapped: Record<string, any> = { ...value };
+    let own = !Object.hasOwn(value, 'attachmentURI');
+    for (const [field, v] of Object.entries(value)) {
+      if (field === 'attachmentURI' && typeof v === 'string') {
+        mapped[field] = translate(v, (local) => {
+          own = local;
+        });
+      } else mapped[field] = remap(v);
+    }
+    if (own) {
+      for (const field of ['attachmentKey', 'annotationKey']) {
+        if (typeof mapped[field] === 'string') mapped[field] = mapKey(mapped[field]);
+      }
+    }
+    return mapped;
+  };
+  let result = '', end = 0;
+  for (const match of note.matchAll(/(data-(?:annotation|citation|citation-items)=)(["'])(.*?)\2/gi)) {
+    result += translate(note.slice(end, match.index));
+    end = match.index + match[0].length;
+    let value;
+    try {
+      value = JSON.parse(decodeURIComponent(match[3]));
+    } catch {
+      result += translate(match[0]);
+      continue;
+    }
+    const mapped = remap(value);
+    result += isDeepStrictEqual(value, mapped)
+      ? match[0]
+      : match[1] + match[2] + encodeURIComponent(JSON.stringify(mapped)).replaceAll("'", '%27') +
+        match[2];
+  }
+  return (result + translate(note.slice(end)))
+    .replace(
+      /(zotero:\/\/open-pdf\/library\/items\/[\w-]+\?[^"'<>\s]*?\bannotation=)([\w-]+)/gi,
+      (whole: string, a: string, k: string) => groupID ? whole : a + mapKey(k),
+    ).replace(
+      /(zotero:\/\/open-pdf\/groups\/(\d+)\/items\/[\w-]+\?[^"'< >\s]*?\bannotation=)([\w-]+)/gi,
+      (whole: string, prefix: string, group: string, id: string) =>
+        Number(group) === groupID ? prefix + mapKey(id) : whole,
+    ).replace(
+      /(data-attachment-key=["'])([\w-]+)(["'])/gi,
+      (_m: string, a: string, k: string, b: string) => a + mapKey(k) + b,
+    );
+}
+
+type LinkScope = Pick<LocalLibrary, 'id' | 'type'>;
+export function redirectNote(note: string, lookup: (key: string) => string | undefined, scope: LinkScope,
+  flags?: Flag[], source?: string) {
+  let index = 0;
+  return mapNoteMarkup(note, (text, onOwner) => {
+    if (scope.type === 'group') {
+      const links = /(\b(?:https?:\/\/(?:www\.)?zotero\.org|zotero:\/\/(?:select|open-pdf))\/groups\/(\d+)\/items\/|\b(?:https?%3a%2f%2f(?:www\.)?zotero\.org|zotero%3a%2f%2f(?:select|open-pdf))%2fgroups%2f(\d+)%2fitems%2f)([A-Za-z0-9_-]+)/gi;
+      return text.replace(links, (whole, prefix, plain, encoded, key) => {
+        const own = Number(plain ?? encoded) === scope.id;
+        onOwner?.(own);
+        return own ? prefix + (lookup(key) ?? key) : whole;
+      });
+    }
+    return text.replace(itemURI, (whole, prefix, user, encoded, key) => {
+      const owner = user || encoded?.replace(/%2f/gi, '/');
+      const own = owner ? (flags ? flags[index++] : owner === String(scope.id)) : true;
+      onOwner?.(!!own);
+      if (own === false) return whole;
+      const target = lookup(key);
+      if (target && own === null) throw new RequestError(409, 'Cannot identify the edited citation to ' + key + '.');
+      if (!own || !target) return whole;
+      if (owner) prefix = prefix.replace(/(\/users\/|%2fusers%2f).+(\/items\/|%2fitems%2f)$/i,
+        (_match: string, users: string, items: string) => users + scope.id + items);
+      return prefix + target;
+    });
+  }, key => lookup(key) ?? key, scope.type === 'group' ? scope.id : undefined);
+}
+
+// Only dc:relation is redirected. dc:replaces records historical identities.
+export function redirectRelated(data: Record<string, any>, owner: string, prefix: string,
+  lookup: (key: string) => string | undefined, survivor: boolean) {
+  const related = data.relations?.['dc:relation'];
+  if (!related) return false;
+  const urls = Array.isArray(related) ? related : [related];
+  let changed = false;
+  const next = new Set<string>();
+  for (const uri of urls) {
+    const canonical = typeof uri === 'string' ? uri.replace(/^https:/, 'http:') : '';
+    const key = canonical.startsWith(prefix) ? canonical.slice(prefix.length) : '';
+    const target = key && lookup(key);
+    if (target || survivor && key === owner) changed = true;
+    if (target !== owner && !(survivor && key === owner)) next.add(target ? prefix + target : uri);
+  }
+  if (!changed) return false;
+  data.relations = { ...data.relations };
+  if (next.size) data.relations['dc:relation'] = next.size === 1 ? [...next][0] : [...next];
+  else delete data.relations['dc:relation'];
+  return true;
 }
 
 export class NoteLinks {
@@ -136,27 +242,11 @@ export class NoteLinks {
 
   redirect(data: Record<string, any>, redirects: Map<string, string>, source: string) {
     if (typeof data.note !== 'string') return false;
-    const scope = localLibrary(this.db);
-    if (scope.type === 'group') {
-      const original: string = data.note;
-      const links = /(\b(?:https?:\/\/(?:www\.)?zotero\.org|zotero:\/\/(?:select|open-pdf))\/groups\/(\d+)\/items\/|\b(?:https?%3a%2f%2f(?:www\.)?zotero\.org|zotero%3a%2f%2f(?:select|open-pdf))%2fgroups%2f(\d+)%2fitems%2f)([A-Za-z0-9_-]+)/gi;
-      data.note = original.replace(links, (whole, prefix, plain, encoded, item) =>
-        Number(plain ?? encoded) === scope.id && redirects.has(item) ? prefix + redirects.get(item) : whole);
-      return data.note !== original;
-    }
-    const original = data.note, flags = this.flags(source, original);
-    let index = 0;
-    data.note = original.replace(itemURI, (uri: string, prefix: string, user: string, encoded: string, key: string) => {
-      const local = user || encoded ? flags[index++] : true;
-      const target = redirects.get(key);
-      if (target && local === null) throw new RequestError(409, 'Cannot identify the edited citation to ' + key + '.');
-      if (!local || !target) return uri;
-      prefix = prefix.replace(/(\/users\/|%2fusers%2f).+(\/items\/|%2fitems%2f)$/i,
-        (_match: string, users: string, items: string) => users + '1' + items);
-      return prefix + target;
-    });
+    const original = data.note, scope = localLibrary(this.db);
+    const flags = scope.type === 'user' ? this.flags(source, original) : undefined;
+    data.note = redirectNote(original, key => redirects.get(key), scope, flags, source);
     if (original === data.note) return false;
-    this.save(source, data.note, flags);
+    if (flags) this.save(source, data.note, flags);
     return true;
   }
 }

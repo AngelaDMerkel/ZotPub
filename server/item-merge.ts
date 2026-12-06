@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
-import { NoteLinks } from './note-links.ts';
+import { NoteLinks, redirectRelated } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { compatibleAttachmentGroups, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, checkSourceUploads, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
@@ -156,28 +156,9 @@ function promoteChildren(db: DatabaseSync, source: Source, keep: string) {
   bindPromotedNotes(db, source.key, notes);
 }
 
-// Zotero stores Related links on both items. Only rewrite canonical links in
-// this personal library. Replacement history and external URIs retain their meaning.
-function redirectRelated(db: DatabaseSync, data: Data, owner: string, replacements: Map<string, string>, survivors: Set<string>) {
-  const related = data.relations?.['dc:relation'];
-  if (!related) return false;
-  const urls = Array.isArray(related) ? related : [related];
-  const self = canonical(db, owner), secureSelf = self.replace('http:', 'https:');
-  if (!urls.some(url => replacements.has(url) || (survivors.has(owner) && (url === self || url === secureSelf)))) return false;
-  const next = [...new Set(urls.map(url => replacements.get(url) ?? url))]
-    .filter(url => url !== self && url !== secureSelf);
-  if (next.length) data.relations['dc:relation'] = next.length === 1 ? next[0] : next;
-  else delete data.relations['dc:relation'];
-  return true;
-}
-
 function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: string, links: NoteLinks) {
-  const replacements = new Map<string, string>();
-  const survivors = new Set(redirects.values());
-  for (const [from, to] of redirects) {
-    replacements.set(canonical(db, from), canonical(db, to));
-    replacements.set(canonical(db, from).replace('http:', 'https:'), canonical(db, to));
-  }
+  const prefix = canonical(db, ''), survivors = new Set(redirects.values());
+  const lookup = (id: string) => redirects.get(id);
   for (const [table, id] of [['items', 'id'], ['web_file_data', 'key']]) {
     const update = db.prepare(table === 'items'
       ? 'UPDATE items SET data=?,version=version+1,updated=? WHERE id=?'
@@ -186,7 +167,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
     const rows = db.prepare(`SELECT ${id} AS key,data,${updated} AS updated FROM ${table} WHERE instr(data,'"dc:relation"')>0 OR instr(data,'"note"')>0 ORDER BY rowid`).iterate();
     for (const row of rows) {
       const data = JSON.parse(String(row.data));
-      let changed = redirectRelated(db, data, String(row.key), replacements, survivors);
+      let changed = redirectRelated(data, String(row.key), prefix, lookup, survivors.has(String(row.key)));
       const originalNote = data.note;
       if (links.redirect(data, redirects, String(row.key))) {
         if (table === 'items' && data.itemType === 'note') rewriteConnectorNote(db, String(row.key), originalNote, data.note);
@@ -200,7 +181,7 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
             if (table === 'items' && children === data.notes) rewriteConnectorNote(db, String(row.key), previous, child.note, child.key || null);
             changed = true;
           }
-          if (child?.key && redirectRelated(db, child, child.key, replacements, survivors)) changed = true;
+          if (child?.key && redirectRelated(child, child.key, prefix, lookup, survivors.has(child.key))) changed = true;
         }
       }
       if (changed) {

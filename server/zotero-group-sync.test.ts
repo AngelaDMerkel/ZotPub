@@ -118,3 +118,33 @@ test('group sync isolates metadata, file URLs, relations, key mappings, read-onl
   await assert.rejects(client.identify(), /no longer has access/);
   await assert.rejects(client.request('/items', { method: 'POST', body: '[]' }), /does not grant/);
 });
+
+test('a group merge redirects its own note links and ignores another group claiming the same key', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'group-merge-')), db = openLibrary(root), f = fixture();
+  const old = 'AAAA2222', keep = 'BBBB2222', other = 'CCCC2222', note = 'DDDD2222';
+  const uri = (group: number, key: string) => 'http://zotero.org/groups/' + group + '/items/' + key;
+  const foreign = uri(20, old);
+  db.exec("CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY,name TEXT NOT NULL); INSERT INTO zotpub_library_scope VALUES(19,'Research group')");
+  const svc = createZoteroSync(db,root,{apiKey:'fixture',groupID:19,files:false},
+    {fetcher:f.fetcher, confirmGroupOnFirstSync:true})!;
+  t.after(async () => { await svc.close(); db.close(); rmSync(root,{recursive:true,force:true}); });
+  f.cloud.save(old,{itemType:'book',title:'Old'});
+  svc.enable(true);
+  await svc.settle();
+  assert.equal(svc.status.phase,'Up to date',svc.status.detail);
+  const write = await webWrite(new Request('http://local/groups/19/items', { method:'POST',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify([{version:0,key:note,itemType:'note',
+      parentItem:old,note:uri(19,old)+' '+foreign,relations:{'dc:relation':[uri(19,old),foreign]}}]) }), db,root);
+  assert.deepEqual((await write!.json()).failed,{});
+  f.cloud.save(keep,{itemType:'book',title:'Keeper',relations:{'dc:replaces':uri(19,old)}});
+  f.cloud.save(other,{itemType:'book',title:'Independent',relations:{'dc:replaces':foreign}});
+  f.cloud.remove(old);
+  svc.run();
+  await svc.settle();
+  assert.equal(svc.status.phase,'Up to date',svc.status.detail);
+  const saved = f.cloud.items.get(note)!.data;
+  assert.equal(saved.parentItem,keep);
+  assert.equal(saved.note,uri(19,keep)+' '+foreign);
+  assert.deepEqual(new Set(saved.relations['dc:relation']),new Set([uri(19,keep),foreign]));
+  assert.equal(webEntity(db,'items',note)!.data.note,saved.note);
+});

@@ -2,9 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey } from './library.ts';
 import { collectionWrite, itemWrite } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
-import { changes, same, type SyncKeys } from './zotero-data.ts';
+import { changes, fingerprint, project, same, type SyncKeys } from './zotero-data.ts';
 import { replacements } from './zotero-merge-history.ts';
-import { fingerprint, type Entry } from './zotero-plan.ts';
+import type { Entry } from './zotero-plan.ts';
 
 export function rememberAnnotationEdits(db: DatabaseSync, keys: SyncKeys, entries: Entry[]) {
   const save = db.prepare('INSERT OR IGNORE INTO zotero_sync_local_annotations VALUES(?,?)');
@@ -45,7 +45,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
       const previous = receipt.get(e.kind, e.id, fingerprint(side, data));
       if (previous) copy = String(previous.copy);
     }
-    if (!copy && mergeFrom) {
+    if (!copy && side === 'local' && data.itemType === 'attachment') {
       const pending = db.prepare(`SELECT r.signature,f.sibling FROM zotero_sync_attachment_forks f
         JOIN zotero_sync_conflict_copies r ON r.kind='items' AND r.original=f.source AND r.copy=f.sibling
         WHERE f.source=?`).get(e.id);
@@ -53,9 +53,27 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
         // A previous release could have signed with an intermediate keeper.
         // Reuse those bytes only for an exact metadata match modulo that move.
         const parents = replacements(keys.remote.items.get(data.parentItem)?.data, keys.itemPrefix(true));
-        const staged = index.items.get(String(pending.sibling))?.data.parentItem;
-        if (staged) parents.add(keys.cloud('items', staged));
-        if ([...parents].some(parentItem => fingerprint(side, { ...data, parentItem }) === pending.signature)) {
+        // A local merge can reparent this attachment before the cloud sees
+        // any replacement link. The reservation predates that parent change.
+        for (const parent of [e.base?.local?.parentItem, e.base?.remote?.parentItem, e.remote?.parentItem]) {
+          if (parent) parents.add(parent);
+        }
+        const sibling = String(pending.sibling), staged = index.items.get(sibling)?.data;
+        if (staged?.parentItem) parents.add(keys.cloud('items', staged.parentItem));
+        // A local merge also rewrites the reserved sibling's owned citations.
+        // Compare the current staged edition, discounting only the Related Item
+        // link we added to identify its original.
+        let ambiguous = false;
+        const stagedData = staged && project('items', keys.convert(staged, sibling, true, 'items', () => { ambiguous = true; }));
+        const originalURI = keys.itemPrefix(true) + e.key;
+        if (stagedData?.relations?.['dc:relation'] && !data.relations?.['dc:relation']?.includes(originalURI)) {
+          const related = stagedData.relations['dc:relation'].filter((uri: string) => uri !== originalURI);
+          if (related.length) stagedData.relations['dc:relation'] = related;
+          else delete stagedData.relations['dc:relation'];
+          if (!Object.keys(stagedData.relations).length) delete stagedData.relations;
+        }
+        if ((!ambiguous && same(stagedData, data)) ||
+            [...parents].some(parentItem => fingerprint(side, { ...data, parentItem }) === pending.signature)) {
           copy = String(pending.sibling);
         } else {
           // Finish the pending byte copy before reserving a different edition

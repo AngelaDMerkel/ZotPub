@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { currentIndex, schema } from './web-read.ts';
-import { NoteLinks } from './note-links.ts';
+import { mapNoteMarkup, NoteLinks } from './note-links.ts';
 import { type Fields, type RemoteLibrary, validKey } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';
+
+export function fingerprint(...values: unknown[]) {
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
 
 export const kinds = ['collections', 'items'] as const;
 export type Data = Fields | null;
@@ -308,58 +312,8 @@ export class SyncKeys {
       );
     }
     if (typeof data.note === 'string') {
-      // Consume ownership receipts in note order, including links inside encoded
-      // provenance. A bare annotation key belongs to the library of its attachment.
-      const remap = (value: any): any => {
-        if (typeof value === 'string') return translate(value, true);
-        if (Array.isArray(value)) return value.map(remap);
-        if (!value || typeof value !== 'object') return value;
-        const mapped: Fields = { ...value };
-        let own = !Object.hasOwn(value, 'attachmentURI');
-        for (const [field, v] of Object.entries(value)) {
-          if (field === 'attachmentURI' && typeof v === 'string') {
-            mapped[field] = translate(v, true, (local) => {
-              own = local;
-            });
-          } else mapped[field] = remap(v);
-        }
-        if (own) {
-          for (const field of ['attachmentKey', 'annotationKey']) {
-            if (typeof mapped[field] === 'string') mapped[field] = key('items', mapped[field]);
-          }
-        }
-        return mapped;
-      };
-      const note = data.note;
-      let result = '', end = 0;
-      for (const match of note.matchAll(/(data-(?:annotation|citation|citation-items)=)(["'])(.*?)\2/gi)) {
-        result += translate(note.slice(end, match.index), true);
-        end = match.index + match[0].length;
-        let value;
-        try {
-          value = JSON.parse(decodeURIComponent(match[3]));
-        } catch {
-          result += translate(match[0], true);
-          continue;
-        }
-        const mapped = remap(value);
-        result += same(value, mapped)
-          ? match[0]
-          : match[1] + match[2] + encodeURIComponent(JSON.stringify(mapped)).replaceAll("'", '%27') +
-            match[2];
-      }
-      data.note = (result + translate(note.slice(end), true))
-        .replace(
-          /(zotero:\/\/open-pdf\/library\/items\/[\w-]+\?[^"'<>\s]*?\bannotation=)([\w-]+)/gi,
-          (whole: string, a: string, k: string) => this.groupID ? whole : a + key('items', k),
-        ).replace(
-          /(zotero:\/\/open-pdf\/groups\/(\d+)\/items\/[\w-]+\?[^"'< >\s]*?\bannotation=)([\w-]+)/gi,
-          (whole: string, prefix: string, group: string, id: string) =>
-            Number(group) === this.groupID ? prefix + key('items', id) : whole,
-        ).replace(
-          /(data-attachment-key=["'])([\w-]+)(["'])/gi,
-          (_m: string, a: string, k: string, b: string) => a + key('items', k) + b,
-        );
+      data.note = mapNoteMarkup(data.note, (text, onOwner) => translate(text, true, onOwner),
+        id => key('items', id), this.groupID);
     }
     return data;
   }
