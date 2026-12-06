@@ -71,6 +71,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
     }
     const data = keys.convert(part.data, e.id, false, e.kind);
     if (part.side === 'local') {
+      if (part.stagingParent) data.parentItem = keys.local('items', part.stagingParent);
       if (data.parentItem) data.parentItem = copies.get('items/' + data.parentItem) || data.parentItem;
       if (data.parentCollection) data.parentCollection = copies.get('collections/' + data.parentCollection) || data.parentCollection;
     }
