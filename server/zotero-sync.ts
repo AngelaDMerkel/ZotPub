@@ -1,7 +1,7 @@
 import { activeAttachment, hasVerifiedFileReceipts, PreservedFileCopies } from './zotero-files.ts';
 import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { rewriteConnectorNote } from './connector.ts';
-import { observeMergeHistory, replacements } from './zotero-merge-history.ts';
+import { matchesKeeper, observeMergeHistory, replacements } from './zotero-merge-history.ts';
 import { estimateTransfers } from './zotero-transfer-review.ts';
 import { migrateRelationOwners, prepareLegacyChildren } from './zotero-legacy.ts';
 import { type Entry, label, plan, recordConflicts, rejectionRevision } from './zotero-plan.ts';
@@ -107,6 +107,7 @@ function tables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,PRIMARY KEY(source,annotation));
     CREATE TABLE IF NOT EXISTS zotero_sync_merge_history(source TEXT,keeper TEXT,state TEXT NOT NULL,PRIMARY KEY(source,keeper));
+    CREATE TABLE IF NOT EXISTS zotero_sync_retired_sources(key TEXT PRIMARY KEY,itemType TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_merge_storage(source TEXT,keeper TEXT,md5 TEXT NOT NULL,PRIMARY KEY(source,keeper),
       FOREIGN KEY(source,keeper) REFERENCES zotero_sync_merge_history(source,keeper) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS zotero_sync_kept_parents(child TEXT,source TEXT,keeper TEXT,PRIMARY KEY(child,source,keeper),
@@ -234,7 +235,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         transaction(db, () => {
           checkOwner();
           db.exec(
-            'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_merge_history; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings; DELETE FROM zotero_sync_checkpoint',
+            'DELETE FROM zotero_sync_cache; DELETE FROM zotero_sync_merge_history; DELETE FROM zotero_sync_retired_sources; DELETE FROM zotero_sync_conflicts; DELETE FROM zotero_sync_bindings; DELETE FROM zotero_sync_checkpoint',
           );
           db.prepare('INSERT OR REPLACE INTO zotero_sync_cache_owner VALUES(1,?)').run(client.userID);
         });
@@ -443,7 +444,15 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           label('collections', k)
         )
           .concat(d?.parentItem ? [label('items', d.parentItem)] : [])
-          .concat(e.awaitingKeeper ? [label('items', e.awaitingKeeper.key)] : []);
+          .concat((e.keeperChecks || []).map(check => label('items', check.key)));
+      }
+      function verifyKeepers(e: Entry) {
+        for (const check of e.keeperChecks || []) {
+          const keeper = remote.items.get(check.key);
+          if (!keeper || !matchesKeeper(check, project('items', keeper.data))) {
+            throw new LocalSyncChange('Refreshing the acknowledged merge survivor.');
+          }
+        }
       }
       function rejectEntry(e: Entry, error: CloudError) {
         e.conflict = error.message;
@@ -480,13 +489,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           issues.push(e);
           continue;
         }
-        if (e.awaitingKeeper) {
-          const keeper = remote.items.get(e.awaitingKeeper.key);
-          const actual = keeper && project('items', keeper.data);
-          if (!actual || !e.awaitingKeeper.fields.every(field => field === 'dateAdded' || same(actual[field], e.local?.[field]))) {
-            throw new LocalSyncChange('Refreshing the acknowledged merge survivor.');
-          }
-        }
+        verifyKeepers(e);
         const { kind, key, id } = e;
         let nas = e.next, online = e.next, returned = e.row;
         // Retain recoverable items and file bytes when the other side emptied its trash.
@@ -516,6 +519,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
               ) {
                 break;
               }
+              verifyKeepers(next);
               if (next.verifyMergeFile && !next.verifyMergeFile()) throw new LocalSyncChange('The merged file edition changed.');
               sending.set(next.key, next);
               payload.push({
@@ -620,6 +624,9 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
               }
               db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
             }
+            if (e.retiredSourceType && (!nas || nas.deleted) && (!returned || returned.data.deleted)) {
+              db.prepare('INSERT OR REPLACE INTO zotero_sync_retired_sources VALUES(?,?)').run(key, e.retiredSourceType);
+            }
             if (e.keptMerges) {
               const save = db.prepare('INSERT OR IGNORE INTO zotero_sync_kept_parents VALUES(?,?,?)');
               for (const [source, keeper] of e.keptMerges) save.run(key, source, keeper);
@@ -654,6 +661,10 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         checkLocal();
         recordConflicts(db, entries);
       });
+      if (entries.some(e => !e.conflict && e.deferredLinks?.some(check => {
+        const keeper = remote.items.get(check.key);
+        return !held.has(label('items', check.key)) && keeper && matchesKeeper(check, project('items', keeper.data));
+      }))) throw new LocalSyncChange('Applying citations to the acknowledged merge survivors.');
       retryFileCleanup(db, dir);
       await options.afterWrite?.();
       checkLocal();
@@ -681,6 +692,12 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         });
       }
       await options.afterWrite?.();
+      if (client.filesEnabled && entries.some(e => e.waitingForFile)) {
+        const receipt = db.prepare('SELECT version FROM zotero_sync_files WHERE key=?');
+        if (entries.some(e => e.waitingForFile && receipt.get(e.waitingForFile.key)?.version === e.waitingForFile.version)) {
+          throw new LocalSyncChange('Using the verified replacement file edition.');
+        }
+      }
       const last = new Date().toISOString();
       transaction(db, () => {
         checkLocal();
@@ -698,7 +715,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         last,
       };
       observed = localVersion;
-      if (!client.filesEnabled && entries.every(entry => entry.conflict && !entry.conflict.startsWith('Waiting for the Web Library upload'))) {
+      if (!client.filesEnabled && entries.every(entry => entry.conflict && !entry.recheckFiles)) {
         settled = {
           remote: version,
           readOnly,

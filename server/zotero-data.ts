@@ -95,6 +95,17 @@ export class LocalSyncChange extends Error {
 
 export type Baseline = { local: Data; remote: Data };
 export type Decision = { data: Data; conflict?: string };
+// Independent source merges may add overlapping replacement histories to a
+// single keeper. Accept the superset only when neither side removed a link.
+function encompassingHistory(left: Fields | undefined, right: Fields | undefined, a?: Fields, b?: Fields) {
+  if (!left || !right) return;
+  const { 'dc:replaces': l, ...lr } = left, { 'dc:replaces': r, ...rr } = right;
+  if (!Array.isArray(l) || !Array.isArray(r) || !same(lr, rr)) return;
+  const contains = (set: string[], subset: string[]) => subset.every(uri => set.includes(uri));
+  if (!contains(l, a?.['dc:replaces'] || []) || !contains(r, b?.['dc:replaces'] || [])) return;
+  if (contains(l, r)) return left;
+  if (contains(r, l)) return right;
+}
 export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: 'local' | 'remote'): Decision {
   if (same(local, remote)) return { data: local };
   if (!base && (!local || !remote)) return { data: local || remote };
@@ -129,6 +140,10 @@ export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: '
       value = [...new Set([...ls, ...rs])].filter((v) => !prior.has(v) || ls.has(v) && rs.has(v)).sort().map(
         (v) => JSON.parse(String(v)),
       );
+    } else if (key === 'relations' && local.itemType === remote.itemType && local.itemType) {
+      value = encompassingHistory(l, r, a, b);
+      if (!value && prefer) value = prefer === 'local' ? l : r;
+      else if (!value) conflicts.push(key);
     } else if (prefer) value = prefer === 'local' ? l : r;
     else conflicts.push(key);
     if (!empty(value)) data[key] = value;

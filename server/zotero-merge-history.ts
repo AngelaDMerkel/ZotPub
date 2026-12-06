@@ -17,6 +17,11 @@ export function replacements(record: Fields | undefined, prefix: string) {
 // Keep these observations with the coherent cloud snapshot. Per-item write
 // receipts can advance at different times when sync is interrupted.
 export function observeMergeHistory(db: DatabaseSync, prefix: string, prior: RemoteLibrary, remote: RemoteLibrary) {
+  const forget = db.prepare('DELETE FROM zotero_sync_retired_sources WHERE key=?');
+  for (const row of db.prepare('SELECT key FROM zotero_sync_retired_sources').all()) {
+    const current = remote.items.get(String(row.key));
+    if (current && !current.data.deleted) forget.run(row.key);
+  }
   const existing = new Map(db.prepare('SELECT * FROM zotero_sync_merge_history').all().map(
     row => [row.source + '/' + row.keeper, row],
   ));
@@ -32,8 +37,18 @@ export function observeMergeHistory(db: DatabaseSync, prefix: string, prior: Rem
       existing.delete(tag);
       const current = remote.items.get(source), previous = prior.items.get(source);
       let state = saved?.state || 'new';
-      if (current && !current.data.deleted || previous && !previous.data.deleted &&
-          replacements(prior.items.get(keeper)?.data, prefix).has(source)) state = 'restored';
+      const priorClaim = replacements(prior.items.get(keeper)?.data, prefix).has(source);
+      if (current && !current.data.deleted) {
+        // An established library can see a new replacement claim one batch
+        // before the old key is retired. Both live on first observation of a
+        // library, or a key returning after retirement, is historical evidence.
+        if (!saved && previous && !previous.data.deleted && !priorClaim) state = 'publishing';
+        else if (state !== 'publishing') state = 'restored';
+      } else if (state === 'publishing') {
+        state = 'new';
+      } else if (previous && !previous.data.deleted && priorClaim) {
+        state = 'restored';
+      }
       if (state !== saved?.state) save.run(source, keeper, state);
       // Preserve the predecessor's previously observed storage version even
       // when the same cloud snapshot removes its record. Metadata-only peers
@@ -65,12 +80,33 @@ export function opposingEdition(data: Fields, peer: string, prefix: string) {
   return fields;
 }
 
+export type KeeperCheck = { key: string; expected: Fields };
+
+export function matchesKeeper(check: KeeperCheck, data: Fields | null | undefined) {
+  return !!data && !data.deleted && Object.keys(check.expected).every(field => same(check.expected[field], data[field]));
+}
+
+// A donor's local edits may retire only when they survive the keeper's own
+// three-way reconciliation. Wait for its cloud acknowledgement when necessary.
+export function keeperEditCheck(key: string, fields: string[], donor: Fields, local: Fields | undefined,
+  online: Fields, baseline: Baseline | undefined): KeeperCheck | false | undefined {
+  if (!fields.length) return;
+  const check = { key, expected:Object.fromEntries(fields.map(field => [field, donor[field]])) };
+  const final = reconcile(local || null, online, baseline);
+  if (final.conflict || !matchesKeeper(check, final.data)) return false;
+  if (!matchesKeeper(check, online)) return check;
+}
+
 export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary,
   local: Map<string, Fields>, bases: Map<string, Baseline>, retired: Set<string>) {
   const cloudRetired = new Map<string, Set<string>>(), unpublished = new Set<string>();
+  const confirmedTypes = new Map(db.prepare('SELECT * FROM zotero_sync_retired_sources').all().map(
+    row => [String(row.key), String(row.itemType)],
+  ));
   const classify = db.prepare('UPDATE zotero_sync_merge_history SET state=? WHERE source=? AND keeper=?');
   for (const row of db.prepare('SELECT * FROM zotero_sync_merge_history').all()) {
     const old = String(row.source), keep = String(row.keeper);
+    if (row.state === 'publishing') continue;
     if (row.state === 'restored') {
       // A previously observed live key may disappear before the first sync is
       // confirmed. Keep that evidence of deletion without redirecting children.
@@ -81,9 +117,13 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
     }
     const source = local.get(old);
     let state = row.state;
-    if (source && (state === 'new' || state === 'unpublished' && !source.deleted)) {
-      state = source.deleted && !bases.get('items/' + old)?.remote ? 'unpublished' : 'retired';
-      classify.run(state, old, keep);
+    if (source) {
+      const base = bases.get('items/' + old);
+      if (source.deleted && !base?.local && !base?.remote) state = 'unpublished';
+      else if (state === 'new' || state === 'unpublished' && !source.deleted) {
+        state = source.deleted && !base?.remote && !confirmedTypes.has(old) ? 'unpublished' : 'retired';
+      }
+      if (state !== row.state) classify.run(state, old, keep);
     }
     if (state === 'unpublished') unpublished.add(old);
     const claims = cloudRetired.get(old) || new Set<string>();
@@ -95,10 +135,17 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
   const survivors = new Map<string, string>();
   const opposedFiles = new Map<string, string>();
   const restoreKeepers = new Set<string>(), held = new Map<string, string>();
-  const awaitingKeeper = new Map<string, { key: string; fields: string[] }>();
-  const heldKeeper = db.prepare(`SELECT 1 FROM zotero_sync_conflicts WHERE kind='items' AND key=?
-    UNION ALL SELECT 1 FROM zotero_sync_rejections WHERE kind='items' AND key=? LIMIT 1`);
+  const awaitingKeeper = new Map<string, KeeperCheck>();
   const deletedOnNAS = db.prepare("SELECT 1 FROM web_deleted WHERE kind='items' AND key=?");
+  const localClaims = new Map<string, Set<string>>(), prefix = keys.itemPrefix(true);
+  if (cloudRetired.size) for (const [key, data] of local) {
+    if (!isSource(data)) continue;
+    for (const old of replacements(data, prefix)) {
+      const claims = localClaims.get(old) || new Set<string>();
+      claims.add(key);
+      localClaims.set(old, claims);
+    }
+  }
   for (const [old, claims] of cloudRetired) {
     if (claims.size > 1 && isSource(local.get(old) || {}) &&
         [...claims].some(keep => replacements(local.get(old), keys.itemPrefix(true)).has(keep))) {
@@ -110,7 +157,27 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
     const predecessor = remote.items.get(old)?.data;
     const keeper = remote.items.get(keep)!.data;
     const source = local.get(old), localKeeper = local.get(keep);
-    const prefix = keys.itemPrefix(true);
+    if (isSource(keeper) && (!predecessor || predecessor.deleted)) {
+      // Different peers can also merge overlapping (rather than identical)
+      // pairs. Neither independently chosen survivor may be retired while
+      // the two libraries still disagree about the end of that chain.
+      const competing = new Set<string>();
+      if (!localKeeper || localKeeper.deleted) {
+        for (const other of localClaims.get(keep) || []) {
+          if (other !== old && !localClaims.get(old)?.has(other)) competing.add(other);
+        }
+      }
+      if (!source || source.deleted) {
+        for (const other of localClaims.get(old) || []) {
+          if (other !== keep && !replacements(keeper, prefix).has(other) && !localClaims.get(keep)?.has(other)) competing.add(other);
+        }
+      }
+      if (competing.size) {
+        const reason = 'Opposing merges: reconcile the overlapping source histories for ' + [old,keep,...competing].join(', ') + '.';
+        for (const key of [old,keep,...competing]) held.set(key, reason);
+        continue;
+      }
+    }
     // A restored, active NAS record can have historical claims against it.
     // A reciprocal conflict requires a retired local keeper, or the keeper
     // already restored from this online merge during an interrupted run.
@@ -133,7 +200,7 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
       if (compatible) {
         restoreKeepers.add(keep);
         survivors.set(old, keep);
-        awaitingKeeper.set(old, { key:keep, fields:[] });
+        awaitingKeeper.set(old, { key:keep, expected:{} });
       } else {
         const reason = 'Opposing merges: reconcile the NAS edition ' + old + ' with the online edition ' + keep +
           ' before syncing these records.';
@@ -142,8 +209,9 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
       }
       continue;
     }
+    const oldType = (source || predecessor || bases.get('items/' + old)?.local)?.itemType || confirmedTypes.get(old);
     if (predecessor && !predecessor.deleted || !isSource(keeper) ||
-        (source || predecessor)?.itemType !== keeper.itemType) continue;
+        oldType !== keeper.itemType) continue;
     const keeperBase = bases.get('items/' + keep);
     if (localKeeper) {
       if (!isSource(localKeeper) || localKeeper.itemType !== keeper.itemType) continue;
@@ -155,16 +223,11 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
       const fields = baseline ? Object.keys(changes(baseline, source)) : Object.keys(source);
       const matches = (record: Fields | null) => record &&
         fields.every(field => field === 'dateAdded' || same(source[field], record[field]));
-      const online = project('items', keeper);
-      const final = reconcile(localKeeper || null, online, keeperBase);
-      // A matching first-sync tombstone identifies an unchanged predecessor.
-      // Otherwise its edits must survive the keeper's actual reconciliation.
       if (baseline || !predecessor || !matches(project('items', predecessor))) {
-        if (final.conflict || !matches(final.data)) continue;
-        if (!matches(online)) {
-          if (heldKeeper.get(keep, keep)) continue;
-          awaitingKeeper.set(old, { key: keep, fields });
-        }
+        const check = keeperEditCheck(keep, fields.filter(field => field !== 'dateAdded'), source, localKeeper,
+          project('items', keeper), keeperBase);
+        if (check === false) continue;
+        if (check) awaitingKeeper.set(old, check);
       }
     }
     survivors.set(old, keep);

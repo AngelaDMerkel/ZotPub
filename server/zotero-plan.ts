@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
-import { replacements, sourceMergeTargets } from './zotero-merge-history.ts';
+import { replacements, sourceMergeTargets, type KeeperCheck } from './zotero-merge-history.ts';
 import { planMergeAttachments } from './zotero-merge-attachments.ts';
 import { redirectNote, redirectRelated } from './note-links.ts';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
@@ -29,7 +29,11 @@ export type Entry = {
   mergeTarget?: string;
   watchedUploads?: string[];
   verifyMergeFile?: () => boolean;
-  awaitingKeeper?: { key: string; fields: string[] };
+  keeperChecks?: KeeperCheck[];
+  deferredLinks?: KeeperCheck[];
+  waitingForFile?: { key: string; version: number };
+  retiredSourceType?: string;
+  recheckFiles?: boolean;
   keptMerges?: [source: string, keeper: string][];
   redirectedNote?: boolean;
   counterpart?: { data: Fields; side: 'local' | 'remote'; mergeFrom?: string; stagingParent?: string };
@@ -189,8 +193,21 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
   }
   const targets = sourceMergeTargets(db, keys, remote, local.items, bases, retired);
   const { cloudRetired, survivors, unpublished, awaitingKeeper, restoreKeepers, held } = targets;
-  const { removedParentsWithEdits, retiredWithLocalEdits, editedFiles, watchedUploads, proofs, fileReceipt } =
+  const sourceKeys = new Set(survivors.keys());
+  const { removedParentsWithEdits, retiredWithLocalEdits, editedFiles, watchedUploads, proofs, fileHolds, waitingForFile, fileReceipt } =
     planMergeAttachments(db, dir, keys, remote, local.items, bases, targets, filesEnabled);
+  // Citation links can form cycles. Publish the prerequisite records and their
+  // structural parents first, then rewrite links that needed those writes.
+  const publishing = new Set<string>();
+  for (const { key } of awaitingKeeper.values()) {
+    for (const parent of [(id: string) => local.items.get(id)?.parentItem, (id: string) => remote.items.get(id)?.data.parentItem]) {
+      const seen = new Set<string>();
+      for (let id = key; id && !seen.has(id); id = parent(id)) {
+        seen.add(id);
+        publishing.add(id);
+      }
+    }
+  }
   const keptParents = new Set(db.prepare('SELECT * FROM zotero_sync_kept_parents').all().map(
     row => [row.child, row.source, row.keeper].join('/'),
   ));
@@ -233,7 +250,10 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       const seen = new Set<string>();
       let parent: string | undefined = key;
       while (parent && !seen.has(parent)) {
-        if (held.has(parent)) return parent === key ? held.get(parent) : 'Waiting for items/' + parent;
+        if (held.has(parent)) return {
+          conflict: parent === key ? held.get(parent)! : 'Waiting for items/' + parent,
+          recheckFiles: fileHolds.has(parent),
+        };
         seen.add(parent);
         parent = side === local.items ? local.items.get(parent)?.parentItem : remote.items.get(parent)?.data.parentItem;
       }
@@ -267,16 +287,21 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       const tag = label(kind, key), base = bases.get(tag);
       const hold = kind === 'items' && mergeHold(key);
       if (hold) {
-        entries.set(tag, { kind, key, id, local:l, remote:r, next:r, row, base, conflict:hold });
+        entries.set(tag, { kind, key, id, local:l, remote:r, next:r, row, base, waitingForFile:waitingForFile.get(key), ...hold });
         continue;
       }
       const mergeParent = kind === 'items' ? targetParent(key, l) || targetParent(key, r) : undefined;
-      const linkSources = new Set<string>();
+      const linkSources = new Set<string>(), deferred = new Set<KeeperCheck>();
       function rewriteLinks(data: Data): Data {
         if (kind !== 'items' || !data || data.deleted || !survivors.size || !(data.note || data.relations?.['dc:relation'])) return data;
         const lookup = (old: string) => {
           const keep = survivors.get(old);
           if (keep && !held.has(old) && !held.has(keep) && !keptParents.has([key, old, keep].join('/'))) {
+            const check = awaitingKeeper.get(old);
+            if (check && Object.keys(check.expected).length && check.key !== key && publishing.has(key)) {
+              deferred.add(check);
+              return;
+            }
             linkSources.add(old);
             return keep;
           }
@@ -288,7 +313,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       }
       const linkedLocal = rewriteLinks(l), linkedRemote = rewriteLinks(r);
       const changedLinks = linkedLocal !== l || linkedRemote !== r;
-      const reviewItem = kind === 'items' && (changedLinks || mergeParent || ambiguousNotes.has(id) ||
+      const reviewItem = kind === 'items' && (deferred.size || changedLinks || mergeParent || ambiguousNotes.has(id) ||
         editedFiles.has(key) || removedParentsWithEdits.has(key));
       if (base && !reviewItem && same(base.local, l) && same(base.remote, r)) continue;
       if (!r && l?.deleted && (!base || !base.remote && base.local?.deleted)) continue; // Never publish previously unlinked trash.
@@ -373,10 +398,17 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
       }
       if (!base && l && r && l.itemType !== r.itemType) reason = 'Same key has different item types';
       const rejection = rejections.get(tag);
-      const mergeTarget = mergeParent && decision.data?.parentItem === mergeParent ? mergeParent : undefined;
-      const rejected = rejection && (rejection.signature === rejectionRevision(l, r, row?.version, mergeTarget) ||
-        // Rejections recorded before destinations were stored can still be resolved.
-        mergeTarget && rejection.signature === rejectionRevision(l, r, row?.version));
+      const parentTarget = mergeParent && decision.data?.parentItem === mergeParent ? mergeParent : undefined;
+      const linkTargets = [...linkSources].sort().map(old => [old, survivors.get(old)]);
+      const mergeTarget = linkTargets.length ? fingerprint(parentTarget, linkTargets) : parentTarget;
+      const revision = rejectionRevision(l, r, row?.version, mergeTarget);
+      const legacyRejection = rejection && mergeTarget && (
+        rejection.signature === rejectionRevision(l, r, row?.version) ||
+        parentTarget && rejection.signature === rejectionRevision(l, r, row?.version, parentTarget));
+      const rejected = rejection && (rejection.signature === revision || legacyRejection);
+      if (legacyRejection && rejection.signature !== revision) {
+        db.prepare('UPDATE zotero_sync_rejections SET signature=? WHERE kind=? AND key=?').run(revision, kind, key);
+      }
       if (rejected) reason = String(rejection.reason);
       else if (rejection) db.prepare('DELETE FROM zotero_sync_rejections WHERE kind=? AND key=?').run(kind, key);
       const entry: Entry = {
@@ -394,7 +426,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         remoteStorage,
         mergeTarget,
         watchedUploads: kind === 'items' ? watchedUploads.get(key) : undefined,
-        awaitingKeeper: kind === 'items' ? awaitingKeeper.get(key) : undefined,
+        retiredSourceType: kind === 'items' && sourceKeys.has(key) ? (l || r || base?.local)?.itemType : undefined,
         base,
       };
       if (reason?.startsWith('Possible duplicate')) {
@@ -443,6 +475,16 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
         }
       }
       if (copy) copy.data = rewriteLinks(copy.data)!;
+      if (kind === 'items' && awaitingKeeper.size) {
+        const prerequisites = new Set([key, ...linkSources]);
+        if (mergeParent) {
+          if (l?.parentItem) prerequisites.add(l.parentItem);
+          if (r?.parentItem) prerequisites.add(r.parentItem);
+        }
+        const checks = [...prerequisites].flatMap(old => awaitingKeeper.get(old) || []);
+        entry.keeperChecks = checks.filter(check => check.key !== key);
+      }
+      if (deferred.size) entry.deferredLinks = [...deferred];
       entry.redirectedNote = typeof l?.note === 'string' && linkedLocal?.note !== l.note;
       if (kind === 'items' && proofs.size) {
         const checks = [...new Set([key, l?.parentItem, r?.parentItem, ...linkSources])].flatMap(k => proofs.get(k) || []);
@@ -522,7 +564,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
     visiting.add(tag);
     const d = e.next;
     const deps: [WebKind, string][] = [];
-    if (e.awaitingKeeper) deps.push(['items', e.awaitingKeeper.key]);
+    for (const check of e.keeperChecks || []) deps.push(['items', check.key]);
     if (d?.parentItem) deps.push(['items', d.parentItem]);
     if (d?.parentCollection) deps.push(['collections', d.parentCollection]);
     for (const c of d?.collections || []) deps.push(['collections', c]);

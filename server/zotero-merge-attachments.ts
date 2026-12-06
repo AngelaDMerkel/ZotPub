@@ -6,7 +6,7 @@ import { currentIndex } from './web-read.ts';
 import type { Fields, RemoteLibrary } from './zotero-client.ts';
 import { type Baseline, changes, fingerprint, project, reconcile, same, type SyncKeys } from './zotero-data.ts';
 import { activeAttachment, isStoredAttachment } from './zotero-files.ts';
-import { opposingEdition, type sourceMergeTargets } from './zotero-merge-history.ts';
+import { keeperEditCheck, opposingEdition, type sourceMergeTargets } from './zotero-merge-history.ts';
 
 // Add verified attachment destinations to the source merge plan. Keep evidence
 // for local editions, pending uploads and the final pre-publication checks.
@@ -27,6 +27,12 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
     row => [row.source + '/' + row.keeper, String(row.md5)],
   ));
   const proofs = new Map<string, () => boolean>();
+  const fileHolds = new Set<string>();
+  const waitingForFile = new Map<string, { key: string; version: number }>();
+  function holdFile(key: string, reason: string) {
+    fileHolds.add(key);
+    if (!held.has(key)) held.set(key, reason);
+  }
   function fileEdition(key: string) {
     const id = keys.local('items', key), file = index.files.get(id);
     if (!file) return;
@@ -56,7 +62,7 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
           local.get(keep)?.deleted || held.has(keep)) continue;
       const uploadIds = [keys.local('items', old), keys.local('items', keep)];
       if (hasPendingFileWrites(db, uploadIds)) {
-        held.set(old, 'Waiting for the Web Library upload on a merged attachment');
+        holdFile(old, 'Waiting for the Web Library upload on a merged attachment');
         continue;
       }
       const target = project('items', row.data);
@@ -67,8 +73,11 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
       if (opposing) {
         if (!same(opposingEdition({ ...source, parentItem:parent }, keep, keys.itemPrefix(true)),
             opposingEdition(target, old, keys.itemPrefix(true)))) continue;
-      } else if (changed.some(field => !['dateAdded','parentItem','deleted'].includes(field) &&
-          !same(source[field],target[field]))) continue;
+      }
+      const check = opposing ? undefined : keeperEditCheck(keep,
+        changed.filter(field => !['dateAdded','parentItem','deleted'].includes(field)),
+        source, local.get(keep), target, bases.get('items/' + keep));
+      if (check === false) continue;
 
       const to = fileEdition(keep), hash = row.data.md5;
       const agreed = from?.receipt?.md5 || sourceHashes.get(old + '/' + keep);
@@ -78,14 +87,24 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
       // or tree receipts, including the current online destination revision.
       const document = ['application/pdf','application/epub+zip'].includes(source.contentType) &&
         (!from || from.receipt?.format === 'plain') && (!to || to.receipt?.format === 'plain');
-      if (!document && !(from?.receipt && to?.receipt && from.receipt.format === to.receipt.format &&
-          from.receipt.sha === to.receipt.sha && to.receipt.version === row.version)) continue;
       if (from && to && from.receipt?.sha !== to.receipt?.sha) continue;
+      if (!document) {
+        if (!from?.receipt || !to?.receipt || from.receipt.format !== to.receipt.format) continue;
+        if (to.receipt.version !== row.version) {
+          // A metadata-only merge increments the keeper version too. Let the
+          // file worker verify its full package before choosing a counterpart.
+          if (filesEnabled) {
+            holdFile(old, 'Waiting for the replacement file edition on ' + keep);
+            waitingForFile.set(old, { key:keep, version:row.version });
+          }
+          continue;
+        }
+      }
       if (opposing) {
         if (from && !to && !filesEnabled) continue;
         restoreKeepers.add(keep);
-        awaitingKeeper.set(old, { key:keep, fields:[] });
-      }
+        awaitingKeeper.set(old, { key:keep, expected:{} });
+      } else if (check) awaitingKeeper.set(old, check);
       survivors.set(old, keep);
       proofs.set(old, () => !hasPendingFileWrites(db, uploadIds) && (!from || from.current()) && (!to || to.current()));
     }
@@ -121,7 +140,7 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
           const watch = watchedUploads.get(owner) || [];
           watch.push(id);
           watchedUploads.set(owner, watch);
-          if (pending) held.set(owner, 'Waiting for the Web Library upload on ' + key);
+          if (pending) holdFile(owner, 'Waiting for the Web Library upload on ' + key);
         }
       }
     }
@@ -138,11 +157,11 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
   }
   attachmentTargets();
   for (const [old, keep] of opposedFiles) {
-    if (survivors.get(old) === keep) continue;
+    if (survivors.get(old) === keep || waitingForFile.has(old)) continue;
     const reason = 'Opposing merges: verify the NAS attachment ' + old + ' and the online attachment ' + keep +
       ' before retiring their sources.';
     for (const key of [old, keep, local.get(old)?.parentItem, remote.items.get(keep)?.data.parentItem]) {
-      if (key && !held.has(key)) held.set(key, reason);
+      if (key) holdFile(key, reason);
     }
   }
   for (const [key, data] of local) {
@@ -215,9 +234,9 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
       // with which to preserve the locally edited tree.
     }
     const reason = 'Cannot verify the replacement file for ' + key + '. Restore the NAS edition or assign its highlights to the correct file.';
-    held.set(key, reason);
-    if (survivors.has(source!.parentItem) && !held.has(source!.parentItem)) held.set(source!.parentItem, reason);
+    holdFile(key, reason);
+    if (survivors.has(source!.parentItem)) holdFile(source!.parentItem, reason);
   }
-  return { removedParentsWithEdits, retiredWithLocalEdits, editedFiles, watchedUploads, proofs,
+  return { removedParentsWithEdits, retiredWithLocalEdits, editedFiles, watchedUploads, proofs, fileHolds, waitingForFile,
     fileReceipt: (id: string, key: string) => acknowledged?.get(id, key) };
 }

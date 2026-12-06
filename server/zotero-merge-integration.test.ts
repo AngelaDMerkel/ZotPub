@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { IncomingMessage } from 'node:http';
@@ -9,6 +9,7 @@ import { fixture } from './test-support/zotero.ts';
 import { mergeItems } from './item-merge.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
 import { createPdfNaming } from './pdf-naming.ts';
+import { webWrite } from './web-write.ts';
 import { webEntity } from './web-read.ts';
 import { webUpload, webUploadContent } from './web-upload.ts';
 
@@ -246,4 +247,176 @@ test('opposing source and attachment merges with incompatible files hold both li
     assert.deepEqual(readFileSync(path(second,pdf)), changed);
     assert.deepEqual(first.cloud.files.get(donor), bytes);
   }
+});
+
+test('retiring a PDF checks its edited metadata against the final keeper edition', async t => {
+  const f = fixture(t, true);
+  for (const key of [old, keep]) f.cloud.save(key, capture);
+  for (const [key,parentItem,title] of [[donor,old,'Old title'],[pdf,keep,'Shared title']]) {
+    f.cloud.save(key,{...stored, parentItem, title});
+    f.cloud.files.set(key,bytes);
+  }
+  await f.first();
+  await f.write({key:donor, title:'Shared title'});
+  await f.write({key:pdf, title:'New keeper title'});
+  f.cloud.save(old,{...f.cloud.items.get(old)!.data,deleted:1});
+  f.cloud.save(keep,{...f.cloud.items.get(keep)!.data,relations:{'dc:replaces':uri(old)}});
+  f.cloud.save(donor,{...f.cloud.items.get(donor)!.data,deleted:1});
+  f.cloud.save(pdf,{...f.cloud.items.get(pdf)!.data,relations:{'dc:replaces':uri(donor)}});
+  await synced(f);
+  const editions = [...f.cloud.items.values()].filter(row => row.data.itemType === 'attachment' && !row.data.deleted);
+  assert.equal(editions.length, 2);
+  assert.equal(item(f, pdf).title, 'New keeper title');
+  const saved = editions.find(row => row.key !== pdf)!;
+  assert.match(saved.data.title, /^Shared title/);
+  assert.deepEqual(f.cloud.files.get(saved.key), bytes);
+});
+
+test('a partially accepted cloud merge finishes after the producer retries the retirement', async t => {
+  const { first, second } = await libraries(t);
+  await mergeCaptures(first);
+  first.cloud.rejectOnce.add(old);
+  assert.match((await first.run()).detail, /temporarily locked/i);
+  assert.ok(!first.cloud.items.get(old)!.data.deleted);
+  assert.ok(first.cloud.items.get(keep)!.data.relations['dc:replaces']);
+  await synced(second);
+  await second.write({key:note, itemType:'note', parentItem:old, note:'Offline'});
+  await first.restart();
+  await synced(first);
+  await second.restart();
+  await synced(second);
+  assert.equal(item(second,note).parentItem,keep);
+  assert.equal(first.cloud.items.get(note)!.data.parentItem,keep);
+});
+
+test('an acknowledged source redirect survives emptying NAS Trash', async t => {
+  const f = fixture(t);
+  f.cloud.save(old, capture);
+  await f.first();
+  f.cloud.save(keep, {...capture, relations:{'dc:replaces':uri(old)}});
+  f.cloud.remove(old);
+  await synced(f);
+  const result = await webWrite(new Request('http://nas/users/1/items/'+old, {method:'DELETE',
+    headers:{'If-Unmodified-Since-Version':String(webEntity(f.db,'items',old)!.version)}}), f.db, f.dir);
+  assert.equal(result!.status,204);
+  await synced(f);
+  assert.ok(!webEntity(f.db,'items',old));
+  await f.restart();
+  await f.write({key:note,itemType:'note',note:'zotero://select/library/items/'+old,relations:{'dc:relation':uri(old,1)}});
+  await synced(f);
+  assert.equal(item(f,note).note,'zotero://select/library/items/'+keep);
+  assert.deepEqual(f.cloud.items.get(note)!.data.relations['dc:relation'],[uri(keep)]);
+});
+
+test('a rejected citation-only redirect retries when the verified destination changes', async t => {
+  const f = fixture(t);
+  f.cloud.save(old,capture);
+  await f.first();
+  await f.write({key:note,itemType:'note',note:'zotero://select/library/items/'+old});
+  f.cloud.save(keep,{...capture,relations:{'dc:replaces':uri(old)}});
+  f.cloud.remove(old);
+  f.cloud.rejectAlways.add(note);
+  assert.equal((await f.run()).phase,'Review needed');
+  f.cloud.rejectAlways.clear();
+  f.cloud.save(keep,{...f.cloud.items.get(keep)!.data,deleted:1});
+  f.cloud.save(other,{...capture,relations:{'dc:replaces':[uri(old),uri(keep)]}});
+  await f.restart();
+  await synced(f);
+  assert.equal(f.cloud.items.get(note)!.data.note,'zotero://select/library/items/'+other);
+});
+
+test('metadata-only sync retries a held file after its NAS bytes return', async t => {
+  const { first, second } = await libraries(t);
+  await second.restart(false);
+  const filename = path(second, donor);
+  renameSync(filename, filename + '.away');
+  await second.write({key:note,...highlight});
+  await mergeCaptures(first);
+  await synced(first);
+  for (let i=0; i<3; i++) assert.equal((await second.run()).phase, 'Review needed');
+  renameSync(filename + '.away', filename);
+  await synced(second);
+  const restored = item(second,note).parentItem;
+  assert.equal(item(second,restored).parentItem,keep);
+  assert.deepEqual(readFileSync(path(second,restored)),bytes);
+});
+
+test('standalone citations wait for the keeper to acknowledge the retired source edits', async t => {
+  const f = fixture(t);
+  for (const key of [old,keep]) f.cloud.save(key,capture);
+  await f.first();
+  for (const key of [old,keep]) await f.write({key,publisher:'New press'});
+  await f.write({key:note,itemType:'note',note:'zotero://select/library/items/'+old});
+  f.cloud.save(keep,{...capture,relations:{'dc:replaces':uri(old)}});
+  f.cloud.save(old,{...capture,deleted:1});
+  f.cloud.rejectAlways.add(keep);
+  assert.equal((await f.run()).phase,'Review needed');
+  assert.ok(!f.cloud.items.has(note));
+  assert.ok(!item(f,old).deleted);
+});
+
+test('merging two pairs with reciprocal citations cannot deadlock their keeper writes', async t => {
+  const f = fixture(t);
+  for (const key of [old,donor]) f.cloud.save(key,capture);
+  for (const [key,link] of [[keep,donor],[pdf,old]]) {
+    f.cloud.save(key,{...capture,relations:{'dc:relation':uri(link)}});
+  }
+  await f.first();
+  for (const key of [old,keep,donor,pdf]) await f.write({key,publisher:'Shared edits'});
+  for (const [a,b] of [[old,keep],[donor,pdf]]) {
+    f.cloud.save(a,{...f.cloud.items.get(a)!.data,deleted:1});
+    f.cloud.save(b,{...f.cloud.items.get(b)!.data,relations:{...f.cloud.items.get(b)!.data.relations,'dc:replaces':uri(a)}});
+  }
+  await synced(f);
+  for (const [key,link] of [[keep,pdf],[pdf,keep]]) {
+    assert.ok(!item(f,key).deleted);
+    assert.equal(f.cloud.items.get(key)!.data.publisher,'Shared edits');
+    assert.deepEqual(f.cloud.items.get(key)!.data.relations['dc:relation'], [uri(link)]);
+  }
+});
+
+test('an HTML highlight waits for full keeper storage verification before a copy is reserved', async t => {
+  const f = fixture(t,true);
+  for (const key of [old,keep]) f.cloud.save(key,capture);
+  const html = Buffer.from('<html><body>Selected text</body></html>');
+  for (const [key,parentItem] of [[donor,old],[pdf,keep]]) {
+    f.cloud.save(key,{...stored,filename:'page.html',contentType:'text/html',parentItem,md5:md5(html)});
+    f.cloud.files.set(key,html);
+  }
+  await f.first();
+  await f.write({key:note,...highlight});
+  f.cloud.save(old,{...f.cloud.items.get(old)!.data,deleted:1});
+  f.cloud.save(keep,{...f.cloud.items.get(keep)!.data,relations:{'dc:replaces':uri(old)}});
+  f.cloud.save(donor,{...f.cloud.items.get(donor)!.data,deleted:1});
+  f.cloud.save(pdf,{...f.cloud.items.get(pdf)!.data,relations:{'dc:replaces':uri(donor)}});
+  await synced(f);
+  await f.restart();
+  await synced(f);
+  assert.equal(f.cloud.items.get(note)!.data.parentItem,pdf);
+  assert.equal(item(f,note).parentItem,pdf);
+  assert.equal(f.cloud.items.size,5);
+  assert.deepEqual(readFileSync(path(f,pdf)),html);
+});
+
+test('overlapping merges keep their live sources until their histories agree', async t => {
+  const f = fixture(t);
+  for (const key of [old,keep,other]) f.cloud.save(key,capture);
+  f.cloud.save(note,{itemType:'note',parentItem:old,note:'Attached note'});
+  await f.first();
+  await mergeItems(f.db, {items:[other,keep].map(key => ({key,version:webEntity(f.db,'items',key)!.version}))}, f.dir);
+  f.cloud.save(keep,{...capture,relations:{'dc:replaces':uri(old)}});
+  f.cloud.save(old,{...capture,deleted:1});
+  f.cloud.save(note,{...f.cloud.items.get(note)!.data,parentItem:keep});
+  assert.equal((await f.run()).phase,'Review needed');
+  assert.ok(!f.cloud.items.get(keep)!.data.deleted);
+  assert.ok(!item(f,other).deleted);
+  assert.equal(f.cloud.items.size,4);
+  f.cloud.save(keep,{...f.cloud.items.get(keep)!.data,deleted:1});
+  f.cloud.save(other,{...capture,relations:{'dc:replaces':[uri(keep),uri(old)]}});
+  f.cloud.save(note,{...f.cloud.items.get(note)!.data,parentItem:other});
+  await f.restart();
+  await synced(f);
+  assert.equal(f.cloud.items.size,4);
+  assert.equal(item(f,note).parentItem,other);
+  assert.deepEqual(new Set(f.cloud.items.get(other)!.data.relations['dc:replaces']),new Set([uri(keep),uri(old)]));
 });
