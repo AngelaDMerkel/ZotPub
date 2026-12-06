@@ -8,7 +8,7 @@ import { ensureWebVersions, type WebKind, webVersion } from './web-versions.ts';
 
 import { citationExportFormats, CitationTranslationError, exportCitationItems } from './citation-translation.ts';
 import { schema } from './web-schema.ts';
-import { nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
+import { duplicateMatches, nearDuplicateKeys, sourceTitle } from './duplicate-matching.ts';
 export { schema };
 
 type Fields = Record<string, any>;
@@ -451,7 +451,9 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | Expor
   if (!paging) return error(400, 'Invalid pagination.');
   const format = params.get('format') || 'json';
   const exporting = scoped === '/items' && citationExportFormats.has(format);
-  if (!exporting && !['json', 'keys', 'versions'].includes(format)) {
+  const duplicateSelection = scoped === '/items/top' && params.get('searchKey') === 'nas-duplicates' &&
+    format === 'nas-duplicate-set';
+  if (!exporting && !duplicateSelection && !['json', 'keys', 'versions'].includes(format)) {
     return error(501, 'This export format is unavailable on this server.');
   }
 
@@ -542,6 +544,21 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | Expor
   }
   const sort = params.get('sort') || (resource === 'collections' ? 'title' : 'dateAdded');
   ordered(source, sort, params.get('direction') || (sort.startsWith('date') ? 'desc' : 'asc'));
+  if (duplicateSelection) {
+    const requestedKey = params.get('anchor');
+    let indexInView = source.findIndex(item => item.key === requestedKey);
+    if (indexInView < 0 && params.has('position')) {
+      const position = Number(params.get('position'));
+      if (!Number.isSafeInteger(position) || position < 0) return error(400, 'Invalid duplicate list position.');
+      indexInView = position < source.length ? position : 0;
+    }
+    const anchor = source[indexInView]?.key;
+    if (!anchor) return response(null, revision);
+    const matches = duplicateMatches(index.items, anchor);
+    const next = source.slice(indexInView + 1).find(item => !matches.has(item.key));
+    const position = source.slice(0, indexInView).filter(item => !matches.has(item.key)).length;
+    return response({ anchor, keys: [...matches], next: { anchor: next?.key, position } }, revision);
+  }
   // Keys and versions are synchronization formats: return the full matching set unless the caller requested pagination.
   const selected = (format !== 'json' && !params.has('limit') && !params.has('start'))
     ? source
