@@ -1052,6 +1052,57 @@ class DirectoryImport(DesktopLibraryFixture):
             self.dst.execute("SELECT item_id FROM attachments WHERE id='IMG00001'").fetchone()[0], 'CHILD001'
         )
 
+    def test_reserved_desktop_collection_key_routes_members_children_and_relations(self):
+        from desktop_export_data import reserve_desktop_keys
+        with self.dst:
+            self.dst.execute("INSERT INTO collections VALUES('custom-papers','Papers',NULL)")
+            exported = reserve_desktop_keys(self.dst, {}, {'custom-papers': {}})['collections']['custom-papers']
+            self.dst.execute("INSERT INTO collections VALUES(?,'Papers',NULL)", (exported,))
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('UPDATE collections SET key=? WHERE collectionID=1', (exported,))
+            src.execute('INSERT INTO collectionItems VALUES(1,1)')
+            src.execute('CREATE TABLE IF NOT EXISTS relationPredicates(predicateID INTEGER PRIMARY KEY,predicate TEXT)')
+            src.execute('CREATE TABLE IF NOT EXISTS itemRelations(itemID INT,predicateID INT,object TEXT)')
+            src.execute("INSERT OR IGNORE INTO relationPredicates(predicate) VALUES('dc:relation')")
+            src.execute("""INSERT INTO itemRelations(itemID,predicateID,object)
+                SELECT 1,predicateID,? FROM relationPredicates WHERE predicate='dc:relation'""",
+                ('http://zotero.org/users/1/collections/' + exported,))
+        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.input.stat().st_size
+        self.manifest['allowMissing'] = True
+        for _ in range(2):
+            self.review_duplicates()
+            report = self.run_job('import')
+            entry = next(r for r in report['records'] if r['kind'] == 'collection' and r['key'] == exported)
+            self.assertEqual(entry['targetKey'], 'custom-papers')
+            self.assertEqual(self.dst.execute("SELECT parent_id FROM collections WHERE id='COLLECT2'").fetchone(), ('custom-papers',))
+            filed = set(self.dst.execute("SELECT collection_id FROM memberships WHERE item_id='PAPER001'"))
+            self.assertIn(('custom-papers',), filed)
+            self.assertNotIn((exported,), filed)
+            data, = self.dst.execute("SELECT data FROM items WHERE id='PAPER001'").fetchone()
+            self.assertEqual(json.loads(data)['relations']['dc:relation'], ['http://zotero.org/users/1/collections/custom-papers'])
+
+    def test_collection_match_is_private_to_the_source_account(self):
+        with self.dst:
+            self.dst.execute("INSERT INTO collections VALUES('COLLECT1','Papers',NULL)")
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            src.execute("INSERT INTO settings VALUES('account','userID','111')")
+        self.manifest['allowMissing'] = True
+        next(f for f in self.manifest['files'] if f['path'] == 'zotero.sqlite')['size'] = self.input.stat().st_size
+        self.run_job('import')
+        with self.dst:
+            self.dst.execute("UPDATE collections SET name='Local name' WHERE id='COLLECT1'")
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("UPDATE settings SET value='222' WHERE key='userID'")
+            src.execute("UPDATE collections SET collectionName='Local name' WHERE collectionID=1")
+            src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(61,1,1,'NEWREF22','2025-01-01','2025-01-02')")
+            src.execute('INSERT INTO collectionItems VALUES(1,61)')
+        self.review_duplicates()
+        report = self.run_job('import')
+        row = next(r for r in report['records'] if r['kind'] == 'collection' and r['key'] == 'COLLECT1')
+        self.assertEqual(row['status'], 'skipped')
+        self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='NEWREF22'").fetchone())
+
     def test_partial_import_reuses_duplicate_collection_without_taking_ownership(self):
         self.resolve()
         self.manifest.update(allowMissing=True, resolutions={'ATTACH02': self.manifest['resolutions']['ATTACH02']})

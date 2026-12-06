@@ -165,7 +165,7 @@ def desktop_owners(src):
     owners = {str(account['userID'])} if account.get('userID') else set()
     if account.get('localUserKey'):
         owners.add('local/' + account['localUserKey'])
-    return owners or {'1'}
+    return owners
 
 
 def desktop_replacements(src, library, owners, *, group=None):

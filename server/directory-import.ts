@@ -799,10 +799,8 @@ export function createDirectoryImports(
         'Another import is running. Retry shortly.',
       );
     }
-    if (
-      !db.prepare("SELECT sha FROM files WHERE job=? AND path='zotero.sqlite'")
-        .get(id)?.sha
-    ) conflict('Upload zotero.sqlite before scanning.');
+    const sourceSHA256 = db.prepare("SELECT sha FROM files WHERE job=? AND path='zotero.sqlite'").get(id)?.sha;
+    if (!sourceSHA256) conflict('Upload zotero.sqlite before scanning.');
     if (
       action === 'scan' && j.phase === 'error' &&
       ['invalid', 'verification', 'unresolved'].includes(j.fault ? JSON.parse(j.fault).code : '')
@@ -865,6 +863,7 @@ export function createDirectoryImports(
     privateDir(scratch);
     atomicJson(p.manifest, {
       libraryMount: options.libraryMount,
+      sourceSHA256,
       files,
       resolutions,
       ...(requested.allowMissing ? { allowMissing: true } : {}),

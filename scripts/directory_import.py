@@ -262,16 +262,28 @@ def plan(src, files, resolutions, library=None, prefix='', contested=()):
     )
 
 
-def previously_imported(dst, records, collections, attachments):
+def collection_scope(group, owners, source, manifest):
+    if group is not None:
+        return f'groups/{group}'
+    if owners:
+        # The account identifies one library across multiple installations.
+        return 'users/' + min(owners, key=lambda owner: owner.startswith('local/'))
+    # An anonymous database can reuse its receipts only for the same snapshot.
+    return 'snapshot/' + (manifest.get('sourceSHA256') or digest_file(source / 'zotero.sqlite'))
+
+
+def previously_imported(dst, records, collections, attachments, scope):
     if not dst.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zotero_imported'"
     ).fetchone():
         return False
     known = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+    tracked_collections = ({r[0] for r in dst.execute('SELECT source FROM zotero_directory_collections WHERE scope=?', (scope,))}
+                           if pdf_naming.has_table(dst, 'zotero_directory_collections') else set())
     return (
         bool(records or collections)
         and all(('item', k) in known for k in records)
-        and all(('collection', k) in known or ('matched-collection', k) in known for k in collections)
+        and all(k in tracked_collections for k in collections)
         and all(('attachment', k) in known for k in attachments)
     )
 
@@ -417,6 +429,9 @@ def ensure_tracking(db):
     db.execute(
         'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
     )
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_collections(
+        scope TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,managed INTEGER NOT NULL,
+        PRIMARY KEY(scope,source))""")
     # Keep the Desktop agreement independent of cloud transfers and Web Library replacements.
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_agreements(
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, contents TEXT NOT NULL)""")
@@ -451,43 +466,74 @@ def migrate_embedded(db, data_by_key, owned):
     return old
 
 
-def imported_collections(dst, collections, owned, report):
-    """Resolve parents before children. Only imported collections receive Desktop metadata."""
+def collection_reservations(dst, scope):
+    # Desktop exports reserve keys for custom local IDs. For a paired account,
+    # explicit cloud bindings supersede export reservations in both directions.
+    exports = (dict(dst.execute("SELECT source,desktop FROM zotero_desktop_keys WHERE kind='collections'"))
+               if pdf_naming.has_table(dst, 'zotero_desktop_keys') else {})
+    online = scope.startswith('groups/')
+    if scope.startswith('users/') and pdf_naming.has_table(dst, 'zotero_sync_state'):
+        online = bool(dst.execute("SELECT 1 FROM zotero_sync_state WHERE id=1 AND approved=1 AND 'users/'||account=?",
+                                  (scope,)).fetchone())
+    bindings = (dict(dst.execute("SELECT local,remote FROM zotero_sync_bindings WHERE kind='collections'"))
+                if online and pdf_naming.has_table(dst, 'zotero_sync_bindings') else {})
+    reserved = {desktop: local for local, desktop in exports.items() if local not in bindings}
+    reserved.update({remote: local for local, remote in bindings.items()})
+    return reserved, set(exports) | set(bindings)
+
+
+def imported_collections(dst, collections, owned, report, scope):
+    """Resolve source keys to local IDs before filing children or updating metadata."""
     local = {key: (name, parent) for key, name, parent in dst.execute('SELECT id,name,parent_id FROM collections')}
     deleted = ({key for key, in dst.execute("SELECT key FROM web_deleted WHERE kind='collections'")}
                if pdf_naming.has_table(dst, 'web_deleted') else set())
-    available, managed = set(), set()
+    reserved, allocated = collection_reservations(dst, scope)
+    prior, registered, other_accounts = {}, set(), set()
+    for owner, key, target, was_managed in dst.execute('SELECT scope,source,target,managed FROM zotero_directory_collections'):
+        registered.add(target)
+        if owner == scope:
+            prior[key] = (target, was_managed)
+        elif owner.startswith('users/') and owner[6:].isdigit() and scope.startswith('users/') and scope[6:].isdigit():
+            other_accounts.add(target)
+    available, managed, created = {}, set(), set()
     for key, (name, parent) in collections.items():
-        imported = ('collection', key) in owned
-        matched = ('matched-collection', key) in owned
+        receipt = prior.get(key)
+        target = reserved.get(key, key)
+        local_parent = available.get(parent)
         status, reason = 'already present', ''
-        if key not in local and (imported or matched or key in deleted):
+        legacy = ('collection', key) in owned or ('matched-collection', key) in owned
+        if (key not in reserved and key in allocated) or (receipt and receipt[0] != target):
+            status, reason = 'skipped', 'Collection key belongs to a different NAS destination'
+        elif target not in local and (target in registered or key in reserved or legacy or target in deleted):
             status, reason = 'excluded', 'Preserved local deletion'
-        elif imported or matched:
-            available.add(key)
-            if imported:
+        elif receipt:
+            available[key] = target
+            if receipt[1]:
                 managed.add(key)
-        elif parent and parent not in available:
+        elif target in other_accounts:
+            status, reason = 'skipped', 'Collection belongs to another Desktop account'
+        elif parent and local_parent is None:
             status, reason = 'skipped', 'Source parent collection was skipped or deleted'
-        elif key in local:
-            if local[key] == (name, parent):
-                # Reuse its key for memberships without taking ownership of NAS metadata.
-                shared.mark(dst, 'matched-collection', key)
-                available.add(key)
-            else:
-                status, reason = 'skipped', 'Existing NAS collection has a different name or parent'
+        elif target in local and local[target] != (name, local_parent):
+            status, reason = 'skipped', 'Existing NAS collection has a different name or parent'
         else:
-            dst.execute('INSERT INTO library_collection_write VALUES(?,?,?,1)', (key, name, parent))
-            shared.mark(dst, 'collection', key)
-            available.add(key)
-            managed.add(key)
-            status = 'imported'
-        report['records'].append(dict(kind='collection', key=key, parent=parent, name=name,
-                                      status=status, reason=reason))
-    return available, managed
+            if target not in local:
+                dst.execute('INSERT INTO library_collection_write VALUES(?,?,?,1)', (target, name, local_parent))
+                created.add(key)
+                status = 'imported'
+            if key in created or (target == key and target not in registered and ('collection', key) in owned):
+                managed.add(key)
+            dst.execute('INSERT INTO zotero_directory_collections VALUES(?,?,?,?)',
+                        (scope, key, target, int(key in managed)))
+            available[key] = target
+        row = dict(kind='collection', key=key, parent=parent, name=name, status=status, reason=reason)
+        if key in available and target != key:
+            row['targetKey'] = target
+        report['records'].append(row)
+    return available, managed, created
 
 
-def restore_trash(src, dst, records, collections, owned, inserted, held, aliases, matches, library):
+def restore_trash(src, dst, records, collections, created_collections, inserted, held, aliases, matches, library):
     """Sync only explicit Trash flags, leaving descendants attached to their original parent."""
     dst.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_trash(
         kind TEXT NOT NULL,id TEXT NOT NULL,deleted INTEGER NOT NULL,PRIMARY KEY(kind,id))""")
@@ -532,10 +578,10 @@ def restore_trash(src, dst, records, collections, owned, inserted, held, aliases
                 current.pop('deleted', None)
             dst.execute("""INSERT INTO web_collection_data VALUES(?,?) ON CONFLICT(key)
                 DO UPDATE SET data=excluded.data""", (key,json.dumps(current)))
-        apply('collection',key,incoming,bool(current.get('deleted')),('collection',key) not in owned,write_collection)
+        apply('collection',key,incoming,bool(current.get('deleted')),key in created_collections,write_collection)
 
 
-def import_native_fields(src, dst, library, records, managed_collections, skipped_collections, owners, redirects, matches, held, aliases, enrich, history):
+def import_native_fields(src, dst, library, records, managed_collections, collection_targets, skipped_collections, owners, redirects, matches, held, aliases, enrich, history):
     """Preserve Desktop-only table values in the corresponding Web API fields."""
     incoming = defaultdict(list)
     scope = duplicates.uri_scope()
@@ -560,7 +606,8 @@ def import_native_fields(src, dst, library, records, managed_collections, skippe
                             continue
                         mapped = remote_key
                     else:
-                        mapped = redirects.get(remote_key, remote_key) if resource == 'items' else remote_key
+                        targets = redirects if resource == 'items' else collection_targets
+                        mapped = targets.get(remote_key, remote_key)
                     uri = f'http://zotero.org/{scope}/{resource}/{mapped}'
                 elif scope == 'users/1' and owner == 'users/1':
                     uri = uri.replace('://zotero.org/', '://www.zotero.org/')
@@ -802,6 +849,7 @@ def materialize(src, dst, records, collections, owned, data_by_key, report, matc
         JOIN items i USING(itemID) WHERE i.libraryID=c.libraryID AND c.libraryID=?""", (library,)):
         if item in held or collection not in collections:
             continue
+        collection = collections[collection]
         if item in inserted:
             duplicates.add_collection(dst, item, item, collection)
         elif reviewed is not None and item not in reviewed:
@@ -1287,12 +1335,14 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         dst.execute('BEGIN')
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}), library,
                                                         f'g{group}.' if group else '', contested)
-        report['previouslyImported'] = previously_imported(dst, records, collections, attachments)
+        source_owners = set() if group else duplicates.desktop_owners(src)
+        scope = collection_scope(group, source_owners, source, manifest)
+        owners = source_owners if group else source_owners or {'1'}
+        report['previouslyImported'] = previously_imported(dst, records, collections, attachments, scope)
         duplicate_mode, enabled = duplicates.policy(dst, duplicate_mode, enabled)
         enrich = enabled is True and duplicate_mode == 'fill-missing'
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
                 if not row['parent'] and not row['inTrash'] and row['itemType'] not in duplicates.CHILD_TYPES}
-        owners = set() if group else duplicates.desktop_owners(src)
         history = duplicates.desktop_replacements(src, library, owners, group=group)
         for key, retired in history.items():
             if key in refs:
@@ -1385,7 +1435,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     match_import_files(dst, data, {k: v for k, v in available.items() if k not in held}, records, matches, file_aliases)
                 redirects = index.redirects(matches, file_aliases, owners)
                 owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
-                available_collections, managed_collections = imported_collections(dst, collections, owned, report)
+                available_collections, managed_collections, created_collections = imported_collections(dst, collections, owned, report, scope)
                 inserted, preserved_deletes = materialize(
                     src, dst, records, available_collections, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
                 )
@@ -1393,8 +1443,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
-                restore_trash(src, dst, records, managed_collections, owned, inserted, held, file_aliases, matches, library)
-                import_native_fields(src, dst, library, records, managed_collections, collections.keys() - available_collections,
+                restore_trash(src, dst, records, managed_collections, created_collections, inserted, held, file_aliases, matches, library)
+                import_native_fields(src, dst, library, records, managed_collections, available_collections, collections.keys() - available_collections.keys(),
                                      owners, redirects, matches, held, file_aliases, enrich, history)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
                 complete_inventory(report, records, attachments, inserted, held, preserved_deletes, file_aliases)
