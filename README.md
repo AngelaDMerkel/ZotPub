@@ -8,6 +8,8 @@ ZotPub is a self-hosted alternative to [Zotero Desktop](https://www.zotero.org/d
 
 ### Import and Export
 
+Select references and choose **Export** to download them in BibTeX, RIS, CSL-JSON, CSV, or another listed format. On a phone, choose **Select Items** from the actions menu, select the references, then tap the export icon in the bottom toolbar.
+
 Use the Web Library’s **Import from a File** action for RIS or BibTeX citations. Use **Import entire Zotero library…** for a Desktop data folder. The folder review lists My Library first, then each group by name and ID. Each included library has its own counts. A skipped group shows the reason. Export the selected library with its source documents, notes, and highlights. After a merge, citations in your notes follow the surviving record back to Desktop. [Opening an export in Zotero Desktop](DEPLOY.md#export-to-zotero-desktop)
 
 ![Import review with separate counts for My Library and group 8001, and a file-permission explanation for skipped group 8002.](assets/import-review-dark.png)
