@@ -220,13 +220,12 @@ function deleteTags(db: DatabaseSync, names: unknown) {
     }
   }
 
-  // A subsequent destination or note update in an open Connector session must
-  // not put a tag removed in the Web Library back on the captured item.
-  for (const [table, column] of [['connector_sessions', 'tags'], ['connector_items', 'added_tags']]) {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) continue;
-    db.prepare(`UPDATE ${table} SET ${column}=(SELECT json_group_array(value) FROM json_each(${column})
+  // Revoke the Connector's ownership. Its last client snapshot remains the
+  // baseline for distinguishing a stale resend from an intentional re-add.
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connector_items'").get()) {
+    db.prepare(`UPDATE connector_items SET added_tags=(SELECT json_group_array(value) FROM json_each(added_tags)
       WHERE value NOT IN (SELECT value FROM json_each(?)))
-      WHERE EXISTS (SELECT 1 FROM json_each(${column}) WHERE value IN (SELECT value FROM json_each(?)))`).run(encoded, encoded);
+      WHERE EXISTS (SELECT 1 FROM json_each(added_tags) WHERE value IN (SELECT value FROM json_each(?)))`).run(encoded, encoded);
   }
 
   const setting = db.prepare("SELECT data FROM web_settings WHERE key='tagColors'").get();

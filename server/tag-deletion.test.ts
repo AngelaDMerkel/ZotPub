@@ -98,6 +98,20 @@ test('a resumed Connector session does not restore a globally deleted tag', asyn
   assert.equal((await del('old',webVersion(db)))!.status,204);
   assert.ok((await post('updateSession',{sessionID:'tag-test',target:'L1',note:'Later note'})).ok);
   assert.deepEqual(webEntity(db,'items',key)!.data.tags,[{tag:'kept'}]);
+  const reopened = openLibrary(root);
+  t.after(() => reopened.close());
+  initializeConnector(reopened);
+  const resend = async (tags: string) => {
+    const result = await connector(new Request('http://test/connector/updateSession', {
+      method:'POST', body:JSON.stringify({sessionID:'tag-test',target:'L1',tags,note:'Changed in the popup'}),
+    }), reopened,root);
+    assert.equal(result.status,200);
+    return webEntity(reopened,'items',key)!.data.tags;
+  };
+  assert.deepEqual(await resend('old, kept'), [{tag:'kept'}]);
+  assert.deepEqual(await resend('old, kept, new'), [{tag:'kept'},{tag:'new'}]);
+  assert.deepEqual(await resend('kept'), [{tag:'kept'}]);
+  assert.deepEqual(await resend('kept, old'), [{tag:'kept'},{tag:'old'}]);
 });
 
 test('sync publishes tag removal on each affected record and converges after restart', async t => {
