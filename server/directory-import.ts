@@ -54,6 +54,7 @@ type Missing = {
   groupID?: number;
   name: string;
   kind: 'linked' | 'webdav';
+  sharedStorage?: boolean;
   parentTitle: string;
   parent?: string | null;
   relativePath?: string;
@@ -273,6 +274,7 @@ function missingFrom(raw: unknown): Missing[] {
       parent: f.parent == null ? null : String(f.parent),
       parentTitle: (f.groupID && f.libraryName ? text(f.libraryName) + ' — ' : '') + text(f.item),
       kind: f.kind as Missing['kind'],
+      ...(f.sharedStorage === true ? { sharedStorage: true } : {}),
       ...(f.relativePath ? { relativePath: text(f.relativePath) } : {}),
     };
   });
@@ -718,6 +720,8 @@ export function createDirectoryImports(
       files: checked(p.files ?? 0),
       annotations: checked(p.annotations ?? 0),
     };
+    const skippedCollections = number(r.skippedCollections ?? 0, inv.collections, 'Invalid skipped collection count.');
+    const skippedLibraries = Array.isArray(r.excludedLibraries) ? r.excludedLibraries.length : 0;
     const duplicates = r.duplicateResults === undefined ? null : obj(r.duplicateResults);
     const duplicateResults = duplicates
       ? { filled: checked(duplicates.filled), skipped: checked(duplicates.skipped) }
@@ -738,7 +742,8 @@ export function createDirectoryImports(
       ).run(
         JSON.stringify(inv),
         JSON.stringify(missing),
-        JSON.stringify({ inventory: inv, checks, preserved, missing, partial: missing.length > 0, duplicateResults }),
+        JSON.stringify({ inventory: inv, checks, preserved, missing, partial: missing.length > 0, duplicateResults,
+          skippedCollections, skippedLibraries }),
         id,
       );
       db.prepare('DELETE FROM files WHERE job=?').run(id);

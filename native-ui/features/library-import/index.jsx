@@ -6,7 +6,7 @@ import { Button, FocusTrap, Icon, ProgressRing, Spinner } from 'web-common/compo
 import Modal from '../ui/modal';
 import { toggleNavbar } from '../../actions';
 import { jobURL, linkedFile } from './transport';
-import { reportCSV } from './report';
+import { importResultSummary, reportCSV } from './report';
 import useDirectoryImport from './use-import';
 
 const counts = [
@@ -143,6 +143,7 @@ export default function DirectoryImport() {
   const blocked = copying || page === 'recovery-upload';
   const goBack = () => change({ page: 'review', message: '' });
   const dismiss = locating ? goBack : close;
+  const result = page === 'done' && job?.report ? importResultSummary(job.report) : null;
   const title = {
     choose: 'Import Zotero Library',
     scan: 'Checking Zotero folder',
@@ -154,7 +155,7 @@ export default function DirectoryImport() {
     paused: 'Transfer paused',
     reselect: 'Resume library import',
     commit: 'Verifying import',
-    done: job?.report?.checks?.missing ? 'Imported with missing files' : 'Import complete',
+    done: result?.title,
   }[page] || 'Import Zotero Library';
   const actions = {
     choose: ['Choose folder…', 'Choose…', () => selectSource()],
@@ -179,7 +180,8 @@ export default function DirectoryImport() {
   };
   const [label, shortLabel, perform] = actions[page] || [];
   const showCancel = !blocked && !['done', 'scan', 'commit'].includes(page);
-  const heading = <h4 className='modal-title truncate'>{small && locating ? 'Missing files' : title}</h4>;
+  const shortTitle = locating ? 'Missing files' : result?.shortTitle;
+  const heading = <h4 className='modal-title truncate'>{small && shortTitle ? shortTitle : title}</h4>;
   const download = <Button className='btn-link' onClick={report}>Download report</Button>;
   const locateFiles = page === 'review' && missing.length > 0
     ? (
@@ -189,10 +191,6 @@ export default function DirectoryImport() {
     )
     : null;
   const inv = job?.inventory;
-  const checks = job?.report?.checks;
-  const duplicateResults = job?.report?.duplicateResults;
-  const duplicateCount = (duplicateResults?.filled ?? 0) + (duplicateResults?.skipped ?? 0);
-  const kept = Object.values(job?.report?.preserved || {}).reduce((total, n) => total + Number(n), 0);
   return (
     <Modal
       isOpen={page !== 'closed'}
@@ -324,19 +322,10 @@ export default function DirectoryImport() {
               <Spinner /> {view.label}
             </div>
           )}
-          {page === 'done' && checks && inv && (
+          {result && (
             <>
               {job.previouslyImported && <p>Library already imported</p>}
-              <ReviewCounts
-                values={[
-                  ['Notes verified', checks.notes + ' / ' + inv.notes],
-                  ['File checksums matched', checks.files + ' / ' + (inv.documents + inv.images)],
-                  ['Annotation links verified', checks.annotations + ' / ' + inv.annotations],
-                  ['Missing files', checks.missing],
-                  ...(duplicateCount ? [['Duplicate references', duplicateCount]] : []),
-                  ...(kept ? [['Local changes preserved', kept]] : []),
-                ]}
-              />
+              {result.rows.length > 0 && <ReviewCounts label='Import results' values={result.rows} />}
               {small && download}
             </>
           )}

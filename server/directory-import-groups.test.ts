@@ -81,10 +81,14 @@ finally:
     await waitPhase(id, 'done');
     return request('/' + id + '/report');
   }
+  db.prepare("INSERT INTO collections(id,name) VALUES('COLLECT1','Independent')").run();
   const first = await review();
   granted = false;
   const partial = await publish(first);
   assert.equal(partial.excludedLibraries[0].groupID, 8001);
+  const {report: summary} = await request('/' + first);
+  assert.equal(summary.skippedLibraries, 1);
+  assert.equal(summary.skippedCollections, 2);
   assert.ok(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotpub_groups'").get());
 
   granted = true;

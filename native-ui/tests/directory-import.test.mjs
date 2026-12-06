@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { linkedFile, readFolder } from '../features/library-import/transport.js';
-import { reportCSV } from '../features/library-import/report.js';
+import { importResultSummary, reportCSV } from '../features/library-import/report.js';
 
 const file = (path, size = 12) => ({ webkitRelativePath: path, name: path.split('/').at(-1), size });
 
@@ -42,6 +42,29 @@ test('linked folder recovery needs a path match or an explicit file selection', 
   assert.equal(linkedFile([a, b], { name: 'Article.pdf', relativePath: 'old/location/Article.pdf' }), null);
   assert.equal(linkedFile([a], { name: 'Article.pdf', relativePath: '' }), null);
   assert.equal(linkedFile([a], { name: 'Article.pdf', relativePath: 'Article.pdf' }), null);
+});
+
+test('the result summary has one row per missing-file reason regardless of library size', () => {
+  const missing = Array.from({length: 2000}, (_, i) => ({kind: i % 2 ? 'linked' : 'webdav'}));
+  const result = importResultSummary({checks: {missing: missing.length}, missing});
+  assert.equal(result.title, 'Imported with ' + (2000).toLocaleString() + ' missing files');
+  assert.deepEqual(result.rows, [
+    ['Stored files missing from folder', (1000).toLocaleString()],
+    ['Linked files unavailable', (1000).toLocaleString()],
+  ]);
+  assert.deepEqual(importResultSummary({checks: {missing: 0}}).rows, []);
+});
+
+test('the result summary distinguishes skipped records, preserved data, and shared storage', () => {
+  const result = importResultSummary({
+    checks: {missing: 1}, missing: [{kind: 'webdav', sharedStorage: true}],
+    skippedCollections: 3, skippedLibraries: 1, preserved: {files: 2}, duplicateResults: {skipped: 4},
+  });
+  assert.equal(result.title, 'Imported with 1 missing file');
+  assert.deepEqual(result.rows, [
+    ['Stored files shared by multiple libraries', '1'], ['Collections skipped', '3'],
+    ['Libraries skipped', '1'], ['Files preserved on NAS', '2'], ['Duplicate references skipped', '4'],
+  ]);
 });
 
 test('report CSV includes preserved records, original and copied hashes, and escaped spreadsheet text', () => {

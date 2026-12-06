@@ -245,6 +245,7 @@ def plan(src, files, resolutions, library=None, prefix='', contested=()):
                     parent=row['parent'],
                     kind=kind,
                     relativePath=relative,
+                    **({'sharedStorage': True} if mode != 2 and key in contested and expected in files else {}),
                 )
             )
         attachments[key] = spec
@@ -1473,6 +1474,8 @@ def main():
     if args.command == 'import':
         summary = {k: result[k] for k in ('counts', 'verified', 'preserved', 'missing', 'duplicateResults')}
         summary['excludedLibraries'] = result.get('excludedLibraries', [])
+        summary['skippedCollections'] = sum(1 for row in result['records']
+                                            if row['kind'] == 'collection' and row['status'] in ('skipped', 'excluded'))
         output_json(Path(str(args.report) + '.summary.json'), summary)
     return 0
 

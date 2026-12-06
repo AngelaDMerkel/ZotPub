@@ -97,7 +97,9 @@ class GroupImport(DesktopLibraryFixture):
             db.execute("UPDATE itemAttachments SET path='storage:paper.pdf',contentType='application/pdf' WHERE itemID=31")
         review = importer.execute('scan', self.source, self.data, self.manifest, group_access=lambda:self.access)
         self.assertNotIn('storage/ATTACH01/paper.pdf', [f['path'] for f in review['needed']])
-        self.assertEqual({m.get('groupID') for m in review['missing'] if m['key']=='ATTACH01'}, {None,8001})
+        collisions = [m for m in review['missing'] if m['key'] == 'ATTACH01']
+        self.assertEqual({m.get('groupID') for m in collisions}, {None, 8001})
+        self.assertTrue(all(m['sharedStorage'] for m in collisions))
         import zipfile
         staged = self.source / 'resolutions'
         staged.mkdir()

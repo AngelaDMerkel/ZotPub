@@ -1,3 +1,33 @@
+export function importResultSummary({ checks, missing = [], preserved = {}, duplicateResults = {},
+  skippedCollections = 0, skippedLibraries = 0 }) {
+  let stored = 0, linked = 0, ambiguous = 0;
+  for (const file of missing) {
+    if (file.kind === 'linked') linked++;
+    else if (file.sharedStorage) ambiguous++;
+    else if (file.kind === 'webdav') stored++;
+  }
+  const total = checks.missing;
+  const missingLabel = total.toLocaleString() + (total === 1 ? ' missing file' : ' missing files');
+  const rows = [
+    ['Stored files missing from folder', stored],
+    ['Linked files unavailable', linked],
+    ['Stored files shared by multiple libraries', ambiguous],
+    ['Other unavailable files', total - stored - linked - ambiguous],
+    ['Collections skipped', skippedCollections],
+    ['Libraries skipped', skippedLibraries],
+    ['Notes preserved on NAS', preserved.notes],
+    ['Files preserved on NAS', preserved.files],
+    ['Annotations preserved on NAS', preserved.annotations],
+    ['Duplicate references skipped', duplicateResults.skipped],
+    ['Duplicate references updated', duplicateResults.filled],
+  ].filter(([, count]) => count > 0);
+  return {
+    title: total ? 'Imported with ' + missingLabel : 'Import complete',
+    shortTitle: total ? missingLabel : 'Import complete',
+    rows: rows.map(([label, count]) => [label, count.toLocaleString()]),
+  };
+}
+
 function cell(value) {
   let text = value == null ? '' : String(value);
   // Neutralize spreadsheet formula interpretation, including leading whitespace.
