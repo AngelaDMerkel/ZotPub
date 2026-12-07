@@ -100,7 +100,7 @@ test('invalid and stale selections leave all records and the library clock intac
   const { db, dir, add, item, selection } = fixture(t);
   add('A', { itemType: 'book', title: 'First' });
   add('B', { itemType: 'book', title: 'Second' });
-  add('C', { itemType: 'document' });
+  add('C', { itemType: 'annotation' });
   add('D', { itemType: 'attachment' });
   add('E', { itemType: 'note', parentItem: 'A' });
   add('F', { itemType: 'book', deleted: 1 });
@@ -123,6 +123,35 @@ test('invalid and stale selections leave all records and the library clock intac
   assert.equal(item('B').deleted, undefined);
   assert.equal(webVersion(db), version);
   assert.equal(db.prepare('SELECT batch FROM web_clock').get()?.batch, null);
+});
+
+test('manual cross-type merges use the keeper schema, preserve unmappable fields and move children', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  add('WEB', { itemType: 'webpage', title: 'Reader', websiteTitle: 'Reader site', websiteType: 'Review copy',
+    creators: [{ creatorType: 'translator', name: 'Translation team' }], extra: 'Reader remark' });
+  add('ARTICLE', { itemType: 'journalArticle', title: 'Paper', publicationTitle: 'Journal', DOI: '10.1234/paper',
+    extra: 'Citation remark' });
+  add('CHILD', { itemType: 'note', parentItem: 'WEB', note: 'My note' });
+  await assert.rejects(mergeItems(db, { items: selection('ARTICLE','WEB') }, dir, 'strict'), { status: 409 });
+  await mergeItems(db, { items: selection('ARTICLE','WEB'), fields: { publicationTitle: 'WEB', extra: 'ARTICLE' } }, dir);
+  const result = item('ARTICLE');
+  assert.equal(result.itemType, 'journalArticle');
+  assert.equal(result.publicationTitle, 'Reader site');
+  assert.equal(result.DOI, '10.1234/paper');
+  assert.match(result.extra, /Citation remark/);
+  assert.match(result.extra, /Website Type: Review copy/);
+  assert.equal(result.websiteType, undefined);
+  assert.equal(item('WEB').itemType, 'webpage');
+  assert.equal(item('WEB').deleted, 1);
+  assert.equal(item('CHILD').parentItem, 'ARTICLE');
+
+  add('CASE', { itemType: 'case', caseName: 'Opinion' });
+  add('FILM', { itemType: 'film', title: 'Documentary', date: '2004', creators: [{ creatorType: 'director', name: 'Lee' }] });
+  await mergeItems(db, { items: selection('CASE','FILM'), fields: { caseName: 'FILM' } }, dir);
+  assert.equal(item('CASE').caseName, 'Documentary');
+  assert.equal(item('CASE').dateDecided, '2004');
+  assert.deepEqual(item('CASE').creators, [{ creatorType: 'author', name: 'Lee' }]);
+  assert.match(item('CASE').extra, /Director: Lee/);
 });
 
 test('manual merge respects the account of imported citation links', async t => {

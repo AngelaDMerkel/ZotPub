@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import deepEqual from 'fast-deep-equal';
+import { mergeFieldRecords } from './merge-fields';
+import schema from './web-schema.json';
 import { Button, FocusTrap, Icon } from 'web-common/components';
 import { navigate, remoteLibraryUpdate, toggleModal, triggerSelectMode } from '../../actions';
 import { isRegularItem } from '../../common/item';
@@ -15,6 +17,8 @@ import { request } from '../nas-http.js';
 
 export const MERGE_ITEMS = 'NAS_MERGE_ITEMS';
 
+const canMergeSource = item => isRegularItem(item) && !item.parentItem && !item.deleted;
+
 export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
   const dispatch = useDispatch();
   const store = useStore();
@@ -23,10 +27,7 @@ export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
     if (!(libraryKey === state.config.defaultLibraryKey || /^g[1-9]\d*$/.test(libraryKey)) || isTrash || keys.length < 2 || keys.length > 100 ||
         state.config.libraries.find(library => library.key === libraryKey)?.isReadOnly) return false;
     const items = state.libraries[libraryKey]?.dataObjects;
-    return keys.every(key => {
-      const item = items?.[key];
-      return isRegularItem(item) && !item.parentItem && !item.deleted && item.itemType === items[keys[0]]?.itemType;
-    });
+    return keys.every(key => canMergeSource(items?.[key]));
   });
   function openReview(event) {
     const state = store.getState();
@@ -92,7 +93,7 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
         const result = await request('/zapi/users/1/items?' + params, 'GET', controller.signal, undefined, undefined, libraryKey);
         const byKey = new Map(result.map(({ data }) => [data.key, data]));
         const selected = keys.map(key => byKey.get(key));
-        if (!selected.every(item => isRegularItem(item) && !item.parentItem && item.itemType === selected[0]?.itemType)) {
+        if (!selected.every(canMergeSource)) {
           throw new Error('The selection changed. Close this dialog and select the records again.');
         }
         setRecords(queryOrder ? result.map(item => item.data) : selected);
@@ -108,14 +109,19 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
   const type = ordered[0]?.itemType;
   const titleField = mappings?.[type]?.title || 'title';
   const typeFields = itemTypeFields[type] || [];
+  const mixed = records.some(record => record.itemType !== type);
+  const projected = mixed ? mergeFieldRecords(ordered, type, schema) : ordered;
+  const byKey = new Map(projected.map(record => [record.key, record]));
+  const columns = records.map(record => byKey.get(record.key));
+  const recordLabel = record => (mixed ? schema.labels.itemTypes[record.itemType] + ' · ' : '') + record.key;
   const fields = [
     ...typeFields.filter(f => f.field === titleField),
     { field: 'creators', localized: 'Creators' },
     ...typeFields.filter(f => f.field !== titleField),
   ];
   const rows = fields.map(field => {
-    const options = fieldOptions(ordered, field.field);
-    const different = options.length > 1 || (options.length > 0 && records.some(r => !hasValue(r[field.field], field.field)));
+    const options = fieldOptions(projected, field.field);
+    const different = options.length > 1 || (options.length > 0 && projected.some(r => !hasValue(r[field.field], field.field)));
     return { ...field, options, different };
   }).filter(row => row.different);
   const conflicts = rows.filter(row => row.options.length > 1);
@@ -174,8 +180,8 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
             <label htmlFor="merge-keep">Record to keep</label>
             <select id="merge-keep" className="form-control" value={keep} disabled={saving}
               onChange={event => changeKeeper(event.target.value)}>
-              {records.map(record => <option key={record.key} value={record.key}>
-                {(record[titleField] || record.title || 'Untitled') + ' · ' + record.key}
+              {columns.map(record => <option key={record.key} value={record.key}>
+                {(record[titleField] || record.title || 'Untitled') + ' · ' + recordLabel(record)}
               </option>)}
             </select>
             {conflicts.map(({ field, localized, options }) => (
@@ -190,7 +196,7 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
                 ))}
               </fieldset>
             ))}
-          </> : <Comparison records={records} rows={rows} titleField={titleField} keep={keep} changeKeeper={changeKeeper}
+          </> : <Comparison records={columns} recordLabel={recordLabel} rows={rows} titleField={titleField} keep={keep} changeKeeper={changeKeeper}
             choices={choices} choose={choose} saving={saving} />)}
           {!records.length && !error && <p role="status">Loading records…</p>}
           {error && <p role="alert">{error}</p>}

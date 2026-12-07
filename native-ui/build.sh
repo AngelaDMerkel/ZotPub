@@ -36,6 +36,7 @@ ZOTERO_UTILITIES_PATH="$PWD/modules/web-common/modules/zotero-utilities/utilitie
 for feature in library-import pdf-naming item-merge cloud-sync; do
     cp -R "$tools_dir/features/$feature" "src/js/component/nas-$feature"
 done
+cp "$tools_dir/../server/merge-fields.js" "$tools_dir/../server/web-schema.json" src/js/component/nas-item-merge/
 npm ci --include=dev --no-audit --no-fund
 
 archive=$(mktemp)

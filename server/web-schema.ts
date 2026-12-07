@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 type Schema = {
-  itemTypes: Record<string, { fields: string[]; titleField?: string; nativeDates?: string[]; creators: string[] }>;
+  itemTypes: Record<string, { fields: string[]; baseFields?: Record<string, string>; titleField?: string; nativeDates?: string[]; creators: string[] }>;
   labels: {
     itemTypes: Record<string, string>;
     fields: Record<string, string>;

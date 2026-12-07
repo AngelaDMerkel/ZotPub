@@ -211,7 +211,7 @@ export function sourceMergeTargets(db: DatabaseSync, keys: SyncKeys, remote: Rem
     }
     const oldType = (source || predecessor || bases.get('items/' + old)?.local)?.itemType || confirmedTypes.get(old);
     if (predecessor && !predecessor.deleted || !isSource(keeper) ||
-        oldType !== keeper.itemType) continue;
+        !isSource({ itemType: oldType })) continue;
     const keeperBase = bases.get('items/' + keep);
     if (localKeeper) {
       if (!isSource(localKeeper) || localKeeper.itemType !== keeper.itemType) continue;
