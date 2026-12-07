@@ -17,7 +17,8 @@ import { request } from '../nas-http.js';
 
 export const MERGE_ITEMS = 'NAS_MERGE_ITEMS';
 
-const canMergeSource = item => isRegularItem(item) && !item.parentItem && !item.deleted;
+const canMergeSource = item => isRegularItem(item) && Object.hasOwn(schema.itemTypes, item.itemType) &&
+  !item.parentItem && !item.deleted;
 
 export function MergeButton({ size = 16, onKeyDown, tabIndex }) {
   const dispatch = useDispatch();

@@ -12,8 +12,11 @@ export function mergeFieldRecords(records, targetType, schema) {
 
     const values = { key: record.key, itemType: record.itemType, [target.titleField || 'title']: title };
     for (const field of source.fields) {
-      const value = record[field];
-      if (field === nativeTitle || typeof value !== 'string' || !value.trim()) continue;
+      const raw = record[field];
+      if (field === nativeTitle || raw == null || typeof raw === 'object') continue;
+      // Older captures can store numeric citation fields such as volume or pages.
+      const value = String(raw);
+      if (!value.trim()) continue;
       const destination = target.fields.includes(field) ? field : byBase.get(source.baseFields?.[field] || field);
       if (destination) values[destination] = value;
       else extraLines.add((schema.labels.fields[field] || field) + ': ' + value);
@@ -31,11 +34,11 @@ export function mergeFieldRecords(records, targetType, schema) {
 
   if (extraLines.size) {
     // Preserve unmappable values with whichever existing Extra text the user selects.
-    const options = projected.filter(record => record.extra?.trim());
+    const options = projected.filter(record => String(record.extra ?? '').trim());
     for (const record of options.length ? options : [projected[0]]) {
-      const existing = new Set((record.extra || '').split('\n'));
+      const existing = new Set(String(record.extra ?? '').split('\n'));
       const additions = [...extraLines].filter(line => !existing.has(line));
-      record.extra = [record.extra, ...additions].filter(Boolean).join('\n');
+      record.extra = [String(record.extra ?? ''), ...additions].filter(Boolean).join('\n');
     }
   }
   return projected;

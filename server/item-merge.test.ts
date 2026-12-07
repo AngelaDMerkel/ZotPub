@@ -154,6 +154,19 @@ test('manual cross-type merges use the keeper schema, preserve unmappable fields
   assert.match(item('CASE').extra, /Director: Lee/);
 });
 
+test('cross-type merge keeps numeric citation fields and the access date shown for the donor', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  add('BOOK', { itemType: 'book', title: 'Keep', dateAdded: '2020-01-01T00:00:00Z' });
+  add('PAPER', { itemType: 'journalArticle', title: 'Paper', volume: 17, issue: 3,
+    extra: 0, dateAdded: '2023-01-01T00:00:00Z', accessDate: 'CURRENT_TIMESTAMP' });
+  const reviewed = item('PAPER').accessDate;
+  await mergeItems(db, { items: selection('BOOK','PAPER'), fields: { volume: 'PAPER', accessDate: 'PAPER' } }, dir);
+  const merged = item('BOOK');
+  assert.equal(merged.volume, '17');
+  assert.equal(merged.accessDate, reviewed);
+  assert.match(merged.extra, /^0\nIssue: 3$/);
+});
+
 test('manual merge respects the account of imported citation links', async t => {
   const { db, dir, add, item, selection } = fixture(t);
   for (const key of ['KEEP','COPY']) add(key, { itemType: 'book' });

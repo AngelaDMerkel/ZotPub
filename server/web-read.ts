@@ -75,6 +75,10 @@ function append(map: Map<string, string[]>, id: string, value: string) {
   else map.set(id, [value]);
 }
 
+export function itemAccessDate(data: Fields, updated: string) {
+  return data.accessDate === 'CURRENT_TIMESTAMP' ? data.dateAdded || updated : data.accessDate;
+}
+
 export function syncMappedTitle(data: Fields, change?: Fields) {
   const field = schema.itemTypes[data.itemType]?.titleField;
   if (!field) return;
@@ -126,7 +130,7 @@ function indexLibrary(db: DatabaseSync) {
     data.tags = normalizedTags(data.tags);
     data.relations ||= {};
     data.dateAdded ||= updated;
-    if (data.accessDate === 'CURRENT_TIMESTAMP') data.accessDate = data.dateAdded;
+    if (data.accessDate) data.accessDate = itemAccessDate(data, updated);
     data.dateModified = updated;
     items.set(key, { key, data, version, updated });
   }
