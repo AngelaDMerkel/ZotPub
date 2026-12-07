@@ -219,6 +219,89 @@ class DirectoryImport(DesktopLibraryFixture):
         self.run_job('import')
         self.assertIsNone(self.dst.execute("SELECT json_extract(data,'$.rights') FROM items WHERE id='ATTACH01'").fetchone()[0])
 
+    def standalone_pdf(self):
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID=2')
+            src.execute('INSERT INTO collectionItems(collectionID,itemID) VALUES(2,2)')
+        self.manifest['allowMissing'] = True
+        self.local_reference('ATTACH01', itemType='attachment', title='My NAS title', filename='paper.pdf',
+                             linkMode='imported_file', contentType='application/pdf', dateAdded='2024-07-01T12:00:00Z')
+
+    def test_existing_standalone_placeholder_receives_its_file_and_highlight(self):
+        self.standalone_pdf()
+        self.review_duplicates()
+        for _ in range(2):
+            report = self.run_job('import')
+            self.assertEqual(next(r for r in report['records'] if r['kind']=='files' and r['key']=='ATTACH01')['status'], 'verified')
+            owner, relative = self.dst.execute("SELECT item_id,path FROM attachments WHERE id='ATTACH01'").fetchone()
+            self.assertEqual(owner, 'ATTACH01')
+            self.assertEqual((self.data/relative).read_bytes(), b'%PDF-local')
+            self.assertEqual(self.dst.execute("SELECT data->>'$.title' FROM items WHERE id='ATTACH01'").fetchone()[0], 'My NAS title')
+            self.assertEqual(self.dst.execute("SELECT data->>'$.parentItem' FROM items WHERE id='ANNOT001'").fetchone()[0], 'ATTACH01')
+            self.assertTrue(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='ATTACH01' AND collection_id='COLLECT2'").fetchone())
+            self.assertEqual(self.dst.execute("SELECT count(*) FROM attachments WHERE id='ATTACH01'").fetchone()[0], 1)
+
+    def test_existing_verified_standalone_file_keeps_its_path_and_title(self):
+        self.standalone_pdf()
+        location = self.data/'files'/'nas.pdf'
+        location.parent.mkdir(exist_ok=True)
+        location.write_bytes(b'%PDF-local')
+        with self.dst:
+            self.dst.execute("INSERT INTO attachments VALUES('ATTACH01','ATTACH01','nas.pdf','application/pdf','files/nas.pdf')")
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.filename','nas.pdf') WHERE id='ATTACH01'")
+        self.manifest['renameSourceFiles'] = False
+        report = self.run_job('import')
+        self.assertEqual(next(r['status'] for r in report['records'] if r['kind']=='files' and r['key']=='ATTACH01'), 'verified')
+        self.assertEqual(self.dst.execute("SELECT item_id,path FROM attachments WHERE id='ATTACH01'").fetchone(), ('ATTACH01','files/nas.pdf'))
+        self.assertEqual(location.read_bytes(), b'%PDF-local')
+
+    def test_unverified_standalone_placeholder_cannot_claim_the_desktop_file(self):
+        self.standalone_pdf()
+        with self.dst:
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.dateAdded','2020-01-01T00:00:00Z') WHERE id='ATTACH01'")
+        with self.assertRaisesRegex(engine.Problem, 'A NAS item already uses source key ATTACH01'):
+            self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+
+    def test_standalone_placeholder_rejects_another_binding_or_declared_checksum(self):
+        self.standalone_pdf()
+        with self.dst:
+            self.dst.execute("CREATE TABLE zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT)")
+            self.dst.execute("INSERT INTO zotero_desktop_keys VALUES('items','OTHER001','ATTACH01')")
+        with self.assertRaisesRegex(engine.Problem, 'A NAS item already uses source key ATTACH01'):
+            self.run_job('import')
+        with self.dst:
+            self.dst.execute("DELETE FROM zotero_desktop_keys")
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.md5',?) WHERE id='ATTACH01'", ('0'*32,))
+        with self.assertRaisesRegex(engine.Problem, 'A NAS item already uses source key ATTACH01'):
+            self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
+
+    def test_standalone_placeholder_cannot_adopt_a_foreign_account_key(self):
+        self.standalone_pdf()
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            src.execute("INSERT OR REPLACE INTO settings VALUES('account','userID','42')")
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
+        with self.dst:
+            self.dst.execute('CREATE TABLE zotero_sync_state(id INTEGER PRIMARY KEY, account INTEGER, approved INTEGER)')
+            self.dst.execute('INSERT INTO zotero_sync_state VALUES(1,99,1)')
+        with self.assertRaisesRegex(engine.Problem, 'A NAS item already uses source key ATTACH01'):
+            self.run_job('import')
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM attachments WHERE id='ATTACH01'").fetchone())
+
+    def test_untracked_desktop_trash_preserves_the_active_nas_reference(self):
+        self.manifest['allowMissing'] = True
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
+        self.local_reference('PAPER001', dateAdded='2024-07-01T12:00:00.000Z')
+        report = self.run_job('import')
+        self.assertEqual(report['skipped']['annotations'], 1)
+        self.assertIsNone(self.dst.execute("SELECT 1 FROM items WHERE id='ANNOT001'").fetchone())
+        self.assertIsNone(self.dst.execute("SELECT data->>'$.deleted' FROM items WHERE id='PAPER001'").fetchone()[0])
+        self.assertTrue(any(r.get('reason') == 'Desktop item is in Trash; kept the existing live NAS item' for r in report['records']))
+
     def test_same_key_attachment_accepts_new_metadata_once(self):
         self.manifest['allowMissing'] = True
         self.run_job('import')

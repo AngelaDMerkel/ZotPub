@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict
+from datetime import datetime
 import contextlib
 from functools import partial
 import hashlib
@@ -292,7 +293,7 @@ def previously_imported(dst, records, collections, attachments, scope):
         legacy.difference_update(key for key, in dst.execute('SELECT DISTINCT source FROM zotero_directory_collections'))
     if legacy:
         local = {key: (name, parent) for key, name, parent in dst.execute('SELECT id,name,parent_id FROM collections')}
-        reserved, allocated = collection_reservations(dst, scope)
+        reserved, allocated = key_reservations(dst, scope, 'collections')
         for key, shape in collections.items():
             if (key in legacy and local.get(key) == shape and reserved.get(key, key) == key and
                     (key not in allocated or key in reserved) and (not shape[1] or shape[1] in tracked_collections)):
@@ -483,11 +484,11 @@ def migrate_embedded(db, data_by_key, owned):
     return old
 
 
-def collection_reservations(dst, scope):
+def key_reservations(dst, scope, kind):
     # Desktop exports reserve keys for custom local IDs. For a paired account,
     # explicit cloud bindings supersede export reservations in both directions.
     has_exports = pdf_naming.has_table(dst, 'zotero_desktop_keys')
-    exports = dict(dst.execute("SELECT desktop,source FROM zotero_desktop_keys WHERE kind='collections'")) if has_exports else {}
+    exports = dict(dst.execute('SELECT desktop,source FROM zotero_desktop_keys WHERE kind=?', (kind,))) if has_exports else {}
     online = scope.startswith('groups/') and not scope.endswith('/desktop')
     if scope.startswith('users/') and pdf_naming.has_table(dst, 'zotero_sync_state'):
         online = bool(dst.execute("SELECT 1 FROM zotero_sync_state WHERE id=1 AND approved=1 AND 'users/'||account=?",
@@ -495,7 +496,7 @@ def collection_reservations(dst, scope):
     if not online or not pdf_naming.has_table(dst, 'zotero_sync_bindings'):
         return exports, set(exports.values())
     mappings = EFFECTIVE_SYNC_KEYS if has_exports else 'SELECT kind,local,remote FROM zotero_sync_bindings'
-    reserved = dict(dst.execute("SELECT remote,local FROM (" + mappings + ") WHERE kind='collections'"))
+    reserved = dict(dst.execute('SELECT remote,local FROM (' + mappings + ') WHERE kind=?', (kind,)))
     return reserved, set(exports.values()) | set(reserved.values())
 
 
@@ -504,7 +505,7 @@ def imported_collections(dst, collections, owned, report, scope):
     local = {key: (name, parent) for key, name, parent in dst.execute('SELECT id,name,parent_id FROM collections')}
     deleted = ({key for key, in dst.execute("SELECT key FROM web_deleted WHERE kind='collections'")}
                if pdf_naming.has_table(dst, 'web_deleted') else set())
-    reserved, allocated = collection_reservations(dst, scope)
+    reserved, allocated = key_reservations(dst, scope, 'collections')
     prior, registered, other_accounts = {}, set(), set()
     for owner, key, target, was_managed in dst.execute('SELECT scope,source,target,managed FROM zotero_directory_collections'):
         registered.add(target)
@@ -708,17 +709,61 @@ def held_records(records, reasons):
     return held
 
 
-def protect_retired_sources(db, records, matches, held, aliases):
+def same_creation(left, right):
+    try:
+        a = datetime.fromisoformat(left.replace('Z', '+00:00'))
+        b = datetime.fromisoformat(right.replace('Z', '+00:00'))
+        return a.tzinfo is not None and b.tzinfo is not None and a == b
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def protect_retired_sources(db, records, matches, held, aliases, data_by_key, owned):
     # Desktop Trash can contain the predecessor of an active record with another
     # source key. Preserve the already selected NAS survivor and its children.
     live_targets = {m['target'] for m in matches.values() if m['target']}
     for key, row in records.items():
         if row['inTrash'] and (key in live_targets or key in aliases and aliases[key] != key):
             held[key] = 'Trashed source already represented by a surviving NAS record'
+        elif not row['parent'] and key not in matches and ('item', key) not in owned and key not in held:
+            stored = db.execute('SELECT data FROM items WHERE id=?', (key,)).fetchone()
+            existing = json.loads(stored[0]) if stored else {}
+            if (existing.get('itemType') == row['itemType'] and not existing.get('parentItem')
+                    and bool(existing.get('deleted')) != bool(row['trashed'])
+                    and same_creation(existing.get('dateAdded'), data_by_key[key].get('dateAdded'))):
+                held[key] = ('Desktop item is in Trash; kept the existing live NAS item' if row['trashed']
+                             else 'Kept the existing NAS item in Trash')
     return held_records(records, held)
 
 
-def materialize(src, dst, records, collections, scope, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library):
+def same_standalone_storage(db, key, existing, incoming, file, stored_owner, trashed):
+    """Recognize a top-level stored item established outside the Desktop worker."""
+    if (incoming['itemType'] != 'attachment' or incoming.get('parentItem')
+            or incoming.get('linkMode') not in ('imported_file', 'imported_url') or not file):
+        return False
+    if pdf_naming.has_table(db, 'web_file_data'):
+        overlay = db.execute('SELECT data FROM web_file_data WHERE key=?', (key,)).fetchone()
+        if overlay:
+            existing = {**existing, **json.loads(overlay[0])}
+    if (existing.get('itemType') != 'attachment' or existing.get('parentItem')
+            or existing.get('linkMode') != incoming['linkMode'] or bool(existing.get('deleted')) != bool(trashed)):
+        return False
+    if stored_owner is not None:
+        # The earlier content comparison verified the primary and companions.
+        return stored_owner == key and bool(file.get('verifiedFile'))
+    # A synced metadata-only record has no managed bytes to compare. Require
+    # matching creation time and a document identifier before supplying them.
+    if (not same_creation(existing.get('dateAdded'), incoming.get('dateAdded'))
+            or existing.get('contentType') and existing['contentType'] != incoming.get('contentType')):
+        return False
+    expected = existing.get('md5')
+    if file.get('temp') and expected:
+        return isinstance(expected, str) and digest_file(file['temp'], 'md5') == expected.lower()
+    return (bool(incoming.get('filename')) and existing.get('filename') == incoming['filename']
+            or bool(incoming.get('url')) and existing.get('url') == incoming['url'])
+
+
+def materialize(src, dst, records, collections, scope, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library, attachments):
     known_files = dict(dst.execute('SELECT id,item_id FROM attachments'))
     seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
     embedded = migrate_embedded(dst, {k: v for k, v in data_by_key.items() if k not in held} if held else data_by_key, owned)
@@ -732,6 +777,12 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
     )
     inserted = set()
     preserved_deletes = set()
+    adopted = set()
+    reserved, allocated = key_reservations(dst, scope, 'items')
+    same_account = True
+    if scope.startswith('users/') and scope[6:].isdecimal() and pdf_naming.has_table(dst, 'zotero_sync_state'):
+        account = dst.execute('SELECT account FROM zotero_sync_state WHERE id=1 AND approved=1').fetchone()
+        same_account = not account or scope == 'users/' + str(account[0])
 
     # All note parent rows must exist before storing files attached to them.
     def save(key):
@@ -793,11 +844,25 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
                 dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key, json.dumps(existing, ensure_ascii=False)))
             same_child = (parent and existing.get('parentItem') == parent and existing.get('itemType') == original['itemType'])
             if ('item', key) not in owned:
-                # Older versions promote edited child notes on first edit.
-                if not (same_child and (legacy_child or parent in matched_parents)):
+                exact_root = (not parent and same_account and reserved.get(key, key) == key
+                              and (key not in allocated or key in reserved))
+                if exact_root and same_standalone_storage(dst, key, existing, original, attachments.get(key),
+                                                          known_files.get(key), records[key]['trashed']):
+                    adopted.add(key)
+                    matched_parents.add(key)
+                elif (exact_root and records[key]['trashed'] and existing.get('deleted') and not existing.get('parentItem')
+                      and existing.get('itemType') == original['itemType']
+                      and original['itemType'] not in duplicates.CHILD_TYPES
+                      and same_creation(existing.get('dateAdded'), original.get('dateAdded'))):
+                    # The first Desktop import can meet the same reference already in NAS Trash.
+                    matched_parents.add(key)
+                elif not (same_child and (legacy_child or parent in matched_parents)):
                     raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
-                shared.mark(dst, 'item', key)
-                owned.add(('item', key))
+                # A missing Desktop file establishes no file edition. Recheck a
+                # matched placeholder when a later import actually supplies bytes.
+                if key not in adopted or attachments[key].get('temp'):
+                    shared.mark(dst, 'item', key)
+                    owned.add(('item', key))
             if same_child and parent in matched_parents and not existing.get('deleted'):
                 matched_parents.add(key)
             shared.remember_source_dates(dst, key, original, replay=True)
@@ -873,11 +938,11 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
             target = match['target']
         pair = target, source_collection
         if item in held or source_collection not in collections:
-            if pair in pending or (item in inserted and not records[item]['parent']):
+            if pair in pending or ((item in inserted or enrich and item in adopted) and not records[item]['parent']):
                 remaining.add(pair)
             continue
         collection = collections[source_collection]
-        if item in inserted:
+        if item in inserted or enrich and item in adopted:
             duplicates.add_collection(dst, item, item, collection)
         elif pair in pending:
             local = dst.execute("""SELECT coalesce(data->>'$.deleted',0) FROM items
@@ -1502,16 +1567,16 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                         check = parent['fileComparison']
                         if check['sourceSHA256'] != check['destinationSHA256']:
                             held[key] = 'Annotation held because the Desktop and NAS documents have different contents'
-                held = protect_retired_sources(dst, records, matches, held, file_aliases)
+                owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+                held = protect_retired_sources(dst, records, matches, held, file_aliases, data_by_key, owned)
                 if enabled is not False:
                     candidates = {k: v for k, v in available.items() if k not in held}
                     match_import_files(dst, data, candidates, records, matches, file_aliases, data_by_key,
                                        pending_uploads | index.protected, index.related)
                 redirects = index.redirects(matches, file_aliases, owners)
-                owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
                 available_collections, managed_collections, created_collections = imported_collections(dst, collections, owned, report, scope)
                 inserted, preserved_deletes = materialize(
-                    src, dst, records, available_collections, scope, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library
+                    src, dst, records, available_collections, scope, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library, attachments
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
