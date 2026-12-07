@@ -12,7 +12,7 @@ export function hasValue(value, field) {
   return typeof value === 'string' ? !!value.trim() : value != null;
 }
 
-export default function Comparison({ records, rows, titleField, keep, changeKeeper, choices, choose, saving }) {
+export default function Comparison({ records, recordLabel, rows, titleField, keep, changeKeeper, choices, choose, saving }) {
   return (
     <div className="merge-table-scroll" role="region" aria-label="Source record comparison" tabIndex={0}>
       <table className="merge-table" style={{ '--merge-columns': records.length }}>
@@ -25,7 +25,7 @@ export default function Comparison({ records, rows, titleField, keep, changeKeep
               <input type="radio" name="merge-keeper" value={record.key} checked={keep === record.key} disabled={saving}
                 aria-label={'Keep ' + (record[titleField] || record.title || 'Untitled') + ' (' + record.key + ')'}
                 onChange={() => changeKeeper(record.key)} />
-              <span>{record[titleField] || record.title || 'Untitled'}<small>{record.key}</small></span>
+              <span>{record[titleField] || record.title || 'Untitled'}<small>{recordLabel(record)}</small></span>
             </label>
           </th>)}
         </tr></thead>

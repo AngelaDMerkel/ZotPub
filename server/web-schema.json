@@ -27,6 +27,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "artworkMedium": "medium"
+      },
       "creators": [
         "artist",
         "contributor"
@@ -66,6 +69,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "audioRecordingFormat": "medium",
+        "label": "publisher"
+      },
       "creators": [
         "performer",
         "originalCreator",
@@ -97,6 +104,12 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "billNumber": "number",
+        "codeVolume": "volume",
+        "codePages": "pages",
+        "legislativeBody": "authority"
+      },
       "creators": [
         "sponsor",
         "cosponsor",
@@ -120,6 +133,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "blogTitle": "publicationTitle",
+        "websiteType": "type"
+      },
       "creators": [
         "author",
         "translator",
@@ -159,6 +176,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "format": "medium"
+      },
       "creators": [
         "author",
         "contributor",
@@ -200,6 +220,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "bookTitle": "publicationTitle",
+        "format": "medium"
+      },
       "creators": [
         "author",
         "contributor",
@@ -229,6 +253,14 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "caseName": "title",
+        "court": "authority",
+        "dateDecided": "date",
+        "docketNumber": "number",
+        "reporterVolume": "volume",
+        "firstPage": "pages"
+      },
       "titleField": "caseName",
       "nativeDates": [
         "dateDecided"
@@ -263,6 +295,9 @@
         "shortTitle",
         "extra"
       ],
+      "baseFields": {
+        "company": "publisher"
+      },
       "creators": [
         "programmer",
         "contributor"
@@ -299,6 +334,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "proceedingsTitle": "publicationTitle"
+      },
       "creators": [
         "author",
         "contributor",
@@ -331,6 +369,12 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "identifier": "number",
+        "repository": "publisher",
+        "repositoryLocation": "place",
+        "format": "medium"
+      },
       "creators": [
         "author",
         "contributor"
@@ -364,6 +408,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "dictionaryTitle": "publicationTitle"
+      },
       "creators": [
         "author",
         "contributor",
@@ -415,6 +462,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "subject": "title"
+      },
       "titleField": "subject",
       "creators": [
         "author",
@@ -451,6 +501,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "encyclopediaTitle": "publicationTitle"
+      },
       "creators": [
         "author",
         "contributor",
@@ -482,6 +535,11 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "distributor": "publisher",
+        "genre": "type",
+        "videoRecordingFormat": "medium"
+      },
       "creators": [
         "director",
         "producer",
@@ -510,6 +568,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "forumTitle": "publicationTitle",
+        "postType": "type"
+      },
       "creators": [
         "author",
         "contributor"
@@ -538,6 +600,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "documentNumber": "number",
+        "legislativeBody": "authority"
+      },
       "creators": [
         "contributor"
       ]
@@ -583,6 +649,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "interviewMedium": "medium"
+      },
       "creators": [
         "interviewee",
         "contributor",
@@ -652,6 +721,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "letterType": "type"
+      },
       "creators": [
         "author",
         "recipient",
@@ -714,6 +786,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "manuscriptType": "type",
+        "institution": "publisher"
+      },
       "creators": [
         "author",
         "contributor",
@@ -745,6 +821,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "mapType": "type"
+      },
       "creators": [
         "cartographer",
         "contributor",
@@ -815,6 +894,13 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "issuingAuthority": "authority",
+        "patentNumber": "number",
+        "issueDate": "date",
+        "priorityDate": "originalDate",
+        "legalStatus": "status"
+      },
       "nativeDates": [
         "filingDate",
         "issueDate"
@@ -845,6 +931,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "episodeNumber": "number",
+        "audioFileType": "medium"
+      },
       "creators": [
         "podcaster",
         "guest",
@@ -882,6 +972,11 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "genre": "type",
+        "repository": "publisher",
+        "archiveID": "number"
+      },
       "creators": [
         "author",
         "contributor",
@@ -909,6 +1004,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "presentationType": "type",
+        "sessionTitle": "publicationTitle"
+      },
       "creators": [
         "presenter",
         "chair",
@@ -941,6 +1040,12 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "programTitle": "publicationTitle",
+        "episodeNumber": "number",
+        "audioRecordingFormat": "medium",
+        "network": "publisher"
+      },
       "creators": [
         "creator",
         "host",
@@ -982,6 +1087,11 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "reportNumber": "number",
+        "reportType": "type",
+        "institution": "publisher"
+      },
       "creators": [
         "author",
         "editor",
@@ -1021,6 +1131,9 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "organization": "authority"
+      },
       "creators": [
         "author",
         "editor",
@@ -1048,6 +1161,11 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "nameOfAct": "title",
+        "publicLawNumber": "number",
+        "dateEnacted": "date"
+      },
       "titleField": "nameOfAct",
       "nativeDates": [
         "dateEnacted"
@@ -1083,6 +1201,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "thesisType": "type",
+        "university": "publisher"
+      },
       "creators": [
         "author",
         "contributor"
@@ -1112,6 +1234,12 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "programTitle": "publicationTitle",
+        "episodeNumber": "number",
+        "videoRecordingFormat": "medium",
+        "network": "publisher"
+      },
       "creators": [
         "director",
         "producer",
@@ -1152,6 +1280,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "videoRecordingFormat": "medium",
+        "studio": "publisher"
+      },
       "creators": [
         "creator",
         "director",
@@ -1184,6 +1316,10 @@
         "rights",
         "extra"
       ],
+      "baseFields": {
+        "websiteTitle": "publicationTitle",
+        "websiteType": "type"
+      },
       "creators": [
         "author",
         "contributor",

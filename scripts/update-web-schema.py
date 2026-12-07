@@ -13,6 +13,7 @@ subset = {
     'itemTypes': {
         item['itemType']: {
             'fields': [f['field'] for f in item['fields']],
+            **({'baseFields': bases} if (bases := {f['field']: f['baseField'] for f in item['fields'] if 'baseField' in f}) else {}),
             **{'titleField': f['field'] for f in item['fields'] if f.get('baseField') == 'title'},
             **({'nativeDates': dates} if (dates := [f['field'] for f in item['fields']
                 if f.get('baseField') == 'date' or f['field'] == 'filingDate']) else {}),

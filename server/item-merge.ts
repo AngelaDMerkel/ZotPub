@@ -11,7 +11,8 @@ import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueBundleRemoval } from './pdf-bundle.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
-import { normalizedTags, schema, syncMappedTitle } from './web-read.ts';
+import { mergeFieldRecords } from './merge-fields.js';
+import { itemAccessDate, normalizedTags, schema } from './web-read.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
@@ -46,12 +47,11 @@ function readSources(db: DatabaseSync, input: unknown): Source[] {
 function combineMetadata(db: DatabaseSync, sources: Source[], choices: Record<string, unknown>) {
   const [keep] = sources;
   const type = keep.data.itemType;
-  if (sources.some(source => source.data.itemType !== type)) {
-    throw new RequestError(400, 'Select records of the same item type.');
-  }
+  const projected = mergeFieldRecords(sources.map(({ data, key, updated }) => ({
+    ...data, key, accessDate: itemAccessDate(data, updated),
+  })), type, schema);
   const titleField = schema.itemTypes[type].titleField ?? 'title';
   if (titleField !== 'title') {
-    for (const source of sources) syncMappedTitle(source.data);
     if (Object.hasOwn(choices, 'title')) {
       if (choices[titleField] && choices[titleField] !== choices.title) throw new RequestError(400, 'Conflicting title choices.');
       choices = { ...choices, [titleField]: choices.title };
@@ -65,8 +65,8 @@ function combineMetadata(db: DatabaseSync, sources: Source[], choices: Record<st
     if (!fields.has(field)) throw new RequestError(400, 'Unknown merge field.');
   }
   for (const field of fields) {
-    const available = sources.filter(source => {
-      const value = source.data[field];
+    const available = projected.filter(record => {
+      const value = record[field];
       if (field === 'creators') return Array.isArray(value) && value.some(person =>
         [person?.name, person?.firstName, person?.lastName].some(name => typeof name === 'string' && name.trim()));
       return typeof value === 'string' ? !!value.trim() : value != null;
@@ -75,8 +75,8 @@ function combineMetadata(db: DatabaseSync, sources: Source[], choices: Record<st
       ? available.find(source => source.key === choices[field])
       : available[0];
     if (chosen) {
-      data[field] = chosen.data[field];
-      if (schema.itemTypes[type].nativeDates?.includes(field)) dates.set(field, chosen);
+      data[field] = chosen[field];
+      if (schema.itemTypes[type].nativeDates?.includes(field)) dates.set(field, sources.find(source => source.key === chosen.key)!);
     } else if (Object.hasOwn(choices, field)) throw new RequestError(400, 'Invalid source for ' + field + '.');
   }
 
@@ -96,8 +96,12 @@ function saveMergedDates(db: DatabaseSync, keep: Source, dates: Map<string, Sour
   const baseline: Data = {};
   for (const [field, source] of dates) {
     const row = stored?.get(source.key);
-    const value = source.data[field];
-    if (row ? JSON.parse(String(row.fields))[field] === value : pristine?.get(source.key)) baseline[field] = value;
+    const donor = schema.itemTypes[source.data.itemType];
+    const base = schema.itemTypes[keep.data.itemType].baseFields?.[field] || field;
+    const original = donor.fields.includes(field) ? field : donor.fields.find(f => (donor.baseFields?.[f] || f) === base);
+    if (!original) continue;
+    const value = source.data[original];
+    if (row ? JSON.parse(String(row.fields))[original] === value : pristine?.get(source.key)) baseline[field] = value;
   }
   if (!Object.keys(baseline).length && !stored?.get(keep.key)) return;
   db.exec('CREATE TABLE IF NOT EXISTS zotero_source_dates(id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,fields TEXT NOT NULL)');
@@ -314,6 +318,9 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
   const sources = readSources(db, input.items);
   // The first source is the record the user chose to keep.
   const [keep, ...others] = sources;
+  if (mode !== 'manual' && sources.some(source => source.data.itemType !== keep.data.itemType)) {
+    throw new RequestError(409, 'Only active records of the same item type qualify.');
+  }
   const { data, dates } = combineMetadata(db, sources, object(input.fields ?? {}));
   const compare = mode !== 'manual' ? compareStrictFiles : compareMergeFiles;
   const files = await compare(db, dataDir, sources.map(source => source.key), undefined, cache);

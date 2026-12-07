@@ -63,6 +63,21 @@ for (const files of [false, true]) {
   });
 }
 
+test('another NAS follows a confirmed cross-type source merge with an offline child', async t => {
+  const first = fixture(t), second = fixture(t, true, 86400000, first.cloud);
+  first.cloud.save(keep, { ...capture });
+  first.cloud.save(old, { itemType: 'webpage', title: 'Reader' });
+  await first.first(); await second.first();
+  await second.write({ key: note, itemType: 'note', parentItem: old, note: 'Offline note' });
+  const items = [keep,old].map(key => ({ key, version: item(first,key).version }));
+  await mergeItems(first.db, { items }, first.dir);
+  await synced(first); await synced(second);
+  assert.equal(item(second, note).parentItem, keep);
+  assert.equal(first.cloud.items.get(note)!.data.parentItem, keep);
+  assert.equal(item(second, old).deleted, 1);
+  assert.equal(item(second, keep).itemType, 'journalArticle');
+});
+
 test('a local source merge reuses an interrupted cloud attachment reservation', async t => {
   const { second: f } = await libraries(t);
   await f.write({ key: donor, title: 'NAS edition', note:'zotero://select/library/items/' + old });

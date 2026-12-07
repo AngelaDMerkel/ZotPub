@@ -100,7 +100,7 @@ test('invalid and stale selections leave all records and the library clock intac
   const { db, dir, add, item, selection } = fixture(t);
   add('A', { itemType: 'book', title: 'First' });
   add('B', { itemType: 'book', title: 'Second' });
-  add('C', { itemType: 'document' });
+  add('C', { itemType: 'annotation' });
   add('D', { itemType: 'attachment' });
   add('E', { itemType: 'note', parentItem: 'A' });
   add('F', { itemType: 'book', deleted: 1 });
@@ -123,6 +123,48 @@ test('invalid and stale selections leave all records and the library clock intac
   assert.equal(item('B').deleted, undefined);
   assert.equal(webVersion(db), version);
   assert.equal(db.prepare('SELECT batch FROM web_clock').get()?.batch, null);
+});
+
+test('manual cross-type merges use the keeper schema, preserve unmappable fields and move children', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  add('WEB', { itemType: 'webpage', title: 'Reader', websiteTitle: 'Reader site', websiteType: 'Review copy',
+    creators: [{ creatorType: 'translator', name: 'Translation team' }], extra: 'Reader remark' });
+  add('ARTICLE', { itemType: 'journalArticle', title: 'Paper', publicationTitle: 'Journal', DOI: '10.1234/paper',
+    extra: 'Citation remark' });
+  add('CHILD', { itemType: 'note', parentItem: 'WEB', note: 'My note' });
+  await assert.rejects(mergeItems(db, { items: selection('ARTICLE','WEB') }, dir, 'strict'), { status: 409 });
+  await mergeItems(db, { items: selection('ARTICLE','WEB'), fields: { publicationTitle: 'WEB', extra: 'ARTICLE' } }, dir);
+  const result = item('ARTICLE');
+  assert.equal(result.itemType, 'journalArticle');
+  assert.equal(result.publicationTitle, 'Reader site');
+  assert.equal(result.DOI, '10.1234/paper');
+  assert.match(result.extra, /Citation remark/);
+  assert.match(result.extra, /Website Type: Review copy/);
+  assert.equal(result.websiteType, undefined);
+  assert.equal(item('WEB').itemType, 'webpage');
+  assert.equal(item('WEB').deleted, 1);
+  assert.equal(item('CHILD').parentItem, 'ARTICLE');
+
+  add('CASE', { itemType: 'case', caseName: 'Opinion' });
+  add('FILM', { itemType: 'film', title: 'Documentary', date: '2004', creators: [{ creatorType: 'director', name: 'Lee' }] });
+  await mergeItems(db, { items: selection('CASE','FILM'), fields: { caseName: 'FILM' } }, dir);
+  assert.equal(item('CASE').caseName, 'Documentary');
+  assert.equal(item('CASE').dateDecided, '2004');
+  assert.deepEqual(item('CASE').creators, [{ creatorType: 'author', name: 'Lee' }]);
+  assert.match(item('CASE').extra, /Director: Lee/);
+});
+
+test('cross-type merge keeps numeric citation fields and the access date shown for the donor', async t => {
+  const { db, dir, add, item, selection } = fixture(t);
+  add('BOOK', { itemType: 'book', title: 'Keep', dateAdded: '2020-01-01T00:00:00Z' });
+  add('PAPER', { itemType: 'journalArticle', title: 'Paper', volume: 17, issue: 3,
+    extra: 0, dateAdded: '2023-01-01T00:00:00Z', accessDate: 'CURRENT_TIMESTAMP' });
+  const reviewed = item('PAPER').accessDate;
+  await mergeItems(db, { items: selection('BOOK','PAPER'), fields: { volume: 'PAPER', accessDate: 'PAPER' } }, dir);
+  const merged = item('BOOK');
+  assert.equal(merged.volume, '17');
+  assert.equal(merged.accessDate, reviewed);
+  assert.match(merged.extra, /^0\nIssue: 3$/);
 });
 
 test('manual merge respects the account of imported citation links', async t => {
@@ -705,6 +747,56 @@ test('the Duplicates source exposes near matches through normal search, sorting 
   assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
   db.exec("UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='A'");
   assert.equal((await webRead(new Request(url), db, dir))!.headers.get('Total-Results'), '0');
+});
+
+test('duplicate review finds sparse Desktop citations without making them automatic merge candidates', async t => {
+  const { db, dir, add } = fixture(t);
+  const examples = [
+    { itemType: 'journalArticle', title: 'A Menaingful Floor for "Meaningful Human Control"', creators: [{ creatorType: 'author', lastName: 'Crootof' }] },
+    { itemType: 'document', title: 'Additional Protocol I to the Geneva Convention of 1949' },
+    { itemType: 'webpage', title: 'A strengthened EU Civil Protection Mechanism', date: '27 April 2021', url: 'https://ec.europa.eu/press' },
+    { itemType: 'webpage', title: 'Autonomous vehicles: United Kingdom | Global law firm | Norton Rose Fulbright', url: 'https://example.org/vehicles?id=1' },
+  ];
+  for (const [index, data] of examples.entries()) {
+    add('L'+index, data);
+    add('R'+index, { ...data, creators: data.creators || [], ...(index === 3 && { itemType: 'report' }) });
+  }
+  add('OTHERURL', { ...examples[3], url: 'https://example.org/vehicles?id=2' });
+  add('OTHERDATE', { ...examples[1], date: '2020' });
+  add('OTHERBOOK', { ...examples[1], publicationTitle: 'Other collection' });
+  const url = 'http://test/users/1/items/top?searchKey=nas-duplicates';
+  const list = (await (await webRead(new Request(url), db, dir))!.json()).map(r => r.key);
+  assert.equal(list.length, 8);
+  for (const i of examples.keys()) {
+    const group = await (await webRead(new Request(url+'&format=nas-duplicate-set&anchor=L'+i), db, dir))!.json();
+    assert.deepEqual(group.keys.sort(), ['L'+i,'R'+i]);
+  }
+  assert.deepEqual((await previewDuplicates(db, dir)).eligible, []);
+});
+
+test('review recognizes citation variants without joining incompatible works', async () => {
+  const { duplicateMatches } = await import('./duplicate-matching.ts');
+  const records = new Map();
+  const add = (key: string, itemType: string, title: string, fields: Record<string, unknown> = {}) =>
+    records.set(key, { data: { itemType, title, ...fields } });
+  const author = (firstName: string, lastName: string) => [{ creatorType: 'author', firstName, lastName }];
+  add('a','report','Patent law reform', { creators: author('Javier','Miranzo Díaz'), date: '2017' });
+  add('b','journalArticle','Patent law reform', { creators: author('Javier Miranzo','Díaz') });
+  add('c','report','Patent law reform', { creators: author('Javier','Miranzo Díaz'), date: '2001' });
+  add('d','webpage','(PDF) Scheduling construction crews across multiple sites', { url:'https://example.org/paper' });
+  add('e','conferencePaper','Scheduling construction crews across multiple sites');
+  add('f','webpage','ScienceDirect', { url:'https://www.sciencedirect.com/science/article/pii/B9780128144213000221' });
+  add('g','bookSection','Chapter 22', { url:'https://www.sciencedirect.com/science/article/abs/pii/B9780128144213000221' });
+  add('h','webpage','Archive', { url:'https://other.org/science/article/pii/B9780128144213000221' });
+  const paper = { date:'2013',publicationTitle:'Baltic Region',creators:author('Adrian','Bucałowski') };
+  add('i','journalArticle','Civil protection in the EU and the safety of the Baltic Sea region',paper);
+  add('j','journalArticle','Civil protection in the EU and the safety of the Baltic region',
+    {...paper, creators:author('Bucałowski','Adrian')});
+  add('k','journalArticle','Civil protection in the EU and the safety of the Baltic II region',paper);
+  assert.deepEqual([...duplicateMatches(records,'a')].sort(), ['a','b']);
+  assert.deepEqual([...duplicateMatches(records,'e')].sort(), ['d','e']);
+  assert.deepEqual([...duplicateMatches(records,'g')].sort(), ['f','g']);
+  assert.deepEqual([...duplicateMatches(records,'j')].sort(), ['i','j']);
 });
 
 test('duplicate review selects direct matches beyond a page and advances within the sorted view', async t => {
