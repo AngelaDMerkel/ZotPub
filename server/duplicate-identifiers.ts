@@ -13,7 +13,7 @@ export function refreshIdentifiers(db: DatabaseSync) {
     db.exec(`CREATE TEMP TABLE IF NOT EXISTS duplicate_ids(item TEXT, identifier TEXT, itemType TEXT, chapter TEXT, PRIMARY KEY(item,identifier)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS temp.duplicate_owners ON duplicate_ids(identifier,item);
       CREATE TEMP TABLE IF NOT EXISTS duplicate_titles(item TEXT, bucket TEXT, doi TEXT, isbn TEXT,
-        edition TEXT, volume TEXT, chapter TEXT, PRIMARY KEY(item,bucket)) WITHOUT ROWID;
+        edition TEXT, volume TEXT, chapter TEXT, year TEXT, side TEXT, PRIMARY KEY(item,bucket)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS temp.duplicate_title_owners ON duplicate_titles(bucket,item);
       CREATE TEMP TABLE IF NOT EXISTS duplicate_watermark(id INTEGER PRIMARY KEY,version INTEGER NOT NULL)`);
     const revision = webVersion(db);
@@ -28,7 +28,7 @@ export function refreshIdentifiers(db: DatabaseSync) {
       const remove = db.prepare('DELETE FROM temp.duplicate_ids WHERE item=?');
       const add = db.prepare('INSERT INTO temp.duplicate_ids(item,identifier,itemType,chapter) VALUES(?,?,?,?)');
       const removeTitles = db.prepare('DELETE FROM temp.duplicate_titles WHERE item=?');
-      const addTitle = db.prepare('INSERT INTO temp.duplicate_titles VALUES(?,?,?,?,?,?,?)');
+      const addTitle = db.prepare('INSERT INTO temp.duplicate_titles VALUES(?,?,?,?,?,?,?,?,?)');
       for (const row of rows) {
         if (previous) {
           remove.run(row.id);
@@ -40,8 +40,10 @@ export function refreshIdentifiers(db: DatabaseSync) {
         const doi = normalizedDOI(data.DOI), isbn = bookISBN(data);
         const capture = captureIdentity(data);
         const [reviewDOI, reviewISBN = '', edition = '', volume = '', chapter = ''] = reviewConstraints(data);
-        for (const bucket of titleReviewBuckets(data)) {
-          addTitle.run(row.id, JSON.stringify(bucket), reviewDOI, reviewISBN, edition, volume, chapter);
+        for (const { token, year, side } of titleReviewBuckets(data)) {
+          // A title on a different item type is a manual review candidate;
+          // only a same-type title competes for an automatic citation match.
+          addTitle.run(row.id, JSON.stringify([data.itemType, token]), reviewDOI, reviewISBN, edition, volume, chapter, year || '', side || '');
         }
         if (doi) add.run(row.id, doi, data.itemType, '');
         if (isbn) add.run(row.id, isbn, data.itemType, numberedChapter(data));
@@ -72,6 +74,7 @@ export function uniqueIdentifierPair(db: DatabaseSync, keys: string[], capture =
     UNION ALL
     SELECT y.item FROM temp.duplicate_titles x JOIN temp.duplicate_titles y USING(bucket)
       WHERE x.item IN ($left,$right) AND y.item NOT IN ($left,$right)
+        AND (x.side='' OR x.side!=y.side) AND (x.year='' OR y.year='' OR x.year=y.year)
         AND (x.doi='' OR y.doi='' OR x.doi=y.doi)
         AND (x.isbn='' OR y.isbn='' OR x.isbn=y.isbn)
         AND (x.edition='' OR y.edition='' OR x.edition=y.edition)

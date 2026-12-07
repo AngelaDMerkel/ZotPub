@@ -80,27 +80,82 @@ export function normalizedCreators(value: unknown, roles: string[]) {
 const fold = (value: unknown) => typeof value === 'string' ? value.normalize('NFKD').toLowerCase()
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim() : '';
 
-// Use these same review buckets in the transactional third-owner check.
-export function titleReviewBuckets(data: Fields): string[][] {
-  const title = fold(sourceTitle(data));
-  const buckets: string[][] = [];
-  if (!title || !Array.isArray(data.creators)) return buckets;
+type ReviewBucket = { token: string[]; year?: string; side?: 'variant' | 'original' };
+
+// A publisher's reader and landing page can describe the same article differently.
+function publisherArticle(url: URL) {
+  if (!['www.sciencedirect.com', 'sciencedirect.com', 'reader.elsevier.com'].includes(url.hostname)) return '';
+  return url.pathname.match(/\/pii\/([SB][A-Z0-9]{15,19})\/?$/i)?.[1].toUpperCase() || '';
+}
+
+// Use the same evidence for review selection and for checking other plausible owners.
+export function titleReviewBuckets(data: Fields): ReviewBucket[] {
+  const raw = citationText(sourceTitle(data)), title = fold(raw);
+  const buckets: ReviewBucket[] = [];
+  if (!title) return buckets;
   const date = citationText(sourceDate(data));
-  const contributors = normalizedCreators(data.creators, schema.itemTypes[data.itemType].creators);
-  if (date && contributors) buckets.push([data.itemType, 'citation', title, date, JSON.stringify(contributors)]);
   const years = new Set(date.match(/(?<!\d)(?:1\d{3}|20\d{2})(?!\d)/g));
-  if (years.size !== 1) return buckets;
-  const year = Number([...years][0]);
-  const authors = new Set<string>();
-  for (const person of data.creators) {
+  const year = years.size === 1 ? [...years][0] : '';
+  const people = data.creators ?? [];
+  const contributors = normalizedCreators(people, schema.itemTypes[data.itemType].creators);
+  const address = citationText(data.url);
+  const url = /^https?:\/\//i.test(address) && URL.canParse(address) ? new URL(address) : null;
+  if (url) {
+    const chapter = numberedChapter(data);
+    const urlTitle = chapter ? title.replace(/^(?:chapter )?\d+ /, '') : title;
+    buckets.push({ token: ['url-title', urlTitle, url.href] });
+    const pii = publisherArticle(url);
+    if (pii) buckets.push({ token: ['elsevier-pii', pii] });
+  }
+  if (contributors) {
+    buckets.push({ token: [data.itemType, 'citation', title, date, JSON.stringify(contributors)] });
+  } else if (Array.isArray(people) && !people.length && !address) {
+    buckets.push({ token: [data.itemType, 'unattributed', title, date, fold(data.publicationTitle || data.bookTitle)] });
+  }
+
+  // Match a visibly decorated web capture only against an actual citation with
+  // that full title. Avoid grouping unrelated citations by a common subtitle.
+  if (data.itemType === 'webpage' && url) {
+    let clean = raw.replace(/^\s*[([]PDF[)\]]\s*/i, '');
+    const suffix = /\s+(?:\||[-–—])\s+([^|]+)$/.exec(clean);
+    const host = url.hostname.toLowerCase().split('.');
+    if (suffix && (fold(suffix[1]) === fold(data.websiteTitle) || host.includes(fold(suffix[1]).replace(/ /g, ''))))
+      clean = clean.slice(0, suffix.index);
+    if (fold(clean) !== title && fold(clean).split(' ').length >= 5)
+      buckets.push({ token: ['capture-title', fold(clean)], side: 'variant' });
+  } else if (data.itemType !== 'webpage' && title.split(' ').length >= 5) {
+    buckets.push({ token: ['capture-title', title], side: 'original' });
+  }
+
+  if (!Array.isArray(people)) return buckets;
+  const authors = new Set<string>(), names = new Set<string>();
+  for (const person of people) {
     if (person?.creatorType !== 'author') continue;
     const name = fold(person.name), last = fold(person.lastName), first = fold(person.firstName);
     if (name) authors.add('org:' + name);
     else if (last && first) authors.add(last + ':' + [...first][0]);
+    const full = name || [first, last].filter(Boolean).join(' ');
+    if (full.includes(' ')) names.add(full.split(' ').sort().join(' '));
   }
-  for (const author of authors) {
-    // Two years share a bucket exactly when they are at most one year apart.
-    for (const bucket of [year, year + 1]) buckets.push([data.itemType, 'title', title, author, String(bucket)]);
+  if (names.size && years.size <= 1) {
+    // Desktop citations can split the same full name differently or reverse it.
+    const signature = JSON.stringify([...names].sort());
+    buckets.push({ token: ['named-title', title, signature], year });
+    const venue = fold(data.publicationTitle), words = title.split(' ');
+    if (year && venue && words.length >= 7 && words.length <= 64) {
+      // One missing word in a long title needs the same authors, venue and year.
+      // Keep ordinal and numeric identifiers, e.g. Protocol I versus Protocol II.
+      buckets.push({ token: ['venue-title', signature, year, venue, title], side: 'original' });
+      const variants = new Set<string>();
+      for (let i = 0; i < words.length; i++) {
+        if (!/\d|^[ivxlcdm]+$/.test(words[i])) variants.add([...words.slice(0,i), ...words.slice(i+1)].join(' '));
+      }
+      for (const variant of variants) buckets.push({ token: ['venue-title', signature, year, venue, variant], side: 'variant' });
+    }
+  }
+  if (year) for (const author of authors) {
+    for (const bucket of [Number(year), Number(year) + 1])
+      buckets.push({ token: [data.itemType, 'title', title, author, String(bucket)] });
   }
   return buckets;
 }
@@ -111,24 +166,26 @@ export function reviewConstraints(data: Fields) {
   return fields;
 }
 
-type Match = { key: string; constraints: string[]; mask: number };
+type Match = { key: string; constraints: string[]; mask: number; side?: ReviewBucket['side'] };
 type Records = Map<string, { data: Fields }>;
-type Membership = { item: Match; buckets: Match[][] };
-const cache = new WeakMap<Records, { found: Set<string>; memberships: Map<string, Membership> }>();
+type Membership = { item: Match; bucket: Match[] };
+const cache = new WeakMap<Records, { found: Set<string>; memberships: Map<string, Membership[]> }>();
 
 // Empty identifiers/edition fields are wildcards for review. Partition by which values
 // exist (at most 32 masks for a book); within two partitions, compatibility is equality
 // on their shared fields. Count signatures instead of enumerating every matching pair.
 function markMatches(group: Match[], found: Set<string>) {
   if (group.length < 2 || group.every(record => found.has(record.key))) return;
-  const partitions = new Map<number, Match[]>();
+  const partitions = new Map<string, Match[]>();
   for (const record of group) {
-    const partition = partitions.get(record.mask);
-    if (partition) partition.push(record); else partitions.set(record.mask, [record]);
+    const key = record.mask + '/' + (record.side || '');
+    const partition = partitions.get(key);
+    if (partition) partition.push(record); else partitions.set(key, [record]);
   }
-  for (const [leftMask, left] of partitions) {
-    for (const [rightMask, right] of partitions) {
-      const shared = leftMask & rightMask;
+  for (const left of partitions.values()) {
+    for (const right of partitions.values()) {
+      if (left[0].side && left[0].side === right[0].side) continue;
+      const shared = left[0].mask & right[0].mask;
       const signature = (r: Match) => JSON.stringify(r.constraints.filter((_, i) => shared & (1 << i)));
       const counts = new Map<string, number>();
       for (const record of right) {
@@ -136,7 +193,7 @@ function markMatches(group: Match[], found: Set<string>) {
         counts.set(key, (counts.get(key) || 0) + 1);
       }
       for (const record of left) {
-        if ((counts.get(signature(record)) || 0) > (leftMask === rightMask ? 1 : 0)) found.add(record.key);
+        if ((counts.get(signature(record)) || 0) > (left === right ? 1 : 0)) found.add(record.key);
       }
     }
   }
@@ -159,18 +216,24 @@ function duplicateIndex(records: Records) {
     const item = { key, constraints, mask };
     if (doi) group(['doi', doi], item);
     if (isbn) group([data.itemType, 'isbn', isbn], item);
-    for (const bucket of titleReviewBuckets(data)) group(bucket, item);
+    for (const { token, year, side } of titleReviewBuckets(data)) {
+      if (year === undefined && !side) { group(token, item); continue; }
+      // Keep the year at a fixed slot even when only one record is a book.
+      const fields = [...constraints];
+      if (year) fields[5] = year;
+      group(token, { key, constraints: fields, mask: year ? mask | (1 << 5) : mask, side });
+    }
   }
   for (const bucket of groups.values()) markMatches(bucket, found);
   // Most items have no matches. Retain only buckets that can be revisited by a selection.
-  const memberships = new Map<string, Membership>();
+  const memberships = new Map<string, Membership[]>();
   for (const bucket of groups.values()) {
     if (bucket.length < 2) continue;
     for (const item of bucket) {
       if (!found.has(item.key)) continue;
       const membership = memberships.get(item.key);
-      if (membership) membership.buckets.push(bucket);
-      else memberships.set(item.key, { item, buckets: [bucket] });
+      if (membership) membership.push({ item, bucket });
+      else memberships.set(item.key, [{ item, bucket }]);
     }
   }
   const index = { found, memberships };
@@ -188,9 +251,10 @@ export function duplicateMatches(records: Records, key: string) {
   const { found, memberships } = duplicateIndex(records);
   const matches = new Set<string>();
   if (!found.has(key)) return matches;
-  const { item, buckets } = memberships.get(key)!;
-  for (const bucket of buckets) {
+  matches.add(key);
+  for (const { item, bucket } of memberships.get(key)!) {
     for (const other of bucket) {
+      if (item.side && other.side === item.side) continue;
       if (item.constraints.every((value, i) => !value || !other.constraints[i] || value === other.constraints[i])) {
         matches.add(other.key);
       }

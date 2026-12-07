@@ -736,6 +736,56 @@ test('the Duplicates source exposes near matches through normal search, sorting 
   assert.equal((await webRead(new Request(url), db, dir))!.headers.get('Total-Results'), '0');
 });
 
+test('duplicate review finds sparse Desktop citations without making them automatic merge candidates', async t => {
+  const { db, dir, add } = fixture(t);
+  const examples = [
+    { itemType: 'journalArticle', title: 'A Menaingful Floor for "Meaningful Human Control"', creators: [{ creatorType: 'author', lastName: 'Crootof' }] },
+    { itemType: 'document', title: 'Additional Protocol I to the Geneva Convention of 1949' },
+    { itemType: 'webpage', title: 'A strengthened EU Civil Protection Mechanism', date: '27 April 2021', url: 'https://ec.europa.eu/press' },
+    { itemType: 'webpage', title: 'Autonomous vehicles: United Kingdom | Global law firm | Norton Rose Fulbright', url: 'https://example.org/vehicles?id=1' },
+  ];
+  for (const [index, data] of examples.entries()) {
+    add('L'+index, data);
+    add('R'+index, { ...data, creators: data.creators || [], ...(index === 3 && { itemType: 'report' }) });
+  }
+  add('OTHERURL', { ...examples[3], url: 'https://example.org/vehicles?id=2' });
+  add('OTHERDATE', { ...examples[1], date: '2020' });
+  add('OTHERBOOK', { ...examples[1], publicationTitle: 'Other collection' });
+  const url = 'http://test/users/1/items/top?searchKey=nas-duplicates';
+  const list = (await (await webRead(new Request(url), db, dir))!.json()).map(r => r.key);
+  assert.equal(list.length, 8);
+  for (const i of examples.keys()) {
+    const group = await (await webRead(new Request(url+'&format=nas-duplicate-set&anchor=L'+i), db, dir))!.json();
+    assert.deepEqual(group.keys.sort(), ['L'+i,'R'+i]);
+  }
+  assert.deepEqual((await previewDuplicates(db, dir)).eligible, []);
+});
+
+test('review recognizes citation variants without joining incompatible works', async () => {
+  const { duplicateMatches } = await import('./duplicate-matching.ts');
+  const records = new Map();
+  const add = (key: string, itemType: string, title: string, fields: Record<string, unknown> = {}) =>
+    records.set(key, { data: { itemType, title, ...fields } });
+  const author = (firstName: string, lastName: string) => [{ creatorType: 'author', firstName, lastName }];
+  add('a','report','Patent law reform', { creators: author('Javier','Miranzo Díaz'), date: '2017' });
+  add('b','journalArticle','Patent law reform', { creators: author('Javier Miranzo','Díaz') });
+  add('c','report','Patent law reform', { creators: author('Javier','Miranzo Díaz'), date: '2001' });
+  add('d','webpage','(PDF) Scheduling construction crews across multiple sites', { url:'https://example.org/paper' });
+  add('e','conferencePaper','Scheduling construction crews across multiple sites');
+  add('f','webpage','ScienceDirect', { url:'https://www.sciencedirect.com/science/article/pii/B9780128144213000221' });
+  add('g','bookSection','Chapter 22', { url:'https://www.sciencedirect.com/science/article/abs/pii/B9780128144213000221' });
+  add('h','webpage','Archive', { url:'https://other.org/science/article/pii/B9780128144213000221' });
+  const paper = { date:'2013',publicationTitle:'Baltic Region',creators:author('Adrian','Bucałowski') };
+  add('i','journalArticle','Civil protection in the EU and the safety of the Baltic Sea region',paper);
+  add('j','journalArticle','Civil protection in the EU and the safety of the Baltic region',
+    {...paper, creators:author('Bucałowski','Adrian')});
+  add('k','journalArticle','Civil protection in the EU and the safety of the Baltic II region',paper);
+  assert.deepEqual([...duplicateMatches(records,'a')].sort(), ['a','b']);
+  assert.deepEqual([...duplicateMatches(records,'e')].sort(), ['d','e']);
+  assert.deepEqual([...duplicateMatches(records,'g')].sort(), ['f','g']);
+  assert.deepEqual([...duplicateMatches(records,'j')].sort(), ['i','j']);
+});
+
 test('duplicate review selects direct matches beyond a page and advances within the sorted view', async t => {
   const { db, dir, add } = fixture(t);
   const set = (query: string) => webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates' +
