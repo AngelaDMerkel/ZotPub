@@ -1,0 +1,143 @@
+diff --git a/gulpfile.js b/gulpfile.js
+index 5529e08..fa1d53f 100644
+--- a/gulpfile.js
++++ b/gulpfile.js
+@@ -61,6 +61,7 @@ var injectInclude = [
+ 	'utilities/schema.js',
+ 	'translate/translator.js',
+ 	'inject/http.js',
++	'page-pdf.js',
+ 	'itemSaver.js',
+ 	'inject/pageSaving.js',
+ 	'integration/connectorIntegration.js',
+diff --git a/src/browserExt/background.js b/src/browserExt/background.js
+index a1e4a6c..5c2bccf 100644
+--- a/src/browserExt/background.js
++++ b/src/browserExt/background.js
+@@ -1189,7 +1189,7 @@ Zotero.Connector_Browser = new function() {
+ 			} else {
+ 				let withSnapshot = Zotero.Connector.isOnline ? Zotero.Connector.prefs.automaticSnapshots :
+ 					Zotero.Prefs.get('automaticSnapshots');
+-				Zotero.Connector_Browser.saveAsWebpage(tab, 0, { snapshot: withSnapshot });
++				Zotero.Connector_Browser.saveAsWebpage(tab, 0, { snapshot: withSnapshot, fallbackOnFailure: true });
+ 			}
+ 		}
+ 	}
+diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
+index 3b9e2e9..b641f2b 100644
+--- a/src/common/inject/pageSaving.js
++++ b/src/common/inject/pageSaving.js
+@@ -357,6 +357,16 @@ let PageSaving = {
+ 				await this._saveSingleFile(items[0], data);
+ 			}
+ 
++			if (this.sessionDetails.saveOptions?.fallbackOnFailure && document.location.href === data.url
++					&& await Zotero.Connector.getPref('downloadAssociatedFiles')) {
++				const urls = Zotero.PagePDF.findURLs(document);
++				if (urls.length && (await Zotero.Connector.callMethod('getSelectedCollection', { sessionID })).filesEditable) {
++					// saveSnapshot uses the page URL as the parent ID. The progress window uses 1.
++					await Zotero.PagePDF.save(urls, { id: data.url, attachments: [], pagePDFID: 'page-pdf' }, sessionID,
++						(file, progress) => this._onAttachmentProgress({ ...file, parentItem: 1 }, progress));
++				}
++			}
++
+ 			Zotero.Messaging.sendMessage("progressWindow.done", [true]);
+ 			Object.assign(this.sessionDetails, {
+ 				id: sessionID,
+diff --git a/src/common/itemSaver.js b/src/common/itemSaver.js
+index b0dca1f..b4c0c10 100644
+--- a/src/common/itemSaver.js
++++ b/src/common/itemSaver.js
+@@ -267,6 +267,11 @@ ItemSaver.prototype = {
+ 			}
+ 			if (!item.hasPrimaryAttachment) {
+ 				if (!shouldAttemptToDownloadOAAttachments) continue;
++				if (this._items.length === 1 && this._itemType !== 'multiple'
++						&& this._baseURI === document.location.href
++						&& await Zotero.PagePDF.save(Zotero.PagePDF.findURLs(document), item, this._sessionID, attachmentCallback)) {
++					continue;
++				}
+ 				await this.saveAttachmentFromResolver(item, attachmentCallback);
+ 			}
+ 		}
+diff --git a/src/common/itemSaver_background.js b/src/common/itemSaver_background.js
+index f558dfb..f7d975c 100644
+--- a/src/common/itemSaver_background.js
++++ b/src/common/itemSaver_background.js
+@@ -278,6 +278,11 @@ Zotero.ItemSaver._fetchAttachment = async function(attachment, tab, attemptBotPr
+ };
+ 
+ Zotero.ItemSaver._validateResponse = function(attachment, xhr, contentType) {
++	// A publisher download control may return a login page even with a PDF or binary MIME type.
++	if (attachment.mimeType?.toLowerCase() === 'application/pdf') {
++		const header = new TextDecoder().decode(new Uint8Array(xhr.response).subarray(0, 64)).trimStart();
++		return header.startsWith('%PDF-') ? null : "download did not return a PDF";
++	}
+ 	let contentLength = xhr.getResponseHeader("Content-Length");
+ 	if (contentLength !== null && parseInt(contentLength) === 0) {
+ 		return "empty response";
+diff --git a/src/common/translateWeb.js b/src/common/translateWeb.js
+index 48f1e8d..abdf76a 100644
+--- a/src/common/translateWeb.js
++++ b/src/common/translateWeb.js
+@@ -50,6 +50,28 @@
+  *  - save session management
+  */
+ let TranslateWeb = {
++	// Publisher readers can have a different path from the article URL a translator targets.
++	// Keep the actual document (including its base URL and HTTP referrer) for both passes.
++	_canonicalURL(doc) {
++		const link = doc?.head?.querySelector('link[rel~="canonical" i][href]');
++		if (!link) return null;
++		try {
++			const current = new URL(doc.location.href);
++			const canonical = new URL(link.getAttribute('href'), doc.baseURI);
++			if (['http:', 'https:'].includes(canonical.protocol) && canonical.origin === current.origin
++					&& !canonical.username && !canonical.password && canonical.pathname !== '/'
++					&& canonical.pathname !== current.pathname) return canonical.href;
++		}
++		catch {}
++		return null;
++	},
++
++	_usesCanonical(translator, url, canonical) {
++		const target = translator.webRegexp?.root;
++		if (!canonical || !target) return false;
++		const proper = location => translator.proxy ? translator.proxy.toProper(location) : location;
++		return !target.test(proper(url)) && target.test(proper(canonical));
++	},
+ 	/**
+ 	 * @param {InitTranslateOptions} options
+ 	 * @returns {Zotero.Translate.Web} - The initialized translate object
+@@ -78,7 +100,14 @@ let TranslateWeb = {
+ 		if (options.translators) {
+ 			await translate.setTranslator(options.translators);
+ 		}
+-		return translate.getTranslators(true, !!options.translators);
++		const direct = await translate.getTranslators(true, !!options.translators);
++		if (options.translators || direct.some(translator => translator.target)) return direct;
++		const canonical = this._canonicalURL(options.document);
++		if (!canonical) return direct;
++		const actual = translate.location;
++		translate.setLocation(canonical);
++		const matches = await translate.getTranslators(true);
++		return matches.filter(t => t.itemType !== 'multiple' && this._usesCanonical(t, actual, canonical)).concat(direct);
+ 	},
+ 
+ 	/**
+@@ -94,8 +123,15 @@ let TranslateWeb = {
+ 			translators = await translate.getTranslators(true);
+ 		}
+ 		
++		const actual = translate.location;
++		const root = translate.rootLocation;
++		const canonical = this._canonicalURL(options.document);
+ 		while (true) {
+ 			let translator = translators.shift();
++			if (canonical) {
++				if (this._usesCanonical(translator, actual, canonical)) translate.setLocation(canonical);
++				else translate.setLocation(actual, root);
++			}
+ 			await translate.setTranslator(translator);
+ 			try {
+ 				let items = await translate.translate();
