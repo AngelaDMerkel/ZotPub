@@ -18,3 +18,33 @@
  				</div>
  			</div>
  			</FocusTrap>
+--- a/src/js/component/item-details/attachments.jsx
++++ b/src/js/component/item-details/attachments.jsx
+@@ -297,10 +297,12 @@
+ 	const id = useRef(getUniqueId('attachment-'));
+ 	const iconSize = isTouchOrSmall ? '28' : '16';
+ 	const isSelected = attachmentKey === attachment.key;
+-	const isFile = attachment.linkMode.startsWith('imported') &&
+-		attachment[Symbol.for('links')].enclosure;
++	const isStored = attachment.linkMode.startsWith('imported');
++	const isFile = isStored && attachment[Symbol.for('links')].enclosure;
+ 	const isLink = attachment.linkMode === 'linked_url';
+ 	const hasLink = isFile || isLink;
++	const label = (isStored && attachment.filename) || attachment.title ||
++		(isLink ? attachment.url : attachment.filename);
+ 
+ 	const handleKeyDown = useCallback(ev => {
+ 		if (ev.key === 'ArrowRight') {
+@@ -359,10 +361,8 @@
+ 				size={iconSize}
+ 				isActive={(isFocused || isTouchOrSmall) && isSelected}
+ 			/>
+-			<div className="truncate" id={id.current}>
+-				{attachment.title ||
+-					(attachment.linkMode === 'linked_url' ? attachment.url : attachment.filename)
+-				}
++			<div className="truncate" id={id.current} title={label}>
++				{label}
+ 			</div>
+ 			{isUploading && <Spinner small />}
+ 			<AttachmentActions
