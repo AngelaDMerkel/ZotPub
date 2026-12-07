@@ -1,4 +1,5 @@
 import { openBoundLibrary } from './bind-library.ts';
+import { linkedPDFLimit } from './linked-pdfs.ts';
 import { attachmentDownloads, downloadGrant } from './attachment-download.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -16,7 +17,7 @@ import {
   saveItem,
   verifyLibraryMount,
 } from './library.ts';
-import { connector, connectorHeaders, initializeConnector, recoverConnectorCaptures, serverName } from './connector.ts';
+import { connector, connectorHeaders, initializeConnector, serverName } from './connector.ts';
 import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
@@ -48,7 +49,6 @@ const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
 const catalog = process.argv.includes('--require-library-directory') ? openBoundLibrary(personalDir) : openLibrary(personalDir);
 initializeConnector(catalog);
-recoverConnectorCaptures(catalog, personalDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const config = syncConfig(), groups = groupLibraries(catalog,personalDir,config);
 const personal = await libraryRuntime(catalog,personalDir,config,{onVerifiedGroups:groups.verified});
@@ -204,6 +204,31 @@ const server = createServer(async (req, res) => {
     }
     if (method === 'POST' && (path === '/import' || path === '/search')) {
       return await translateWebInput(req, res, path === '/search' ? 'search' : 'import');
+    }
+    if (method === 'GET' && path === '/connector/linkedPDFs') {
+      const jobs = personal.pdfLinks.jobs().map(job => ({...job,group:0}));
+      for (const entry of await groups.list()) {
+        if (!entry.writable) continue;
+        const group = entry.group.id;
+        try {
+          const scoped = await groups.require(group,'filesRead');
+          for (const job of scoped.pdfLinks.jobs()) jobs.push({...job,group});
+        } catch (error) {
+          // A group may have been revoked since discovery. Other libraries can still be processed.
+          if (!(error instanceof RequestError) || ![403,404].includes(error.status)) throw error;
+        }
+      }
+      return json(res,200,jobs);
+    }
+    const linkedPDF = /^\/api\/linked-pdfs\/([A-Z0-9]{8})$/.exec(path);
+    if (method === 'POST' && linkedPDF) {
+      const token = req.headers['if-match'];
+      if (typeof token !== 'string' || !/^"[a-f0-9]{64}"$/.test(token)) throw new RequestError(428,'A linked PDF revision is required.');
+      const bytes = await readBody(req,linkedPDFLimit);
+      if (groupID) await groups.require(groupID,'filesWrite');
+      const key = library.pdfLinks.replace(linkedPDF[1],token.slice(1,-1),bytes);
+      await naming.flush();
+      return json(res,201,{key});
     }
     if (zoteroSync && path === '/api/zotero-sync') {
       if (method === 'PUT') {

@@ -4,6 +4,8 @@ import { changeFeed } from './changes.ts';
 import { retryFileCleanup } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { migratePdfBundles } from './pdf-bundle.ts';
+import { linkedPDFs } from './linked-pdfs.ts';
+import { recoverConnectorCaptures } from './connector.ts';
 import { automaticMerges } from './automatic-merge.ts';
 import { createDesktopExports } from './desktop-export.ts';
 import { attachmentSync, recoverSyncParts } from './zotero-files.ts';
@@ -11,7 +13,7 @@ import { createZoteroSync } from './zotero-sync.ts';
 import type { SyncConfig } from './zotero-client.ts';
 
 export async function libraryRuntime(db: DatabaseSync, root: string, config: SyncConfig | undefined,
-  options: NonNullable<Parameters<typeof createZoteroSync>[3]> = {}, canMerge = () => true) {
+  options: NonNullable<Parameters<typeof createZoteroSync>[3]> = {}, canMerge = () => true, authorizePDF = async () => true) {
   let stopped = false, timer: NodeJS.Timeout | undefined, recovery: Promise<void> | undefined;
   async function recover() {
     try { if (await recoverSyncParts(db,root)) return; }
@@ -21,6 +23,7 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
       timer.unref();
     }
   }
+  recoverConnectorCaptures(db,root);
   retryFileCleanup(db,root);
   await recover();
   const naming = await createPdfNaming(db,root);
@@ -31,14 +34,15 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
   const exports = await createDesktopExports(root,config?.groupID ? '/groups/' + config.groupID + '/api/desktop-exports' : undefined);
   const revisions = fileRevisions(db, root);
   const events = changeFeed(db, () => revisions.refresh());
+  const pdfLinks = linkedPDFs(db,root,flush,canMerge,authorizePDF);
   const merge = automaticMerges(db,root,flush,3000,canMerge);
   const sync = createZoteroSync(db,root,config,{...options, files:attachmentSync(db,root),afterWrite:flush});
-  return { db,dataDir:root,naming,events,revisions,desktopExports:exports,zoteroSync:sync,
+  return { db,dataDir:root,naming,events,revisions,pdfLinks,desktopExports:exports,zoteroSync:sync,
     async close() {
       stopped = true;
       clearTimeout(timer);
       events.close();
-      await Promise.all([revisions.close(), exports.close(), merge.close(), sync?.close(),recovery]);
+      await Promise.all([revisions.close(), exports.close(), merge.close(), pdfLinks.close(), sync?.close(),recovery]);
     },
   };
 }

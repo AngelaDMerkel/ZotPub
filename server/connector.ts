@@ -692,51 +692,12 @@ export function recoverConnectorCaptures(db: DatabaseSync, root: string) {
   });
 }
 
-function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
-  if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
-  if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
-  const digest = hash(file.bytes);
-  const identity = attachmentIdentity(file.parent, file.source);
-  const suffix =
-    ({ 'application/pdf': '.pdf', 'application/epub+zip': '.epub', 'text/html': '.html', 'application/xhtml+xml': '.xhtml' } as Record<
-      string,
-      string
-    >)[file.mime] ?? '';
-  const name = file.title || 'Attachment';
+/** Publish file bytes and catalog changes together. A replay can return without staging any bytes. */
+export function withStoredCapture<T>(db: DatabaseSync, dataDir: string, bytes: Uint8Array, suffix: string, digest: string,
+  publish: (stageFile: () => string) => T): T {
   let staged: string | undefined;
   try {
-    libraryTransaction(db, () => {
-      if (standalone) {
-        if (
-          beginSession(db, file.session, hash(JSON.stringify(['standalone', file.url, file.title, digest])))
-        ) {
-          saveItem(db, readSession(db, file.session), file.parent, {
-            itemType: 'attachment',
-            url: file.url,
-            title: name,
-            contentType: file.mime,
-          });
-        }
-      }
-      readSession(db, file.session);
-      const parent = db.prepare('SELECT item_id FROM connector_items WHERE session_id=? AND source=?').get(
-        file.session,
-        file.parent,
-      );
-      if (!parent) throw new BadRequest('PARENT_ITEM_NOT_FOUND');
-      const exists = db.prepare('SELECT digest FROM connector_uploads WHERE session_id=? AND source=?').get(
-        file.session,
-        identity,
-      );
-      if (exists) {
-        if (digest !== exists.digest) throw new BadRequest('ATTACHMENT_EXISTS', 409);
-        return;
-      }
-      if (db.prepare('SELECT 1 FROM connector_link_captures WHERE session_id=? AND source=?').get(file.session, identity)) {
-        return;
-      }
-      const owner = String(parent.item_id);
-      const id = standalone ? owner : newKey(db);
+    return libraryTransaction(db, () => publish(() => {
       const basename = randomUUID() + suffix;
       const path = 'files/' + basename;
       verifyLibraryMount(db, dataDir);
@@ -748,7 +709,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       const fd = openSync(stage, 'wx', 0o600);
       staged = nameOnDisk;
       try {
-        writeFileSync(fd, file.bytes);
+        writeFileSync(fd, bytes);
         fsyncSync(fd);
       } finally {
         closeSync(fd);
@@ -758,32 +719,80 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       linkSync(stage, join(dataDir, path));
       syncDirectory(join(dataDir, 'files'));
       verifyLibraryMount(db, dataDir);
-      const filename = sourceFilename(file, suffix);
-      db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
-      const metadata = {
-        itemType: 'attachment', linkMode: 'imported_file', filename, title: name, contentType: file.mime,
-        ...(standalone ? {} : { parentItem: owner }),
-      };
-      itemWrite(db, id, metadata, false, undefined);
-      setWebFileHash(db, id, path, createHash('md5').update(file.bytes).digest('hex'));
-      db.prepare('INSERT INTO connector_uploads(session_id,source,digest,attachment_id) VALUES(?,?,?,?)').run(
-        file.session,
-        identity,
-        digest,
-        id,
-      );
-      if (!standalone) {
-        // Legacy callers use the source row version when editing its file list.
-        const row = db.prepare('SELECT data FROM items WHERE id=?').get(owner)!;
-        writeItemRecord(db, owner, JSON.parse(String(row.data)), new Date().toISOString(), false);
-      }
-    });
+      return path;
+    }));
   } finally {
     if (staged) {
       try { transaction(db, () => retireCapture(db, dataDir, staged!)); }
       catch { console.warn('Connector staging cleanup is pending:', staged); }
     }
   }
+}
+
+function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
+  if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
+  if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
+  const digest = hash(file.bytes);
+  const identity = attachmentIdentity(file.parent, file.source);
+  const suffix =
+    ({ 'application/pdf': '.pdf', 'application/epub+zip': '.epub', 'text/html': '.html', 'application/xhtml+xml': '.xhtml' } as Record<
+      string,
+      string
+    >)[file.mime] ?? '';
+  const name = file.title || 'Attachment';
+  withStoredCapture(db, dataDir, file.bytes, suffix, digest, stageFile => {
+    if (standalone) {
+      if (
+        beginSession(db, file.session, hash(JSON.stringify(['standalone', file.url, file.title, digest])))
+      ) {
+        saveItem(db, readSession(db, file.session), file.parent, {
+          itemType: 'attachment',
+          url: file.url,
+          title: name,
+          contentType: file.mime,
+        });
+      }
+    }
+    readSession(db, file.session);
+    const parent = db.prepare('SELECT item_id FROM connector_items WHERE session_id=? AND source=?').get(
+      file.session,
+      file.parent,
+    );
+    if (!parent) throw new BadRequest('PARENT_ITEM_NOT_FOUND');
+    const exists = db.prepare('SELECT digest FROM connector_uploads WHERE session_id=? AND source=?').get(
+      file.session,
+      identity,
+    );
+    if (exists) {
+      if (digest !== exists.digest) throw new BadRequest('ATTACHMENT_EXISTS', 409);
+      return;
+    }
+    if (db.prepare('SELECT 1 FROM connector_link_captures WHERE session_id=? AND source=?').get(file.session, identity)) {
+      return;
+    }
+    const owner = String(parent.item_id);
+    const id = standalone ? owner : newKey(db);
+    const path = stageFile();
+    const filename = sourceFilename(file, suffix);
+    db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
+    const metadata = {
+      itemType: 'attachment', linkMode: 'imported_file', filename, title: name, contentType: file.mime,
+      ...(standalone ? {} : { parentItem: owner }),
+    };
+    itemWrite(db, id, metadata, false, undefined);
+    setWebFileHash(db, id, path, createHash('md5').update(file.bytes).digest('hex'));
+    db.prepare('INSERT INTO connector_uploads(session_id,source,digest,attachment_id) VALUES(?,?,?,?)').run(
+      file.session,
+      identity,
+      digest,
+      id,
+    );
+    if (!standalone) {
+      // Legacy callers use the source row version when editing its file list.
+      const row = db.prepare('SELECT data FROM items WHERE id=?').get(owner)!;
+      writeItemRecord(db, owner, JSON.parse(String(row.data)), new Date().toISOString(), false);
+    }
+  });
   return json(standalone ? { canRecognize: false } : {}, 201);
 }
 

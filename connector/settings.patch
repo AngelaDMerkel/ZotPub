@@ -2,11 +2,12 @@ diff --git a/src/browserExt/background-worker.js b/src/browserExt/background-wor
 index 8af4320..3b63d07 100644
 --- a/src/browserExt/background-worker.js
 +++ b/src/browserExt/background-worker.js
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,8 @@
  // See https://groups.google.com/a/chromium.org/g/chromium-extensions/c/lLb3EJzjw0o
  try {
  	var scriptsToImport = [
 +		"nas-settings/connection.js",
++		"nas-settings/linked-pdfs.js",
  		/*BACKGROUND SCRIPTS*/,
  		"keep-mv3-alive.js",
  		"background.js"

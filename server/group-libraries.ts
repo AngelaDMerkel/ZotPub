@@ -105,7 +105,11 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
               updateOpened();
             }
           },
-        },() => fullAccess(access(registered().find(r => r.id === row.id))));
+        },() => fullAccess(access(registered().find(r => r.id === row.id))), async () => {
+          await refresh(true);
+          const latest = registered().find(r => r.id === row.id);
+          return latest?.account === row.account && fullAccess(access(latest));
+        });
         const owner = groupDB.prepare('SELECT account FROM zotero_sync_state WHERE id=1').get();
         if (owner?.account && owner.account !== row.account) {
           await runtime.close();

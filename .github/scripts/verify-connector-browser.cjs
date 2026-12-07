@@ -61,7 +61,14 @@ const chapterDownload = '/content/pdf/oa_chapter_edited/j.ctvr7fdrv.1?request=ch
 const fallbackTitle = 'Article with a stale PDF link';
 const plainTitle = 'Article with a PDF alternate';
 const site = createServer((req, res) => {
-  if (req.url === '/stale.pdf') {
+  if (req.url === '/publisher') {
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'publisher_access=yes; SameSite=Strict; HttpOnly' })
+      .end('<title>Publisher session</title>');
+  } else if (req.url === '/protected.pdf') {
+    if (req.headers.cookie?.includes('publisher_access=yes') && !req.headers.authorization) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf' }).end(pdf);
+    } else res.writeHead(403).end();
+  } else if (req.url === '/stale.pdf') {
     res.writeHead(200, { 'Content-Type': 'application/pdf' }).end('<html>Sign in</html>');
   } else if (req.url === '/fallback') {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>${fallbackTitle}</title>
@@ -271,6 +278,28 @@ async function main() {
       return check.result;
     }, index.url());
     assert.deepEqual(ambiguous, []);
+    const protectedURL = new URL('/protected.pdf', articleURL).href;
+    const link = await (await request(api+'/items','POST',[{
+      itemType:'attachment', linkMode:'linked_url', parentItem:capture.key, title:'Publisher edition.pdf',
+      contentType:'application/pdf', url:protectedURL,
+    }])).json();
+    assert.deepEqual(link.failed,{});
+    await index.goto(new URL('/publisher', articleURL).href);
+    await library.locator('.settings-toggle').filter({visible:true}).first().click();
+    const settings = library.getByRole('dialog',{name:'Settings'});
+    await settings.getByText('Download Linked PDFs',{exact:true}).click();
+    await poll(async () => (await rows('/settings/nasDownloadLinkedPDFs')).value === true,'PDF setting did not persist');
+    if (process.env.LINKED_PDF_SCREENSHOT) await settings.screenshot({path:process.env.LINKED_PDF_SCREENSHOT,animations:'disabled'});
+    const alarm = await worker.evaluate(() => chrome.alarms.get('nas-linked-pdfs'));
+    assert.equal(alarm.periodInMinutes,1);
+    await worker.evaluate(() => chrome.alarms.create('nas-linked-pdfs',{when:Date.now()+100}));
+    const stored = await poll(async () => (await children()).find(row =>
+      row.data.linkMode === 'imported_url' && row.data.url === protectedURL), 'Protected PDF was not converted');
+    assert.notEqual(stored.key,link.success[0]);
+    assert.equal((await rows('/items/'+link.success[0])).data.deleted,1);
+    assert.equal(stored.data.parentItem,capture.key);
+    assert.deepEqual(Buffer.from(await (await request('/files/'+stored.key)).arrayBuffer()),pdf);
+    console.log('Linked PDF setting passed: saved a cookie-protected PDF, verified parent, bytes and original link in Trash.');
     console.log('Chrome capture passed: article, collection move, stable edited note, PDF readback, native HTML upload, and sandboxed snapshot rendering.');
   } finally {
     try {

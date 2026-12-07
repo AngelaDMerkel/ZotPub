@@ -1,0 +1,67 @@
+"""Fetch a public attachment without credentials, pinning DNS on each redirect."""
+import http.client
+import ipaddress
+import socket
+import sys
+from urllib.parse import quote, urljoin, urlsplit
+
+LIMIT = 128 * 1024 * 1024
+
+
+def public_address(address):
+    ip = ipaddress.ip_address(address)
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return public_address(str(ip.ipv4_mapped))
+        if ip not in ipaddress.ip_network('2000::/3') or ip.sixtofour or ip.teredo:
+            return False
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def download(url):
+    for _ in range(6):
+        parts = urlsplit(url)
+        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None or parts.password is not None:
+            raise ValueError('Expected a public HTTP attachment URL')
+        secure = parts.scheme == 'https'
+        host = parts.hostname.encode('idna').decode()
+        port = parts.port or (443 if secure else 80)
+        addresses = [entry[4][0] for entry in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+        if not addresses or not all(public_address(ip) for ip in addresses):
+            raise ValueError('Attachment address is not public')
+        conn = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(host, port, timeout=15)
+        # HTTP Host and TLS certificate verification use the publisher name. Connect only
+        # to the address just checked, without a second hostname lookup.
+        address = next((ip for ip in addresses if ':' not in ip), addresses[0])
+        conn._create_connection = lambda _, timeout, source: socket.create_connection((address, port), timeout, source)
+        try:
+            path = quote(parts.path or '/', safe="/%:@!$&'()*+,;=-._~")
+            if parts.query:
+                path += '?' + quote(parts.query, safe="/%?:@!$&'()*+,;=-._~")
+            conn.request('GET', path, headers={'Accept': 'application/pdf', 'User-Agent': 'ZotPub/1.0'})
+            res = conn.getresponse()
+            if res.status in (301, 302, 303, 307, 308) and res.getheader('Location'):
+                url = urljoin(url, res.getheader('Location'))
+                continue
+            length = res.getheader('Content-Length')
+            if res.status != 200 or (length is not None and int(length) > LIMIT):
+                raise ValueError('Publisher did not return a downloadable file')
+            size = 0
+            while chunk := res.read(65536):
+                size += len(chunk)
+                if size > LIMIT or (size == len(chunk) and not chunk.lstrip().startswith(b'%PDF-')):
+                    raise ValueError('Publisher did not return a supported PDF')
+                sys.stdout.buffer.write(chunk)
+            if length is not None and size != int(length):
+                raise ValueError('Incomplete attachment')
+            return
+        finally:
+            conn.close()
+    raise ValueError('Too many redirects')
+
+
+if __name__ == '__main__':
+    try:
+        download(sys.argv[1])
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        sys.exit(type(error).__name__)

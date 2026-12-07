@@ -1,0 +1,11 @@
+--- a/src/browserExt/manifest-v3.json
++++ b/src/browserExt/manifest-v3.json
+@@ -11,7 +11,7 @@
+ 		"default_title": "__MSG_extension_defaultTitle__"
+ 	},
+ 	"host_permissions": ["http://127.0.0.1/*", "https://repo.zotero.org/*", "https://api.zotero.org/*", "http://*/*", "https://*/*"],
+-	"permissions": ["tabs", "contextMenus", "cookies", "scripting", "offscreen",
++	"permissions": ["tabs", "contextMenus", "cookies", "scripting", "offscreen", "alarms",
+ 		"webRequest", "declarativeNetRequest", "webNavigation", "storage"],
+ 	"declarative_net_request": {
+ 		"rule_resources": [{

@@ -1,5 +1,5 @@
 import { apiPrefix, localLibrary } from './library-scope.ts';
-import { transferPendingMemberships } from './library-writer.ts';
+import { transferPendingMemberships, writeItemRecord } from './library-writer.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
@@ -216,6 +216,17 @@ function reparentChildren(db: DatabaseSync, ids: string, target: string, now: st
     }
   }
   db.prepare(`UPDATE attachments SET item_id=? WHERE item_id IN ${selected}`).run(target, ids);
+}
+
+// A stored PDF replacing a URL needs a fresh Zotero key. Keep child identities,
+// collection claims, Connector receipts and inbound references with the replacement.
+export function retireReplacedAttachment(db: DatabaseSync, source: Source, stored: string, now: string) {
+  promoteChildren(db,source,stored);
+  mergeConnectorItems(db,[source.key],stored);
+  transferPendingMemberships(db,[source.key],stored);
+  reparentChildren(db,JSON.stringify([source.key]),stored,now);
+  writeItemRecord(db,source.key,{...source.data,deleted:1,dateModified:now},now,false);
+  redirectLinks(db,new Map([[source.key,stored]]),now,new NoteLinks(db));
 }
 
 const maxItemBytes = 1048576;
