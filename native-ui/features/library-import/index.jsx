@@ -57,7 +57,8 @@ export default function DirectoryImport() {
   const { view, change, open, hide, cancel, choose, start, pause, retry, recover, rescan } =
     useDirectoryImport();
   const { page, job, message } = view;
-  const missing = job?.missing || [];
+  const pending = new Set(job?.pendingMissing);
+  const missing = (job?.missing || []).filter(file => pending.has(file.scopeKey || file.key));
   const [explicitFileKey, setExplicitFileKey] = useState(null);
   const sourceInput = useRef(null), linkedInput = useRef(null), replacementInput = useRef(null);
   const sourceResume = useRef(false), replacement = useRef(null), body = useRef(null);
@@ -282,7 +283,7 @@ export default function DirectoryImport() {
           {page === 'scan' && view.label}
           {page === 'review' && inv && (
             <>
-              {(job.libraries || [{name: 'My Library', counts: inv, missing: missing.length,
+              {(job.libraries || [{name: 'My Library', counts: inv, missing: job.missing.length,
                 duplicates: job.duplicateCount}]).map((library, i) => (
                 <LibraryReview key={library.groupID ?? i + ':' + library.name} library={library} first={i === 0} />
               ))}

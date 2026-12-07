@@ -13,12 +13,22 @@ import {
 const initial = { page: 'closed', job: null, message: '', percent: 0, label: '' };
 const fileURL = (id, path) => jobURL(id, '/file?' + new URLSearchParams({ path }));
 
+async function postReview(reviewed, operation, signal, options) {
+  try {
+    return await request(jobURL(reviewed.id, operation), 'POST', signal, options);
+  } catch (err) {
+    if (err.status !== 409) throw err;
+    const current = await request(jobURL(reviewed.id), 'GET', signal);
+    if (current.phase !== 'review' || current.reviewToken !== reviewed.reviewToken || current.approved !== reviewed.approved) return current;
+    throw err;
+  }
+}
+
 export default function useDirectoryImport() {
   const [view, setView] = useState(initial);
   const selectedSource = useRef(null);
   const jobId = useRef(null);
   const active = useRef(null);
-  const approvedImport = useRef(null);
 
   const change = useCallback((update) => setView((previous) => ({ ...previous, ...update })), []);
   const stop = useCallback(() => {
@@ -74,25 +84,11 @@ export default function useDirectoryImport() {
     } else if (job.phase === 'done') {
       change({ page: 'done', message: '', job });
     } else if (job.phase === 'review') {
-      change({ page: locating && job.missing.length ? 'resolve' : 'review', message: '', job });
+      change({ page: locating && job.pendingMissing?.length ? 'resolve' : 'review', message: '', job });
     } else {
       change({ page: 'paused', message: 'Select the original Zotero folder to resume.', job });
     }
   }, [change]);
-
-  const open = useCallback(() => {
-    const id = jobId.current || rememberedJob();
-    if (!id) {
-      change({ ...initial, page: 'choose' });
-      return;
-    }
-    jobId.current = id;
-    change({ page: 'scan', message: '', label: 'Checking import status…' });
-    run(async (signal) => {
-      const job = await request(jobURL(id), 'GET', signal);
-      showJob(await waitForJob(job, signal));
-    }, (err) => change({ page: err.status === 404 ? 'choose' : 'paused', message: err.message }));
-  }, [change, run, showJob, waitForJob]);
 
   const hide = useCallback(() => {
     stop();
@@ -103,29 +99,14 @@ export default function useDirectoryImport() {
     const id = jobId.current;
     if (!id) return;
     jobId.current = null;
-    approvedImport.current = null;
     rememberedJob(null);
     selectedSource.current = null;
     // A committed import continues on the NAS even if this tab disconnects.
     request(jobURL(id), 'DELETE').catch(() => {});
   }, []);
 
-  const scan = useCallback(async (id, signal, locating = false) => {
-    change({ page: 'scan', label: 'Checking the Zotero database…', message: '' });
-    const job = await request(jobURL(id, '/scan'), 'POST', signal);
-    showJob(await waitForJob(job, signal), locating);
-  }, [change, showJob, waitForJob]);
-
-  const transfer = useCallback(async (id, signal) => {
-    const status = await waitForJob(await request(jobURL(id), 'GET', signal), signal);
-    const approval = approvedImport.current;
-    if (
-      status.phase !== 'review' || approval?.id !== id ||
-      status.missing.some((file) => !approval.missingKeys.has(file.scopeKey || file.key))
-    ) {
-      showJob(status);
-      return;
-    }
+  const transfer = useCallback(async (status, signal) => {
+    const id = status.id;
     const remaining = status.remaining;
     if (remaining.length && !selectedSource.current) {
       change({ page: 'reselect', job: status, message: 'Select the original Zotero folder to resume.' });
@@ -156,11 +137,39 @@ export default function useDirectoryImport() {
     await waitForRenameSettingSave();
     signal.throwIfAborted();
     change({ page: 'commit', label: 'Importing and verifying…' });
-    const options = status.missing.length ? { allowMissing: true } : undefined;
-    // Closing the dialog at this point should only stop polling the approved import.
-    const job = await request(jobURL(id, '/start'), 'POST', undefined, options);
-    showJob(await waitForJob(job, signal));
-  }, [change, showJob, waitForJob]);
+    // Closing the dialog stops polling. The NAS can finish an accepted start.
+    return postReview(status, '/start', undefined, { reviewToken: status.reviewToken });
+  }, [change]);
+
+  const advance = useCallback(async (job, signal, locating = false) => {
+    let status = await waitForJob(job, signal);
+    while (status.phase === 'review' && status.approved) {
+      const started = await transfer(status, signal);
+      if (!started) return; // The browser needs the original folder.
+      signal.throwIfAborted();
+      status = await waitForJob(started, signal);
+    }
+    showJob(status, locating);
+  }, [showJob, transfer, waitForJob]);
+
+  const scan = useCallback(async (id, signal, locating = false) => {
+    change({ page: 'scan', label: 'Checking the Zotero database…', message: '' });
+    await advance(await request(jobURL(id, '/scan'), 'POST', signal), signal, locating);
+  }, [advance, change]);
+
+  const open = useCallback(() => {
+    const id = jobId.current || rememberedJob();
+    if (!id) {
+      change({ ...initial, page: 'choose' });
+      return;
+    }
+    jobId.current = id;
+    change({ page: 'scan', message: '', label: 'Checking import status…' });
+    run(async (signal) => {
+      const job = await request(jobURL(id), 'GET', signal);
+      await advance(job, signal);
+    }, (err) => change({ page: err.status === 404 ? 'choose' : 'paused', message: err.message }));
+  }, [advance, change, run]);
 
   const choose = useCallback((files, resume = false) =>
     run(async (signal) => {
@@ -181,22 +190,28 @@ export default function useDirectoryImport() {
         jobId.current = id;
         rememberedJob(id);
       }
-      await upload(fileURL(id, 'zotero.sqlite'), source.files.get('zotero.sqlite'), signal);
-      if (resume && approvedImport.current?.id === id) await transfer(id, signal);
-      else {
-        approvedImport.current = null;
-        await scan(id, signal);
+      if (resume) {
+        const status = await request(jobURL(id), 'GET', signal);
+        if (status.phase !== 'source') {
+          if (status.phase === 'review' && status.remaining.length) {
+            // Verify the reselected database against the job's immutable copy.
+            await upload(fileURL(id, 'zotero.sqlite'), source.files.get('zotero.sqlite'), signal);
+          }
+          await advance(status, signal);
+          return;
+        }
       }
-    }), [change, run, scan, transfer]);
+      await upload(fileURL(id, 'zotero.sqlite'), source.files.get('zotero.sqlite'), signal);
+      await scan(id, signal);
+    }), [advance, change, run, scan]);
 
-  const start = useCallback((reviewedJob) => {
-    // A retry may reuse this tab's choice only for the missing files shown at review.
-    approvedImport.current = {
-      id: reviewedJob.id,
-      missingKeys: new Set(reviewedJob.missing.map((f) => f.scopeKey || f.key)),
-    };
-    return run((signal) => transfer(reviewedJob.id, signal));
-  }, [run, transfer]);
+  const start = useCallback((reviewed) => run(async signal => {
+    const approved = await postReview(reviewed, '/approve', signal, {
+      reviewToken: reviewed.reviewToken, allowMissing: reviewed.pendingMissing.length > 0,
+    });
+    await advance(approved, signal);
+  }), [advance, run]);
+
   const pause = useCallback((recovery = false) => {
     stop();
     change(
@@ -215,8 +230,6 @@ export default function useDirectoryImport() {
       }
       const job = await request(jobURL(id), 'GET', signal);
       if (job.phase === 'error' && ['interrupted', 'duplicates_changed'].includes(job.error?.code)) {
-        // Reuse staged bytes and return to review for fresh import consent.
-        approvedImport.current = null;
         await scan(id, signal);
       } else if (job.phase === 'source') {
         if (selectedSource.current) {
@@ -227,10 +240,8 @@ export default function useDirectoryImport() {
           );
           await scan(id, signal);
         } else change({ page: 'reselect', job, message: 'Select the original Zotero folder to resume.' });
-      } else if (job.phase === 'review' && approvedImport.current?.id === id) {
-        await transfer(id, signal);
-      } else showJob(await waitForJob(job, signal));
-    }), [change, run, scan, transfer, showJob, waitForJob]);
+      } else await advance(job, signal);
+    }), [advance, change, run, scan]);
 
   const recover = useCallback((doc, file) =>
     run(async (signal) => {
@@ -256,7 +267,7 @@ export default function useDirectoryImport() {
 
   useEffect(() => stop, [stop]);
 
-  const rescan = useCallback(() => run((signal) => scan(jobId.current, signal, true)), [run, scan]);
+  const rescan = useCallback(() => run((signal) => scan(jobId.current, signal)), [run, scan]);
 
   return { view, change, open, hide, cancel, choose, start, pause, retry, recover, rescan };
 }

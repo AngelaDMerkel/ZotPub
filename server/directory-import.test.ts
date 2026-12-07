@@ -19,6 +19,12 @@ m=json.loads(a.manifest.read_text())
 counts={"collections":1,"references":3,"notes":4,"documents":2,"embeddedImages":1,"annotations":5}
 base={"counts":counts,"needed":[f for f in m["files"] if f["path"]=="storage/ABCD1234/paper.pdf"],"previouslyImported":False}
 base["missing"]=[{"key":"MISSING1","name":"linked.pdf","parent":"PARENT01","item":"Parent","kind":"linked","relativePath":"archive/linked.pdf"}] if not m["resolutions"] else []
+if (a.data/"extra-missing").exists():
+    base["missing"].append(dict(key="EXTRA002",name="extra.pdf",parent="PARENT01",item="Parent",kind="webdav"))
+if (a.data/"extra-group").exists():
+    account=int((a.data/"extra-group").read_text())
+    base["groupReview"]=[dict(id=19,account=account,counts=counts)]
+    base["missing"].append(dict(base["missing"][0],groupID=19,libraryName="Team"))
 if (a.data/"duplicates").exists():
     counts["references"]=23
     base["duplicates"]=[dict(key=str(i).zfill(8),target="TARGET01",reason="doi",title="Existing",incomingTitle="Incoming",fields={"date":"2025"}) for i in range(23)]
@@ -462,7 +468,7 @@ test('the completion summary rejects unaccounted or unreviewed missing records',
   }
 });
 
-test('retrying an interrupted partial job requires explicit consent again', async () => {
+test('retrying an interrupted partial import retains its explicit choice and naming policy', async () => {
   let setting = false;
   const f = await fixture(undefined, () => setting);
   try {
@@ -480,9 +486,9 @@ test('retrying an interrupted partial job requires explicit consent again', asyn
     assert.equal(interrupted.error.code, 'interrupted');
     assert.equal(interrupted.renameSourceFiles, false);
     setting = true;
-    assert.equal((await f.post(p + '/start')).status, 409);
+    assert.equal((await f.post(p + '/start', { allowMissing:false })).status, 409);
     assert.equal((await f.post(p + '/start', { allowMissing: true, renameSourceFiles: true })).status, 409);
-    assert.equal((await f.post(p + '/start', { allowMissing: true })).status, 202);
+    assert.equal((await f.post(p + '/start')).status, 202);
     assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
     assert.equal((await (await f.req('GET', p + '/report')).json()).namingMode, false);
   } finally {
@@ -552,5 +558,117 @@ test('a scan pins the global duplicate setting through restart and transfer', as
     assert.equal(report.policy, 'skip');
   } finally {
     await f.finish();
+  }
+});
+
+
+test('a reviewed omission is saved before transfer and only new missing keys need approval', async t => {
+  const f = await fixture();
+  t.after(() => f.finish());
+  const { id } = await (await f.create()).json(), p = '/' + id;
+  await f.put(id, 'zotero.sqlite', f.dbBytes);
+  const scan = async () => {
+    assert.equal((await f.post(p+'/scan')).status,202);
+    return f.wait(id,'review');
+  };
+  const first = await scan();
+  assert.equal(first.approved,false);
+  assert.deepEqual(first.pendingMissing,['MISSING1']);
+  assert.equal((await f.post(p+'/approve',{reviewToken:first.reviewToken})).status,409);
+  const consent = {reviewToken:first.reviewToken,allowMissing:true};
+  for (let i=0;i<2;i++) {
+    const res = await f.post(p+'/approve',consent);
+    assert.equal(res.status,200);
+    assert.deepEqual((await res.json()).pendingMissing,[]);
+  }
+  f.restart();
+  assert.equal((await (await f.req('GET',p)).json()).approved,true);
+  assert.equal((await f.post(p+'/start',{reviewToken:first.reviewToken})).status,409);
+  await f.put(id,'storage/ABCD1234/paper.pdf',Buffer.from('%PDF-test'));
+  writeFileSync(join(f.root,'extra-missing'),'');
+  const changed = await scan();
+  assert.equal(changed.approved,false);
+  assert.deepEqual(changed.pendingMissing,['EXTRA002']);
+  assert.equal((await f.post(p+'/approve',consent)).status,409);
+  assert.equal((await f.post(p+'/start',{reviewToken:first.reviewToken})).status,409);
+  assert.equal((await f.post(p+'/start',{reviewToken:changed.reviewToken})).status,409);
+  assert.equal((await f.post(p+'/approve',{reviewToken:changed.reviewToken,allowMissing:true})).status,200);
+  rmSync(join(f.root,'extra-missing'));
+  const subset = await scan();
+  assert.equal(subset.approved,true);
+  assert.deepEqual(subset.pendingMissing,[]);
+  assert.equal((await f.post(p+'/start',{reviewToken:subset.reviewToken})).status,202);
+  const done = await f.wait(id,'done');
+  assert.equal(done.report.partial,true);
+  assert.equal(done.report.checks.missing,1);
+  assert.equal(done.report.missing[0].key,'MISSING1');
+});
+
+test('changed duplicate decisions require review without reasking about the same omissions', async t => {
+  const f = await fixture();
+  t.after(() => f.finish());
+  const { id } = await (await f.create()).json(), p = '/' + id;
+  await f.put(id,'zotero.sqlite',f.dbBytes);
+  await f.post(p+'/scan');
+  const first = await f.wait(id,'review');
+  await f.post(p+'/approve',{reviewToken:first.reviewToken,allowMissing:true});
+  writeFileSync(join(f.root,'duplicates'),'');
+  await f.post(p+'/scan');
+  const changed = await f.wait(id,'review');
+  assert.notEqual(changed.reviewToken,first.reviewToken);
+  assert.equal(changed.approved,false);
+  assert.deepEqual(changed.pendingMissing,[]);
+  assert.equal((await f.post(p+'/approve',{reviewToken:changed.reviewToken})).status,200);
+});
+
+
+test('the same missing attachment key is reviewed separately for each group and account', async t => {
+  const f = await fixture();
+  t.after(() => f.finish());
+  const { id } = await (await f.create()).json(), p = '/' + id;
+  await f.put(id,'zotero.sqlite',f.dbBytes);
+  await f.post(p+'/scan');
+  const personal = await f.wait(id,'review');
+  assert.equal((await f.post(p+'/approve',{reviewToken:personal.reviewToken,allowMissing:true})).status,200);
+  let token = personal.reviewToken;
+  for (const account of ['42','43']) {
+    writeFileSync(join(f.root,'extra-group'),account);
+    await f.post(p+'/scan');
+    const next = await f.wait(id,'review');
+    assert.deepEqual(next.pendingMissing,['g19.MISSING1']);
+    assert.notEqual(next.reviewToken,token);
+    assert.equal((await f.post(p+'/approve',{reviewToken:token,allowMissing:true})).status,409);
+    assert.equal((await f.post(p+'/approve',{reviewToken:next.reviewToken,allowMissing:true})).status,200);
+    token = next.reviewToken;
+  }
+});
+
+test('an upgrade recovers only explicit consent from the same interrupted worker manifest', async t => {
+  for (const valid of [true,false]) {
+    const f = await fixture();
+    t.after(() => f.finish());
+    const { id } = await (await f.create()).json(), p = '/' + id;
+    await f.put(id,'zotero.sqlite',f.dbBytes);
+    await f.post(p+'/scan');
+    await f.wait(id,'review');
+    await f.put(id,'storage/ABCD1234/paper.pdf',Buffer.from('%PDF-test'));
+    writeFileSync(join(f.root,'block-worker'),'');
+    assert.equal((await f.post(p+'/start',{allowMissing:true})).status,202);
+    f.restart();
+    rmSync(join(f.root,'block-worker'));
+    const catalog = new DatabaseSync(join(f.root,'directory-imports','jobs.sqlite'));
+    catalog.exec('ALTER TABLE jobs DROP COLUMN approval; ALTER TABLE jobs DROP COLUMN review_context');
+    catalog.close();
+    if (!valid) {
+      const manifest = join(f.root,'directory-imports',id,'manifest.json');
+      const recorded = JSON.parse(readFileSync(manifest,'utf8'));
+      recorded.sourceSHA256 = '0'.repeat(64);
+      writeFileSync(manifest,JSON.stringify(recorded));
+    }
+    f.restart();
+    await f.post(p+'/scan');
+    const after = await f.wait(id,'review');
+    assert.equal(after.approved,valid);
+    assert.deepEqual(after.pendingMissing,valid ? [] : ['MISSING1']);
   }
 });

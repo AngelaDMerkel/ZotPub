@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { transaction } from './library.ts';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 const BASE = '/api/directory-imports';
 const GiB = 1024 ** 3;
@@ -68,10 +69,12 @@ type Inventory = {
   annotations: number;
 };
 type DuplicateMode = 'skip' | 'fill-missing';
-type StartOptions = { allowMissing?: boolean; renameSourceFiles?: boolean; duplicateMode?: DuplicateMode };
+type StartOptions = { reviewToken?: string; allowMissing?: boolean; renameSourceFiles?: boolean; duplicateMode?: DuplicateMode };
 type GroupAccess = { account: number; groups: { id:number; name:string; importRestriction?:string; read:boolean; write:boolean; filesRead:boolean; filesWrite:boolean }[] };
 type ReviewedGroup = { id:number; account:number; counts:Record<string, number> };
 type Job = {
+  review_context: string | null;
+  approval: string | null;
   reviewed_groups: string | null;
   review_libraries: string | null;
   rename_source_files: number | null;
@@ -206,6 +209,7 @@ function filesFrom(values: unknown, maxEntries: number, maxGiB: number): FileEnt
 async function importOptions(req: IncomingMessage): Promise<StartOptions> {
   const options = await readJsonObject(req, 1024, true);
   for (const [name, value] of Object.entries(options)) {
+    if (name === 'reviewToken' && typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) continue;
     if (name === 'duplicateMode' && (value === 'skip' || value === 'fill-missing')) continue;
     if ((name !== 'allowMissing' && name !== 'renameSourceFiles') || typeof value !== 'boolean') {
       return bad('Invalid import option. Use boolean file settings and skip or fill-missing for duplicateMode.');
@@ -326,6 +330,11 @@ export function createDirectoryImports(
       UPDATE jobs SET phase='error',fault='{"code":"interrupted","message":"Rescan the folder to review each library."}'
       WHERE phase='review'`);
   }
+  for (const column of ['review_context', 'approval']) {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name=?").get(column)) {
+      db.exec('ALTER TABLE jobs ADD COLUMN ' + column + ' TEXT');
+    }
+  }
   // Restore a failed review only if its library breakdown can still be shown.
   // Retrying an interrupted scan preserves staged bytes, including located files.
   const oldCollectionConflict = `phase='error' AND fault->>'$.code'='verification'
@@ -381,6 +390,53 @@ export function createDirectoryImports(
       ...(j.fault ? { error: JSON.parse(j.fault) } : {}),
     };
   }
+  function reviewedDuplicates(id: string) {
+    return Object.fromEntries(
+      db.prepare('SELECT source,target,detail FROM job_duplicates WHERE job=?').all(id).map(row => [
+        row.source, { target: row.target, fields: Object.keys(JSON.parse(String(row.detail)).fields) },
+      ]),
+    );
+  }
+  // The job already pins the uploaded database and folder inventory. Bind
+  // approval to the material scan decisions as well, including group accounts.
+  function review(j: Job, missing: Missing[]) {
+    const groups: ReviewedGroup[] = JSON.parse(j.reviewed_groups || '[]');
+    let context = j.review_context;
+    if (!context) {
+      const hash = createHash('sha256');
+      hash.update(JSON.stringify([j.id, j.inventory, j.deduplicate_imports, groups.sort((a,b) => a.id-b.id)]));
+      for (const row of db.prepare('SELECT source,target,detail FROM job_duplicates WHERE job=? ORDER BY source').iterate(j.id)) {
+        const detail = JSON.parse(String(row.detail));
+        hash.update(JSON.stringify([row.source, row.target, detail.reason, Object.entries(detail.fields).sort()]));
+      }
+      context = hash.digest('hex');
+      db.prepare('UPDATE jobs SET review_context=? WHERE id=?').run(context,j.id);
+    }
+    const accounts = new Map(groups.map(g => [g.id,g.account]));
+    const identities = missing.map(f => JSON.stringify([
+      f.scopeKey || f.key, f.groupID ? accounts.get(f.groupID) : null, f.kind, f.name, f.relativePath, f.parent,
+    ]));
+    const previous: { context: string; skipped: string[] } | null = j.approval ? JSON.parse(j.approval) : null;
+    const skipped = new Set<string>(previous?.skipped);
+    const pendingMissing = missing.filter((_, i) => !skipped.has(identities[i])).map(f => f.scopeKey || f.key);
+    const token = createHash('sha256').update(JSON.stringify([context, [...identities].sort()])).digest('hex');
+    return { context, token, approved: previous?.context === context && !pendingMissing.length, pendingMissing,
+      skipped, identities };
+  }
+  function saveApproval(id: string, decision: ReturnType<typeof review>) {
+    for (const identity of decision.identities) decision.skipped.add(identity);
+    db.prepare('UPDATE jobs SET approval=?,updated=unixepoch() WHERE id=?')
+      .run(JSON.stringify({ context:decision.context, skipped:[...decision.skipped] }),id);
+  }
+  function approve(id: string, requested: StartOptions) {
+    const j = job(id);
+    if (requested.duplicateMode !== undefined || requested.renameSourceFiles !== undefined) bad('Unexpected review approval option.');
+    if (j.phase !== 'review' || !j.inventory) conflict('Scan the source before approving the import.');
+    const decision = review(j, JSON.parse(j.missing));
+    if (requested.reviewToken !== decision.token) conflict('The import review changed. Review the current inventory.');
+    if (decision.pendingMissing.length && requested.allowMissing !== true) conflict('Choose whether to skip the missing files.');
+    saveApproval(id, decision);
+  }
   function state(id: string, polling = false) {
     const j = job(id);
     // A browser polling a running worker needs its phase, not the library's complete file inventory.
@@ -389,9 +445,12 @@ export function createDirectoryImports(
       'SELECT path,size,sha FROM files WHERE job=? AND needed=1 ORDER BY path',
     ).all(id) as SourceFile[];
     const info = (f: FileEntry) => ({ path: f.path, size: f.size });
+    const missing: Missing[] = JSON.parse(j.missing);
+    const decision = j.phase === 'review' && j.inventory ? review(j, missing) : null;
     return {
       ...summary(j),
-      missing: JSON.parse(j.missing),
+      missing,
+      ...(decision && { reviewToken:decision.token, approved:decision.approved, pendingMissing:decision.pendingMissing }),
       required: files.map(info),
       remaining: files.filter((f) => !f.sha).map(info),
       databaseUploaded: !!db.prepare(
@@ -437,6 +496,20 @@ export function createDirectoryImports(
     else if (clearWorkerScratch(id)) rmSync(paths(id).temp, {recursive:true, force:true});
   }
   prune();
+  // Old clients recorded explicit partial-import consent in the worker
+  // manifest at /start. Recover only a manifest belonging to this exact review.
+  for (const j of db.prepare(`SELECT * FROM jobs WHERE phase IN ('error','review')
+      AND inventory IS NOT NULL AND approval IS NULL AND duplicate_mode IS NOT NULL`).all() as Job[]) {
+    const manifest = paths(j.id).manifest;
+    if (!existsSync(manifest)) continue;
+    let m: Record<string, unknown>;
+    try { m = obj(JSON.parse(readFileSync(manifest, 'utf8'))); } catch { continue; }
+    const sha = db.prepare("SELECT sha FROM files WHERE job=? AND path='zotero.sqlite'").get(j.id)?.sha;
+    if (m.allowMissing !== true || !sha || m.sourceSHA256 !== sha || m.duplicateMode !== j.duplicate_mode ||
+        !isDeepStrictEqual(m.reviewedGroups, JSON.parse(j.reviewed_groups || '[]')) ||
+        !isDeepStrictEqual(m.duplicateReview, reviewedDuplicates(j.id))) continue;
+    saveApproval(j.id, review(j, JSON.parse(j.missing)));
+  }
   function ensureIdle(id: string) {
     if (workers.has(id) || uploads.has(id)) {
       conflict('Another operation is running for this import.');
@@ -680,7 +753,7 @@ export function createDirectoryImports(
         insert.run(id, importKey(key, d.groupID), target, JSON.stringify(d));
       }
       db.prepare(
-        "UPDATE jobs SET phase='review',updated=unixepoch(),inventory=?,missing=?,repeated=?,reviewed_groups=?,review_libraries=?,fault=NULL WHERE id=?",
+        "UPDATE jobs SET phase='review',updated=unixepoch(),review_context=NULL,inventory=?,missing=?,repeated=?,reviewed_groups=?,review_libraries=?,fault=NULL WHERE id=?",
       )
         .run(
           JSON.stringify(counts),
@@ -819,11 +892,20 @@ export function createDirectoryImports(
       }
       db.prepare('DELETE FROM files WHERE job=? AND resolution IS NOT NULL').run(id);
     }
+    let allowMissing = requested.allowMissing;
+    let decision: ReturnType<typeof review> | undefined;
     if (action === 'import') {
       if (!j.inventory) conflict('Scan the source before importing.');
-      const omitted = new Set((JSON.parse(j.missing) as Missing[]).map((f) => f.scopeKey || f.key));
+      const missing: Missing[] = JSON.parse(j.missing);
+      decision = review(j, missing);
+      if (requested.reviewToken !== undefined && (requested.reviewToken !== decision.token || !decision.approved)) {
+        conflict('The import review changed. Review the current inventory.');
+      }
+      const resumable = j.phase === 'review' || (j.fault !== null && JSON.parse(j.fault).code === 'interrupted');
+      allowMissing ??= !!resumable && decision.approved && missing.length > 0;
+      const omitted = new Set(missing.map(f => f.scopeKey || f.key));
       if (omitted.size) {
-        if (!requested.allowMissing) conflict('Resolve missing files or explicitly choose a partial import.');
+        if (!allowMissing) conflict('Resolve missing files or explicitly choose a partial import.');
         const resolutions = db.prepare('SELECT resolution FROM files WHERE job=? AND resolution IS NOT NULL')
           .all(id);
         if (resolutions.some((row) => omitted.has(String(row.resolution)))) {
@@ -860,11 +942,7 @@ export function createDirectoryImports(
     if (requested.duplicateMode && duplicateMode !== requested.duplicateMode) {
       conflict('Duplicate handling is set by the library’s Deduplicate Imports preference.');
     }
-    const duplicateReview = action === 'import' ? Object.fromEntries(
-      db.prepare('SELECT source,target,detail FROM job_duplicates WHERE job=?').all(id).map(row => [
-        row.source, { target: row.target, fields: Object.keys(JSON.parse(String(row.detail)).fields) },
-      ]),
-    ) : undefined;
+    const duplicateReview = action === 'import' ? reviewedDuplicates(id) : undefined;
     clearWorkerScratch(id);
     const scratch = join(p.temp, 'worker');
     privateDir(scratch);
@@ -873,7 +951,7 @@ export function createDirectoryImports(
       sourceSHA256,
       files,
       resolutions,
-      ...(requested.allowMissing ? { allowMissing: true } : {}),
+      ...(allowMissing ? { allowMissing: true } : {}),
       renameSourceFiles,
       duplicateMode: duplicateMode ?? undefined,
       deduplicateImports: deduplicate === null ? undefined : !!deduplicate,
@@ -883,9 +961,13 @@ export function createDirectoryImports(
     rmSync(p.report, { force: true });
     rmSync(p.report + '.summary.json', { force: true });
     // A failed or interrupted new scan must not leave an older review valid for starting an import.
-    db.prepare(
-      "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,duplicate_mode=?,deduplicate_imports=?,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
-    ).run(phase, duplicateMode, deduplicate, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
+    transaction(db, () => {
+      // Older Web Libraries send their explicit choice with /start.
+      if (decision && !decision.approved) saveApproval(id, decision);
+      db.prepare(
+        "UPDATE jobs SET phase=?,updated=unixepoch(),fault=NULL,duplicate_mode=?,deduplicate_imports=?,rename_source_files=coalesce(rename_source_files,?),inventory=CASE WHEN ?='scanning' THEN NULL ELSE inventory END WHERE id=?",
+      ).run(phase, duplicateMode, deduplicate, renameSourceFiles === undefined ? null : Number(renameSourceFiles), phase, id);
+    });
     const child = spawn(python, [
       script,
       action,
@@ -1021,6 +1103,10 @@ export function createDirectoryImports(
       } else if (parts.length === 1 && method === 'DELETE') {
         await cancel(j);
         reply(res, 204);
+      } else if (parts.length === 2 && op === 'approve' && method === 'POST') {
+        const requested = await importOptions(req);
+        transaction(db, () => approve(id, requested));
+        reply(res, 200, state(id));
       } else if (parts.length === 2 && op === 'duplicates' && method === 'GET') {
         if (!j.inventory) conflict('Scan the source before reviewing duplicates.');
         const offset = Number(url.searchParams.get('start') || 0);
