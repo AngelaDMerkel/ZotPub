@@ -193,6 +193,43 @@ def printed_title(lines, height, hint, authors=()):
     return ''
 
 
+def credited_authors(lines, heading):
+    """Read an explicitly labelled byline immediately below the selected title."""
+    title = words(heading)
+    for index in range(1, len(lines)):
+        _, y, _, line = lines[index]
+        _, previous_y, size, previous = lines[index - 1]
+        if not (0 < y - previous_y <= max(70, size * 4) and
+                (' ' + title).endswith(' ' + words(previous))):
+            continue
+        marker = re.fullmatch(r'(?:by\b|authors?(?:\(s\))?:)\s*(.*)', line, re.I)
+        if not marker:
+            continue
+        value = marker[1]
+        if not value and index + 1 < len(lines) and 0 < lines[index + 1][1] - y < 50:
+            value = lines[index + 1][3]
+        names = []
+        for raw in re.split(r'\s+(?:and|&)\s+|;\s*', value):
+            raw = re.sub(r'(?:,\s*(?:Ph\.?D\.?|M\.?D\.?|DNP|RN))+$', '', raw.strip(), flags=re.I)
+            tokens = raw.replace(',', ' ').split()
+            if not 2 <= len(tokens) <= 7 or any(
+                    not re.fullmatch(r"[^\W\d_][^\W\d_.'’–-]*\.?(?:['’–-][^\W\d_]+)*", t)
+                    or not (t[0].isupper() or t.lower() in ('de','del','der','di','du','la','van','von'))
+                    for t in tokens):
+                return []
+            if raw.count(',') == 1 or re.search(r'\b(?:council|committee|commission|university|institute|group|team|association)\b', raw, re.I):
+                names.append(raw)
+            elif ',' in raw:
+                return []
+            else:
+                split = len(tokens) - 1
+                while split > 1 and tokens[split - 1][0].islower():
+                    split -= 1
+                names.append(' '.join(tokens[split:]) + ', ' + ' '.join(tokens[:split]))
+        return names
+    return []
+
+
 def extract(doc, hint=''):
     if doc.needs_pass or not doc.is_pdf or not len(doc):
         raise ValueError('A readable, unlocked PDF is required.')
@@ -205,14 +242,21 @@ def extract(doc, hint=''):
     lines = read_page(page, display_titles)
     text = '\n'.join(row[3] for row in lines)
     page_number = 0
+    authors = fields.get('authors', []) + [clean((doc.metadata or {}).get('author'))]
     for number in range(1, min(3, len(doc))):
-        if (hint_words and hint_words in words(text)) or (not hint_words and len(words(text)) > 100):
+        visible = words(text)
+        cover_label = re.fullmatch(r'(?:repository|publisher) cover(?: page| sheet)?', visible)
+        sparse_cover = (not hint_words and len(visible) <= 100 and
+                        not re.search(r'\b(?:doi|isbn|pmid|arxiv|published)\b|10\.\d{4,9}/', text, re.I) and
+                        (cover_label or not printed_title(lines, page.rect.height, '', authors)))
+        if (hint_words and hint_words in visible) or (not hint_words and not sparse_cover):
             break
         candidate = doc[number]
         next_headings = []
         next_lines = read_page(candidate,next_headings)
         next_text = '\n'.join(row[3] for row in next_lines)
-        if (hint_words and hint_words in words(next_text)) or (not words(text) and words(next_text)):
+        next_title = printed_title(next_lines, candidate.rect.height, '', authors) if sparse_cover else ''
+        if (hint_words and hint_words in words(next_text)) or (not visible and words(next_text)) or next_title:
             page, lines, text = candidate, next_lines, next_text
             page_number = number
             display_titles = next_headings
@@ -223,7 +267,6 @@ def extract(doc, hint=''):
     # Require the document to corroborate this generic packaging field.
     if fields.get('publisher') and words(fields['publisher']) not in visible:
         fields.pop('publisher')
-    authors = fields.get('authors', []) + [clean((doc.metadata or {}).get('author'))]
     heading = printed_title(lines, page.rect.height, hint, authors)
     # Repository slips often abbreviate the article title but print a full
     # citation and author. Keep those fields while checking the immediately
@@ -287,6 +330,10 @@ def extract(doc, hint=''):
     author = clean((doc.metadata or {}).get('author'))
     if author and len(author) <= 200 and words(author) and (' ' + words(author) + ' ') in (' ' + visible + ' '):
         fields.setdefault('authors', [author])
+    if heading and not fields.get('authors'):
+        byline = credited_authors(lines, heading)
+        if byline:
+            fields['authors'] = byline
     # Office and publishing tools also store workstation usernames as creators.
     # Keep one-word names only when printed, and omit account-like strings.
     if 'authors' in fields:

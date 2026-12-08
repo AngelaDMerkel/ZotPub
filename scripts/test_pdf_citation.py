@@ -29,6 +29,7 @@ class CitationTests(unittest.TestCase):
             (20, 60, 22, 'Shared coasts and changing climates'), (20, 620, 8, '2014'),
             (20, 630, 8, 'N.º 137'), (200, 630, 10, '100'), (330, 630, 10, 'Ocean Studies'),
             (20, 640, 8, 'pp. 100–117')])])
+        self.assertEqual(extract(doc)['fields'], extract(doc, 'Shared coasts and changing climates')['fields'])
         self.assertEqual(extract(doc, 'Shared coasts and changing climates')['fields'], {
             'title': 'Shared coasts and changing climates', 'date': '2014', 'issue': '137',
             'pages': '100–117', 'publicationTitle': 'Ocean Studies'})
@@ -61,6 +62,7 @@ class CitationTests(unittest.TestCase):
         doc=Document([Page([(20,30,36,'Safety Solutions Workplace Culture'),(20,130,10,'CONTACT HOURS'),
                             (20,220,30,'Rebuilding trust in just culture'),(20,278,10,'By Linda Paradiso, DNP, RN')])])
         self.assertEqual(extract(doc)['fields']['title'],'Rebuilding trust in just culture')
+        self.assertEqual(extract(doc)['fields']['authors'], ['Paradiso, Linda'])
 
     def test_title_on_repository_slip_and_printed_working_paper_series(self):
         doc=Document([Page([(20,30,24,'University of Virginia School of Law'),(20,60,12,'Legal Theory Paper Series 2020-49'),
@@ -69,6 +71,14 @@ class CitationTests(unittest.TestCase):
         result=extract(doc)['fields']
         self.assertEqual(result['title'],'Coding the Law of Armed Conflict: First Steps')
         self.assertEqual((result['reportNumber'],result['date']),('2020-49','May 2020'))
+        self.assertEqual(result['authors'], ['Deeks, Ashley'])
+
+    def test_only_credit_the_selected_heading(self):
+        lines = [(10, 30, 24, 'Lessons from a coastal community'), (10, 70, 12, 'By Jane Rivera and Ada van Dijk')]
+        self.assertEqual(extract(Document([Page(lines)]))['fields']['authors'], ['Rivera, Jane', 'van Dijk, Ada'])
+        other = [(10, 30, 24, 'Lessons from a coastal community'), (10, 60, 11, 'Abstract'),
+                 (10, 95, 12, 'By Jane Rivera')]
+        self.assertNotIn('authors', extract(Document([Page(other)]))['fields'])
 
     def test_identified_author_can_corroborate_a_small_title(self):
         doc=Document([Page([(20,55,12,'Change Management Interventions: Taking Stock'),(20,100,10,'Christina Hagl1')])])
