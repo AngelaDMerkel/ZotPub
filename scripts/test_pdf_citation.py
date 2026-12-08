@@ -33,6 +33,21 @@ class CitationTests(unittest.TestCase):
             'title': 'Shared coasts and changing climates', 'date': '2014', 'issue': '137',
             'pages': '100–117', 'publicationTitle': 'Ocean Studies'})
 
+    def test_institutional_report_cover_and_alternate_embedded_title(self):
+        doc = Document([Page([
+            (20, 30, 12, 'ABC (17) 56'), (20, 130, 22, 'Council guidelines on network access'),
+            (20, 159, 22, '2016/2286'), (20, 187, 22, '(Retail networks)'),
+            (20, 610, 14, '27 March 2017')])])
+        doc.metadata = {'title':'Council guidelines on network access in Europe', 'author':'Council',
+                        'subject':'Guidelines;ABC (17) 56;2017.03.27', 'creationDate':'D:20240701000000'}
+        evidence = extract(doc)
+        self.assertEqual(evidence['fields']['reportNumber'], 'ABC (17) 56')
+        self.assertEqual(evidence['fields']['authors'], ['Council'])
+        self.assertEqual(evidence['fields']['date'], '27 March 2017')
+        self.assertEqual(evidence['titles'], [
+            {'source':'PDF cover', 'value':'Council guidelines on network access 2016/2286 (Retail networks)'},
+            {'source':'Embedded metadata', 'value':doc.metadata['title']}])
+
     def test_xmp_namespaces_properties_and_attribute_forms(self):
         xml = """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
             xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:p="http://prismstandard.org/namespaces/basic/2.0/">

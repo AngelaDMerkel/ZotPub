@@ -92,13 +92,13 @@ def printed_title(lines, height, hint):
     # banners and the section headings commonly larger than an article's title.
     candidates = []
     for _, y, size, line in lines:
-        if y > height * .65 or size < 11 or not re.search(r'[^\W\d_]', line):
+        if y > height * .65 or size < 11:
             continue
         if re.search(r'https?://|www\.|[©@]|\b(?:downloaded|metadata|abstract|references)\b', line, re.I):
             continue
         if candidates and abs(candidates[-1][0] - size) < .6 and 0 < y - candidates[-1][1] <= size * 1.9:
             candidates[-1] = (size, y, candidates[-1][2] + ' ' + line)
-        else:
+        elif re.search(r'[^\W\d_]', line):
             candidates.append((size, y, line))
     ranked = sorted(candidates, key=lambda row: -row[0])
     hint_words = words(hint)
@@ -149,6 +149,36 @@ def extract(doc, hint=''):
         fields['title'] = embedded
     elif heading:
         fields['title'] = heading
+    # On a report cover, a publication date can stand alone. Require a short
+    # cover and a unique, fully written date, distinct from file timestamps.
+    if len(visible.split()) <= 120:
+        month = r'(?:January|February|March|April|May|June|July|August|September|October|November|December)'
+        day = r'(?:[1-9]|[12]\d|3[01])'
+        full_date = rf'(?:{day} {month} {YEAR}|{month} {day},? {YEAR})'
+        cover_dates = {line for _, _, _, line in lines if re.fullmatch(full_date, line, re.I)}
+        if len(cover_dates) == 1:
+            fields.setdefault('date', cover_dates.pop())
+        subject = clean((doc.metadata or {}).get('subject'))
+        for _, y, _, line in lines:
+            if y > page.rect.height * .25:
+                continue
+            numbered = re.fullmatch(r'(?:Report|Technical Report|Working Paper)\s+(?:No(?:\.|:)?)?\s*'
+                                    r'([A-Z\d][\w./-]*\d)', line, re.I)
+            if numbered:
+                fields.setdefault('reportNumber', numbered[1])
+            elif line in subject.split(';') and re.fullmatch(r'[A-Z][A-Za-z]{1,12} \(\d{2,4}\) \d{1,6}', line):
+                fields.setdefault('reportNumber', line)
+
+    author = clean((doc.metadata or {}).get('author'))
+    if author and len(author) <= 200 and words(author) and (' ' + words(author) + ' ') in (' ' + visible + ' '):
+        fields.setdefault('authors', [author])
+    titles = []
+    if heading:
+        titles.append({'source': 'PDF cover', 'value': heading})
+    if (embedded and len(embedded) <= 500 and not re.search(r'\.(?:pdf|docx?)$', embedded, re.I)
+            and (fields.get('title') == embedded or
+                 len(set(words(embedded).split()) & set(words(heading).split())) >= 4)):
+        titles.append({'source': 'Embedded metadata', 'value': embedded})
     embedded_doi = fields.get('DOI', '')
     ids = {identifier(m[0]).lower() for m in DOI.finditer(front)}
     if not embedded_doi and len(ids) == 1:
@@ -222,7 +252,7 @@ def extract(doc, hint=''):
         hits = set(re.findall(pattern, front, re.I))
         if len(hits) == 1:
             identifiers[kind] = hits.pop()
-    return {'fields': fields, 'identifiers': identifiers, 'text': visible[:24000],
+    return {'fields': fields, 'titles': titles, 'identifiers': identifiers, 'text': visible[:24000],
             'structuredDOI': bool(embedded_doi and fields.get('DOI'))}
 
 
