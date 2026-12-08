@@ -38,29 +38,58 @@ function matchesTitle(a: unknown, b: unknown) {
     [...tokens].filter(word => other.has(word)).length / Math.max(tokens.size,other.size) >= .85);
 }
 
-export function citationSuggestions(parent: Data, evidence: Evidence, record?: Data) {
+// Only the URL recorded for this reference (or its attachment's source page)
+// enters web translation. Zotero's web endpoint handles site detection, public
+// DNS checks, redirects, and translator subrequests.
+export function articleURL(...candidates: unknown[]) {
+  for (const value of candidates) {
+    if (typeof value !== 'string' || value.length > 8192 || !URL.canParse(value)) continue;
+    const url = new URL(value);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password &&
+        !/\.pdf(?:$|\/)/i.test(url.pathname)) return url.href;
+  }
+}
+
+export function citationSuggestions(parent: Data, evidence: Evidence, identifierRecord?: Data, pageRecord?: Data) {
   const spec = schema.itemTypes[parent.itemType];
   const title = String(sourceTitle(parent) || ''), local = {...evidence.fields};
   const parentDOI = normalizedDOI(parent.DOI), pdfDOI = normalizedDOI(local.DOI);
   if (!spec || parentDOI && pdfDOI && parentDOI !== pdfDOI) return {};
+
   const printed = ' ' + fold(evidence.text) + ' ';
   const appearsInPDF = (value: unknown) => typeof value === 'string' && !!fold(value) &&
     printed.includes(' ' + fold(value) + ' ');
   const matchesParent = matchesTitle(title, local.title) || appearsInPDF(title);
   const sharedEmbeddedDOI = !!parentDOI && parentDOI === pdfDOI && evidence.structuredDOI;
-  const matchesRegistryTitle = matchesTitle(local.title, record?.title);
-  const registryIdentifiesPDF = matchesRegistryTitle || appearsInPDF(record?.title) ||
-    (evidence.structuredDOI && pdfDOI === normalizedDOI(record?.DOI));
-  const matchedRecord = record?.itemType === parent.itemType &&
-    (!parentDOI || !record.DOI || normalizedDOI(record.DOI) === parentDOI) &&
-    (title ? matchesTitle(title, record.title) || (matchesParent && matchesRegistryTitle) : registryIdentifiesPDF);
-  if (title && !matchesParent && !sharedEmbeddedDOI && !(matchedRecord && registryIdentifiesPDF)) return {};
+  const identifiesPDF = (record: Data) => matchesTitle(local.title, record.title) || appearsInPDF(record.title) ||
+    (!!pdfDOI && evidence.structuredDOI && pdfDOI === normalizedDOI(record.DOI));
+
+  const records: Data[] = [];
+  let confirmedDOI = parentDOI || (evidence.structuredDOI ? pdfDOI : '');
+  for (const record of [identifierRecord, pageRecord]) {
+    if (!record || record.itemType !== parent.itemType) continue;
+    const recordDOI = normalizedDOI(record.DOI);
+    if (confirmedDOI && recordDOI && recordDOI !== confirmedDOI) continue;
+    const sameTitle = matchesTitle(title, record.title) || (matchesParent && matchesTitle(local.title, record.title));
+    if (title ? !sameTitle : !identifiesPDF(record)) continue;
+    // Many chapters and editorials share a title such as "Introduction".
+    // Require an identifier or an overlapping creator for these page results.
+    if (record === pageRecord && fold(record.title || '').split(' ').length < 4 &&
+        !(recordDOI && (recordDOI === confirmedDOI || recordDOI === pdfDOI))) {
+      const names = new Set((parent.creators || []).map((c: Data) => fold(String(c.lastName || c.name || ''))).filter(Boolean));
+      if (!Array.isArray(record.creators) || !record.creators.some((c: Data) => names.has(fold(String(c.lastName || c.name || ''))))) continue;
+    }
+    records.push(record);
+    confirmedDOI ||= recordDOI;
+  }
+  const trustPDF = !title || matchesParent || sharedEmbeddedDOI || records.some(identifiesPDF);
+  if (!trustPDF && !(pageRecord && records.includes(pageRecord))) return {};
 
   // A DOI printed in the prose can identify a cited work. Require document
   // metadata or a matching translator record before offering it as this work's DOI.
-  if (!evidence.structuredDOI && !(matchedRecord && normalizedDOI(record?.DOI) === pdfDOI)) delete local.DOI;
+  if (!evidence.structuredDOI && !records.some(record => normalizedDOI(record.DOI) === pdfDOI)) delete local.DOI;
   if (title && local.title && !matchesTitle(title, local.title) && !sharedEmbeddedDOI &&
-    !(matchedRecord && matchesRegistryTitle)) delete local.title;
+      !records.some(record => matchesTitle(record.title, local.title))) delete local.title;
   if (Array.isArray(local.authors) && spec.creators.includes('author')) {
     local.creators = local.authors.map((name: string) => {
       const comma = name.indexOf(',');
@@ -68,8 +97,12 @@ export function citationSuggestions(parent: Data, evidence: Evidence, record?: D
         {creatorType:'author', lastName:name.slice(0,comma).trim(), firstName:name.slice(comma+1).trim()};
     });
   }
-  const source = matchedRecord ? {...local, ...Object.fromEntries(Object.entries(record!).filter(([,v]) => !empty(v))),
-    title: local.title || record!.title} : local;
+  const source = trustPDF ? {...local} : {};
+  for (const record of records) {
+    Object.assign(source, Object.fromEntries(Object.entries(record).filter(([,value]) => !empty(value))));
+  }
+  // The title choice compares the printed or embedded title whenever available.
+  if (trustPDF && local.title) source.title = local.title;
   const result: Data = {};
   for (const field of bibliographicFields) {
     const value = source[field];
@@ -116,7 +149,9 @@ function changed(): never { throw new RequestError(409,'The reference or PDF cha
 export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal) {
   const {child,parent} = state(library,key), title = String(sourceTitle(parent.data) || '');
   const {fd,stored,path} = openPrimary(library,key);
+  const pageURL = articleURL(parent.data.url, child.data.url);
   let evidence: Evidence;
+  let readError: RequestError | undefined;
   const stamp = fileStamp(fstatSync(fd,{bigint:true}));
   try {
     if (stored.archiveMember) {
@@ -126,26 +161,38 @@ export async function previewPDFCitation(library: LibraryRuntime, key: string, s
         try { evidence = await parsePDF(member,title,signal); } finally { closeSync(member); }
       } finally { await reader.close(); }
     } else evidence = await parsePDF(fd,title,signal);
+  } catch (error) {
+    if (!pageURL || !(error instanceof RequestError) || error.status !== 422) throw error;
+    readError = error;
+    evidence = {fields:{}, identifiers:{}, text:'', structuredDOI:false};
   } finally { closeSync(fd); }
   const doi = normalizedDOI(evidence.fields.DOI) || normalizedDOI(parent.data.DOI);
   const lookup = doi || evidence.identifiers.arXiv && 'arXiv:' + evidence.identifiers.arXiv ||
     evidence.identifiers.PMID && 'PMID:' + evidence.identifiers.PMID ||
     bookISBN({itemType:parent.data.itemType, ISBN:evidence.identifiers.ISBN});
-  let record: Data | undefined;
-  if (lookup && (evidence.text || evidence.structuredDOI) && !(parent.data.DOI && doi && normalizedDOI(parent.data.DOI) !== doi)) {
+  async function translated(value: string | undefined, operation: 'search' | 'web') {
+    if (!value) return;
     try {
-      const records = await translateCitationText(lookup,signal,'search');
-      if (records.length === 1 && (!doi || normalizedDOI(records[0].DOI) === doi)) record = records[0];
+      const results = await translateCitationText(value, signal, operation);
+      if (results.length === 1) return results[0];
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof CitationTranslationError)) throw error;
-      // Embedded and printed values remain available when a provider is offline.
+      // Local evidence and the other translator remain independently usable.
     }
   }
+  const consistentIdentifier = (evidence.text || evidence.structuredDOI) &&
+    !(parent.data.DOI && doi && normalizedDOI(parent.data.DOI) !== doi);
+  const [identifierRecord, pageRecord] = await Promise.all([
+    translated(consistentIdentifier ? lookup : undefined, 'search'),
+    translated(pageURL, 'web'),
+  ]);
   const live = state(library,key);
   if (currentStamp(path) !== stamp || live.child.version !== child.version || live.parent.key !== parent.key ||
       live.parent.version !== parent.version) changed();
-  const fields = citationSuggestions(parent.data,evidence,record);
+  const verifiedIdentifier = !doi || normalizedDOI(identifierRecord?.DOI) === doi ? identifierRecord : undefined;
+  const fields = citationSuggestions(parent.data, evidence, verifiedIdentifier, pageRecord);
+  if (readError && !Object.keys(fields).length) throw readError;
   const token = randomUUID(), cache = reviews.get(library.db) || new Map<string,Review>();
   if (cache.size >= 96) cache.delete(cache.keys().next().value!);
   cache.set(token,{key,parent:parent.key,stamp,childVersion:child.version,parentVersion:parent.version,fields});
