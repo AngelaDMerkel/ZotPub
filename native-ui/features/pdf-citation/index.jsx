@@ -66,7 +66,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
   const dispatch = useDispatch();
   const store = useStore();
   const [review, setReview] = useState(null);
-  const [selected, setSelected] = useState([]);
+  const [choices, setChoices] = useState({});
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -83,18 +83,22 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
         throw new Error('This PDF has moved. Reopen the review for the selected reference.');
       }
       setReview(result);
-      setSelected(Object.keys(result.fields).filter(field => field !== result.titleField || !result.title));
+      const defaults = {};
+      for (const [field, values] of Object.entries(result.options)) {
+        if (values.length === 1 && (field !== result.titleField || !result.title)) defaults[field] = 0;
+      }
+      setChoices(defaults);
     }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, [url, libraryKey, parentKey, attachmentKey, attempt]);
 
-  const pick = (field, fromPDF) => setSelected(previous =>
-    fromPDF ? [...previous.filter(key => key !== field), field] : previous.filter(key => key !== field));
+  const pick = (field, index) => setChoices(previous => ({...previous,[field]:index}));
+  const selected = Object.keys(choices).filter(field=>choices[field] >= 0);
   async function apply() {
     const activeModal = store.getState().modal;
     setSaving(true);
     try {
-      const { version } = await request(url, 'POST', undefined, {token:review.token, fields:selected}, undefined, libraryKey);
+      const { version } = await request(url, 'POST', undefined, {token:review.token, fields:selected, choices}, undefined, libraryKey);
       dispatch(remoteLibraryUpdate(libraryKey, version));
       if (store.getState().modal === activeModal) close();
     } catch (err) {
@@ -103,20 +107,28 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
     } finally { setSaving(false); }
   }
 
-  function choice(field, fromPDF, value, source) {
+  function choice(field, index, value, source, detail) {
     const label = field === review.titleField ? 'Preferred title' : review.labels[field] || field;
-    return <label>
-      <input type="radio" name={'citation-' + field} checked={selected.includes(field) === fromPDF}
-        disabled={saving || (fromPDF && !review.fields[field])}
-        aria-label={label + ' from ' + (fromPDF ? 'PDF' : 'current reference') + (value ? ' · ' + value : '')}
-        onChange={() => pick(field, fromPDF)} />
-      <span>{value || <span className="merge-empty">—</span>}{source && <small>{source}</small>}</span>
+    return <label title={detail}>
+      <input type="radio" name={'citation-' + field} checked={(choices[field] ?? -1) === index}
+        disabled={saving} aria-label={label + ' · ' + source + (value ? ' · ' + value : '')}
+        onChange={() => pick(field,index)} />
+      <span>{value || <span className="merge-empty">—</span>}<small>{source}</small></span>
     </label>;
   }
 
-  const rows = review ? Object.keys(review.fields).filter(f => f !== review.titleField) : [];
-  const canApply = review && selected.some(f => f !== review.titleField || review.fields[f] !== review.title);
-  return <Modal isOpen className="nas-merge-desktop" overlayClassName="modal-centered modal-scrollable"
+  function candidates(field) {
+    return (review.options[field] || []).map((option,index)=>{
+      const source = [...new Set(option.sources.map(s=>s.label))].join(' · ');
+      const detail = option.sources.map(s=>[s.label,s.key,s.origin].filter(Boolean).join(' · ')).join('\n');
+      return <div key={index}>{choice(field,index,displayValue(option.value),source,detail)}</div>;
+    });
+  }
+
+  const rows = review ? Object.keys(review.options).filter(f => f !== review.titleField) : [];
+  const canApply = review && selected.some(field =>
+    field !== review.titleField || review.options[field][choices[field]].value !== review.title);
+  return <Modal isOpen className="nas-merge-desktop merge-many" overlayClassName="modal-centered modal-scrollable"
     contentLabel="Find missing citation fields" onRequestClose={() => { if (!saving) close(); }}>
     <FocusTrap>
       <div className="modal-header"><h4 className="modal-title">Find missing citation fields</h4></div>
@@ -125,7 +137,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
           <colgroup><col className="merge-field-column" /><col /></colgroup>
           <tbody><tr><th scope="row"><label htmlFor="citation-source-pdf">Source PDF</label></th><td>
             <select id="citation-source-pdf" style={{maxWidth:'100%'}} value={attachmentKey} disabled={saving}
-              onChange={event => { setReview(null); setError(''); setSelected([]); setAttachmentKey(event.target.value); }}>
+              onChange={event => { setReview(null); setError(''); setChoices({}); setAttachmentKey(event.target.value); }}>
               {sources.map(source => <option key={source.key} value={source.key}>
                 {sources.some(other => other.key !== source.key && other.name === source.name)
                   ? source.name + ' · ' + source.key : source.name}
@@ -138,12 +150,12 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
             <caption className="offscreen">Choose the title and missing citation fields to save</caption>
             <colgroup><col className="merge-field-column" /><col /><col /></colgroup>
             <thead><tr><th scope="col">Preferred title</th>
-              <th scope="col">{choice(review.titleField, false, review.title, 'Current reference · ' + review.parent)}</th>
-              <th scope="col">{choice(review.titleField, true, review.fields[review.titleField], 'PDF attachment · ' + attachmentKey)}</th>
+              <th scope="col">{choice(review.titleField,-1,review.title,'Current reference',review.parent)}</th>
+              <th scope="col">{candidates(review.titleField)}</th>
             </tr></thead>
             <tbody>{rows.map(field => <tr key={field}>
-              <th scope="row">{review.labels[field] || field}</th><td>{choice(field, false, '')}</td>
-              <td>{choice(field, true, displayValue(review.fields[field]))}</td>
+              <th scope="row">{review.labels[field] || field}</th><td>{choice(field,-1,'','Keep empty')}</td>
+              <td>{candidates(field)}</td>
             </tr>)}</tbody>
           </table>
           {!rows.length && <p>No missing citation fields found.</p>}
