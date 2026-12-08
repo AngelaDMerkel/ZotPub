@@ -21,3 +21,4 @@ server/*.test.ts
 !scripts/desktop_export_data.py
 !scripts/desktop-template.sqlite.gz
 !scripts/desktop-template-COPYING
+!scripts/fetch_linked_pdf.py

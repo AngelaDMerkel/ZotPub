@@ -1,4 +1,5 @@
 import { openBoundLibrary } from './bind-library.ts';
+import { linkedPDFLimit } from './linked-pdfs.ts';
 import { attachmentDownloads, downloadGrant } from './attachment-download.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -16,7 +17,7 @@ import {
   saveItem,
   verifyLibraryMount,
 } from './library.ts';
-import { connector, connectorHeaders, initializeConnector, recoverConnectorCaptures, serverName } from './connector.ts';
+import { connector, connectorHeaders, initializeConnector, serverName } from './connector.ts';
 import { citationFileLimit, CitationTranslationError, translateCitationText } from './citation-translation.ts';
 
 import { readBody, readJsonObject } from './http-body.ts';
@@ -50,7 +51,6 @@ const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
 const catalog = process.argv.includes('--require-library-directory') ? openBoundLibrary(personalDir) : openLibrary(personalDir);
 initializeConnector(catalog);
-recoverConnectorCaptures(catalog, personalDir);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const config = syncConfig(), groups = groupLibraries(catalog,personalDir,config);
 const personal = await libraryRuntime(catalog,personalDir,config,{onVerifiedGroups:groups.verified});
@@ -192,7 +192,7 @@ const server = createServer(async (req, res) => {
     const citationPDF = /^\/api\/items\/([\w-]+)\/pdf-citation$/.exec(scopedPath);
     const fileRequest = (read && !!citationPDF) || scopedPath.startsWith('/files/') || /\/items\/[^/]+\/file(?:\/|$)/.test(scopedPath);
     const parentPreview = scopedPath === '/api/items/parent-citation/preview';
-    const need = exportRequest || parentPreview ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
+    const need = scopedPath.startsWith('/api/linked-pdfs/') ? 'filesWrite' : exportRequest || parentPreview ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
     const library = groupID ? await groups.require(groupID,need,res) : personal;
     const {db,dataDir,naming,events,desktopExports,zoteroSync} = library;
     verifyLibraryMount(db, dataDir);
@@ -208,6 +208,31 @@ const server = createServer(async (req, res) => {
     }
     if (method === 'POST' && (path === '/import' || path === '/search')) {
       return await translateWebInput(req, res, path === '/search' ? 'search' : 'import');
+    }
+    if (method === 'GET' && path === '/connector/linkedPDFs') {
+      return json(res,200,personal.pdfLinks.jobs().map(job => ({...job,group:0})));
+    }
+    const linkedPDF = /^\/api\/linked-pdfs\/([A-Za-z0-9_-]{1,128})$/.exec(path);
+    if (groupID && method === 'GET' && linkedPDF) {
+      const job = library.pdfLinks.selected(linkedPDF[1]);
+      if (job) return json(res,200,job);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (method === 'POST' && linkedPDF) {
+      const token = req.headers['if-match'];
+      if (typeof token !== 'string' || !/^"[a-f0-9]{64}"$/.test(token)) throw new RequestError(428,'A linked PDF revision is required.');
+      const bytes = await readBody(req,linkedPDFLimit);
+      if (groupID) await groups.require(groupID,'filesWrite');
+      let filename;
+      const supplied = req.headers['x-zotpub-filename'];
+      if (typeof supplied === 'string') {
+        try { filename = decodeURIComponent(supplied); } catch { /* fall back to the link metadata */ }
+      }
+      const key = library.pdfLinks.replace(linkedPDF[1],token.slice(1,-1),bytes,filename);
+      await naming.flush();
+      return json(res,201,{key});
     }
     if (zoteroSync && path === '/api/zotero-sync') {
       if (method === 'PUT') {

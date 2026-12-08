@@ -50,6 +50,7 @@ function LibrarySwitch({ setting, label, defaultValue }) {
 
 export default function ImportSettings() {
   return <>
+    <LibrarySwitch setting="nasDownloadLinkedPDFs" label="Download Linked PDFs" defaultValue={false} />
     <LibrarySwitch setting="nasDeduplicateImports" label="Deduplicate Imports" defaultValue={true} />
     <LibrarySwitch setting="nasAutomaticallyMergeDuplicates" label="Automatically Merge Duplicates" defaultValue={false} />
     <SyncSetting />

@@ -56,8 +56,31 @@ async function poll(read, description) {
 
 const pdf = samplePdf();
 let pdfRequests = 0;
+const chapterURL = 'https://www.jstor.org/content/oa_chapter_edited/j.ctvr7fdrv.1?seq=1';
+const chapterDownload = '/content/pdf/oa_chapter_edited/j.ctvr7fdrv.1?request=chapter&acceptTC=1';
+const fallbackTitle = 'Article with a stale PDF link';
+const plainTitle = 'Article with a PDF alternate';
 const site = createServer((req, res) => {
-  if (req.url === '/article.pdf') {
+  if (req.url === '/publisher') {
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'publisher_access=yes; SameSite=Strict; HttpOnly' })
+      .end('<title>Publisher session</title>');
+  } else if (req.url === '/protected.pdf') {
+    if (req.headers.cookie?.includes('publisher_access=yes') && !req.headers.authorization) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="publisher-original.pdf"' }).end(pdf);
+    } else res.writeHead(403).end();
+  } else if (req.url === '/stale.pdf') {
+    res.writeHead(200, { 'Content-Type': 'application/pdf' }).end('<html>Sign in</html>');
+  } else if (req.url === '/fallback') {
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>${fallbackTitle}</title>
+      <meta name="citation_journal_title" content="Field studies"><meta name="citation_title" content="${fallbackTitle}">
+      <meta name="citation_pdf_url" content="/stale.pdf"><a href="${chapterDownload}">Download</a>`);
+  } else if (req.url === '/index') {
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>Proceedings</title>
+      <a href="/one.pdf">Download PDF</a><a href="/two.pdf">Download PDF</a>`);
+  } else if (req.url === '/plain') {
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>${plainTitle}</title>
+      <link rel="alternate" type="application/pdf" href="${chapterDownload}"><p>Article text</p>`);
+  } else if (req.url === '/article.pdf' || req.url === chapterDownload) {
     pdfRequests++;
     res.writeHead(200, { 'Content-Type': 'application/pdf' }).end(pdf);
   } else if (req.url === '/article') {
@@ -207,6 +230,78 @@ async function main() {
     assert.ok(logs.some(entry => /event handler.*Content Security Policy/i.test(entry.text)));
     assert.ok(!logs.some(entry => entry.type === 'info' && entry.text === marker));
     await viewer.close();
+    // The live JSTOR reader exposes a canonical URL and a scripted download button.
+    // Exercise detection without relying on network access or publisher challenge pages.
+    async function detectChapter(canonical) {
+      const chapter = await context.newPage();
+      await chapter.route(chapterURL, route => route.fulfill({ contentType: 'text/html', body:
+        `<!doctype html><title>Front Matter on JSTOR</title><link rel="canonical" href="${canonical}">
+         <meta property="og:type" content="website"><meta property="og:title" content="Front Matter on JSTOR">
+         <h1>Front Matter</h1><button>Download</button>` }));
+      await chapter.goto(chapterURL);
+      const labels = await poll(() => worker.evaluate(async url => {
+        const tab = (await browser.tabs.query({})).find(t => t.url === url);
+        const translators = tab && Zotero.Connector_Browser.getTabInfo(tab.id)?.translators;
+        return translators?.length && translators.map(t => t.label);
+      }, chapterURL), 'No translator detected for the reader page');
+      await chapter.close();
+      return labels;
+    }
+    assert.equal((await detectChapter('/stable/j.ctvr7fdrv.1'))[0], 'JSTOR');
+    assert.ok(!(await detectChapter('https://elsewhere.example/stable/j.ctvr7fdrv.1')).includes('JSTOR'));
+
+    for (const [pathname, expectedTitle] of [['/fallback', fallbackTitle], ['/plain', plainTitle]]) {
+      const page = await context.newPage();
+      const url = new URL(pathname, articleURL).href;
+      await page.goto(url);
+      const id = await poll(() => worker.evaluate(async url => {
+        const tab = (await browser.tabs.query({})).find(t => t.url === url);
+        const info = tab && Zotero.Connector_Browser.getTabInfo(tab.id);
+        return Array.isArray(info?.translators) && tab.id;
+      }, url), 'Translator detection did not finish for ' + pathname);
+      await worker.evaluate(async id => Zotero.Connector_Browser.onZoteroButtonElementClick(await browser.tabs.get(id)), id);
+      const parent = await poll(async () => (await rows('/items/top')).find(row => row.data.title === expectedTitle),
+        'Missing citation for ' + pathname);
+      const child = await poll(async () => (await rows('/items/' + parent.key + '/children'))
+        .find(row => row.data.contentType === 'application/pdf'), 'Missing PDF for ' + pathname);
+      assert.equal(child.data.parentItem, parent.key);
+      assert.deepEqual(Buffer.from(await (await request('/files/' + child.key)).arrayBuffer()), pdf);
+      await page.close();
+    }
+    const index = await context.newPage();
+    await index.goto(new URL('/index', articleURL).href);
+    const ambiguous = await worker.evaluate(async url => {
+      const tab = (await browser.tabs.query({})).find(t => t.url === url);
+      const [check] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, func: () => Zotero.PagePDF.findURLs(document),
+      });
+      return check.result;
+    }, index.url());
+    assert.deepEqual(ambiguous, []);
+    await request('/api/settings/rename-source-files', 'PUT', {enabled:false});
+    const protectedURL = new URL('/protected.pdf', articleURL).href;
+    const link = await (await request(api+'/items','POST',[{
+      itemType:'attachment', linkMode:'linked_url', parentItem:capture.key, title:'Publisher edition.pdf',
+      contentType:'application/pdf', url:protectedURL,
+    }])).json();
+    assert.deepEqual(link.failed,{});
+    await index.goto(new URL('/publisher', articleURL).href);
+    await library.locator('.settings-toggle').filter({visible:true}).first().click();
+    const settings = library.getByRole('dialog',{name:'Settings'});
+    await settings.getByText('Download Linked PDFs',{exact:true}).click();
+    await poll(async () => (await rows('/settings/nasDownloadLinkedPDFs')).value === true,'PDF setting did not persist');
+    if (process.env.LINKED_PDF_SCREENSHOT) await settings.screenshot({path:process.env.LINKED_PDF_SCREENSHOT,animations:'disabled'});
+    const alarm = await worker.evaluate(() => chrome.alarms.get('nas-linked-pdfs'));
+    assert.equal(alarm.periodInMinutes,1);
+    await worker.evaluate(() => chrome.alarms.create('nas-linked-pdfs',{when:Date.now()+100}));
+    const stored = await poll(async () => (await children()).find(row =>
+      row.data.linkMode === 'imported_url' && row.data.url === protectedURL), 'Protected PDF was not converted');
+    assert.notEqual(stored.key,link.success[0]);
+    assert.equal((await rows('/items/'+link.success[0])).data.deleted,1);
+    assert.equal(stored.data.parentItem,capture.key);
+    assert.equal(stored.data.filename,'publisher-original.pdf');
+    assert.deepEqual(Buffer.from(await (await request('/files/'+stored.key)).arrayBuffer()),pdf);
+    console.log('Linked PDF setting passed: saved a cookie-protected PDF, verified parent, bytes and original link in Trash.');
     console.log('Chrome capture passed: article, collection move, stable edited note, PDF readback, native HTML upload, and sandboxed snapshot rendering.');
   } finally {
     try {
