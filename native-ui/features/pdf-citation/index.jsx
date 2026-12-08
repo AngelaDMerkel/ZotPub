@@ -1,0 +1,186 @@
+import { useEffect, useState } from 'react';
+import { useDispatch, useSelector, useStore } from 'react-redux';
+import { Button, FocusTrap, Icon } from 'web-common/components';
+import { fetchChildItems, remoteLibraryUpdate, toggleModal } from '../../actions';
+import { isRegularItem } from '../../common/item';
+import { setModalFocusRestore } from '../../common/modal-focus-restore';
+import { useItemsState } from '../../hooks/use-items-state';
+import Modal from '../ui/modal';
+import { displayValue } from '../nas-item-merge/comparison';
+import { request } from '../nas-http.js';
+
+export const PDF_CITATION = 'NAS_PDF_CITATION';
+
+function storedPDF(item) {
+  return item?.itemType === 'attachment' && !item.deleted && item[Symbol.for('links')]?.enclosure &&
+    ['imported_file', 'imported_url'].includes(item.linkMode) &&
+    (/^application\/pdf(?:\s*;|$)/i.test(item.contentType) || /\.pdf$/i.test(item.filename));
+}
+
+export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
+  const dispatch = useDispatch();
+  const store = useStore();
+  const libraryKey = useSelector(state => state.current.libraryKey);
+  const items = useSelector(state => state.libraries[libraryKey]?.dataObjects);
+  const selectedPDF = useSelector(state => state.current.attachmentKey || state.current.itemKey);
+  const parent = useSelector(state => {
+    const { itemKeys, isTrash, isMyPublications } = state.current;
+    if (itemKeys.length !== 1 || isTrash || isMyPublications || state.config.isEmbedded ||
+        state.config.libraries.find(library => library.key === libraryKey)?.isReadOnly) return null;
+    const data = state.libraries[libraryKey]?.dataObjects;
+    const selected = data?.[itemKeys[0]];
+    const reference = storedPDF(selected) ? data?.[selected.parentItem] : selected;
+    return isRegularItem(reference) && !reference.deleted && reference[Symbol.for('links')]?.attachment ? reference : null;
+  });
+  const parentKey = parent?.key;
+  const { keys, pointer, isFetched } = useItemsState(['libraries', libraryKey, 'itemsByParent', parentKey]);
+  useEffect(() => {
+    if (!parentKey || isFetched) return;
+    let active = true;
+    const start = pointer || 0;
+    async function loadPage() {
+      const page = store.getState().libraries[libraryKey]?.itemsByParent?.[parentKey];
+      if (!page?.isFetching && (page?.pointer || 0) === start) {
+        await dispatch(fetchChildItems(parentKey, { start, limit: 100 }, { current: { libraryKey } }));
+      }
+      // Upstream handles request backoff. Retry the same page while it is
+      // selected, including when a different component's request failed.
+      if (active) timer = setTimeout(loadPage, 3000);
+    }
+    let timer = setTimeout(loadPage, 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [dispatch, store, libraryKey, parentKey, parent?.version, pointer, isFetched]);
+
+  const sources = parentKey && isFetched ? (keys || []).map(key => items?.[key]).filter(item =>
+    storedPDF(item) && item.parentItem === parentKey) : [];
+  function open(event) {
+    const best = parent[Symbol.for('links')].attachment.href;
+    // API reads supply a self link; an upstream reparent may temporarily store the bare key.
+    const initial = sources.find(s => s.key === selectedPDF) ||
+      sources.find(s => s.key === best || (best && s[Symbol.for('links')].self?.href === best)) || sources[0];
+    setModalFocusRestore(event.currentTarget);
+    dispatch(toggleModal(PDF_CITATION, true, { libraryKey, parentKey, initialKey: initial.key,
+      sources: sources.map(s => ({key:s.key, name:s.filename || s.title || s.key})) }));
+  }
+  return <Button icon disabled={!sources.length} title="Find Missing Citation Fields" aria-label="Find Missing Citation Fields"
+    aria-haspopup="dialog" onKeyDown={onKeyDown} tabIndex={tabIndex} onClick={open}>
+    <Icon type="16/retrieve-metadata" width={size} height={size} />
+  </Button>;
+}
+
+function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
+  const [attachmentKey, setAttachmentKey] = useState(initialKey);
+  const dispatch = useDispatch();
+  const store = useStore();
+  const [review, setReview] = useState(null);
+  const [choices, setChoices] = useState({});
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const url = '/api/items/' + encodeURIComponent(attachmentKey) + '/pdf-citation';
+  const close = () => dispatch(toggleModal(PDF_CITATION, false));
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setReview(null);
+    setError('');
+    request(url, 'GET', controller.signal, undefined, undefined, libraryKey).then(result => {
+      if (controller.signal.aborted) return;
+      if (result.parent !== parentKey || result.key !== attachmentKey) {
+        throw new Error('This PDF has moved. Reopen the review for the selected reference.');
+      }
+      setReview(result);
+      const defaults = {};
+      for (const [field, values] of Object.entries(result.options)) {
+        if (values.length === 1 && (field !== result.titleField || !result.title)) defaults[field] = 0;
+      }
+      setChoices(defaults);
+    }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
+    return () => controller.abort();
+  }, [url, libraryKey, parentKey, attachmentKey, attempt]);
+
+  const pick = (field, index) => setChoices(previous => ({...previous,[field]:index}));
+  const selected = Object.keys(choices).filter(field=>choices[field] >= 0);
+  async function apply() {
+    const activeModal = store.getState().modal;
+    setSaving(true);
+    try {
+      const { version } = await request(url, 'POST', undefined, {token:review.token, fields:selected, choices}, undefined, libraryKey);
+      dispatch(remoteLibraryUpdate(libraryKey, version));
+      if (store.getState().modal === activeModal) close();
+    } catch (err) {
+      setReview(null);
+      setError(err.message);
+    } finally { setSaving(false); }
+  }
+
+  function choice(field, index, value, source, detail) {
+    const label = field === review.titleField ? 'Preferred title' : review.labels[field] || field;
+    return <label title={detail}>
+      <input type="radio" name={'citation-' + field} checked={(choices[field] ?? -1) === index}
+        disabled={saving} aria-label={label + ' · ' + source + (value ? ' · ' + value : '')}
+        onChange={() => pick(field,index)} />
+      <span>{value || <span className="merge-empty">—</span>}<small>{source}</small></span>
+    </label>;
+  }
+
+  function candidates(field) {
+    return (review.options[field] || []).map((option,index)=>{
+      const source = [...new Set(option.sources.map(s=>s.label))].join(' · ');
+      const detail = option.sources.map(s=>[s.label,s.key,s.origin].filter(Boolean).join(' · ')).join('\n');
+      return <div key={index}>{choice(field,index,displayValue(option.value),source,detail)}</div>;
+    });
+  }
+
+  const rows = review ? Object.keys(review.options).filter(f => f !== review.titleField) : [];
+  const canApply = review && selected.some(field =>
+    field !== review.titleField || review.options[field][choices[field]].value !== review.title);
+  return <Modal isOpen className="nas-merge-desktop merge-many" overlayClassName="modal-centered modal-scrollable"
+    contentLabel="Find missing citation fields" onRequestClose={() => { if (!saving) close(); }}>
+    <FocusTrap>
+      <div className="modal-header"><h4 className="modal-title">Find missing citation fields</h4></div>
+      <div className="modal-body">
+        {sources.length > 1 && <table className="merge-table" style={{'--merge-columns':2}}>
+          <colgroup><col className="merge-field-column" /><col /></colgroup>
+          <tbody><tr><th scope="row"><label htmlFor="citation-source-pdf">Source PDF</label></th><td>
+            <select id="citation-source-pdf" style={{maxWidth:'100%'}} value={attachmentKey} disabled={saving}
+              onChange={event => { setReview(null); setError(''); setChoices({}); setAttachmentKey(event.target.value); }}>
+              {sources.map(source => <option key={source.key} value={source.key}>
+                {sources.some(other => other.key !== source.key && other.name === source.name)
+                  ? source.name + ' · ' + source.key : source.name}
+              </option>)}
+            </select>
+          </td></tr></tbody>
+        </table>}
+        {review && <div className="merge-table-scroll" role="region" aria-label="Citation comparison" tabIndex={0}>
+          <table className="merge-table" style={{'--merge-columns':2}}>
+            <caption className="offscreen">Choose the title and missing citation fields to save</caption>
+            <colgroup><col className="merge-field-column" /><col /><col /></colgroup>
+            <thead><tr><th scope="col">Preferred title</th>
+              <th scope="col">{choice(review.titleField,-1,review.title,'Current reference',review.parent)}</th>
+              <th scope="col">{candidates(review.titleField)}</th>
+            </tr></thead>
+            <tbody>{rows.map(field => <tr key={field}>
+              <th scope="row">{review.labels[field] || field}</th><td>{choice(field,-1,'','Keep empty')}</td>
+              <td>{candidates(field)}</td>
+            </tr>)}</tbody>
+          </table>
+          {!rows.length && <p>No missing citation fields found.</p>}
+        </div>}
+        {!review && !error && <p role="status">Reading PDF citation…</p>}
+        {error && <p role="alert">{error}</p>}
+      </div>
+      <div className="modal-footer justify-content-end">
+        <Button className="btn-default" onClick={close} disabled={saving}>Cancel</Button>
+        {error ? <Button className="btn-secondary" onClick={() => setAttempt(n => n + 1)}>Review again</Button> :
+          <Button className="btn-secondary" disabled={saving || !canApply} onClick={apply}>{saving ? 'Saving…' : 'Add fields'}</Button>}
+      </div>
+    </FocusTrap>
+  </Modal>;
+}
+
+export default function CitationDialog() {
+  const modal = useSelector(state => state.modal);
+  return modal.id === PDF_CITATION && <CitationReview key={modal.libraryKey + '/' + modal.parentKey}
+    libraryKey={modal.libraryKey} parentKey={modal.parentKey} initialKey={modal.initialKey} sources={modal.sources} />;
+}

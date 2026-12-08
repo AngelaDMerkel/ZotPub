@@ -16,6 +16,13 @@ import unicodedata
 import zipfile
 
 
+ITEM_TYPES = json.loads((Path(__file__).resolve().parents[1] / 'server' / 'web-schema.json').read_text())['itemTypes']
+NATIVE_CITATIONS = {
+    kind: (spec.get('titleField', 'title'), next((f for f, base in spec.get('baseFields', {}).items() if base == 'date'), 'date'))
+    for kind, spec in ITEM_TYPES.items()
+}
+
+
 class NamingError(ValueError):
     pass
 
@@ -104,6 +111,7 @@ def initialize(db):
         if not has_table(db, 'pdf_naming_settings'):
             initialize_pdf_schema(db)
         initialize_document_formats(db)
+        initialize_native_citations(db)
 
 
 def initialize_pdf_schema(db):
@@ -201,6 +209,27 @@ def initialize_document_formats(db):
         # One-time upgrade. Pending captures and imports keep their pinned choices.
         db.execute('INSERT OR IGNORE INTO pdf_naming_queue SELECT id,1,1 FROM attachments')
         db.execute('UPDATE pdf_naming_moves SET enabled=-1 WHERE enabled=1')
+
+
+def initialize_native_citations(db):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='source_native_citation_changed'").fetchone():
+        return
+    # Earlier workers watched only title and date. Install the additional trigger
+    # and re-evaluate the affected existing placements once, inside the same transaction.
+    fields = sorted({f for names in NATIVE_CITATIONS.values() for f in names} - {'title', 'date'})
+    changed = ' OR '.join(f"NEW.data->>'$.{f}' IS NOT OLD.data->>'$.{f}'" for f in fields)
+    children = 'SELECT a.id FROM source_naming_children c JOIN attachments a ON a.id=c.id WHERE c.owner=NEW.id'
+    db.execute(f'''CREATE TRIGGER source_native_citation_changed AFTER UPDATE OF data ON items
+        WHEN (SELECT enabled FROM pdf_naming_settings WHERE id=1) AND ({changed})
+        BEGIN INSERT OR IGNORE INTO pdf_naming_queue SELECT id,1,1 FROM ({children});
+              UPDATE pdf_naming_moves SET enabled=-1 WHERE id IN ({children}); END''')
+    if db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]:
+        kinds = [kind for kind, names in NATIVE_CITATIONS.items() if names != ('title', 'date')]
+        targets = '''SELECT a.id FROM attachments a JOIN source_naming_children c ON c.id=a.id
+            JOIN items i ON i.id=c.owner WHERE i.data->>'$.itemType' IN (SELECT value FROM json_each(?))'''
+        params = (json.dumps(kinds),)
+        db.execute(f'INSERT OR IGNORE INTO pdf_naming_queue SELECT id,1,1 FROM ({targets})', params)
+        db.execute(f'UPDATE pdf_naming_moves SET enabled=-1 WHERE enabled=1 AND id IN ({targets})', params)
 
 
 def queue_import(db, key, enabled):
@@ -304,9 +333,10 @@ def json_object(value):
 
 
 def citation_parts(parent):
-    match = re.search(r'(?<!\d)([12]\d{3})(?!\d)', str(parent.get('date') or ''))
+    title_field, date_field = NATIVE_CITATIONS.get(parent.get('itemType'), ('title', 'date'))
+    match = re.search(r'(?<!\d)([12]\d{3})(?!\d)', str(parent.get(date_field) or parent.get('date') or ''))
     year = match.group(1) if match else ''
-    title = clean_component(parent.get('title'))
+    title = clean_component(parent.get(title_field) or parent.get('title'))
     if not title or parent.get('itemType') in ('attachment', 'note', 'annotation'):
         return year or 'Undated', None
     people = [c for c in parent.get('creators') or [] if isinstance(c, dict)]

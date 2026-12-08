@@ -1,0 +1,60 @@
+--- a/src/searchEndpoint.js
++++ b/src/searchEndpoint.js
+@@ -37,6 +37,25 @@
+ 			ctx.throw(400, "POST data not provided\n");
+ 		}
+ 		
++		const {resolvePublicIdentifier} = require('./public-identifiers.cjs');
++		const mapped = await resolvePublicIdentifier(data.trim(), async url => {
++			const result = await Zotero.HTTP.request('GET', url, {responseType:'json', timeout:12000});
++			return result.response;
++		});
++		if (mapped !== undefined) {
++			if (!mapped) ctx.throw(501, 'No items returned for identifier', {expose:true});
++			await this.handleIdentifier(ctx, mapped.identifier);
++			const works = ctx.response.body.filter(row => !['note','attachment','annotation'].includes(row.itemType));
++			const [work] = works;
++			const [field, value] = Object.entries(mapped.identifier)[0];
++			if (works.length !== 1 || String(work[field] || '').toLowerCase() !== value.toLowerCase() ||
++				(mapped.pmcid && work.PMCID && work.PMCID !== mapped.pmcid)) {
++				ctx.throw(501, 'No unique matching item returned for identifier', {expose:true});
++			}
++			if (mapped.pmcid) work.PMCID = mapped.pmcid;
++			return;
++		}
++
+ 		// Look for DOI, ISBN, etc.
+ 		var identifiers = Zotero.Utilities.extractIdentifiers(data);
+ 		
+@@ -57,11 +76,30 @@
+ 	
+ 	
+ 	handleIdentifier: async function (ctx, identifier) {
++		if (!identifier.DOI || typeof identifier.DOI !== 'string') {
++			return this.translateIdentifier(ctx, identifier);
++		}
++		const doi = identifier.DOI.toLowerCase();
++		const matches = () => Array.isArray(ctx.response.body) &&
++			ctx.response.body.some(row => String(row.DOI || '').toLowerCase() === doi);
++		try {
++			await this.translateIdentifier(ctx, identifier);
++			if (matches()) return;
++		} catch (error) {
++			if (![500, 501].includes(error.status)) throw error;
++		}
++		// DOI content negotiation sometimes fails even when Crossref has the
++		// deposited work. Ask Zotero's own exact-DOI REST translator directly.
++		await this.translateIdentifier(ctx, identifier, '0a61e167-de9a-4f93-a68a-628b48855909');
++		if (!matches()) ctx.throw(501, 'No items returned for DOI', {expose:true});
++	},
++
++	translateIdentifier: async function (ctx, identifier, translatorID) {
+ 		// Identifier
+ 		try {
+ 			var translate = new Translate.Search();
+ 			translate.setIdentifier(identifier);
+-			let translators = await translate.getTranslators();
++			let translators = translatorID ? [translatorID] : await translate.getTranslators();
+ 			if (!translators.length) {
+ 				ctx.throw(501, "No translators available", { expose: true });
+ 			}

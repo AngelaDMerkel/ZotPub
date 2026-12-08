@@ -1,5 +1,5 @@
 import { apiPrefix, localLibrary } from './library-scope.ts';
-import { transferPendingMemberships, writeItemRecord } from './library-writer.ts';
+import { itemWrite, transferPendingMemberships, writeItemRecord } from './library-writer.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
@@ -227,6 +227,36 @@ export function retireReplacedAttachment(db: DatabaseSync, source: Source, store
   reparentChildren(db,JSON.stringify([source.key]),stored,now);
   writeItemRecord(db,source.key,{...source.data,deleted:1,dateModified:now},now,false);
   redirectLinks(db,new Map([[source.key,stored]]),now,new NoteLinks(db));
+}
+
+// Preserve the same payload key Desktop export uses for a legacy wrapper,
+// together with tags, notes, links and Connector receipts from both records.
+export function retireLegacyWrapper(db:DatabaseSync, source:Source, stored:string, parent:string) {
+  const [payload] = attachmentCopies(db,[{id:stored}]);
+  const now = new Date().toISOString(), links = new NoteLinks(db);
+  const change:Data = combineTagsAndRelations(db,[payload,source]);
+  for (const field of ['title','url','accessDate','rights','charset']) {
+    const value = source.data[field];
+    if (value && (!payload.data[field] || field === 'title' && payload.data.title === payload.data.filename)) change[field]=value;
+  }
+  const parts = [payload,source].filter(s=>s.data.note);
+  const scopes = parts.map(s=>links.flags(s.key,s.data.note));
+  if (parts.length) change.note = parts.map(s=>s.data.note).join('\n');
+  itemWrite(db,stored,change,false,payload.data);
+  if (parts.length) links.save(stored,change.note,scopes.flat());
+  retireReplacedAttachment(db,source,stored,now);
+  // Zotero Desktop files attachment annotations beneath the payload and notes
+  // beneath the reference. Keep both sides of the attachment/note relation.
+  for (const row of db.prepare("SELECT id,data FROM items WHERE data->>'$.parentItem'=? AND data->>'$.itemType'='note'").all(stored)) {
+    const note = JSON.parse(String(row.data)), key = String(row.id);
+    const addRelated = (data:Data, id:string) => {
+      const related = data.relations?.['dc:relation'];
+      return {...data.relations,'dc:relation':[...new Set([...(Array.isArray(related) ? related : related ? [related] : []),canonical(db,id)])]};
+    };
+    itemWrite(db,key,{parentItem:parent,relations:addRelated(note,stored)},false,note);
+    const current = attachmentCopies(db,[{id:stored}])[0];
+    itemWrite(db,stored,{relations:addRelated(current.data,key)},false,current.data);
+  }
 }
 
 const maxItemBytes = 1048576;

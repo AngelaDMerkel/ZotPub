@@ -45,7 +45,7 @@ export async function exportCitationItems(format: string, items: Record<string, 
 }
 
 export async function translateCitationText(
-  text: string, clientSignal: AbortSignal, operation: 'import' | 'search' = 'import',
+  text: string, clientSignal: AbortSignal, operation: 'import' | 'search' | 'web' = 'import',
 ): Promise<Record<string, unknown>[]> {
   if (!text.trim()) throw new CitationTranslationError(operation === 'search' ? 'EMPTY_IDENTIFIER' : 'EMPTY_CITATION_FILE', 400);
 
@@ -58,13 +58,18 @@ export async function translateCitationText(
     // The legacy arXiv subject class is optional. The OAI lookup used by
     // Zotero expects the archive/number form, including for parent lookups.
     const body = operation === 'search'
-      ? text.trim().replace(/^(?:arxiv:\s*)?(math|cs|nlin|q-bio)\.[a-z]{2}\/(\d{7})(?:v\d+)?$/i, '$1/$2')
+      ? text.trim().replace(/^pmid:\s*([1-9]\d{0,8})$/i, '$1')
+        .replace(/^(?:arxiv:\s*)?(math|cs|nlin|q-bio)\.[a-z]{2}\/(\d{7})(?:v\d+)?$/i, '$1/$2')
       : text;
     const response = await fetch(endpoint, {
       method: 'POST', headers: { 'Content-Type': 'text/plain' }, body,
       redirect: 'error', signal,
     });
     if (!response.ok) {
+      if (operation === 'web' && response.status === 300) {
+        await response.body?.cancel();
+        throw new CitationTranslationError('MULTIPLE_PAGE_ITEMS', 422);
+      }
       if (response.status === 413) {
         await response.body?.cancel();
         throw new CitationTranslationError('CITATION_FILE_TOO_LARGE', 413);
@@ -93,7 +98,7 @@ export async function translateCitationText(
   if (records.some(record => !record || typeof record !== 'object' || Array.isArray(record))) {
     throw new CitationTranslationError('OBJECT_REQUIRED', 400);
   }
-  if (operation === 'search' && records.some(record => typeof record.itemType !== 'string')) {
+  if (operation !== 'import' && records.some(record => typeof record.itemType !== 'string')) {
     throw new CitationTranslationError('INVALID_TRANSLATOR_RESPONSE', 502);
   }
   return records;

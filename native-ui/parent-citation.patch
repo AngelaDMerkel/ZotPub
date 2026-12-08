@@ -1,0 +1,49 @@
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -14,2 +14,4 @@
+ import { MergeButton } from '../nas-item-merge';
++import { ParentCitationButton } from '../nas-parent-citation';
++import { CitationButton } from '../nas-pdf-citation';
+ import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
+@@ -249,2 +251,4 @@
+ 						)}
++						<ParentCitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
++						<CitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
+ 						{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
+--- a/src/js/component/touch-footer.jsx
++++ b/src/js/component/touch-footer.jsx
+@@ -6,2 +6,4 @@
+ import { MergeButton } from './nas-item-merge';
++import { ParentCitationButton } from './nas-parent-citation';
++import { CitationButton } from './nas-pdf-citation';
+ import { MoreActionsDropdownTouch } from './item/actions/more-actions';
+@@ -38,2 +40,4 @@
+ 									)}
++								<ParentCitationButton size={24} />
++								<CitationButton size={24} />
+ 								{!isTrash && <MergeButton size={24} />}
+--- a/src/js/component/item/actions/more-actions.jsx
++++ b/src/js/component/item/actions/more-actions.jsx
+@@ -4,2 +4,3 @@
+ 
++import { useCanCreateMetadataParent } from '../../nas-parent-citation';
+ import { getDOIURL } from '../../../utils';
+@@ -11,2 +12,3 @@
+ const useMoreActionsGroups = toggleRef => {
++	const canCreateMetadataParent = useCanCreateMetadataParent();
+ 	const dispatch = useDispatch();
+@@ -62,3 +64,3 @@
+ 			isTouchOrSmall && isRecognizerAvailable && canRecognize && { key: 'retrieve-metadata', label: 'Retrieve Metadata', onClick: handleRetrieveMetadata },
+-			canCreateParent && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
++			canCreateParent && !(canCreateMetadataParent && selectedCount > 1) && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
+ 			canReparent && { key: 'change-parent', label: 'Change Parent Item', onClick: handleChangeParentItemDropdownClick },
+--- a/src/js/component/modal-manager.jsx
++++ b/src/js/component/modal-manager.jsx
+@@ -23,2 +23,3 @@
+ import CitationDialog, { PDF_CITATION } from './nas-pdf-citation';
++import ParentCitationDialog, { PARENT_CITATION } from './nas-parent-citation';
+ import SettingsModal from './modal/settings';
+@@ -37,2 +38,3 @@
+ 	[PDF_CITATION]: CitationDialog,
++	[PARENT_CITATION]: ParentCitationDialog,
+ 	[ADD_RELATED]: AddRelatedModal,

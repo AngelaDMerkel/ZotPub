@@ -13,7 +13,7 @@ import { key as newKey, libraryTransaction, transaction, verifyLibraryMount } fr
 type Fields = Record<string, unknown>;
 type Collection = { id: string; name: string; parent_id: string | null };
 type Session = { id: string; fingerprint: string; target: string; tags: string; note: string };
-type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string; added_note_key: string | null; owns_membership: number };
+type SavedItem = { item_id: string; source: string; added_tags: string; added_note: string; added_note_key: string | null; owns_membership: number; filing_item: string | null };
 type Target = { id: string; name: string; level: number; filesEditable: boolean };
 export const serverName = 'zotpub';
 export const connectorHeaders = {
@@ -63,6 +63,32 @@ function ensureMembershipOwnership(db: DatabaseSync) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('connector_items') WHERE name='owns_membership'").get()) {
     db.exec('ALTER TABLE connector_items ADD COLUMN owns_membership INTEGER NOT NULL DEFAULT 1');
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('connector_items') WHERE name='filing_item'").get()) {
+    db.exec('ALTER TABLE connector_items ADD COLUMN filing_item TEXT');
+    db.exec('CREATE INDEX connector_filing_owner ON connector_items(coalesce(filing_item,item_id)) WHERE owns_membership');
+  }
+}
+
+function independentFiling(db: DatabaseSync, ids: string) {
+  const selected = '(SELECT value FROM json_each(?))';
+  return db.prepare(`SELECT item_id,collection_id FROM memberships WHERE item_id IN ${selected}
+    EXCEPT SELECT coalesce(c.filing_item,c.item_id),substr(s.target,2) FROM connector_items c JOIN connector_sessions s ON s.id=c.session_id
+    WHERE coalesce(c.filing_item,c.item_id) IN ${selected} AND c.owns_membership AND s.target LIKE 'C%'`).all(ids,ids);
+}
+
+// When several standalone items contribute the same collection to a new parent,
+// a Connector session cannot remove a filing that another item supplied independently.
+export function transferConnectorFiling(db: DatabaseSync, keys: string[], parent: string) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='connector_items'").get()) return;
+  ensureMembershipOwnership(db);
+  const ids = JSON.stringify(keys);
+  const clear = db.prepare(`UPDATE connector_items SET owns_membership=0
+    WHERE item_id IN (SELECT value FROM json_each(?))
+    AND session_id IN (SELECT id FROM connector_sessions WHERE target=?)`);
+  for (const collection of new Set(independentFiling(db,ids).map(row=>row.collection_id))) {
+    clear.run(ids,'C' + collection);
+  }
+  db.prepare('UPDATE connector_items SET filing_item=? WHERE item_id IN (SELECT value FROM json_each(?))').run(parent,ids);
 }
 
 export function mergeConnectorItems(db: DatabaseSync, keys: string[], keeper: string) {
@@ -72,20 +98,25 @@ export function mergeConnectorItems(db: DatabaseSync, keys: string[], keeper: st
   const ids = JSON.stringify(keys);
   const sessions = db.prepare(`SELECT c.*,s.target FROM connector_items c JOIN connector_sessions s ON s.id=c.session_id
     WHERE c.item_id IN ${selected}`).all(ids);
+  const independentCollections = new Set(independentFiling(db,ids).map(row=>row.collection_id));
+  const filed = db.prepare(`SELECT c.session_id,c.source,s.target FROM connector_items c
+    JOIN connector_sessions s ON s.id=c.session_id WHERE c.filing_item IN ${selected}`).all(ids);
+  const moveFiling = db.prepare(`UPDATE connector_items SET filing_item=?,owns_membership=owns_membership AND ?
+    WHERE session_id=? AND source=?`);
+  for (const row of filed) {
+    moveFiling.run(keeper,Number(!independentCollections.has(String(row.target).slice(1))),row.session_id,row.source);
+  }
   if (!sessions.length) return;
   // A session may remove only values that it contributed exclusively to the merged record.
   const independentTags = new Set(db.prepare(`SELECT i.id,CASE WHEN t.type='object' THEN t.value->>'$.tag' ELSE t.atom END AS tag
     FROM items i,json_each(i.data,'$.tags') t WHERE i.id IN ${selected}
     EXCEPT SELECT c.item_id,t.value FROM connector_items c,json_each(c.added_tags) t WHERE c.item_id IN ${selected}`)
     .all(ids, ids).map(row => row.tag));
-  const independentCollections = new Set(db.prepare(`SELECT item_id,collection_id FROM memberships WHERE item_id IN ${selected}
-    EXCEPT SELECT c.item_id,substr(s.target,2) FROM connector_items c JOIN connector_sessions s ON s.id=c.session_id
-    WHERE c.item_id IN ${selected} AND c.owns_membership AND s.target LIKE 'C%'`).all(ids, ids).map(row => row.collection_id));
-  const update = db.prepare('UPDATE connector_items SET item_id=?,added_tags=?,owns_membership=? WHERE session_id=? AND source=?');
+  const update = db.prepare('UPDATE connector_items SET item_id=?,added_tags=?,owns_membership=owns_membership AND ? WHERE session_id=? AND source=?');
   for (const row of sessions) {
     const tags = JSON.parse(String(row.added_tags)).filter((tag: string) => !independentTags.has(tag));
-    const shared = independentCollections.has(String(row.target).slice(1));
-    update.run(keeper, JSON.stringify(tags), shared ? 0 : row.owns_membership, row.session_id, row.source);
+    const shared = !row.filing_item && independentCollections.has(String(row.target).slice(1));
+    update.run(keeper, JSON.stringify(tags), Number(!shared), row.session_id, row.source);
   }
 }
 
@@ -167,13 +198,17 @@ function updateSessionNote(db: DatabaseSync, session: string, row: SavedItem, pa
       if (!notes.length) delete parent.notes;
     }
   }
-  if (data && data.itemType === 'note' && !data.deleted && data.parentItem === row.item_id && data.note === row.added_note) {
+  // A promoted wrapper note lives under the reference while the capture
+  // receipt and uploaded bytes continue to identify the attachment.
+  const noteParent = parent.itemType === 'attachment' && parent.parentItem || row.item_id;
+  if (data && data.itemType === 'note' && !data.deleted &&
+      (data.parentItem === row.item_id || data.parentItem === noteParent) && data.note === row.added_note) {
     if (note) {
       itemWrite(db, key, { note }, false, data, false, now);
     } else itemWrite(db, key, { deleted: 1 }, false, data, false, now);
   } else {
     // Preserve independent edits to a previously captured note.
-    key = note ? insertCaptureItem(db, { itemType: 'note', parentItem: row.item_id, note }, now) : '';
+    key = note ? insertCaptureItem(db, { itemType: 'note', parentItem: noteParent, note }, now) : '';
   }
   db.prepare(`INSERT INTO connector_promoted_notes(session_id,source,note_key) VALUES(?,?,?)
     ON CONFLICT(session_id,source) DO UPDATE SET note_key=excluded.note_key`).run(session, row.source, note ? key : null);
@@ -542,27 +577,40 @@ function updateSession(db: DatabaseSync, data: Fields) {
     const rows = db.prepare('SELECT * FROM connector_items WHERE session_id=?').all(id) as SavedItem[];
     for (const row of rows) {
       const { item_id } = row;
-      const peers = db.prepare(`SELECT c.added_tags,c.owns_membership,s.target FROM connector_items c
-        JOIN connector_sessions s ON s.id=c.session_id WHERE c.item_id=? AND c.session_id!=?`).all(item_id, id);
+      const original = db.prepare('SELECT data FROM items WHERE id=?').get(item_id)?.data as string | undefined;
+      if (!original) continue;
+      const item = JSON.parse(original);
+      const filingKey = item.itemType === 'attachment' && item.parentItem || item_id;
+      const peers = db.prepare(`SELECT added_tags FROM connector_items WHERE item_id=? AND session_id!=?`).all(item_id, id);
       const peerTags = new Set<string>(peers.flatMap(peer => JSON.parse(String(peer.added_tags))));
-      const peerOwns = (target: string) => peers.some(peer => peer.owns_membership && peer.target === target);
       let ownsMembership = row.owns_membership;
+      let filingItem = row.filing_item;
       let collections: Set<string> | undefined;
       if (dest !== s.target) {
-        collections = new Set(db.prepare('SELECT collection_id FROM memberships WHERE item_id=?').all(item_id)
+        // The capture still owns its attachment, tags, and notes. Filing follows
+        // its current parent, including sessions for siblings of the same parent.
+        const filingPeers = db.prepare(`SELECT DISTINCT s.target FROM connector_items c
+          JOIN connector_sessions s ON s.id=c.session_id
+          WHERE c.session_id<>? AND c.owns_membership AND coalesce(c.filing_item,c.item_id)=?`)
+          .all(id,filingKey);
+        const peerOwns = (target:string) => filingPeers.some(peer=>peer.target === target);
+        collections = new Set(db.prepare('SELECT collection_id FROM memberships WHERE item_id=?').all(filingKey)
           .map(member => String(member.collection_id)));
-        if (ownsMembership && s.target !== rootTarget && !peerOwns(s.target)) collections.delete(s.target.slice(1));
+        if (ownsMembership && (filingItem || item_id) === filingKey && s.target !== rootTarget && !peerOwns(s.target)) {
+          collections.delete(s.target.slice(1));
+        }
+        filingItem = filingKey === item_id ? null : filingKey;
+        ownsMembership = 0;
         if (dest !== rootTarget) {
           const collection = dest.slice(1);
           ownsMembership = Number(!collections.has(collection) || peerOwns(dest));
           collections.add(collection);
         }
       }
-      const original = db.prepare('SELECT data FROM items WHERE id=?').get(item_id)?.data as
-        | string
-        | undefined;
-      if (!original) continue;
-      const item = JSON.parse(original);
+      if (collections && filingKey !== item_id) {
+        itemWrite(db,filingKey,{collections:[...collections]},false,undefined);
+        collections = undefined;
+      }
       const previous = new Set<string>(JSON.parse(row.added_tags));
       const base = (Array.isArray(item.tags) ? item.tags : []).filter((tag: unknown) =>
         !previous.has(String(tagName(tag))) || peerTags.has(String(tagName(tag)))
@@ -590,8 +638,8 @@ function updateSession(db: DatabaseSync, data: Fields) {
           itemWrite(db, item_id, change, false, before);
         }
       }
-      db.prepare('UPDATE connector_items SET owns_membership=?,added_tags=?,added_note=?,added_note_key=? WHERE session_id=? AND source=?').run(
-        ownsMembership,
+      db.prepare('UPDATE connector_items SET owns_membership=?,filing_item=?,added_tags=?,added_note=?,added_note_key=? WHERE session_id=? AND source=?').run(
+        ownsMembership, filingItem,
         JSON.stringify(addedTags),
         nextNote,
         noteKey,

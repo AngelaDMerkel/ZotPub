@@ -32,7 +32,7 @@ export function downloadGrant(url: URL) {
 
 const readOnly = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-function openPrimary({db, dataDir}: LibraryRuntime, key: string) {
+export function openPrimary({db, dataDir}: LibraryRuntime, key: string) {
   // A naming worker may move a file between the catalog lookup and open().
   for (let attempt = 0; attempt < 2; attempt++) {
     const index = currentIndex(db), stored = index.files.get(key), item = index.items.get(key);

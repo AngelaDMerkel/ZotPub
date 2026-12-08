@@ -70,6 +70,25 @@ class PDFNaming(unittest.TestCase):
         self.assertEqual(report['pending'], 0)
         return report
 
+    def test_upgrade_and_edits_use_native_citation_dates(self):
+        naming.initialize(self.db)
+        self.add('PDF00001')
+        self.drain()
+        with self.db:
+            self.db.execute('DROP TRIGGER source_native_citation_changed')
+            self.db.execute("UPDATE items SET data=? WHERE id='PARENT01'",
+                            (json.dumps(dict(itemType='case',caseName='Coastal ruling',dateDecided='2016-05-01')),))
+            self.db.execute('DELETE FROM pdf_naming_queue')  # Previously settled placement.
+        naming.initialize(self.db)
+        self.drain()
+        self.assertEqual(self.path('PDF00001'), 'files/2016/2016 - Coastal ruling.pdf')
+        with self.db:
+            self.db.execute("UPDATE items SET data=json_set(data,'$.dateDecided','2018') WHERE id='PARENT01'")
+        self.drain()
+        self.assertEqual(self.path('PDF00001'), 'files/2018/2018 - Coastal ruling.pdf')
+        self.assertEqual((self.root / self.path('PDF00001')).read_bytes(), b'Bytes PDF00001')
+        self.assertEqual(naming.citation_parts({'itemType':'patent','title':'Device','issueDate':'2021','filingDate':'2019'})[0], '2021')
+
     def test_working_manifest_reserves_companion_file_and_directory_names(self):
         import pdf_bundle
 

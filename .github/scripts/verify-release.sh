@@ -156,7 +156,7 @@ docker exec -i "$library" python3 -B - < .github/scripts/verify-stored-formats.p
 
 docker run --rm --network "container:$translator" -e TRANSLATION_SERVER_URL \
   -v "$PWD:/src:ro" -w /src "$LIBRARY_IMAGE" \
-  sh -ec 'node --test server/*.test.ts native-ui/tests/*.test.mjs connector/tests/*.test.mjs'
+  sh -ec 'node --test server/*.test.ts native-ui/tests/*.test.mjs connector/tests/*.test.mjs translation/*.test.cjs'
 # The release workflow fixtures invoke Git, which is installed on the runner.
 export PYTHONDONTWRITEBYTECODE=1
 python3 -m unittest discover -s scripts -p 'test_*.py'
