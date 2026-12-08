@@ -229,7 +229,7 @@ export function initializeConnector(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS connector_items (
       session_id TEXT NOT NULL REFERENCES connector_sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
       item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, added_tags TEXT NOT NULL DEFAULT '[]',
-      added_note TEXT NOT NULL DEFAULT '', added_note_key TEXT, PRIMARY KEY(session_id, source)
+      added_note TEXT NOT NULL DEFAULT '', added_note_key TEXT, captured_doi TEXT, PRIMARY KEY(session_id, source)
     );
     CREATE INDEX IF NOT EXISTS connector_items_by_item ON connector_items(item_id);
     CREATE TABLE IF NOT EXISTS connector_uploads (
@@ -252,6 +252,9 @@ export function initializeConnector(db: DatabaseSync) {
         UNION ALL SELECT c.* FROM visible c JOIN active p ON c.parent_id=p.id
       ) SELECT * FROM active;
   `);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('connector_items') WHERE name='captured_doi'").get()) {
+      db.exec('ALTER TABLE connector_items ADD COLUMN captured_doi TEXT');
+    }
     ensureMembershipOwnership(db);
     ensurePromotedNotes(db);
     repairLegacyCaptures(db);
@@ -454,10 +457,8 @@ function saveItem(db: DatabaseSync, session: Session, source: string | null, dat
   }
   // Child records inherit their parent’s collection and are not separate session targets.
   if (source === null) return key;
-  db.prepare('INSERT INTO connector_items(session_id,source,item_id) VALUES(?,?,?)').run(
-    session.id,
-    source,
-    key,
+  db.prepare('INSERT INTO connector_items(session_id,source,item_id,captured_doi) VALUES(?,?,?,?)').run(
+    session.id, source, key, captureDOI(parent) || null,
   );
   return key;
 }
@@ -780,6 +781,25 @@ export function withStoredCapture<T>(db: DatabaseSync, dataDir: string, bytes: U
   }
 }
 
+function captureDOI(fields: Fields) {
+  if (!isSource(fields)) return '';
+  return normalizedDOI(fields.DOI) || normalizedDOI(/^DOI:\s*(\S+)/im.exec(String(fields.extra || ''))?.[1]);
+}
+
+type CaptureParent = { item_id: string; data: string; captured_doi: string | null };
+
+function captureParent(db: DatabaseSync, session: string, source: string) {
+  return db.prepare(`SELECT c.item_id,i.data,c.captured_doi FROM connector_items c JOIN items i ON i.id=c.item_id
+    WHERE c.session_id=? AND c.source=?`).get(session, source) as CaptureParent | undefined;
+}
+
+function verifiedCaptureDOI(parent: CaptureParent) {
+  const doi = captureDOI(JSON.parse(parent.data));
+  // Older sessions have no original DOI. Keep their existing resolver and upload behavior.
+  if (parent.captured_doi && doi !== parent.captured_doi) throw new BadRequest('RESOLVER_ITEM_CHANGED', 409);
+  return doi;
+}
+
 function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone: boolean) {
   if (!file.bytes.length) throw new BadRequest('EMPTY_ATTACHMENT');
   if (file.bytes.length > MAX_FILE) throw new BadRequest('ATTACHMENT_TOO_LARGE', 413);
@@ -805,10 +825,7 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       }
     }
     readSession(db, file.session);
-    const parent = db.prepare('SELECT item_id FROM connector_items WHERE session_id=? AND source=?').get(
-      file.session,
-      file.parent,
-    );
+    const parent = captureParent(db, file.session, file.parent);
     if (!parent) throw new BadRequest('PARENT_ITEM_NOT_FOUND');
     const exists = db.prepare('SELECT digest FROM connector_uploads WHERE session_id=? AND source=?').get(
       file.session,
@@ -821,7 +838,9 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
     if (db.prepare('SELECT 1 FROM connector_link_captures WHERE session_id=? AND source=?').get(file.session, identity)) {
       return;
     }
-    const owner = String(parent.item_id);
+    // Check in the write transaction, after idempotent replays and before publishing bytes.
+    if (!standalone && file.mime === 'application/pdf' && parent.captured_doi) verifiedCaptureDOI(parent);
+    const owner = parent.item_id;
     const id = standalone ? owner : newKey(db);
     const path = stageFile();
     const filename = sourceFilename(file, suffix);
@@ -854,19 +873,13 @@ async function attachmentResolver(request: Request, db: DatabaseSync, dir: strin
   const session = textField(data.sessionID, 'SESSION_ID_REQUIRED', 256);
   const parent = textField(String(data.itemID ?? ''), 'ITEM_ID_REQUIRED', 32768);
   const source = textField(data.attachmentID ?? 'resolver-pdf', 'ATTACHMENT_ID_REQUIRED', 32768);
-  const item = db.prepare(`SELECT i.id,i.data FROM connector_items c JOIN items i ON c.item_id=i.id
-    WHERE c.session_id=? AND c.source=?`);
   const readTarget = () => {
-    const row = item.get(session, parent);
+    const row = captureParent(db, session, parent);
     if (!row) return;
-    const fields = JSON.parse(String(row.data));
-    if (!isSource(fields)) return;
-    const doi = normalizedDOI(fields.DOI) || normalizedDOI(/^DOI:\s*(\S+)/im.exec(String(fields.extra || ''))?.[1]);
-    if (doi) return {id:row.id, doi};
+    const doi = verifiedCaptureDOI(row);
+    if (doi) return {id:row.item_id, doi};
   };
-  const target = readTarget();
-  if (!save) return json(!!target);
-  if (!target) throw new BadRequest('NO_ATTACHMENT_RESOLVER', 404);
+  if (!save) return json(!!readTarget());
 
   // The same source ID is used by the browser fallback. A delayed response or replay
   // must not attach a second version of the article to this save session.
@@ -876,6 +889,8 @@ async function attachmentResolver(request: Request, db: DatabaseSync, dir: strin
   const saved = () => receipt.get(session, attachmentIdentity(parent, source));
   const previous = saved();
   if (previous) return json(previous.title, 201);
+  const target = readTarget();
+  if (!target) throw new BadRequest('NO_ATTACHMENT_RESOLVER', 404);
   let file;
   try {
     file = await resolvePDF(target.doi, request.signal);

@@ -547,3 +547,67 @@ test('an unsuccessful resolver leaves the same source ID available for a verifie
   assert.equal((await upload('saveAttachment','fallback',meta,pdf)).status,201);
   assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
 });
+
+test('PDF capture keeps its original DOI through lookup and delayed browser upload', async t => {
+  const {webWrite} = await import('./web-write.ts');
+  for (const timing of ['before lookup', 'during lookup', 'before upload']) {
+    await t.test(timing, async t => {
+      const {db, dir, post, upload, close} = fixture();
+      t.after(close);
+      const sessionID = 'capture';
+      await post('saveItems', {sessionID, items:[{id:'paper', itemType:'journalArticle',
+        title:'First article', extra:'DOI: https://doi.org/10.1234/First'}]});
+      const key = String(db.prepare('SELECT item_id FROM connector_items WHERE session_id=?').get(sessionID)!.item_id);
+      const edit = async (fields: Record<string,string>) => {
+        const result = await webWrite(new Request('http://nas/users/1/items/'+key, {
+          method:'PATCH', headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(webEntity(db,'items',key)!.version)},
+          body:JSON.stringify(fields),
+        }), db, dir);
+        assert.equal(result?.status,204);
+      };
+      const params = {sessionID, itemID:'paper', attachmentID:'pdf'};
+      await edit({DOI:'10.1234/FIRST', extra:'', title:'Corrected title'});
+      assert.equal(await (await post('hasAttachmentResolvers',params)).json(),true);
+      const changeWork = () => edit({DOI:'10.1234/second'});
+      if (timing === 'before lookup') await changeWork();
+      let searched = '';
+      const response = await connector(new Request('http://nas/connector/saveAttachmentFromResolver',{
+        method:'POST',body:JSON.stringify(params),
+      }), db, dir, async doi => {
+        searched = doi;
+        if (timing === 'during lookup') await changeWork();
+        return undefined;
+      });
+      assert.equal(searched,timing === 'before lookup' ? '' : '10.1234/first');
+      assert.equal(response.status,timing === 'before upload' ? 404 : 409);
+      if (timing === 'before upload') await changeWork();
+      assert.deepEqual(await (await post('hasAttachmentResolvers',params)).json(),{error:'RESOLVER_ITEM_CHANGED'});
+      const late = await upload('saveAttachment', sessionID, {id:'pdf',parentItemID:'paper'}, '%PDF-1.4\noriginal file');
+      assert.equal(late.status,409);
+      assert.deepEqual(await late.json(),{error:'RESOLVER_ITEM_CHANGED'});
+      assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n,0);
+      assert.deepEqual(readdirSync(join(dir,'files')),[]);
+    });
+  }
+});
+
+test('an already committed PDF upload replays after a DOI edit with its original key and bytes', async t => {
+  const {db, dir, post, upload, close} = fixture();
+  const {webWrite} = await import('./web-write.ts');
+  t.after(close);
+  await post('saveItems',{sessionID:'saved',items:[{id:'ref',itemType:'journalArticle',title:'Article',DOI:'10.1234/first'}]});
+  const meta = {id:'file',parentItemID:'ref'};
+  const bytes = '%PDF-1.4\ncommitted bytes';
+  assert.equal((await upload('saveAttachment','saved',meta,bytes)).status,201);
+  const stored = db.prepare('SELECT id,item_id,path FROM attachments').get()!;
+  const item = webEntity(db,'items',String(stored.item_id))!;
+  const edit = await webWrite(new Request('http://nas/users/1/items/'+stored.item_id, {
+    method:'PATCH',headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(item.version)},
+    body:JSON.stringify({DOI:'10.1234/second'}),
+  }), db, dir);
+  assert.equal(edit?.status,204);
+  assert.equal((await upload('saveAttachment','saved',meta,bytes)).status,201);
+  assert.equal((await upload('saveAttachment','saved',{...meta,id:'new-file'},bytes)).status,409);
+  assert.deepEqual(db.prepare('SELECT id,item_id,path FROM attachments').all(),[stored]);
+  assert.equal(readFileSync(join(dir,String(stored.path)),'utf8'),bytes);
+});
