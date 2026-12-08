@@ -39,6 +39,10 @@ export function moveWrappedFile(db:DatabaseSync,index:Index,wrapper:string,paylo
   }
   itemWrite(db,payload,{parentItem:parent,collections:[]},false,file.data);
   retireLegacyWrapper(db,source,payload,parent);
+  // Keep the historical key addressable on the NAS. Desktop already exported
+  // this pair as one payload; retain that alias after the physical owner moves.
+  db.exec('CREATE TABLE IF NOT EXISTS zotpub_legacy_payloads(wrapper TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,payload TEXT NOT NULL)');
+  db.prepare('INSERT OR REPLACE INTO zotpub_legacy_payloads VALUES(?,?)').run(wrapper,payload);
 }
 
 // Upgrade only wrappers already filed under an active reference. Unfiled

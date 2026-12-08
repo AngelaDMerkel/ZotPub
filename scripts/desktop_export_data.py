@@ -152,6 +152,10 @@ def read_records(src, group=None):
         if key not in items and key not in aliases:
             items[key] = dict(itemType='attachment', parentItem=owner, linkMode='imported_file',
                               dateAdded=items[owner].get('dateAdded'), dateModified=items[owner].get('dateModified'))
+    if 'zotpub_legacy_payloads' in tables:
+        for wrapper, payload in src.execute('SELECT wrapper,payload FROM zotpub_legacy_payloads'):
+            if payload in files and items.get(wrapper, {}).get('deleted') and wrapper not in files:
+                aliases[wrapper] = payload
     for owner in aliases:
         del items[owner]
     if aliases:
