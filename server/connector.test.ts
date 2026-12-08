@@ -453,3 +453,33 @@ test('a stopped Connector publisher retires only its abandoned payload before re
   assert.equal(readdirSync(join(dir,'files')).length,1);
   assert.deepEqual(readdirSync(join(dir,'.connector-staging')),[]);
 });
+
+test('a Connector session files the new parent while preserving captured tags, bytes and independent filing', async t => {
+  const f = fixture(); t.after(f.close);
+  const {createParentCitation,previewParentCitation} = await import('./parent-citation.ts');
+  const {webWrite} = await import('./web-write.ts');
+  const {db,dir} = f;
+  const meta = {url:'https://example.org/paper.pdf',title:'A coastal report'};
+  const sessionID = 'parented';
+  const capture = () => f.upload('saveStandaloneAttachment',sessionID,meta,'document bytes','application/octet-stream');
+  assert.equal((await capture()).status,201);
+  const {id,path} = db.prepare('SELECT id,path FROM attachments').get()!;
+  const move = (target:string) => f.post('updateSession',{sessionID,target,tags:['coastal']});
+  assert.equal((await move('CAAAAAAAA')).status,200);
+  const other = await webWrite(new Request('http://lib/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify([{key:'SIBLING1',itemType:'attachment',title:meta.title,linkMode:'linked_file',collections:['AAAAAAAA']}])}),db,dir);
+  assert.deepEqual((await other!.json()).failed,{});
+  const lib = {db,dataDir:dir} as import('./library-runtime.ts').LibraryRuntime;
+  const review = await previewParentCitation(lib,[String(id),'SIBLING1'],new AbortController().signal);
+  const parent = createParentCitation(lib,{token:review.token,work:review.works[0].id,itemType:'report',choices:{}});
+  assert.equal((await move('CBBBBBBBB')).status,200);
+  assert.deepEqual(webEntity(db,'items',parent.key)!.data.collections.sort(),['AAAAAAAA','BBBBBBBB']);
+  assert.equal((await move('L1')).status,200);
+  assert.deepEqual(webEntity(db,'items',parent.key)!.data.collections,['AAAAAAAA']);
+  assert.deepEqual(webEntity(db,'items',String(id))!.data.collections,[]);
+  assert.deepEqual(webEntity(db,'items',String(id))!.data.tags.map((tag:{tag:string})=>tag.tag),['coastal']);
+  assert.equal((await capture()).status,201);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n,1);
+  assert.equal(webEntity(db,'items',String(id))!.data.parentItem,parent.key);
+  assert.equal(readFileSync(join(dir,String(path)),'utf8'),'document bytes');
+});

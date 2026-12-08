@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
+import { preserveIndependentFiling } from './connector.ts';
 import { sourceTitle } from './duplicate-matching.ts';
 import { key as newKey, libraryTransaction, RequestError } from './library.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
@@ -159,6 +160,7 @@ export function createParentCitation(library: LibraryRuntime, input: Data) {
     const collections = [...new Set(ids.flatMap(id=>index.items.get(id)!.data.collections || []))];
     try {
       itemWrite(db,parent,{...fields,collections},false,undefined);
+      preserveIndependentFiling(db,ids);
       transferPendingMemberships(db,ids,parent);
       for (const {key:id,backing} of review.members) {
         if (backing) { moveWrappedFile(db,index,id,backing,parent,library.dataDir); continue; }
