@@ -482,4 +482,11 @@ test('a Connector session files the new parent while preserving captured tags, b
   assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n,1);
   assert.equal(webEntity(db,'items',String(id))!.data.parentItem,parent.key);
   assert.equal(readFileSync(join(dir,String(path)),'utf8'),'document bytes');
+  assert.equal((await move('CBBBBBBBB')).status,200);
+  const moved = await webWrite(new Request('http://lib/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify([{key:'NEWPAPER',itemType:'report',title:'Another reference',collections:['BBBBBBBB']},
+      {key:id,version:webEntity(db,'items',String(id))!.version,parentItem:'NEWPAPER'}])}),db,dir);
+  assert.deepEqual((await moved!.json()).failed,{});
+  assert.equal((await move('L1')).status,200);
+  assert.deepEqual(webEntity(db,'items','NEWPAPER')!.data.collections,['BBBBBBBB']);
 });

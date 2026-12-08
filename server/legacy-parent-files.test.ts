@@ -3,12 +3,13 @@ import {mkdtempSync, rmSync, readFileSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {connector,initializeConnector} from './connector.ts';
 import {openLibrary} from './library.ts';
 import {ensureWebVersions} from './web-versions.ts';
 import {repairParentedWrappers} from './legacy-parent-files.ts';
 import {currentIndex,webEntity} from './web-read.ts';
 
-test('upgrade a parented wrapper without changing its payload or annotation keys',t=>{
+test('upgrade a parented wrapper without changing its payload or annotation keys',async t=>{
   const root=mkdtempSync(join(tmpdir(),'legacy-pdf-')), db=openLibrary(root);
   t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
   ensureWebVersions(db);
@@ -19,6 +20,9 @@ test('upgrade a parented wrapper without changing its payload or annotation keys
   db.prepare('INSERT INTO web_file_data VALUES(?,?)').run('PAYLOAD1',JSON.stringify({tags:['payload'],note:'Payload note'}));
   insert.run('ANNOT001',JSON.stringify({itemType:'annotation',parentItem:'PAYLOAD1',annotationText:'Passage'}));
   insert.run('NOTE0001',JSON.stringify({itemType:'note',parentItem:'WRAPPER1',note:'Notes'}));
+  initializeConnector(db);
+  db.exec("INSERT INTO connector_sessions(id,fingerprint,target,note) VALUES('legacy','capture','L1','Notes')");
+  db.exec("INSERT INTO connector_items(session_id,source,item_id,added_note,added_note_key) VALUES('legacy','1','WRAPPER1','Notes','NOTE0001')");
   const file=join(root,'files','paper.pdf');writeFileSync(file,'original bytes');
   repairParentedWrappers(db,root);
   repairParentedWrappers(db,root);
@@ -32,6 +36,11 @@ test('upgrade a parented wrapper without changing its payload or annotation keys
   assert.equal(items.get('NOTE0001')!.data.parentItem,'PARENT01');
   assert.deepEqual(children.get('PAYLOAD1'),['ANNOT001']);
   assert.match(webEntity(db,'items','PARENT01')!.links.attachment.href,/PAYLOAD1$/);
+  const updated = await connector(new Request('http://nas/connector/updateSession',{method:'POST',
+    body:JSON.stringify({sessionID:'legacy',target:'L1',note:'Revised notes'})}),db,root);
+  assert.equal(updated.status,200);
+  assert.equal(webEntity(db,'items','NOTE0001')!.data.note,'Revised notes');
+  assert.equal(webEntity(db,'items','NOTE0001')!.data.parentItem,'PARENT01');
   assert.equal(readFileSync(file,'utf8'),'original bytes');
 });
 
