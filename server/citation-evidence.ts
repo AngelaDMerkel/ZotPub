@@ -4,7 +4,7 @@ import { articleIdentifier } from './article-identifier.ts';
 import { schema } from './web-schema.ts';
 
 type Data = Record<string, any>;
-export type Evidence = {headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
+export type Evidence = {itemType?:string; source?:string; headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
   structuredDOI:boolean; identifiers:Record<string,string>};
 export type CitationSource = {key:string; label:string; origin?:string; itemType:string; fields:Data; work?:string};
 export type CitationOption = {value:unknown; sources:{label:string;key:string;origin?:string}[]};
@@ -61,7 +61,7 @@ export function sameCitationWork(a: Data, b: Data) {
 }
 
 const localOnly = new Set(['citationKey','accessDate','archive','archiveLocation','callNumber','libraryCatalog']);
-export function availableCitationFields(parent: Data, source: Data) {
+export function availableCitationFields(parent: Data, source: Data, corrections = false) {
   const spec = schema.itemTypes[parent.itemType];
   const fields: Data = {};
   if (!spec) return fields;
@@ -71,13 +71,14 @@ export function availableCitationFields(parent: Data, source: Data) {
     const donor = schema.itemTypes[source.itemType];
     const alias = donor?.fields.find(field => donor.baseFields?.[field] === base);
     const title = native === (spec.titleField || 'title');
-    if (!title && (!empty(parent[native]) || !empty(parent[base]))) continue;
+    if (!corrections && !title && (!empty(parent[native]) || !empty(parent[base]))) continue;
     const value = !empty(source[native]) ? source[native] : source[title ? 'title' : base] || (alias && source[alias]);
     if ((typeof value === 'string' || typeof value === 'number') && String(value).trim() && String(value).length <= 32768) {
-      fields[native] = String(value).trim();
+      const candidate = String(value).trim();
+      if (!corrections || candidate !== String(parent[native] || parent[base] || '').trim()) fields[native] = candidate;
     }
   }
-  if (empty(parent.creators) && Array.isArray(source.creators) && source.creators.length &&
+  if ((empty(parent.creators) || corrections && !isDeepStrictEqual(parent.creators,source.creators)) && Array.isArray(source.creators) && source.creators.length &&
       source.creators.every((c:Data)=>c && spec.creators.includes(c.creatorType) &&
         [c.name,c.lastName,c.firstName].some(v=>typeof v === 'string' && v.trim()))) fields.creators = source.creators;
   return fields;
@@ -86,7 +87,7 @@ export function availableCitationFields(parent: Data, source: Data) {
 // Both dialogs use this matcher. Match PDF metadata and each external record
 // independently; matching a publisher page never authenticates a different PDF.
 export function citationSources(parent: Data | undefined, evidence: Evidence, identifier: Data | undefined,
-  page: Data | undefined, key: string, pageURL?: string, lookup?: string, attachmentTitle?: string, lookupURL?:string) {
+  page: Data | undefined, key: string, pageURL?: string, lookup?: string, attachmentTitle?: string, lookupURL?:string, corrections = false, referenceOnly = false) {
   const local = {...evidence.fields};
   if (!evidence.structuredDOI) delete local.DOI;
   if (Array.isArray(local.authors)) local.creators = local.authors.map((name:string)=>{
@@ -98,7 +99,7 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
   const lookupFromPage = !!lookup && articleIdentifier(lookupURL || pageURL) === lookup;
   const records: {record:Data;label:string;origin?:string}[] = [];
   for (const [record,label,origin] of [[page,'Publisher page',pageURL],[identifier,'Identifier lookup',lookup]] as const) {
-    if (!record || !isSource(record)) continue;
+    if (!record || !isSource(record) || evidence.itemType && evidence.itemType !== record.itemType) continue;
     // Older Zotero releases saved SSRN working papers as reports. A verified
     // SSRN work can fill that existing type while new parents use the current type.
     const doi = normalizedDOI(record.DOI);
@@ -117,7 +118,12 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
       // A parent DOI lookup alone is not evidence from the selected document.
       const confirmedHeading = record === identifier && !!doi && doi === normalizedDOI(parent!.DOI) && matchesTitle(sourceTitle(parent!),sourceTitle(record)) &&
         evidence.headings?.some(heading=>fold(heading) === fold(String(sourceTitle(record) || '')));
-      if (record === identifier && !confirmedHeading && !lookupFromPage && !fileMatch && !sameCitationWork(parent!,local) && !records.length) continue;
+      const parentIDs = workIdentifiers(parent!);
+      const exactParentLookup = referenceOnly && !!lookup && [
+        parentIDs.DOI, parentIDs.ISBN, parentIDs.PMID && 'PMID:' + parentIDs.PMID,
+        parentIDs.PMCID && 'PMCID:' + parentIDs.PMCID,
+      ].includes(lookup);
+      if (record === identifier && !exactParentLookup && !confirmedHeading && !lookupFromPage && !fileMatch && !sameCitationWork(parent!,local) && !records.length) continue;
     } else if (!fileMatch && !pageOnly) continue;
     records.push({record,label,origin});
   }
@@ -129,20 +135,20 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
       records.splice(0,1); // The lookup verified both the printed identifier and this document's heading.
     } else records.length = 0;
   }
-  const itemType = parent?.itemType || records[0]?.record.itemType ||
+  const itemType = parent?.itemType || records[0]?.record.itemType || evidence.itemType ||
     (local.reportNumber ? 'report' : local.publicationTitle || local.ISSN ? 'journalArticle' : evidence.identifiers.ISBN ? 'book' : 'document');
   const own = {...local,itemType};
   const localOK = !hasParentIdentity || sameCitationWork(parent!,own);
   const sources:CitationSource[] = [];
   const add = (label:string,type:string,data:Data,origin?:string) => {
-    const fields = availableCitationFields(parent || {itemType:type},data);
+    const fields = availableCitationFields(parent || {itemType:type},data,corrections);
     if (Object.keys(fields).length) sources.push({key,label,itemType:type,fields,origin});
   };
   if (localOK) {
     for (const title of evidence.titles || []) add(title.source,itemType,{title:title.value});
     const fields = {...local};
     if (evidence.titles?.some(t=>t.value === fields.title)) delete fields.title;
-    add('PDF',itemType,fields);
+    add(evidence.source || 'PDF',itemType,fields);
   }
   for (const {record,label,origin} of records) add(label,record.itemType,record,origin);
   return {sources,itemType,identity:records[0]?.record || own};

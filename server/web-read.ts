@@ -1,3 +1,4 @@
+import { needsMetadata } from './metadata-review.ts';
 import { localLibrary, libraryRoute, apiPrefix, citationIdentity, filePrefix, libraryPage, type LocalLibrary } from './library-scope.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
@@ -497,6 +498,9 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | Expor
   if (resource === 'items' && params.get('searchKey') === 'nas-duplicates' && !parentKey) {
     const candidates = nearDuplicateKeys(index.items);
     source = source.filter(record => candidates.has(record.key));
+  }
+  if (resource === 'items' && !parentKey && params.get('searchKey') === 'nas-metadata-review') {
+    source = source.filter(({data}) => needsMetadata(data));
   }
   const keys = params.get(resource === 'items' ? 'itemKey' : 'collectionKey');
   const wanted = keys !== null ? new Set(keys.split(',')) : null;

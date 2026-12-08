@@ -11,10 +11,16 @@ import { request } from '../nas-http.js';
 
 export const PDF_CITATION = 'NAS_PDF_CITATION';
 
-function storedPDF(item) {
+function storedSource(item) {
   return item?.itemType === 'attachment' && !item.deleted && item[Symbol.for('links')]?.enclosure &&
     ['imported_file', 'imported_url'].includes(item.linkMode) &&
-    (/^application\/pdf(?:\s*;|$)/i.test(item.contentType) || /\.pdf$/i.test(item.filename));
+    (/^(application\/pdf|text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(item.contentType) ||
+      /\.(?:pdf|x?html?)$/i.test(item.filename));
+}
+
+function canLookUp(item) {
+  return Boolean(item?.DOI || item?.PMID || item?.PMCID || (item?.itemType === 'book' && item.ISBN) ||
+    /^https?:\/\//i.test(item?.url));
 }
 
 export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
@@ -29,13 +35,14 @@ export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
         state.config.libraries.find(library => library.key === libraryKey)?.isReadOnly) return null;
     const data = state.libraries[libraryKey]?.dataObjects;
     const selected = data?.[itemKeys[0]];
-    const reference = storedPDF(selected) ? data?.[selected.parentItem] : selected;
-    return isRegularItem(reference) && !reference.deleted && reference[Symbol.for('links')]?.attachment ? reference : null;
+    const reference = storedSource(selected) ? data?.[selected.parentItem] : selected;
+    return isRegularItem(reference) && !reference.deleted ? reference : null;
   });
   const parentKey = parent?.key;
+  const hasChildren = Boolean(parent?.[Symbol.for('meta')]?.numChildren || parent?.[Symbol.for('links')]?.attachment);
   const { keys, pointer, isFetched } = useItemsState(['libraries', libraryKey, 'itemsByParent', parentKey]);
   useEffect(() => {
-    if (!parentKey || isFetched) return;
+    if (!parentKey || !hasChildren || isFetched) return;
     let active = true;
     const start = pointer || 0;
     async function loadPage() {
@@ -49,20 +56,21 @@ export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
     }
     let timer = setTimeout(loadPage, 0);
     return () => { active = false; clearTimeout(timer); };
-  }, [dispatch, store, libraryKey, parentKey, parent?.version, pointer, isFetched]);
+  }, [dispatch, store, libraryKey, parentKey, parent?.version, hasChildren, pointer, isFetched]);
 
-  const sources = parentKey && isFetched ? (keys || []).map(key => items?.[key]).filter(item =>
-    storedPDF(item) && item.parentItem === parentKey) : [];
+  const files = parentKey && isFetched ? (keys || []).map(key => items?.[key]).filter(item =>
+    storedSource(item) && item.parentItem === parentKey) : [];
+  const sources = canLookUp(parent) ? [...files, {key:parent.key, title:'Reference lookup'}] : files;
   function open(event) {
-    const best = parent[Symbol.for('links')].attachment.href;
+    const best = parent[Symbol.for('links')]?.attachment?.href;
     // API reads supply a self link; an upstream reparent may temporarily store the bare key.
-    const initial = sources.find(s => s.key === selectedPDF) ||
-      sources.find(s => s.key === best || (best && s[Symbol.for('links')].self?.href === best)) || sources[0];
+    const initial = files.find(s => s.key === selectedPDF) ||
+      sources.find(s => s.key === best || (best && s[Symbol.for('links')]?.self?.href === best)) || sources[0];
     setModalFocusRestore(event.currentTarget);
     dispatch(toggleModal(PDF_CITATION, true, { libraryKey, parentKey, initialKey: initial.key,
       sources: sources.map(s => ({key:s.key, name:s.filename || s.title || s.key})) }));
   }
-  return <Button icon disabled={!sources.length} title="Find Missing Citation Fields" aria-label="Find Missing Citation Fields"
+  return <Button icon disabled={!sources.length || (hasChildren && !isFetched)} title="Find Missing Citation Fields" aria-label="Find Missing Citation Fields"
     aria-haspopup="dialog" onKeyDown={onKeyDown} tabIndex={tabIndex} onClick={open}>
     <Icon type="16/retrieve-metadata" width={size} height={size} />
   </Button>;
@@ -77,7 +85,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const url = '/api/items/' + encodeURIComponent(attachmentKey) + '/pdf-citation';
+  const url = '/api/items/' + encodeURIComponent(attachmentKey) + '/citation';
   const close = () => dispatch(toggleModal(PDF_CITATION, false));
 
   useEffect(() => {
@@ -92,7 +100,9 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
       setReview(result);
       const defaults = {};
       for (const [field, values] of Object.entries(result.options)) {
-        if (values.length === 1 && (field !== result.titleField || !result.title)) defaults[field] = 0;
+        const current = result.current?.[field];
+        const hasValue = Array.isArray(current) ? current.length > 0 : Boolean(current);
+        if (values.length === 1 && !hasValue && (field !== result.titleField || !result.title)) defaults[field] = 0;
       }
       setChoices(defaults);
     }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
@@ -133,16 +143,21 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
   }
 
   const rows = review ? Object.keys(review.options).filter(f => f !== review.titleField) : [];
+  function currentChoice(field) {
+    const saved = review.current?.[field];
+    const value = displayValue(saved ?? '');
+    return choice(field,-1,value,value ? 'Current reference' : 'Keep empty',review.parent);
+  }
   const canApply = review && selected.some(field =>
     field !== review.titleField || review.options[field][choices[field]].value !== review.title);
   return <Modal isOpen className="nas-merge-desktop merge-many" overlayClassName="modal-centered modal-scrollable"
-    contentLabel="Find missing citation fields" onRequestClose={() => { if (!saving) close(); }}>
+    contentLabel="Review citation fields" onRequestClose={() => { if (!saving) close(); }}>
     <FocusTrap>
-      <div className="modal-header"><h4 className="modal-title">Find missing citation fields</h4></div>
+      <div className="modal-header"><h4 className="modal-title">Review citation fields</h4></div>
       <div className="modal-body">
         {sources.length > 1 && <table className="merge-table" style={{'--merge-columns':2}}>
           <colgroup><col className="merge-field-column" /><col /></colgroup>
-          <tbody><tr><th scope="row"><label htmlFor="citation-source-pdf">Source PDF</label></th><td>
+          <tbody><tr><th scope="row"><label htmlFor="citation-source-pdf">Citation source</label></th><td>
             <select id="citation-source-pdf" style={{maxWidth:'100%'}} value={attachmentKey} disabled={saving}
               onChange={event => { setReview(null); setError(''); setChoices({}); setAttachmentKey(event.target.value); }}>
               {sources.map(source => <option key={source.key} value={source.key}>
@@ -154,26 +169,26 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
         </table>}
         {review && <div className="merge-table-scroll" role="region" aria-label="Citation comparison" tabIndex={0}>
           <table className="merge-table" style={{'--merge-columns':2}}>
-            <caption className="offscreen">Choose the title and missing citation fields to save</caption>
+            <caption className="offscreen">Choose the citation fields to save</caption>
             <colgroup><col className="merge-field-column" /><col /><col /></colgroup>
             <thead><tr><th scope="col">Preferred title</th>
               <th scope="col">{choice(review.titleField,-1,review.title,'Current reference',review.parent)}</th>
               <th scope="col">{candidates(review.titleField)}</th>
             </tr></thead>
             <tbody>{rows.map(field => <tr key={field}>
-              <th scope="row">{review.labels[field] || field}</th><td>{choice(field,-1,'','Keep empty')}</td>
+              <th scope="row">{review.labels[field] || field}</th><td>{currentChoice(field)}</td>
               <td>{candidates(field)}</td>
             </tr>)}</tbody>
           </table>
-          {!rows.length && <p>No missing citation fields found.</p>}
+          {!rows.length && <p>No additional or differing citation fields found.</p>}
         </div>}
-        {!review && !error && <p role="status">Reading PDF citation…</p>}
+        {!review && !error && <p role="status">Reading citation metadata…</p>}
         {error && <p role="alert">{error}</p>}
       </div>
       <div className="modal-footer justify-content-end">
         <Button className="btn-default" onClick={close} disabled={saving}>Cancel</Button>
         {error ? <Button className="btn-secondary" onClick={() => setAttempt(n => n + 1)}>Review again</Button> :
-          <Button className="btn-secondary" disabled={saving || !canApply} onClick={apply}>{saving ? 'Saving…' : 'Add fields'}</Button>}
+          <Button className="btn-secondary" disabled={saving || !canApply} onClick={apply}>{saving ? 'Saving…' : 'Save selected fields'}</Button>}
       </div>
     </FocusTrap>
   </Modal>;

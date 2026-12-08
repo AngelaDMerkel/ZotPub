@@ -27,6 +27,7 @@ git apply "$tools_dir/item-list-shortcuts.patch"
 git apply "$tools_dir/duplicate-selection.patch"
 git apply "$tools_dir/pdf-citation.patch"
 git apply "$tools_dir/parent-citation.patch"
+git apply "$tools_dir/metadata-review.patch"
 cp "$tools_dir/features/duplicate-selection.js" src/js/component/nas-duplicate-selection.js
 cp "$tools_dir/features/item-list-shortcuts.js" src/js/component/nas-item-list-shortcuts.js
 cp -R "$tools_dir/icons/." src/static/icons/

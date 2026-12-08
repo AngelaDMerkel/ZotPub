@@ -189,7 +189,7 @@ const server = createServer(async (req, res) => {
           [group.id,{library:true,write:writable,files:group.permissions.filesRead}]))}});
     }
     const exportRequest = scopedPath === '/api/desktop-exports' || scopedPath.startsWith('/api/desktop-exports/');
-    const citationPDF = /^\/api\/items\/([\w-]+)\/pdf-citation$/.exec(scopedPath);
+    const citationPDF = /^\/api\/items\/([\w-]+)\/(pdf-citation|citation)$/.exec(scopedPath);
     const fileRequest = (read && !!citationPDF) || scopedPath.startsWith('/files/') || /\/items\/[^/]+\/file(?:\/|$)/.test(scopedPath);
     const parentPreview = scopedPath === '/api/items/parent-citation/preview';
     const need = scopedPath.startsWith('/api/linked-pdfs/') ? 'filesWrite' : exportRequest || parentPreview ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
@@ -270,12 +270,12 @@ const server = createServer(async (req, res) => {
         const client = new AbortController();
         res.once('close', () => client.abort());
         res.setHeader('Cache-Control','no-store');
-        return json(res,200,await previewPDFCitation(library,citationPDF[1],client.signal));
+        return json(res,200,await previewPDFCitation(library,citationPDF[1],client.signal,citationPDF[2] === 'citation'));
       }
       if (method !== 'POST') throw new RequestError(405,'Use GET or POST.');
       const body = await readJsonObject(req,8192);
       if (groupID) await groups.require(groupID,'write');
-      const version = applyPDFCitation(library,citationPDF[1],body.token,body.fields,body.choices);
+      const version = applyPDFCitation(library,citationPDF[1],body.token,body.fields,body.choices,citationPDF[2] === 'citation');
       await naming.flush();
       return json(res,200,{version});
     }

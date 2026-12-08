@@ -6,6 +6,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { archivedMemberReader } from './archived-member.ts';
 import { openPrimary } from './attachment-download.ts';
+import { isStoredPDF, isStoredSnapshot } from './metadata-review.ts';
+export { isStoredPDF } from './metadata-review.ts';
 import { articleIdentifier } from './article-identifier.ts';
 import { translateCitationText, CitationTranslationError } from './citation-translation.ts';
 import { bookISBN, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
@@ -19,12 +21,10 @@ import { objectVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
 import { citationSources, evidenceOptions, type Evidence, type CitationOption } from './citation-evidence.ts';
-type Review = { key: string; parent: string; parentVersion: number; childVersion: number; stamp: string; options: Record<string,CitationOption[]> };
+type Review = { key: string; parent: string; parentVersion: number; childVersion: number; stamp?: string; options: Record<string,CitationOption[]> };
 const reviews = new WeakMap<DatabaseSync, Map<string, Review>>();
 const script = fileURLToPath(new URL('../scripts/pdf_citation.py', import.meta.url));
-// Only the URL recorded for this reference (or its attachment's source page)
-// enters web translation. Zotero's web endpoint handles site detection, public
-// DNS checks, redirects, and translator subrequests.
+// Zotero's web endpoint handles site detection and translation for recorded landing pages.
 export function articleURL(...candidates: unknown[]) {
   for (const value of candidates) {
     if (typeof value !== 'string' || value.length > 8192 || !URL.canParse(value)) continue;
@@ -34,8 +34,8 @@ export function articleURL(...candidates: unknown[]) {
   }
 }
 
-async function parsePDF(fd: number, title: string, signal: AbortSignal): Promise<Evidence> {
-  const worker = spawn('python3', ['-B',script,title.replaceAll('\0','').slice(0,1000)], {
+async function parseCitationFile(fd: number, title: string, signal: AbortSignal, snapshot: boolean): Promise<Evidence> {
+  const worker = spawn('python3', ['-B',script,title.replaceAll('\0','').slice(0,1000), ...(snapshot ? ['snapshot'] : [])], {
     stdio:['ignore','pipe','ignore',fd], signal, timeout:20000,
     env:{PATH:process.env.PATH, LANG:'C.UTF-8'},
   });
@@ -45,35 +45,32 @@ async function parsePDF(fd: number, title: string, signal: AbortSignal): Promise
     else output += part;
   });
   const [status] = await once(worker,'close');
+  if (status !== 0 && snapshot) throw new RequestError(422,'Could not read citation information from this snapshot.');
   if (status !== 0) throw new RequestError(422,'Could not read citation information from this PDF. It may be locked or unreadable.');
   return JSON.parse(output);
 }
 
-export function isStoredPDF(data: Data) {
-  return ['imported_file','imported_url'].includes(data.linkMode) &&
-    (String(data.contentType || '').split(';')[0].trim().toLowerCase() === 'application/pdf' || /\.pdf$/i.test(data.filename));
-}
-
-function state(library: LibraryRuntime, key: string) {
+function state(library: LibraryRuntime, key: string, referenceReview: boolean) {
   const index = currentIndex(library.db), child = index.items.get(key);
+  if (referenceReview && child && isSource(child.data)) return {child,parent:child};
   const parent = child && index.items.get(child.data.parentItem);
   if (!child || !parent || !isSource(parent.data) || child.data.deleted || !index.files.has(key) ||
-      !isStoredPDF(child.data))
-    throw new RequestError(409,'Select a stored PDF attached to an active reference.');
+      !(isStoredPDF(child.data) || referenceReview && isStoredSnapshot(child.data)))
+    throw new RequestError(409,'Select an active reference or a stored citation source attached to it.');
   return {child,parent};
 }
 
-function openCitationPDF(library: LibraryRuntime, key: string) {
+function openCitationFile(library: LibraryRuntime, key: string) {
   try { return openPrimary(library,key); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     const item = currentIndex(library.db).items.get(key);
     const name = item?.data.filename || item?.data.title || key;
-    throw new RequestError(409,`The stored PDF “${name}” (${key}) is missing. Restore the file before reviewing it.`);
+    throw new RequestError(409,`The stored file “${name}” (${key}) is missing. Restore the file before reviewing it.`);
   }
 }
 
-function changed(): never { throw new RequestError(409,'The reference or PDF changed. Open a new citation review.'); }
+function changed(): never { throw new RequestError(409,'The reference or citation source changed. Open a new citation review.'); }
 
 export async function translatedRecord(value: string | undefined, operation: 'search' | 'web', signal: AbortSignal) {
   if (!value) return;
@@ -96,7 +93,8 @@ export async function translatedRecord(value: string | undefined, operation: 'se
 
 export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal) {
   const title = String(sourceTitle(source) || '');
-  const {fd,stored,path,item} = openCitationPDF(library,key);
+  const {fd,stored,path,item} = openCitationFile(library,key);
+  const snapshot = isStoredSnapshot(item.data) && !isStoredPDF(item.data);
   const pages = [source.url, item.data.url].map(u=>articleURL(u)).filter((u): u is string=>!!u);
   let evidence: Evidence;
   let readError: RequestError | undefined;
@@ -106,14 +104,17 @@ export async function pdfEvidence(library: LibraryRuntime, key: string, source: 
       const reader = archivedMemberReader();
       try {
         const member = await reader.open(fd,stored.archiveMember);
-        try { evidence = await parsePDF(member,title,signal); } finally { closeSync(member); }
+        try { evidence = await parseCitationFile(member,title,signal,snapshot); } finally { closeSync(member); }
       } finally { await reader.close(); }
-    } else evidence = await parsePDF(fd,title,signal);
+    } else evidence = await parseCitationFile(fd,title,signal,snapshot);
   } catch (error) {
     if (!(error instanceof RequestError) || error.status !== 422) throw error;
     readError = error;
     evidence = {fields:{}, identifiers:{}, text:'', structuredDOI:false};
   } finally { closeSync(fd); }
+  if (evidence.fields.url && (evidence.itemType === 'bookSection' || articleIdentifier(evidence.fields.url)?.startsWith('10.2139/ssrn.'))) {
+    pages.push(evidence.fields.url);
+  }
   const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title);
   if (currentStamp(path) !== stamp) changed();
   return {evidence, ...records, stamp, readError};
@@ -200,12 +201,18 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
     pageRecord:page?.pageRecord, pageURL:page?.pageURL || urls[0]};
 }
 
-export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal) {
-  const {child,parent} = state(library,key), title = String(sourceTitle(parent.data) || '');
-  const {evidence, verifiedIdentifier, pageRecord, stamp, readError, pageURL, lookup, lookupURL} = await pdfEvidence(library,key,parent.data,signal);
-  const live = state(library,key);
+export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal, corrections = false) {
+  const {child,parent} = state(library,key,corrections), title = String(sourceTitle(parent.data) || '');
+  const referenceOnly = parent.key === child.key;
+  const empty: Evidence = {fields:{},identifiers:{},structuredDOI:false,text:''};
+  const url = articleURL(parent.data.url);
+  const document = referenceOnly ? undefined : await pdfEvidence(library,key,parent.data,signal);
+  const {verifiedIdentifier,pageRecord,pageURL,lookup,lookupURL} = document ||
+    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal);
+  const live = state(library,key,corrections);
   if (live.child.version !== child.version || live.parent.key !== parent.key || live.parent.version !== parent.version) changed();
-  const {sources} = citationSources(parent.data,evidence,verifiedIdentifier,pageRecord,key,pageURL,lookup,undefined,lookupURL);
+  const {sources} = citationSources(parent.data,document?.evidence || empty,verifiedIdentifier,pageRecord,key,pageURL,lookup,undefined,lookupURL,corrections,referenceOnly);
+  const stamp = document?.stamp, readError = document?.readError;
   const options = evidenceOptions(sources);
   const fields = Object.fromEntries(Object.entries(options).filter(([,values])=>values.length===1).map(([field,values])=>[field,values[0].value]));
   if (readError && !Object.keys(options).length) throw readError;
@@ -214,22 +221,28 @@ export async function previewPDFCitation(library: LibraryRuntime, key: string, s
   cache.set(token,{key,parent:parent.key,stamp,childVersion:child.version,parentVersion:parent.version,options});
   reviews.set(library.db,cache);
   const titleField = schema.itemTypes[parent.data.itemType].titleField || 'title';
-  return {token,parent:parent.key,key,title,titleField,fields,options,labels:Object.fromEntries(Object.keys(options).map(field=>[field,schema.labels.fields[field] || field]))};
+  const spec = schema.itemTypes[parent.data.itemType];
+  const current = Object.fromEntries(Object.keys(options).map(field => [field,
+    parent.data[field] || parent.data[spec.baseFields?.[field] || field] || (field === titleField ? title : '')]));
+  return {token,parent:parent.key,key,title,titleField,fields,options,current,labels:Object.fromEntries(Object.keys(options).map(field=>[field,schema.labels.fields[field] || field]))};
 }
 
-export function applyPDFCitation(library: LibraryRuntime, key: string, token: unknown, selected: unknown, choices: unknown = {}) {
+export function applyPDFCitation(library: LibraryRuntime, key: string, token: unknown, selected: unknown, choices: unknown = {}, corrections = false) {
   const db = library.db;
   const review = typeof token === 'string' && reviews.get(db)?.get(token);
   if (!review || review.key !== key) changed();
   if (!choices || typeof choices !== 'object' || Array.isArray(choices) || !Array.isArray(selected) || !selected.length || !selected.every(f => typeof f === 'string' && Object.hasOwn(review.options,f)))
     throw new RequestError(400,'Choose fields from the citation review.');
   const version = libraryTransaction(db, () => {
-    const {parent,child} = state(library,key);
+    const {parent,child} = state(library,key,corrections);
     if (parent.key !== review.parent || parent.version !== review.parentVersion || child.version !== review.childVersion) changed();
-    if (hasPendingFileWrites(db,[key])) throw new RequestError(409,'A replacement PDF is being uploaded. Review the file after the upload finishes.');
-    const {fd} = openCitationPDF(library,key);
+    if (review.stamp && hasPendingFileWrites(db,[key])) {
+      const kind = isStoredPDF(child.data) ? 'PDF' : 'snapshot';
+      throw new RequestError(409,`A replacement ${kind} is being uploaded. Review the file after the upload finishes.`);
+    }
+    const fd = review.stamp ? openCitationFile(library,key).fd : undefined;
     try {
-      if (fileStamp(fstatSync(fd,{bigint:true})) !== review.stamp) changed();
+      if (fd !== undefined && fileStamp(fstatSync(fd,{bigint:true})) !== review.stamp) changed();
       const patch = Object.fromEntries(selected.map(field=>{
         const options = review.options[field];
         const index = (choices as Data)[field] ?? (options.length === 1 ? 0 : undefined);
@@ -239,7 +252,7 @@ export function applyPDFCitation(library: LibraryRuntime, key: string, token: un
       try { itemWrite(db,parent.key,patch,false,parent.data); }
       catch (err) { if (err instanceof WriteError) throw new RequestError(err.status,err.message); throw err; }
       return objectVersion(db,'items',parent.key);
-    } finally { closeSync(fd); }
+    } finally { if (fd !== undefined) closeSync(fd); }
   });
   reviews.get(db)!.delete(token as string);
   return version;
