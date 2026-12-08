@@ -23,8 +23,8 @@ test('combine selected attachments once, preserving filing and children and reje
   await write('collections',[{key:'SHELF001',name:'Reports'},{key:'SHELF002',name:'Europe'}]);
   const first = 'ATTACH01', second = 'ATTACH02';
   const reports = [
-    {itemType:'report',title:'Network access guidelines',date:'2017',creators:[{creatorType:'author',name:'Standards Council'}]},
-    {itemType:'report',title:'Network access guidelines revised',reportNumber:'R-107'},
+    {itemType:'report',DOI:'10.5555/network',title:'Network access guidelines',date:'2017',creators:[{creatorType:'author',name:'Standards Council'}]},
+    {itemType:'report',DOI:'10.5555/network',title:'Network access guidelines revised',reportNumber:'R-107'},
   ];
   t.mock.method(globalThis,'fetch',async (url: URL, init: RequestInit) => {
     assert.equal(url.pathname,'/web');
@@ -60,4 +60,26 @@ test('combine selected attachments once, preserving filing and children and reje
   for(const key of [first,second]) assert.deepEqual(items.get(key)!.data.collections,[]);
   assert.equal(items.get(first)!.data.note,'Notes on the first file');
   await assert.rejects(preview(),/standalone/);
+});
+
+test('the selected work governs defaults and borrowing requires an explicit choice', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(),'zotpub-sources-')), db=openLibrary(dataDir);
+  t.after(()=>{db.close();rmSync(dataDir,{recursive:true,force:true});});
+  const library={db,dataDir} as LibraryRuntime;
+  const docs=['A','B'].map((letter,i)=>({itemType:'journalArticle',title:'Coastal planning project '+letter,
+    DOI:'10.5555/'+letter.toLowerCase(),date:String(2019+i),...(i?{issue:'7'}:{volume:'12'})}));
+  t.mock.method(globalThis,'fetch',async (_url: URL, init: RequestInit)=>Response.json([docs[String(init.body).endsWith('A')?0:1]]));
+  await webWrite(new Request('http://library/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(docs.map((_,i)=>({key:'SOURCE0'+(i+1),itemType:'attachment',linkMode:'linked_url',url:'https://publisher.example/'+(i?'B':'A')})))}),db,dataDir);
+  const keys=['SOURCE01','SOURCE02'];
+  const review=await previewParentCitation(library,keys,new AbortController().signal);
+  assert.equal(review.works.length,2);
+  const input={token:review.token,itemType:'journalArticle',choices:{}};
+  assert.throws(()=>createParentCitation(library,input),/Choose the work/);
+  const chosen=review.works.find(w=>w.identifier==='10.5555/b')!.id;
+  const {key}=createParentCitation(library,{...input,work:chosen,choices:{volume:1}});
+  const parent=currentIndex(db).items.get(key)!.data;
+  assert.equal(parent.title,docs[1].title); assert.equal(parent.DOI,docs[1].DOI);
+  assert.equal(parent.date,docs[1].date); assert.equal(parent.issue,'7'); assert.equal(parent.volume,'12');
+  assert.throws(()=>createParentCitation(library,{...input,work:keys[0]}),/already created/);
 });

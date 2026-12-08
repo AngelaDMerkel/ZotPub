@@ -102,18 +102,24 @@ def printed_title(lines, height, hint):
             candidates.append((size, y, line))
     ranked = sorted(candidates, key=lambda row: -row[0])
     hint_words = words(hint)
-    for size, _, text in ranked:
-        text = text.strip(' *†‡')
+    # A citation in ordinary body text must not become the PDF's title merely
+    # because it matches the selected parent. Only consider leading display
+    # headings in the largest plausible title style.
+    headings = [(size, text.strip(' *†‡')) for size, _, text in ranked
+                if len(words(text)) >= 8 and len(text) <= 500]
+    if not headings:
+        return ''
+    largest = headings[0][0]
+    for size, text in headings:
+        if size < largest - .6:
+            break
         normalized = words(text)
-        if len(normalized) < 10 or len(text) > 500:
-            continue
-        if hint_words and (normalized == hint_words or len(hint_words) >= 12 and hint_words in normalized):
+        if hint_words and size >= 14 and (normalized == hint_words or
+                len(hint_words) >= 12 and normalized.startswith(hint_words + ' ')):
             return text
-    if not hint_words and ranked:
-        size, _, text = ranked[0]
-        text = text.strip(' *†‡')
-        if size >= 15 and 4 <= len(words(text).split()) <= 60 and len(text) <= 500:
-            return text
+    size, text = headings[0]
+    if size >= 15 and 4 <= len(words(text).split()) <= 60:
+        return text
     return ''
 
 

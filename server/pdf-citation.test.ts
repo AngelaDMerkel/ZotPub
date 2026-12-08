@@ -1,40 +1,62 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { articleURL, citationSuggestions } from './pdf-citation.ts';
+import { articleURL } from './pdf-citation.ts';
+import { availableCitationFields, citationSources, evidenceOptions, sameCitationWork } from './citation-evidence.ts';
+import type { Evidence } from './citation-evidence.ts';
 
 const title = 'Migration strategies for coastal infrastructure';
 const parent = {itemType:'journalArticle', title, pages:'18'};
 const evidence = {fields:{title:title + ': a field study', pages:'100–117', date:'2014', DOI:'10.1234/example'},
   text:title.toLowerCase(), structuredDOI:false, identifiers:{}};
 
-test('offers the preferred PDF title and only empty fields, withholds an uncorroborated text DOI', () => {
-  assert.deepEqual(citationSuggestions(parent,evidence), {title:evidence.fields.title,date:'2014'});
-  assert.deepEqual(citationSuggestions({...parent,DOI:'10.1234/another'},evidence), {});
-  assert.deepEqual(citationSuggestions({...parent,title:'A different source record'},evidence), {});
+function options(p: Record<string,any>, pdf:Evidence, id?:Record<string,any>, web?:Record<string,any>) {
+  return evidenceOptions(citationSources(p,pdf,id,web,'PDF00001','https://publisher.example/study',id?.DOI).sources);
+}
+
+test('matches work identity independently of citations mentioned in PDF prose', () => {
+  const wrong = {...evidence,structuredDOI:true,fields:{...evidence.fields,title:'Entirely different work'}};
+  const registry = {itemType:'journalArticle',...wrong.fields,publicationTitle:'Wrong journal'};
+  assert.deepEqual(options(parent,wrong,registry),{});
+  assert.deepEqual(options({...parent,title:''},{...evidence,fields:{DOI:evidence.fields.DOI}},registry),{});
+  assert.deepEqual(options({...parent,DOI:'10.1234/another'},wrong),{});
+  assert.equal(sameCitationWork({title:'Introduction',itemType:'bookSection'},{title:'Introduction',itemType:'bookSection'}),false);
+  assert.equal(sameCitationWork({title:'Survey of regional policy part I'},{title:'Survey of regional policy part II'}),false);
 });
 
-test('matches identifier translations to the reference and its item type', () => {
-  const record = {itemType:'journalArticle',title,DOI:evidence.fields.DOI,publicationTitle:'Coastal Studies',date:'2014-05'};
-  const result = citationSuggestions(parent,evidence,record);
-  assert.equal(result.DOI,record.DOI);
-  assert.equal(result.publicationTitle,record.publicationTitle);
-  assert.equal(result.date,'2014-05');
-  assert.equal(result.title,evidence.fields.title);
-  for (const wrong of [{...record,itemType:'book'}, {...record,title:'An unrelated cited paper'}]) {
-    assert.equal(citationSuggestions(parent,evidence,wrong).publicationTitle,undefined);
-  }
+test('retains independently verified publisher evidence when the printed DOI identifies a cited work', () => {
+  const existing={...parent,DOI:'10.1234/another'};
+  const page={...existing,date:'2021',issue:'12'};
+  const result=options(existing,evidence,undefined,page);
+  assert.equal(result.issue[0].value,'12');
+  assert.deepEqual(result.date.map(o=>o.value),['2014','2021']);
+  assert.equal(result.DOI,undefined);
+  const wrongPDF={...evidence,fields:{title:'Unrelated material',date:'1993'},text:'unrelated material'};
+  assert.deepEqual(options(existing,wrongPDF,page),{});
+  assert.deepEqual(options(existing,wrongPDF,undefined,page).date.map(o=>o.value),['2021']);
 });
 
-test('an untitled parent cannot inherit a cited reference just because its DOI was on the first page', () => {
-  const result = citationSuggestions({...parent,title:''},{...evidence,fields:{DOI:evidence.fields.DOI}},
-    {itemType:'journalArticle',title:'A different title',DOI:evidence.fields.DOI,publicationTitle:'Unrelated Journal'});
-  assert.deepEqual(result,{});
+test('records each distinct choice with its attachment and source, and preserves the existing title and pages', () => {
+  const record={itemType:'journalArticle',title,DOI:evidence.fields.DOI,publicationTitle:'Coastal Studies',date:'2014-05'};
+  const page={...record,date:'2014-06',volume:'12',issue:'2'};
+  const result=options(parent,evidence,record,page);
+  assert.deepEqual(result.date.map(o=>[o.value,o.sources[0].label]),[
+    ['2014','PDF'],['2014-06','Publisher page'],['2014-05','Identifier lookup']]);
+  assert.deepEqual(result.publicationTitle[0].sources.map(s=>s.label),['Publisher page','Identifier lookup']);
+  assert.equal(result.DOI[0].value,record.DOI);
+  assert.equal(result.title[0].value,evidence.fields.title);
+  assert.equal(result.pages,undefined);
+  assert.equal(options(parent,evidence).DOI,undefined);
+  for(const wrong of [{...page,DOI:'10.5678/other'},{...page,title:'Publisher sign in'},{...page,itemType:'webpage'}])
+    assert.equal(options(parent,evidence,record,wrong).volume,undefined);
 });
 
-test('a parent DOI lookup cannot lend authority to fields from an unrelated attachment', () => {
-  const existing = {...parent, DOI:'10.1234/example'};
-  const unrelated = {...evidence, fields:{date:'1985', title:'An unrelated attachment'}, text:'An unrelated attachment'};
-  assert.deepEqual(citationSuggestions(existing,unrelated,{...existing, issue:'2'}), {});
+test('keeps native citation fields and projects generic PDF values onto the target schema', () => {
+  const native={caseName:'Legal ruling',court:'Tribunal',dateDecided:'2016-06-07',docketNumber:'R-10'};
+  assert.deepEqual(availableCitationFields({itemType:'case'},native),native);
+  assert.deepEqual(availableCitationFields({itemType:'case',dateDecided:'2018'},{title:'Legal ruling',date:'2016',authority:'Tribunal'}),
+    {caseName:'Legal ruling',court:'Tribunal'});
+  assert.deepEqual(availableCitationFields({itemType:'report'},{publisher:'Council',reportType:'Guidelines'}),{institution:'Council',reportType:'Guidelines'});
+  assert.deepEqual(availableCitationFields({itemType:'patent'},{date:'2020',filingDate:'2019'}),{filingDate:'2019',issueDate:'2020'});
 });
 
 test('uses the reference landing page before an attachment source page, and skips direct PDF URLs', () => {
@@ -44,23 +66,3 @@ test('uses the reference landing page before an attachment source page, and skip
   assert.equal(articleURL('file:///notes.html', 'https://me:secret@publisher.example/article'),undefined);
 });
 
-test('a matching publisher translation supplies missing fields and retains the PDF title choice', () => {
-  const page = {itemType:'journalArticle', title, DOI:evidence.fields.DOI, date:'2014-06', volume:'12', issue:'2'};
-  const registry = {...page,date:'2014',publicationTitle:'Coastal Studies'};
-  const result = citationSuggestions(parent,evidence,registry,page);
-  assert.equal(result.date,page.date);
-  assert.equal(result.publicationTitle,registry.publicationTitle);
-  assert.equal(result.title,evidence.fields.title);
-  assert.equal(result.volume,page.volume);
-  assert.equal(result.pages,undefined);
-  for (const wrong of [{...page,DOI:'10.5678/other'}, {...page,title:'Publisher sign in'}, {...page,itemType:'webpage'}]) {
-    assert.equal(citationSuggestions(parent,evidence,{...registry,volume:undefined},wrong).volume,undefined);
-  }
-});
-
-test('the reference landing page can identify a scan without lending authority to unrelated PDF text', () => {
-  const page = {itemType:'journalArticle', title, publicationTitle:'Coastal Studies', date:'2014'};
-  const unrelated = {...evidence, fields:{title:'Unrelated notes',issue:'77'}, text:'Unrelated notes'};
-  assert.deepEqual(citationSuggestions(parent,unrelated,undefined,page),
-    {title, publicationTitle:'Coastal Studies', date:'2014'});
-});

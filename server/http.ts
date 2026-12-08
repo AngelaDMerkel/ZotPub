@@ -275,7 +275,7 @@ const server = createServer(async (req, res) => {
       if (method !== 'POST') throw new RequestError(405,'Use GET or POST.');
       const body = await readJsonObject(req,8192);
       if (groupID) await groups.require(groupID,'write');
-      const version = applyPDFCitation(library,citationPDF[1],body.token,body.fields);
+      const version = applyPDFCitation(library,citationPDF[1],body.token,body.fields,body.choices);
       await naming.flush();
       return json(res,200,{version});
     }

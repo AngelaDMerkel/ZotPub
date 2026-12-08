@@ -1,0 +1,144 @@
+import { isDeepStrictEqual } from 'node:util';
+import { bookISBN, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
+import { schema } from './web-schema.ts';
+
+type Data = Record<string, any>;
+export type Evidence = {titles?: {source:string; value:string}[]; fields:Data; text:string;
+  structuredDOI:boolean; identifiers:Record<string,string>};
+export type CitationSource = {key:string; label:string; origin?:string; itemType:string; fields:Data; work?:string};
+export type CitationOption = {value:unknown; sources:{label:string;key:string;origin?:string}[]};
+const empty = (v: unknown) => v == null || typeof v === 'string' && !v.trim() || Array.isArray(v) && !v.length;
+const fold = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+
+export function matchesTitle(a: unknown, b: unknown) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = fold(a), y = fold(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  // A truncated subtitle is common in captures. An arbitrary body mention,
+  // near-identical word set, or a differently numbered part is not a title match.
+  const [full, short] = x.length > y.length ? [a,y] : [b,x];
+  const parts = full.split(/[:：]|\s[—–-]\s/);
+  return short.split(' ').length >= 4 && parts.slice(0,-1).some((_,i)=>fold(parts.slice(0,i+1).join(' ')) === short);
+}
+
+function surnames(data: Data) {
+  return (Array.isArray(data.creators) ? data.creators : []).flatMap((person: Data) => {
+    return [person?.name, person?.lastName, [person?.firstName,person?.lastName].filter(Boolean).join(' ')]
+      .filter(name=>typeof name === 'string' && name.trim()).map(fold);
+  });
+}
+
+export function workIdentifiers(data: Data): Record<string,string> {
+  const ids:Record<string,string> = {};
+  const doi = normalizedDOI(data.DOI);
+  if (doi) ids.DOI = doi;
+  const isbn = bookISBN(data);
+  if (isbn) ids.ISBN = isbn;
+  if (/^\d+$/.test(String(data.PMID || ''))) ids.PMID = String(data.PMID);
+  if (/^PMC\d+$/i.test(String(data.PMCID || ''))) ids.PMCID = String(data.PMCID).toUpperCase();
+  return ids;
+}
+
+export function conflictingWorkIDs(a:Data, b:Data) {
+  const left = workIdentifiers(a), right = workIdentifiers(b);
+  return Object.keys(left).some(k=>right[k] && left[k] !== right[k]);
+}
+
+export function sameCitationWork(a: Data, b: Data) {
+  const left = workIdentifiers(a), right = workIdentifiers(b);
+  const shared = Object.keys(left).filter(k=>right[k]);
+  if (shared.length) return shared.every(k=>left[k] === right[k]);
+  if (!matchesTitle(sourceTitle(a),sourceTitle(b))) return false;
+  const people = surnames(a), peers = surnames(b);
+  const overlap = people.some((name:string)=>peers.includes(name));
+  if (people.length && peers.length && !overlap) return false;
+  return fold(String(sourceTitle(a))).split(' ').length >= 4 || overlap;
+}
+
+const localOnly = new Set(['citationKey','accessDate','archive','archiveLocation','callNumber','libraryCatalog']);
+export function availableCitationFields(parent: Data, source: Data) {
+  const spec = schema.itemTypes[parent.itemType];
+  const fields: Data = {};
+  if (!spec) return fields;
+  for (const native of spec.fields) {
+    if (localOnly.has(native)) continue;
+    const base = spec.baseFields?.[native] || native;
+    const title = native === (spec.titleField || 'title');
+    if (!title && (!empty(parent[native]) || !empty(parent[base]))) continue;
+    const value = !empty(source[native]) ? source[native] : source[title ? 'title' : base];
+    if ((typeof value === 'string' || typeof value === 'number') && String(value).trim() && String(value).length <= 32768) {
+      fields[native] = String(value).trim();
+    }
+  }
+  if (empty(parent.creators) && Array.isArray(source.creators) && source.creators.length &&
+      source.creators.every((c:Data)=>c && spec.creators.includes(c.creatorType) &&
+        [c.name,c.lastName,c.firstName].some(v=>typeof v === 'string' && v.trim()))) fields.creators = source.creators;
+  return fields;
+}
+
+// Both dialogs use this matcher. Match PDF metadata and each external record
+// independently; matching a publisher page never authenticates a different PDF.
+export function citationSources(parent: Data | undefined, evidence: Evidence, identifier: Data | undefined,
+  page: Data | undefined, key: string, pageURL?: string, lookup?: string, attachmentTitle?: string) {
+  const local = {...evidence.fields};
+  if (!evidence.structuredDOI) delete local.DOI;
+  if (Array.isArray(local.authors)) local.creators = local.authors.map((name:string)=>{
+    const comma = name.indexOf(',');
+    return comma < 0 ? {creatorType:'author',name} :
+      {creatorType:'author',lastName:name.slice(0,comma).trim(),firstName:name.slice(comma+1).trim()};
+  });
+  const hasParentIdentity = parent && (sourceTitle(parent) || Object.keys(workIdentifiers(parent)).length);
+  const records: {record:Data;label:string;origin?:string}[] = [];
+  for (const [record,label,origin] of [[page,'Publisher page',pageURL],[identifier,'Identifier lookup',lookup]] as const) {
+    if (!record || !isSource(record) || parent && record.itemType !== parent.itemType) continue;
+    const fileMatch = sameCitationWork({...local,itemType:record.itemType},record);
+    if (conflictingWorkIDs({...local,itemType:record.itemType},record) &&
+        (!hasParentIdentity || sameCitationWork(parent!,{...local,itemType:record.itemType}))) continue;
+    const pageOnly = record === page && !sourceTitle(local) && !evidence.structuredDOI &&
+      (record.itemType !== 'webpage' || matchesTitle(record.title,attachmentTitle));
+    if (hasParentIdentity) {
+      if (!sameCitationWork(parent!,record)) continue;
+      // A parent DOI lookup alone is not evidence from the selected document.
+      if (record === identifier && !fileMatch && !sameCitationWork(parent!,local) && !records.length) continue;
+    } else if (!fileMatch && !pageOnly) continue;
+    records.push({record,label,origin});
+  }
+  // Two mutually inconsistent remote identities cannot corroborate an otherwise
+  // unidentified document. Retain the independent local evidence in that case.
+  if (records.length === 2 && conflictingWorkIDs(records[0].record,records[1].record)) {
+    const lookedUp = normalizedDOI(lookup) || normalizedDOI(evidence.fields.DOI);
+    if (lookedUp && lookedUp === normalizedDOI(identifier?.DOI) && sameCitationWork({...local,itemType:identifier?.itemType},identifier!)) {
+      records.splice(0,1); // The lookup verified both the printed identifier and this document's heading.
+    } else records.length = 0;
+  }
+  const itemType = parent?.itemType || records[0]?.record.itemType ||
+    (local.reportNumber ? 'report' : local.publicationTitle || local.ISSN ? 'journalArticle' : evidence.identifiers.ISBN ? 'book' : 'document');
+  const own = {...local,itemType};
+  const localOK = !hasParentIdentity || sameCitationWork(parent!,own);
+  const sources:CitationSource[] = [];
+  const add = (label:string,type:string,data:Data,origin?:string) => {
+    const fields = availableCitationFields(parent || {itemType:type},data);
+    if (Object.keys(fields).length) sources.push({key,label,itemType:type,fields,origin});
+  };
+  if (localOK) {
+    for (const title of evidence.titles || []) add(title.source,itemType,{title:title.value});
+    const fields = {...local};
+    if (evidence.titles?.some(t=>t.value === fields.title)) delete fields.title;
+    add('PDF',itemType,fields);
+  }
+  for (const {record,label,origin} of records) add(label,record.itemType,record,origin);
+  return {sources,itemType,identity:records[0]?.record || own};
+}
+
+export function evidenceOptions(sources:CitationSource[]) {
+  const options: Record<string,CitationOption[]> = {};
+  for (const {fields,key,label,origin} of sources) for (const [field,value] of Object.entries(fields)) {
+    const list = options[field] ||= [];
+    let choice = list.find(item=>isDeepStrictEqual(item.value,value));
+    if (!choice) { choice = {value,sources:[]}; list.push(choice); }
+    const attribution = {key,label,...(origin && {origin})};
+    if (!choice.sources.some(s=>isDeepStrictEqual(s,attribution))) choice.sources.push(attribution);
+  }
+  return options;
+}
