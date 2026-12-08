@@ -1,0 +1,118 @@
+diff --git a/src/browserExt/background.js b/src/browserExt/background.js
+index 5c2bccf..c40477c 100644
+--- a/src/browserExt/background.js
++++ b/src/browserExt/background.js
+@@ -58,7 +58,16 @@ Zotero.Connector_Browser = new function() {
+ 		}
+ 	};
+ 	
++	let libraryOrigin;
++	this.refreshLibraryOrigin = async function() {
++		libraryOrigin = (await NasConnection.read())?.origin;
++	};
++	this.isLibraryTab = function(tab) {
++		return NasConnection.isLibraryPage(tab?.url || tab?.pendingUrl, libraryOrigin);
++	};
++
+ 	this.init = async function() {
++		await this.refreshLibraryOrigin().catch(Zotero.logError);
+ 		await Zotero.TranslateHostFrameManager.init();
+ 		if (Zotero.isManifestV3) {
+ 			if (Zotero.isChromium) {
+@@ -230,6 +239,7 @@ Zotero.Connector_Browser = new function() {
+ 	 * Called when translators are available for a given page
+ 	 */
+ 	this.onTranslators = function(translators, instanceID, contentType, tab, frameId) {
++		if (this.isLibraryTab(tab)) return;
+ 		_enableForTab(tab.id);
+ 		let tabInfo = this.getTabInfo(tab.id);
+ 
+@@ -266,6 +276,7 @@ Zotero.Connector_Browser = new function() {
+ 			return;
+ 		}
+ 		browser.tabs.get(tabId).then(function(tab) {
++			if (Zotero.Connector_Browser.isLibraryTab(tab)) return;
+ 			_tabInfo[tab.id] = Object.assign(_tabInfo[tab.id] || {}, {translators: [], isPDF: true, frameId});
+ 			Zotero.Connector_Browser.injectTranslationScripts(tab, frameId, frameURL);
+ 			Zotero.Connector_Browser._updateExtensionUI(tab);
+@@ -360,7 +371,7 @@ Zotero.Connector_Browser = new function() {
+ 	 * @param url - url of the frame
+ 	 */
+ 	this.onFrameLoaded = async function(tab, frameId, url) {
+-		if (_isDisabledForURL(tab.url) && frameId == 0 || _isDisabledForURL(url)) {
++		if (this.isLibraryTab(tab) || (_isDisabledForURL(tab.url) && frameId == 0) || _isDisabledForURL(url)) {
+ 			return;
+ 		}
+ 		Zotero.debug("Connector_Browser: onFrameLoaded for " + tab.url + "; " + url);
+@@ -701,6 +712,13 @@ Zotero.Connector_Browser = new function() {
+ 		if (!tab) {
+ 			tab = await getCurrentTab();
+ 		}
++		if (tab.id >= 0 && this.isLibraryTab(tab)) {
++			browser.action.disable(tab.id);
++			browser.action.setIcon({tabId: tab.id, path: "images/zotero-z-32px-offline.png"});
++			browser.action.setTitle({tabId: tab.id, title: Zotero.getString('extensionIsDisabled', [ZOTERO_CONFIG.CLIENT_NAME])});
++			if (tab.active) browser.contextMenus.removeAll();
++			return;
++		}
+ 		if (Zotero.Prefs.get('firstUse') || _isBetaBuildBeyondExpiration) return _showMessageButton(tab);
+ 		if (!tab.active || tab.id < 0) return;
+ 		let url = tab.url || tab.pendingUrl;
+@@ -844,6 +862,7 @@ Zotero.Connector_Browser = new function() {
+ 		if (Zotero.isChromium && tab.id === -1) {
+ 			tab = await getCurrentTab();
+ 		}
++		if (Zotero.Connector_Browser.isLibraryTab(tab)) return;
+ 		const handler = _contextMenuHandlers[id];
+ 		if (handler) {
+ 			return handler(info, tab);
+@@ -1120,7 +1139,7 @@ Zotero.Connector_Browser = new function() {
+ 		if (isExtensionPage) {
+ 			return Zotero.getString('extensionIsDisabled_extensionPage', [ZOTERO_CONFIG.CLIENT_NAME])
+ 		}
+-		if (!isHttpPage) {
++		if (!isHttpPage || NasConnection.isLibraryPage(url, libraryOrigin)) {
+ 			return Zotero.getString('extensionIsDisabled', [ZOTERO_CONFIG.CLIENT_NAME])
+ 		}
+ 		return false;
+@@ -1155,6 +1174,7 @@ Zotero.Connector_Browser = new function() {
+ 	}
+ 
+ 	async function _browserAction(tab) {
++		if (Zotero.Connector_Browser.isLibraryTab(tab)) return;
+ 		const shouldContinue = await Zotero.HostPermissions.checkChromiumActionPermissions(tab);
+ 		if (!shouldContinue) {
+ 			return;
+@@ -1301,6 +1321,7 @@ Zotero.Connector_Browser = new function() {
+ 		
+ 		// Only update button for disabled pages
+ 		if (_isDisabledForURL(details.url, true)) {
++			if (details.frameId === 0) _updateInfoForTab(details.tabId, details.url);
+ 			tab = await browser.tabs.get(details.tabId);
+ 			return Zotero.Connector_Browser._updateExtensionUI(tab);
+ 		}
+diff --git a/src/common/inject/inject.jsx b/src/common/inject/inject.jsx
+index c58a9d9..c9bcdc0 100644
+--- a/src/common/inject/inject.jsx
++++ b/src/common/inject/inject.jsx
+@@ -74,6 +74,7 @@ Zotero.Inject = {
+ 		
+ 		await Zotero.initInject();
+ 		// Zotero namespace APIs now initialized
++		if (isWeb && await Zotero.Connector_Browser.isLibraryTab()) return;
+ 
+ 		// Safari initially grants access only to sites approved by the user. The first click on the
+ 		// extension button reloads the page with content scripts enabled, without firing onClicked,
+diff --git a/src/common/messages.js b/src/common/messages.js
+index cbb2553..3141095 100644
+--- a/src/common/messages.js
++++ b/src/common/messages.js
+@@ -173,6 +173,8 @@ var MESSAGES = {
+ 		hasPermission: true,
+ 	},
+ 	Connector_Browser: {
++		isLibraryTab: true,
++		refreshLibraryOrigin: true,
+ 		onSelect: true,
+ 		onPageLoad: false,
+ 		onTranslators: {

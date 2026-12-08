@@ -17,6 +17,22 @@ test('matches the exact zotpub server identifier when choosing import rules', ()
   assert.equal(isZotPub(null), false);
 });
 
+test('limits capture exclusion to the paired personal and group Web Library routes', () => {
+  const { isLibraryPage } = connection();
+  const origin = 'https://library.example:8443';
+  for (const path of ['/', '/mylibrary', '/library?sort=date', '/library/collections/ABCD/items/EFGH#note',
+    '/library/items/ABCD/reader', '/groups/72', '/groups/72/field/items/ABCD/attachment/EFGH/reader']) {
+    assert.equal(isLibraryPage(origin + path, origin), true, path);
+  }
+  for (const url of [origin + '/library-news', origin + '/files/ABCD', origin + '/groups/72/files/ABCD',
+    origin + '/groups/72/api/changes', origin + '/zapi/groups/72/items', origin + '/groups/72news',
+    'https://library.example/library', 'http://library.example:8443/library',
+    'https://publisher.example/library', 'about:blank', undefined]) {
+    assert.equal(isLibraryPage(url, origin), false, url);
+  }
+  assert.equal(isLibraryPage(origin + '/library', null), false);
+});
+
 test('accepts only server origins and printable bearer tokens', () => {
   const { validate } = connection();
   assert.equal(validate('https://LIBRARY.example:443/', 'test-token').origin, 'https://library.example');

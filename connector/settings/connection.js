@@ -5,6 +5,16 @@ const NasConnection = (() => {
     return version === 'zotpub';
   }
 
+  function isLibraryPage(address, origin) {
+    if (!origin || !address || !URL.canParse(address)) return false;
+    const url = new URL(address);
+    if (url.origin !== origin) return false;
+    const path = url.pathname;
+    if (path === '/' || path === '/mylibrary' || path === '/library' || path.startsWith('/library/')) return true;
+    // Group views share a prefix with managed files and helper APIs.
+    return /^\/groups\/[1-9][0-9]*(?:$|\/(?!api\/|files\/))/.test(path);
+  }
+
   function validate(address, token) {
     let url;
     try { url = new URL(address); } catch { /* Report an actionable message below. */ }
@@ -85,5 +95,5 @@ const NasConnection = (() => {
     }
   }
 
-  return { isZotPub, validate, read, newSession, checkSession, check, save: config => access('readwrite', store => store.put(config, 'server')) };
+  return { isZotPub, isLibraryPage, validate, read, newSession, checkSession, check, save: config => access('readwrite', store => store.put(config, 'server')) };
 })();

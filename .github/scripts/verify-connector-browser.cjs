@@ -83,7 +83,7 @@ const site = createServer((req, res) => {
   } else if (req.url === '/article.pdf' || req.url === chapterDownload) {
     pdfRequests++;
     res.writeHead(200, { 'Content-Type': 'application/pdf' }).end(pdf);
-  } else if (req.url === '/article') {
+  } else if (req.url === '/article' || req.url === '/library') {
     const pdfURL = 'http://127.0.0.1:' + site.address().port + '/article.pdf';
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`<!DOCTYPE html>
       <html lang="en"><head><title>${title}</title>
@@ -200,8 +200,25 @@ async function main() {
     await context.setHTTPCredentials({ username: 'library', password: token });
     const library = await context.newPage();
     await library.goto(origin + '/library');
+    async function checkLibraryCapture(page) {
+      const url = page.url();
+      const tabId = await poll(() => worker.evaluate(async url => {
+        const tab = (await chrome.tabs.query({})).find(t => t.url === url);
+        if (!tab || await chrome.action.isEnabled(tab.id)) return;
+        const title = await chrome.action.getTitle({tabId: tab.id});
+        return title === Zotero.getString('extensionIsDisabled', [ZOTERO_CONFIG.CLIENT_NAME]) && tab.id;
+      }, url), 'Connector toolbar stayed active on ' + url);
+      const before = (await rows('/items/top')).map(row => row.key);
+      await worker.evaluate(async id => {
+        await Zotero.Connector_Browser.onZoteroButtonElementClick(await chrome.tabs.get(id));
+      }, tabId);
+      assert.ok(!page.frames().some(frame => frame.url().includes('/progressWindow/progressWindow.html')));
+      assert.deepEqual((await rows('/items/top')).map(row => row.key), before);
+    }
+    await checkLibraryCapture(library);
     await library.getByText(sections[1], { exact: true }).first().click();
     await library.getByText(title, { exact: true }).first().click();
+    await checkLibraryCapture(library);
     await library.getByText('Attachments', { exact: true }).first().click();
     await library.getByText('Full Text PDF', { exact: true }).first().waitFor();
     if (ACCEPTANCE_SCREENSHOT) await library.screenshot({ path: ACCEPTANCE_SCREENSHOT });
@@ -229,6 +246,14 @@ async function main() {
     assert.ok(logs.some(entry => /inline script.*Content Security Policy/i.test(entry.text)));
     assert.ok(logs.some(entry => /event handler.*Content Security Policy/i.test(entry.text)));
     assert.ok(!logs.some(entry => entry.type === 'info' && entry.text === marker));
+    await checkLibraryCapture(viewer);
+    // The same tab and route on another origin can capture again.
+    const publisherLibraryURL = new URL('/library', articleURL).href;
+    await viewer.goto(publisherLibraryURL);
+    await poll(() => worker.evaluate(async url => {
+      const tab = (await chrome.tabs.query({})).find(t => t.url === url);
+      return tab && Zotero.Connector_Browser.getTabInfo(tab.id)?.translators?.length && chrome.action.isEnabled(tab.id);
+    }, publisherLibraryURL), 'Publisher capture did not resume after leaving the reader');
     await viewer.close();
     // The live JSTOR reader exposes a canonical URL and a scripted download button.
     // Exercise detection without relying on network access or publisher challenge pages.
@@ -289,7 +314,7 @@ async function main() {
     await library.locator('.settings-toggle').filter({visible:true}).first().click();
     const settings = library.getByRole('dialog',{name:'Settings'});
     await settings.getByText('Download Linked PDFs',{exact:true}).click();
-    await poll(async () => (await rows('/settings/nasDownloadLinkedPDFs')).value === true,'PDF setting did not persist');
+    await poll(async () => (await rows('/settings')).nasDownloadLinkedPDFs?.value === true,'PDF setting did not persist');
     if (process.env.LINKED_PDF_SCREENSHOT) await settings.screenshot({path:process.env.LINKED_PDF_SCREENSHOT,animations:'disabled'});
     const alarm = await worker.evaluate(() => chrome.alarms.get('nas-linked-pdfs'));
     assert.equal(alarm.periodInMinutes,1);

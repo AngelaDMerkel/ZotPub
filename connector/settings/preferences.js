@@ -69,6 +69,7 @@
       showStatus('Checking connection…');
       await NasConnection.check(config);
       await NasConnection.save(config);
+      await Zotero.Connector_Browser.refreshLibraryOrigin();
       current = config;
       token.value = '';
       server.textContent = config.origin;
