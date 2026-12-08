@@ -46,7 +46,10 @@ function checkMembers(library: LibraryRuntime, members: Member[]) {
         try { liveStamp = currentStamp(existingManagedFile(library.dataDir,stored.path)); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       }
-      if (stamp !== liveStamp) throw new RequestError(409,'A reviewed PDF changed. Review the selection again.');
+      if (stamp !== liveStamp) {
+        const name = item?.data.filename || item?.data.title || key;
+        throw new RequestError(409,`The reviewed PDF “${name}” (${key}) changed or is missing. Review the selection again.`);
+      }
     }
   }
   return index;
