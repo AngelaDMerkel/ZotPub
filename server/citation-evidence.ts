@@ -18,7 +18,7 @@ export function matchesTitle(a: unknown, b: unknown) {
   // A truncated subtitle is common in captures. An arbitrary body mention,
   // near-identical word set, or a differently numbered part is not a title match.
   const [full, short] = x.length > y.length ? [a,y] : [b,x];
-  const parts = full.split(/[:：]|\s[—–-]\s/);
+  const parts = full.split(/[:：—–]|\s-\s/);
   return short.split(' ').length >= 4 && parts.slice(0,-1).some((_,i)=>fold(parts.slice(0,i+1).join(' ')) === short);
 }
 

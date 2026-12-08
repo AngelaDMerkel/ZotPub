@@ -48,6 +48,15 @@ class CitationTests(unittest.TestCase):
             {'source':'PDF cover', 'value':'Council guidelines on network access 2016/2286 (Retail networks)'},
             {'source':'Embedded metadata', 'value':doc.metadata['title']}])
 
+    def test_title_below_masthead_and_citation_in_the_body(self):
+        title = 'Coastal response to changing tides'
+        doc = Document([Page([(10, 20, 24, 'Institutional research series'),
+                              (10, 140, 21, title), (10, 170, 12, 'Published: 2017')])])
+        self.assertEqual(extract(doc, title)['fields']['title'], title)
+        background = Document([Page([(10, 30, 21, 'Inland trade across national borders'),
+                                     (10, 150, 12, title)])])
+        self.assertEqual(extract(background, title)['fields']['title'], 'Inland trade across national borders')
+
     def test_xmp_namespaces_properties_and_attribute_forms(self):
         xml = """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
             xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:p="http://prismstandard.org/namespaces/basic/2.0/">

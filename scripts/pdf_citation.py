@@ -102,22 +102,24 @@ def printed_title(lines, height, hint):
             candidates.append((size, y, line))
     ranked = sorted(candidates, key=lambda row: -row[0])
     hint_words = words(hint)
-    # A citation in ordinary body text must not become the PDF's title merely
-    # because it matches the selected parent. Only consider leading display
-    # headings in the largest plausible title style.
-    headings = [(size, text.strip(' *†‡')) for size, _, text in ranked
+    # A masthead can be larger than the article heading. Accept an exact
+    # reference title among prominent front-matter headings, before prose
+    # begins. Do not authenticate a PDF from a reference in a body paragraph.
+    headings = [(size, y, text.strip(' *†‡')) for size, y, text in ranked
                 if len(words(text)) >= 8 and len(text) <= 500]
     if not headings:
         return ''
     largest = headings[0][0]
-    for size, text in headings:
-        if size < largest - .6:
-            break
+    prose = next((y for _, y, size, line in lines if size < 14 and len(line.split()) >= 16), height)
+    for size, y, text in headings:
+        prominent = size >= 14 and size >= largest * .68
+        first_line = y <= height * .20 and not any(py < y and ps > size + .6 for ps, py, _ in headings)
+        if y > prose or not (prominent or first_line):
+            continue
         normalized = words(text)
-        if hint_words and size >= 14 and (normalized == hint_words or
-                len(hint_words) >= 12 and normalized.startswith(hint_words + ' ')):
+        if hint_words and (normalized == hint_words or len(hint_words) >= 12 and normalized.startswith(hint_words + ' ')):
             return text
-    size, text = headings[0]
+    size, _, text = headings[0]
     if size >= 15 and 4 <= len(words(text).split()) <= 60:
         return text
     return ''
@@ -178,6 +180,15 @@ def extract(doc, hint=''):
     author = clean((doc.metadata or {}).get('author'))
     if author and len(author) <= 200 and words(author) and (' ' + words(author) + ' ') in (' ' + visible + ' '):
         fields.setdefault('authors', [author])
+    # Office and publishing tools also store workstation usernames as creators.
+    # Keep one-word names only when printed, and omit account-like strings.
+    if 'authors' in fields:
+        authors = [name for name in fields['authors'] if ' ' in name or
+                   (not re.search(r'[.@/\\]', name) and ' ' + words(name) + ' ' in ' ' + visible + ' ')]
+        if authors:
+            fields['authors'] = authors
+        else:
+            fields.pop('authors')
     titles = []
     if heading:
         titles.append({'source': 'PDF cover', 'value': heading})
