@@ -1428,3 +1428,24 @@ test('matching links retain different destinations, labels, protected editions a
   assert.equal(webEntity(db,'items','PAYLOAD')!.data.parentItem,'WRAPPER');
   assert.equal(readFileSync(join(dir,'files','source.html'),'utf8'),'snapshot');
 });
+
+test('a Connector can edit its existing note after its linked URL is merged', async t => {
+  const {db,dir,add,item,selection} = fixture(t);
+  const send = (route: string, body: unknown) => connector(new Request('http://test/connector/'+route,
+    {method:'POST',body:JSON.stringify(body)}),db,dir);
+  const link = { id:'entry',itemType:'attachment',linkMode:'linked_url',title:'Entry',url:'https://example.org/entry' };
+  for (const parentItem of ['A','B']) {
+    add(parentItem,article);
+    assert.equal((await send('saveItems',{sessionID:parentItem,items:[{...link,parentItem}]})).status,201);
+  }
+  const donor = db.prepare("SELECT item_id FROM connector_items WHERE session_id='B'").get()!.item_id;
+  db.prepare("UPDATE items SET data=json_set(data,'$.notes',json(?)) WHERE id=?")
+    .run(JSON.stringify([{key:'DRAFT222',note:'Original draft'}]),donor);
+  db.exec("UPDATE connector_items SET added_note='Original draft',added_note_key='DRAFT222' WHERE session_id='B'");
+  await mergeItems(db,{items:selection('A','B')},dir);
+  const binding = db.prepare("SELECT note_key FROM connector_promoted_notes WHERE session_id='B'").get();
+  assert.equal(binding?.note_key,'DRAFT222');
+  await send('updateSession',{sessionID:'B',target:'L1',note:'Edited draft'});
+  assert.equal(item('DRAFT222').note,'Edited draft');
+  assert.equal(db.prepare("SELECT count(*) n FROM items WHERE data->>'$.itemType'='note'").get()!.n,1);
+});

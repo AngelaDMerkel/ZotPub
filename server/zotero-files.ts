@@ -870,7 +870,10 @@ export function isStoredAttachment(data: Fields | undefined) {
 }
 
 export function activeAttachment(items: ReadonlyMap<string, { data: Fields }>, key: string, blocked?: Set<string>) {
-  if (!isStoredAttachment(items.get(key)?.data)) return false;
+  return isStoredAttachment(items.get(key)?.data) && activeItem(items, key, blocked);
+}
+
+export function activeItem(items: ReadonlyMap<string, { data: Fields }>, key: string, blocked?: Set<string>) {
   const seen = new Set<string>();
   while (key) {
     const data = items.get(key)?.data;

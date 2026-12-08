@@ -718,6 +718,25 @@ def same_creation(left, right):
         return False
 
 
+def verified_link_aliases(db, aliases, incoming, held):
+    links = {}
+    for key in aliases.keys() & incoming.keys():
+        data = incoming[key]
+        if data.get('linkMode') != 'linked_url':
+            continue
+        target = aliases[key]
+        row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
+        survivor = json.loads(row[0]) if row else {}
+        if survivor.get('linkMode') != 'linked_url':
+            continue
+        if not data.get('url') or survivor.get('url') != data['url']:
+            held[key] = 'The merged link has a different URL from attachment ' + target
+            del aliases[key]
+        else:
+            links[key] = target
+    return links
+
+
 def protect_retired_sources(db, records, matches, held, aliases, data_by_key, owned):
     # Desktop Trash can contain the predecessor of an active record with another
     # source key. Preserve the already selected NAS survivor and its children.
@@ -763,7 +782,7 @@ def same_standalone_storage(db, key, existing, incoming, file, stored_owner, tra
             or bool(incoming.get('url')) and existing.get('url') == incoming['url'])
 
 
-def materialize(src, dst, records, collections, scope, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, redirects, owners, library, attachments):
+def materialize(src, dst, records, collections, scope, owned, data_by_key, report, matches, mode, reviewed, enrich, held, file_aliases, linked_aliases, redirects, owners, library, attachments):
     known_files = dict(dst.execute('SELECT id,item_id FROM attachments'))
     seen_before = {r[0] for r in dst.execute('SELECT id FROM zotero_directory_seen')}
     embedded = migrate_embedded(dst, {k: v for k, v in data_by_key.items() if k not in held} if held else data_by_key, owned)
@@ -804,6 +823,8 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
             shared_key = file_aliases[key]
             if shared_key in records:
                 save(shared_key)
+            if key in linked_aliases:
+                duplicates.remember_file(dst, key, shared_key, data_by_key[key], redirects=redirects, owners=owners)
             return
         if key in matches:
             match = matches[key]
@@ -815,8 +836,9 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
             changes[key] = duplicates.apply_match(dst, original, match, mode, allowed, enrich)
             return
         parent = original.get('parentItem')
-        redirected_annotation = original['itemType'] == 'annotation' and parent in file_aliases
-        if redirected_annotation:
+        redirected_child = ((original['itemType'] == 'annotation' and parent in file_aliases)
+                            or (original['itemType'] == 'note' and parent in linked_aliases))
+        if redirected_child:
             parent = original['parentItem'] = file_aliases[parent]
         if parent in matches:
             parent = original['parentItem'] = matches[parent]['target']
@@ -837,7 +859,7 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
                 raise Problem('verification', 'A NAS item already uses source key ' + key + '.')
             duplicates.recover_note_accounts(dst, key, source_note, existing.get('note'), owners, redirects)
             changed = duplicates.rewrite_stored_note(dst, existing, redirects, key)
-            if redirected_annotation and existing.get('itemType') == 'annotation' and existing.get('parentItem') == records[key]['parent']:
+            if redirected_child and existing.get('itemType') == original['itemType'] and existing.get('parentItem') == records[key]['parent']:
                 existing['parentItem'] = parent
                 changed = True
             if changed:
@@ -869,7 +891,7 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
             return
         if (
             key in deleted
-            or (('item', key) in owned and not redirected_annotation)
+            or (('item', key) in owned and not redirected_child)
             or parent_removed
             or (('attachment', key) in owned and key not in known_files)
             or (
@@ -890,7 +912,7 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
         if parent in matched_parents:
             matched_parents.add(key)
         value = embedded.get(key, original)
-        if redirected_annotation:
+        if redirected_child:
             value['parentItem'] = parent
         if key in embedded:
             duplicates.recover_note_accounts(dst, key, source_note, value.get('note'), owners, redirects)
@@ -1568,6 +1590,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                         if check['sourceSHA256'] != check['destinationSHA256']:
                             held[key] = 'Annotation held because the Desktop and NAS documents have different contents'
                 owned = set(dst.execute('SELECT kind,id FROM zotero_imported'))
+                linked_aliases = verified_link_aliases(dst, file_aliases, data_by_key, held)
                 held = protect_retired_sources(dst, records, matches, held, file_aliases, data_by_key, owned)
                 if enabled is not False:
                     candidates = {k: v for k, v in available.items() if k not in held}
@@ -1576,7 +1599,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 redirects = index.redirects(matches, file_aliases, owners)
                 available_collections, managed_collections, created_collections = imported_collections(dst, collections, owned, report, scope)
                 inserted, preserved_deletes = materialize(
-                    src, dst, records, available_collections, scope, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, redirects, owners, library, attachments
+                    src, dst, records, available_collections, scope, owned, data_by_key, report, matches, duplicate_mode, reviewed, enrich, held, file_aliases, linked_aliases, redirects, owners, library, attachments
                 )
                 assemble_files(
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,

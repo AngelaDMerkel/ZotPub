@@ -302,7 +302,6 @@ function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, n
 
 function mergeAttachmentMetadata(db: DatabaseSync, copies: (Source & { hasItem: boolean })[], now: string, links: NoteLinks) {
   const [keep, ...others] = copies;
-  for (const copy of copies) promoteChildren(db, copy, keep.key);
   Object.assign(keep.data, combineTagsAndRelations(db, copies));
   const notes: string[] = [], flags: (boolean | null)[] = [];
   const seen = new Set<string>();
@@ -351,6 +350,7 @@ function mergeAttachmentCopies(
   now: string, links: NoteLinks,
 ) {
   const copies = attachmentCopies(db, files, now);
+  for (const copy of copies) promoteChildren(db, copy, copies[0].key);
   const ids = mergeAttachmentMetadata(db, copies, now, links);
   const keep = copies[0];
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_zip_formats'").get()) {
@@ -426,6 +426,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     for (const group of linked) {
       const copies = group.map(({ id, data, updated }) => ({ key: id, data, updated, hasItem: true }));
       const keys = group.map(link => link.id);
+      for (const copy of copies) promoteChildren(db, copy, keys[0]);
       mergeConnectorItems(db, keys, keys[0]);
       mergeMemberships(db, keys.slice(1), keys[0]);
       const retiredLinks = mergeAttachmentMetadata(db, copies, now, links);
