@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, hasPendingFileWrites } from './managed-files.ts';
 import { isSource } from './duplicate-matching.ts';
 import { libraryTransaction, RequestError } from './library.ts';
-import { itemWrite, writeItemRecord } from './library-writer.ts';
+import { itemWrite, WriteError, writeItemRecord } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
 import { retireLegacyWrapper } from './item-merge.ts';
 
@@ -34,10 +34,11 @@ export function moveWrappedFile(db:DatabaseSync,index:Index,wrapper:string,paylo
   const file = index.items.get(payload)!;
   const raw = db.prepare('SELECT data,updated FROM items WHERE id=?').get(wrapper)!;
   const source = {key:wrapper, data:JSON.parse(String(raw.data)),updated:String(raw.updated)};
+  const dateAdded = file.data.dateAdded || source.data.dateAdded || source.updated;
   if (!db.prepare('SELECT 1 FROM items WHERE id=?').get(payload)) {
-    writeItemRecord(db,payload,{...file.data,parentItem:parent,collections:[]},file.updated,true);
+    writeItemRecord(db,payload,{...file.data,parentItem:parent,dateAdded,collections:[]},file.updated,true);
   }
-  itemWrite(db,payload,{parentItem:parent,collections:[]},false,file.data);
+  itemWrite(db,payload,{parentItem:parent,dateAdded,collections:[]},false,file.data);
   retireLegacyWrapper(db,source,payload,parent);
   // Keep the historical key addressable on the NAS. Desktop already exported
   // this pair as one payload; retain that alias after the physical owner moves.
@@ -62,7 +63,7 @@ export function repairParentedWrappers(db:DatabaseSync,root:string) {
         if (file) moveWrappedFile(db,index,key,file,parent.key,root);
       });
     } catch (error) {
-      if (!(error instanceof RequestError)) throw error;
+      if (!(error instanceof RequestError || error instanceof WriteError)) throw error;
       console.warn('Deferred legacy attachment migration', row.id, error.message);
     }
   }
