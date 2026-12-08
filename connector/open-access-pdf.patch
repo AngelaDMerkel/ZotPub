@@ -1,8 +1,8 @@
 diff --git a/src/browserExt/background.js b/src/browserExt/background.js
-index 08232d0..54f78a6 100644
+index 08232d0..64b5f98 100644
 --- a/src/browserExt/background.js
 +++ b/src/browserExt/background.js
-@@ -274,6 +274,17 @@ Zotero.Connector_Browser = new function() {
+@@ -274,13 +274,26 @@ Zotero.Connector_Browser = new function() {
  		Zotero.Connector_Browser._updateExtensionUI(tab);
  	}
  
@@ -14,20 +14,52 @@ index 08232d0..54f78a6 100644
 +		const frames = await browser.webNavigation.getAllFrames({tabId: tab.id});
 +		if (!frames?.some(frame => frame.frameId === frameId && frame.url === pageURL)) return [];
 +		return frames.filter(frame => frame.parentFrameId === frameId
-+			&& observed[frame.frameId] === frame.url.split('#')[0]);
++			&& observed[frame.frameId]?.url === frame.url.split('#')[0])
++			.map(frame => ({frameId: frame.frameId, url: frame.url, sourceURL: observed[frame.frameId].sourceURL}));
 +	};
 +
  	/**
  	 * If there's a frame with a PDF mimeType this gets invoked
  	 * @param frameURL
-@@ -281,6 +292,7 @@ Zotero.Connector_Browser = new function() {
+ 	 * @param tabId
  	 */
- 	this.onPDFFrame = function(frameURL, frameId, tabId) {
+-	this.onPDFFrame = function(frameURL, frameId, tabId) {
++	this.onPDFFrame = function(frameURL, frameId, tabId, sourceURL = frameURL) {
  		let tabInfo = this.getTabInfo(tabId);
-+		(tabInfo.pdfFrames ||= {})[frameId] = frameURL.split('#')[0];
++		(tabInfo.pdfFrames ||= {})[frameId] = {url: frameURL.split('#')[0], sourceURL: sourceURL.split('#')[0]};
  		if (tabInfo.translators && tabInfo.translators.length) {
  			return;
  		}
+diff --git a/src/browserExt/webRequestIntercept.js b/src/browserExt/webRequestIntercept.js
+index 92db620..b09c6be 100644
+--- a/src/browserExt/webRequestIntercept.js
++++ b/src/browserExt/webRequestIntercept.js
+@@ -62,6 +62,7 @@ Zotero.WebRequestIntercept = {
+ 	},
+ 
+ 	storeRequestHeaders: function(details, meta) {
++		if (details.type === 'sub_frame') meta.frameSourceURL ??= details.url;
+ 		meta.requestHeadersObject = details.requestHeadersObject;
+     },
+ 
+@@ -74,7 +75,7 @@ Zotero.WebRequestIntercept = {
+ 		meta.redirectUrl = details.redirectUrl;
+ 	},
+ 
+-	offerSavingPDFInFrame: function(details) {
++	offerSavingPDFInFrame: function(details, meta) {
+ 		if (details.frameId === 0) return;
+ 		if (!details.responseHeadersObject['content-type']) return;
+ 		const contentType = details.responseHeadersObject['content-type'].split(';')[0];
+@@ -82,7 +83,7 @@ Zotero.WebRequestIntercept = {
+ 		// If no translators are found for the top frame or the first child frame, and some frame
+ 		// contains a pdf, saving that PDF will be offered.
+ 		if (contentType == 'application/pdf') {
+-			setTimeout(() => Zotero.Connector_Browser.onPDFFrame(details.url, details.frameId, details.tabId));
++			setTimeout(() => Zotero.Connector_Browser.onPDFFrame(details.url, details.frameId, details.tabId, meta.frameSourceURL));
+ 		}
+ 	},
+ 	
 diff --git a/src/common/messages.js b/src/common/messages.js
 index 3141095..de01080 100644
 --- a/src/common/messages.js
@@ -41,23 +73,28 @@ index 3141095..de01080 100644
  		refreshLibraryOrigin: true,
  		onSelect: true,
 diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
-index ef06f87..3c842d3 100644
+index ef06f87..b99b174 100644
 --- a/src/common/inject/pageSaving.js
 +++ b/src/common/inject/pageSaving.js
-@@ -359,7 +359,7 @@ let PageSaving = {
+@@ -359,11 +359,11 @@ let PageSaving = {
  
  			if (this.sessionDetails.saveOptions?.fallbackOnFailure && document.location.href === data.url
  					&& await Zotero.Connector.getPref('downloadAssociatedFiles')) {
 -				const urls = Zotero.PagePDF.findURLs(document);
-+				const urls = await Zotero.PagePDF.pageURLs(document);
++				const urls = await Zotero.PagePDF.pageURLs(document, data.url);
  				if (urls.length && (await Zotero.Connector.callMethod('getSelectedCollection', { sessionID })).filesEditable) {
  					// saveSnapshot uses the page URL as the parent ID. The progress window uses 1.
  					await Zotero.PagePDF.save(urls, { id: data.url, attachments: [], pagePDFID: 'page-pdf' }, sessionID,
+-						(file, progress) => this._onAttachmentProgress({ ...file, parentItem: 1 }, progress));
++						(file, progress) => this._onAttachmentProgress({ ...file, parentItem: 1 }, progress), data.url);
+ 				}
+ 			}
+ 
 diff --git a/src/common/itemSaver.js b/src/common/itemSaver.js
-index b4c0c10..9da6e19 100644
+index b4c0c10..a5f4e95 100644
 --- a/src/common/itemSaver.js
 +++ b/src/common/itemSaver.js
-@@ -227,17 +227,23 @@ ItemSaver.prototype = {
+@@ -227,17 +227,26 @@ ItemSaver.prototype = {
  	},
  	
  	async _saveAttachmentsToZotero(attachmentCallback) {
@@ -65,12 +102,15 @@ index b4c0c10..9da6e19 100644
 +		const downloadFiles = await Zotero.Connector.getPref('downloadAssociatedFiles');
  		for (let item of this._items) {
 -			item.hasPrimaryAttachment = false;
-+			const primary = Zotero.PagePDF.primary(item);
 +			const usePage = downloadFiles && this._items.length === 1 && this._itemType !== 'multiple'
 +				&& this._baseURI === document.location.href && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType);
-+			item.hasPrimaryAttachment = downloadFiles && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType)
++			const urls = usePage ? await Zotero.PagePDF.pageURLs(document, this._baseURI) : [];
++			const primary = Zotero.PagePDF.primary(item, urls, this._baseURI);
++			const resolved = downloadFiles && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType)
 +				&& !!(item.DOI || /^DOI:\s*\S+/im.test(item.extra || ''))
 +				&& await this.saveAttachmentFromResolver(item, primary, attachmentCallback);
++			if (resolved === 'itemChanged') continue;
++			item.hasPrimaryAttachment = resolved;
  			for (let attachment of item.attachments) {
  				if (attachment.snapshot === false) {
  					attachmentCallback(attachment, 100);
@@ -84,7 +124,7 @@ index b4c0c10..9da6e19 100644
  				try {
  					Zotero.debug(`ItemSaver.saveAttachmentsToZotero: Saving attachment ${attachment.url} of mimeType ${attachment.mimeType}`);
  					if (PRIMARY_ATTACHMENT_TYPES.has(attachment.mimeType)) {
-@@ -248,14 +254,14 @@ ItemSaver.prototype = {
+@@ -248,14 +257,14 @@ ItemSaver.prototype = {
  					// fetch the attachment in the content script
  					await ItemSaver.fetchAttachmentSafari(attachment);
  					await Zotero.ItemSaver.saveAttachmentToZotero(attachment, this._sessionID)
@@ -101,7 +141,7 @@ index b4c0c10..9da6e19 100644
  						attachmentCallback(attachment, 0);
  					}
  					else {
-@@ -265,67 +271,34 @@ ItemSaver.prototype = {
+@@ -265,67 +274,39 @@ ItemSaver.prototype = {
  					}
  				}
  			}
@@ -114,8 +154,8 @@ index b4c0c10..9da6e19 100644
 -				}
 -				await this.saveAttachmentFromResolver(item, attachmentCallback);
 +			if (usePage && !item.hasPrimaryAttachment) {
-+				const saved = await Zotero.PagePDF.save(await Zotero.PagePDF.pageURLs(document),
-+					item, this._sessionID, attachmentCallback, primary);
++				const candidates = urls.length ? urls : await Zotero.PagePDF.pageURLs(document, this._baseURI);
++				const saved = await Zotero.PagePDF.save(candidates, item, this._sessionID, attachmentCallback, this._baseURI, primary);
 +				if (!saved && primary) attachmentCallback(primary, false, 'PDF download failed');
  			}
  		}
@@ -176,7 +216,11 @@ index b4c0c10..9da6e19 100644
 -			if (attachment) {
 -				attachmentCallback(attachment, false, e);
 -				Zotero.logError(e);
--			}
++			if (e.value?.error === 'RESOLVER_ITEM_CHANGED') {
++				attachmentCallback(attachment || {id: 'page-pdf-' + item.id, parentItem: item.id,
++					title: 'Full Text PDF', mimeType: 'application/pdf'}, false, e);
++				return 'itemChanged';
+ 			}
 +			Zotero.debug('Open-access PDF unavailable: ' + e);
 +			return false;
  		}

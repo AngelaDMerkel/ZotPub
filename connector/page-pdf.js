@@ -1,16 +1,16 @@
 // Runs in the article's content script, where publisher links and open shadow roots are available.
 Zotero.PagePDF = {
-	async pageURLs(doc) {
-		const frames = await Zotero.Connector_Browser.getPDFChildFrames(doc.location.href).catch(() => []);
-		return this.findURLs(doc, frames.map(frame => frame.url.split('#')[0]));
+	async pageURLs(doc, sourcePage) {
+		if (doc.location.href !== sourcePage) return [];
+		const frames = await Zotero.Connector_Browser.getPDFChildFrames(sourcePage).catch(() => []);
+		return doc.location.href === sourcePage ? this.findURLs(doc, frames) : [];
 	},
 
-	findURLs(doc, frameURLs = []) {
+	findURLs(doc, frames = []) {
 		const metadata = new Set();
 		const alternates = new Set();
 		const downloads = new Set();
 		const embedded = new Set();
-		const observed = new Set(frameURLs);
 		function add(group, value) {
 			if (!value?.trim()) return;
 			try {
@@ -42,7 +42,11 @@ Zotero.PagePDF = {
 					try {
 						const url = new URL(src, doc.baseURI);
 						url.hash = '';
-						if (observed.has(url.href) || /\.pdf$/i.test(url.pathname)
+						const observed = frames.filter(frame => frame.sourceURL === url.href);
+						if (observed.length) {
+							for (const frame of observed) add(embedded, frame.url);
+						}
+						else if (/\.pdf$/i.test(url.pathname)
 								|| el.getAttribute('type')?.toLowerCase() === 'application/pdf') add(embedded, url.href);
 					}
 					catch {} // The viewer can have a non-URL source.
@@ -71,17 +75,24 @@ Zotero.PagePDF = {
 
 	// Only substitute an identifiable article PDF. Independently named files and
 	// supporting materials must still travel through the normal attachment loop.
-	primary(item) {
+	primary(item, urls = [], baseURI) {
 		const resolved = item.attachments.find(a => a.isOpenAccess && a.isPrimary);
 		if (resolved) return resolved;
 		const pdfs = item.attachments.filter(a => a.mimeType?.toLowerCase() === 'application/pdf'
 			&& a.snapshot !== false && !/\b(?:suppl?\.?|supplement\w*|supporting|appendix|appendices|dataset)\b/i.test(a.title || ''));
+		// The page can identify its article file even when the translator uses a custom title.
+		const advertised = pdfs.filter(a => {
+			try { return urls.includes(new URL(a.url, baseURI).href.split('#')[0]); }
+			catch { return false; }
+		});
+		if (advertised.length === 1) return advertised[0];
 		const primary = pdfs.filter(a => a.title === item.title || /\bfull[- ]?text(?: pdf)?$/i.test(a.title)
-			|| /^(?:(?:article|publisher|accepted manuscript|published version)\s*)?pdf$|^(?:accepted manuscript|published version|application\/pdf attachment)$/i.test(a.title));
+			|| /^(?:(?:article|publisher|preprint|accepted manuscript|published version)\s*)?pdf$|^(?:pdf version|accepted manuscript|published version|application\/pdf attachment)$/i.test(a.title));
 		return primary.length === 1 ? primary[0] : undefined;
 	},
 
-	async save(urls, item, sessionID, progress, previous = this.primary(item)) {
+	async save(urls, item, sessionID, progress, sourcePage, previous = this.primary(item)) {
+		if (location.href !== sourcePage) return false;
 		// A translator PDF that failed in the worker can still succeed in the publisher tab.
 		const alreadyTried = new Set(item.attachments.filter(a => a !== previous).map(a => a.url));
 		const candidates = urls.filter(url => !alreadyTried.has(url));
@@ -89,7 +100,7 @@ Zotero.PagePDF = {
 
 		const file = {
 			id: previous?.id || item.pagePDFID || ('page-pdf-' + item.id),
-			pagePDFSource: location.href, parentItem: item.id, title: 'Full Text PDF', mimeType: 'application/pdf',
+			pagePDFSource: sourcePage, parentItem: item.id, title: 'Full Text PDF', mimeType: 'application/pdf',
 			isPrimary: true,
 		};
 		let error;

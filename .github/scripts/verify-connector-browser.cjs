@@ -76,10 +76,12 @@ const site = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>${fallbackTitle}</title>
       <meta name="citation_journal_title" content="Field studies"><meta name="citation_title" content="${fallbackTitle}">
       <meta name="citation_pdf_url" content="/stale.pdf"><a href="${chapterDownload}">Download</a>`);
+  } else if (req.url === '/embedded-reader') {
+    res.writeHead(302, {Location:'http://localhost:' + site.address().port + chapterDownload}).end();
   } else if (req.url === '/embedded') {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>Embedded article PDF</title>
       <meta name="citation_journal_title" content="Field studies"><meta name="citation_title" content="Embedded article PDF">
-      <iframe src="http://localhost:${site.address().port}${chapterDownload}#view=FitH"></iframe>`);
+      <iframe src="/embedded-reader#view=FitH"></iframe>`);
   } else if (req.url === '/index') {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>Proceedings</title>
       <a href="/one.pdf">Download PDF</a><a href="/two.pdf">Download PDF</a>
