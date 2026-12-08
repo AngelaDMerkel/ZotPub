@@ -66,3 +66,28 @@ test('uses the reference landing page before an attachment source page, and skip
   assert.equal(articleURL('file:///notes.html', 'https://me:secret@publisher.example/article'),undefined);
 });
 
+
+test('an apply cannot use a stale PDF during an authorized file replacement', async t=>{
+  const {openLibrary} = await import('./library.ts');
+  const {webWrite} = await import('./web-write.ts');
+  const {previewPDFCitation,applyPDFCitation} = await import('./pdf-citation.ts');
+  const {mkdtempSync,rmSync,writeFileSync} = await import('node:fs');
+  const {join} = await import('node:path');
+  const {tmpdir} = await import('node:os');
+  const dataDir=mkdtempSync(join(tmpdir(),'citation-upload-')),db=openLibrary(dataDir);
+  t.after(()=>{db.close();rmSync(dataDir,{recursive:true,force:true});});
+  const records=[{key:'PARENT01',itemType:'journalArticle',title,url:'https://publisher.example/work'},
+    {key:'PDF00001',itemType:'attachment',parentItem:'PARENT01',title:'Original',contentType:'application/pdf',
+      filename:'source.pdf',linkMode:'imported_file'}];
+  const created=await webWrite(new Request('http://lib/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(records)}),db,dataDir);
+  assert.deepEqual((await created!.json()).failed,{});
+  db.prepare("INSERT INTO attachments VALUES('PDF00001','PARENT01','source.pdf','application/pdf','files/source.pdf')").run();
+  writeFileSync(join(dataDir,'files','source.pdf'),'An unreadable scan with a valid publisher page.');
+  t.mock.method(globalThis,'fetch',async ()=>Response.json([{itemType:'journalArticle',title,date:'2017'}]));
+  const library={db,dataDir} as import('./library-runtime.ts').LibraryRuntime;
+  const review=await previewPDFCitation(library,'PDF00001',new AbortController().signal);
+  assert.equal(review.options.date[0].value,'2017');
+  db.exec("CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER); INSERT INTO web_uploads VALUES('PDF00001','ready',unixepoch()+60)");
+  assert.throws(()=>applyPDFCitation(library,'PDF00001',review.token,['date']),/replacement PDF/);
+  assert.equal(db.prepare("SELECT data->>'$.date' AS date FROM items WHERE id='PARENT01'").get()!.date,null);
+});

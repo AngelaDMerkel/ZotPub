@@ -21,8 +21,12 @@ export function parentFieldOptions(sources, itemType, schema, work) {
         {...person, creatorType:person.creatorType === original.creators[0] || !target.creators.includes('contributor') ? target.creators[0] : 'contributor'}) : value;
       const choices = options[destination] ||= [];
       if (other && !choices.length) choices.push({value:null,source:'Keep empty',key:''});
-      if (!choices.some(choice => JSON.stringify(choice.value) === JSON.stringify(mapped))) {
-        choices.push({value:mapped, source:source.label, key:source.key, origin:source.origin, work:source.work});
+      const attribution = {label:source.label,key:source.key,origin:source.origin,work:source.work};
+      const matching = choices.find(choice => JSON.stringify(choice.value) === JSON.stringify(mapped));
+      if (!matching) {
+        choices.push({value:mapped,source:source.label,key:source.key,origin:source.origin,work:source.work,evidence:[attribution]});
+      } else if (!matching.evidence.some(entry=>entry.key === attribution.key && entry.label === attribution.label && entry.origin === attribution.origin)) {
+        matching.evidence.push(attribution);
       }
     }
   }

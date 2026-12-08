@@ -49,6 +49,9 @@ export function sameCitationWork(a: Data, b: Data) {
   const left = workIdentifiers(a), right = workIdentifiers(b);
   const shared = Object.keys(left).filter(k=>right[k]);
   if (shared.length) return shared.every(k=>left[k] === right[k]);
+  if (a.itemType && b.itemType && a.itemType !== b.itemType &&
+      ![a.itemType,b.itemType].some(type=>['document','webpage'].includes(type))) return false;
+  if (a.edition && b.edition && String(a.edition).trim() !== String(b.edition).trim()) return false;
   if (!matchesTitle(sourceTitle(a),sourceTitle(b))) return false;
   const people = surnames(a), peers = surnames(b);
   const overlap = people.some((name:string)=>peers.includes(name));
