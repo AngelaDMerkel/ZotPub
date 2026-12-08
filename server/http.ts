@@ -21,6 +21,7 @@ import { citationFileLimit, CitationTranslationError, translateCitationText } fr
 
 import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
+import { previewPDFCitation, applyPDFCitation } from './pdf-citation.ts';
 import { shell } from './web-shell.ts';
 import { groupLibraries } from './group-libraries.ts';
 import { libraryRuntime } from './library-runtime.ts';
@@ -187,7 +188,8 @@ const server = createServer(async (req, res) => {
           [group.id,{library:true,write:writable,files:group.permissions.filesRead}]))}});
     }
     const exportRequest = scopedPath === '/api/desktop-exports' || scopedPath.startsWith('/api/desktop-exports/');
-    const fileRequest = scopedPath.startsWith('/files/') || /\/items\/[^/]+\/file(?:\/|$)/.test(scopedPath);
+    const citationPDF = /^\/api\/items\/([\w-]+)\/pdf-citation$/.exec(scopedPath);
+    const fileRequest = (read && !!citationPDF) || scopedPath.startsWith('/files/') || /\/items\/[^/]+\/file(?:\/|$)/.test(scopedPath);
     const need = exportRequest ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
     const library = groupID ? await groups.require(groupID,need,res) : personal;
     const {db,dataDir,naming,events,desktopExports,zoteroSync} = library;
@@ -222,6 +224,20 @@ const server = createServer(async (req, res) => {
     if (path === '/api/desktop-exports' || path.startsWith('/api/desktop-exports/')) {
       await desktopExports.handle(req, res, groupID ? url.pathname : path);
       return;
+    }
+    if (citationPDF) {
+      if (method === 'GET') {
+        const client = new AbortController();
+        res.once('close', () => client.abort());
+        res.setHeader('Cache-Control','no-store');
+        return json(res,200,await previewPDFCitation(library,citationPDF[1],client.signal));
+      }
+      if (method !== 'POST') throw new RequestError(405,'Use GET or POST.');
+      const body = await readJsonObject(req,8192);
+      if (groupID) await groups.require(groupID,'write');
+      const version = applyPDFCitation(library,citationPDF[1],body.token,body.fields);
+      await naming.flush();
+      return json(res,200,{version});
     }
     if (path === '/api/settings/rename-source-files') {
       if (method === 'GET') return json(res, 200, { enabled: naming.enabled() });
