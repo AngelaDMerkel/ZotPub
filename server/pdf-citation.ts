@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { archivedMemberReader } from './archived-member.ts';
 import { openPrimary } from './attachment-download.ts';
+import { articleIdentifier } from './article-identifier.ts';
 import { translateCitationText, CitationTranslationError } from './citation-translation.ts';
 import { bookISBN, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
 import { libraryTransaction, RequestError } from './library.ts';
@@ -68,7 +69,15 @@ export async function translatedRecord(value: string | undefined, operation: 'se
   if (!value) return;
   try {
     const results = await translateCitationText(value, signal, operation);
-    if (results.length === 1) return results[0];
+    // Zotero returns an API record for each child note or attachment too.
+    const works = results.filter(isSource);
+    if (works.length !== 1 || !results.every(r=>r === works[0] || ['note','attachment','annotation'].includes(String(r.itemType)))) return;
+    const work = works[0];
+    if (operation === 'web' && work.itemType === 'webpage') {
+      const title = String(work.title || '').trim().toLowerCase();
+      if (!title || title === new URL(value).hostname.toLowerCase() || /^(?:redirecting|just a moment|checking your browser)[. …]*$/.test(title)) return;
+    }
+    return work;
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof CitationTranslationError)) throw error;
@@ -78,7 +87,7 @@ export async function translatedRecord(value: string | undefined, operation: 'se
 export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal) {
   const title = String(sourceTitle(source) || '');
   const {fd,stored,path,item} = openPrimary(library,key);
-  const pageURL = articleURL(source.url, item.data.url);
+  const pages = [source.url, item.data.url].map(u=>articleURL(u)).filter((u): u is string=>!!u);
   let evidence: Evidence;
   let readError: RequestError | undefined;
   const stamp = fileStamp(fstatSync(fd,{bigint:true}));
@@ -95,25 +104,72 @@ export async function pdfEvidence(library: LibraryRuntime, key: string, source: 
     readError = error;
     evidence = {fields:{}, identifiers:{}, text:'', structuredDOI:false};
   } finally { closeSync(fd); }
-  const doi = normalizedDOI(source.DOI) || normalizedDOI(evidence.fields.DOI);
-  const lookup = doi || evidence.identifiers.arXiv && 'arXiv:' + evidence.identifiers.arXiv ||
-    evidence.identifiers.PMID && 'PMID:' + evidence.identifiers.PMID ||
-    bookISBN({itemType:source.itemType || 'book', ISBN:evidence.identifiers.ISBN});
-  const [identifierRecord, pageRecord] = await Promise.all([
-    translatedRecord(lookup, 'search', signal),
-    translatedRecord(pageURL, 'web', signal),
-  ]);
+  const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title);
   if (currentStamp(path) !== stamp) changed();
-  const verifiedIdentifier = !doi || normalizedDOI(identifierRecord?.DOI) === doi ? identifierRecord : undefined;
-  return {evidence, verifiedIdentifier, pageRecord, stamp, readError, pageURL, lookup};
+  return {evidence, ...records, stamp, readError};
+}
+
+export async function lookupCitationRecords(source:Data, evidence:Evidence, pages:string[], signal:AbortSignal, attachmentTitle?:string) {
+  const urls = [...new Set(pages)];
+  const doi = normalizedDOI(evidence.fields.DOI);
+  const pmid = String(source.PMID || ''), pmcid = String(source.PMCID || '').toUpperCase();
+  const candidates = [...new Set([
+    normalizedDOI(source.DOI), /^[1-9]\d{0,8}$/.test(pmid) && 'PMID:' + pmid,
+    /^PMC[1-9]\d*$/.test(pmcid) && 'PMCID:' + pmcid,
+    bookISBN(source), evidence.structuredDOI && doi, ...urls.map(articleIdentifier), doi,
+    evidence.identifiers.arXiv && 'arXiv:' + evidence.identifiers.arXiv,
+    evidence.identifiers.PMID && 'PMID:' + evidence.identifiers.PMID,
+    bookISBN({itemType:source.itemType || 'book', ISBN:evidence.identifiers.ISBN}),
+  ].filter(Boolean))] as string[];
+  const until = AbortSignal.timeout(30000);
+  const bounded = AbortSignal.any([signal,until]);
+  async function retrieve(id: string | undefined, op: 'web' | 'search') {
+    try { return await translatedRecord(id,op,bounded); }
+    catch (error) { signal.throwIfAborted(); if (!until.aborted) throw error; }
+  }
+  const parent = source.itemType ? source : undefined;
+  async function search() {
+    let first;
+    for (const lookup of candidates) {
+      if (until.aborted) break;
+      const record = await retrieve(lookup,'search');
+      if (!record) continue;
+      const requestedDOI = normalizedDOI(lookup);
+      if (requestedDOI && normalizedDOI(record.DOI) !== requestedDOI) continue;
+      if (lookup.startsWith('PMID:') && String(record.PMID) !== lookup.slice(5)) continue;
+      if (lookup.startsWith('PMCID:') && record.PMCID !== lookup.slice(6)) continue;
+      const lookupURL = urls.find(url => articleIdentifier(url) === lookup);
+      const found = {verifiedIdentifier:record, lookup, lookupURL};
+      first ??= found;
+      if (citationSources(parent,evidence,record,undefined,'',urls[0],lookup,attachmentTitle,lookupURL)
+        .sources.some(s=>s.label === 'Identifier lookup')) return found;
+    }
+    return first;
+  }
+  async function webpage() {
+    let first;
+    for (const url of urls) {
+      if (until.aborted) break;
+      const record = await retrieve(url,'web');
+      if (!record) continue;
+      const found = {pageRecord:record,pageURL:url};
+      first ??= found;
+      if (citationSources(parent,evidence,undefined,record,'',url,undefined,attachmentTitle)
+        .sources.some(s=>s.label === 'Publisher page')) return found;
+    }
+    return first;
+  }
+  const [found, page] = await Promise.all([search(),webpage()]);
+  return {verifiedIdentifier:found?.verifiedIdentifier, lookup:found?.lookup, lookupURL:found?.lookupURL,
+    pageRecord:page?.pageRecord, pageURL:page?.pageURL || urls[0]};
 }
 
 export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal) {
   const {child,parent} = state(library,key), title = String(sourceTitle(parent.data) || '');
-  const {evidence, verifiedIdentifier, pageRecord, stamp, readError, pageURL, lookup} = await pdfEvidence(library,key,parent.data,signal);
+  const {evidence, verifiedIdentifier, pageRecord, stamp, readError, pageURL, lookup, lookupURL} = await pdfEvidence(library,key,parent.data,signal);
   const live = state(library,key);
   if (live.child.version !== child.version || live.parent.key !== parent.key || live.parent.version !== parent.version) changed();
-  const {sources} = citationSources(parent.data,evidence,verifiedIdentifier,pageRecord,key,pageURL,lookup);
+  const {sources} = citationSources(parent.data,evidence,verifiedIdentifier,pageRecord,key,pageURL,lookup,undefined,lookupURL);
   const options = evidenceOptions(sources);
   const fields = Object.fromEntries(Object.entries(options).filter(([,values])=>values.length===1).map(([field,values])=>[field,values[0].value]));
   if (readError && !Object.keys(options).length) throw readError;

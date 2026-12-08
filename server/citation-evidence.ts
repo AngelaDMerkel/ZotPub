@@ -1,14 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import { bookISBN, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
+import { articleIdentifier } from './article-identifier.ts';
 import { schema } from './web-schema.ts';
 
 type Data = Record<string, any>;
-export type Evidence = {titles?: {source:string; value:string}[]; fields:Data; text:string;
+export type Evidence = {headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
   structuredDOI:boolean; identifiers:Record<string,string>};
 export type CitationSource = {key:string; label:string; origin?:string; itemType:string; fields:Data; work?:string};
 export type CitationOption = {value:unknown; sources:{label:string;key:string;origin?:string}[]};
 const empty = (v: unknown) => v == null || typeof v === 'string' && !v.trim() || Array.isArray(v) && !v.length;
-const fold = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+const fold = (s: string) => s.replace(/<\/?(?:em|strong|i|b|sup|sub)\s*>/gi,'').replace(/&amp;/gi,'&').replace(/&nbsp;/gi,' ').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 
 export function matchesTitle(a: unknown, b: unknown) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -67,9 +68,11 @@ export function availableCitationFields(parent: Data, source: Data) {
   for (const native of spec.fields) {
     if (localOnly.has(native)) continue;
     const base = spec.baseFields?.[native] || native;
+    const donor = schema.itemTypes[source.itemType];
+    const alias = donor?.fields.find(field => donor.baseFields?.[field] === base);
     const title = native === (spec.titleField || 'title');
     if (!title && (!empty(parent[native]) || !empty(parent[base]))) continue;
-    const value = !empty(source[native]) ? source[native] : source[title ? 'title' : base];
+    const value = !empty(source[native]) ? source[native] : source[title ? 'title' : base] || (alias && source[alias]);
     if ((typeof value === 'string' || typeof value === 'number') && String(value).trim() && String(value).length <= 32768) {
       fields[native] = String(value).trim();
     }
@@ -83,7 +86,7 @@ export function availableCitationFields(parent: Data, source: Data) {
 // Both dialogs use this matcher. Match PDF metadata and each external record
 // independently; matching a publisher page never authenticates a different PDF.
 export function citationSources(parent: Data | undefined, evidence: Evidence, identifier: Data | undefined,
-  page: Data | undefined, key: string, pageURL?: string, lookup?: string, attachmentTitle?: string) {
+  page: Data | undefined, key: string, pageURL?: string, lookup?: string, attachmentTitle?: string, lookupURL?:string) {
   const local = {...evidence.fields};
   if (!evidence.structuredDOI) delete local.DOI;
   if (Array.isArray(local.authors)) local.creators = local.authors.map((name:string)=>{
@@ -92,18 +95,29 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
       {creatorType:'author',lastName:name.slice(0,comma).trim(),firstName:name.slice(comma+1).trim()};
   });
   const hasParentIdentity = parent && (sourceTitle(parent) || Object.keys(workIdentifiers(parent)).length);
+  const lookupFromPage = !!lookup && articleIdentifier(lookupURL || pageURL) === lookup;
   const records: {record:Data;label:string;origin?:string}[] = [];
   for (const [record,label,origin] of [[page,'Publisher page',pageURL],[identifier,'Identifier lookup',lookup]] as const) {
-    if (!record || !isSource(record) || parent && record.itemType !== parent.itemType) continue;
+    if (!record || !isSource(record)) continue;
+    // Older Zotero releases saved SSRN working papers as reports. A verified
+    // SSRN work can fill that existing type while new parents use the current type.
+    const doi = normalizedDOI(record.DOI);
+    const legacyReport = parent?.itemType === 'report' && record.itemType === 'preprint' &&
+      doi.startsWith('10.2139/ssrn.') && (normalizedDOI(parent.DOI) === doi || articleIdentifier(pageURL) === doi);
+    if (parent && record.itemType !== parent.itemType && !legacyReport) continue;
+    if (record === identifier && bookISBN({itemType:'book',ISBN:lookup}) && parent && sourceTitle(parent) &&
+        !matchesTitle(sourceTitle(parent),sourceTitle(record))) continue;
     const fileMatch = sameCitationWork({...local,itemType:record.itemType},record);
     if (conflictingWorkIDs({...local,itemType:record.itemType},record) &&
         (!hasParentIdentity || sameCitationWork(parent!,{...local,itemType:record.itemType}))) continue;
-    const pageOnly = record === page && !sourceTitle(local) && !evidence.structuredDOI &&
+    const pageOnly = (record === page || record === identifier && lookupFromPage) && !sourceTitle(local) && !evidence.structuredDOI &&
       (record.itemType !== 'webpage' || matchesTitle(record.title,attachmentTitle));
     if (hasParentIdentity) {
-      if (!sameCitationWork(parent!,record)) continue;
+      if (!sameCitationWork(legacyReport ? {...parent,itemType:record.itemType} : parent!,record)) continue;
       // A parent DOI lookup alone is not evidence from the selected document.
-      if (record === identifier && !fileMatch && !sameCitationWork(parent!,local) && !records.length) continue;
+      const confirmedHeading = record === identifier && !!doi && doi === normalizedDOI(parent!.DOI) && matchesTitle(sourceTitle(parent!),sourceTitle(record)) &&
+        evidence.headings?.some(heading=>fold(heading) === fold(String(sourceTitle(record) || '')));
+      if (record === identifier && !confirmedHeading && !lookupFromPage && !fileMatch && !sameCitationWork(parent!,local) && !records.length) continue;
     } else if (!fileMatch && !pageOnly) continue;
     records.push({record,label,origin});
   }

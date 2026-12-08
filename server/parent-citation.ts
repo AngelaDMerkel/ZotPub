@@ -7,7 +7,7 @@ import type { LibraryRuntime } from './library-runtime.ts';
 import { itemWrite, transferPendingMemberships, WriteError, writeItemRecord } from './library-writer.ts';
 import { currentStamp, existingManagedFile, hasPendingFileWrites } from './managed-files.ts';
 import { parentFieldOptions } from './parent-citation-fields.js';
-import { articleURL, isStoredPDF, pdfEvidence, translatedRecord } from './pdf-citation.ts';
+import { articleURL, isStoredPDF, pdfEvidence, lookupCitationRecords } from './pdf-citation.ts';
 import { citationSources, sameCitationWork, conflictingWorkIDs, workIdentifiers, type CitationSource, type Evidence } from './citation-evidence.ts';
 import { moveWrappedFile, wrappedFile } from './legacy-parent-files.ts';
 import { currentIndex } from './web-read.ts';
@@ -61,10 +61,9 @@ async function sourceMetadata(library: LibraryRuntime, member: Member, signal: A
     ? await pdfEvidence(library,key,{url},signal) : undefined;
   if (document) member.file = {key,version:file.version,stamp:document.stamp};
   const evidence = document?.evidence || emptyEvidence;
-  const retrieved = document?.verifiedIdentifier;
-  const page = document ? document.pageRecord : await translatedRecord(url,'web',signal);
-
-  const {sources,itemType,identity} = citationSources(undefined,evidence,retrieved,page,key,url,document?.lookup,child.data.title);
+  const {verifiedIdentifier, pageRecord, lookup, lookupURL, pageURL} = document ||
+    await lookupCitationRecords({},evidence,url ? [url] : [],signal,child.data.title);
+  const {sources,itemType,identity} = citationSources(undefined,evidence,verifiedIdentifier,pageRecord,key,pageURL,lookup,child.data.title,lookupURL);
   const attachmentTitle = String(child.data.title || '').trim();
   const filename = String(child.data.filename || '');
   const useFilename = filename && (!attachmentTitle || attachmentTitle === filename || /^(?:full text )?pdf$/i.test(attachmentTitle));
