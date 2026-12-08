@@ -1,0 +1,219 @@
+diff --git a/src/browserExt/background.js b/src/browserExt/background.js
+index 08232d0..54f78a6 100644
+--- a/src/browserExt/background.js
++++ b/src/browserExt/background.js
+@@ -274,6 +274,17 @@ Zotero.Connector_Browser = new function() {
+ 		Zotero.Connector_Browser._updateExtensionUI(tab);
+ 	}
+ 
++	// Match PDF response headers to the caller's current child frames, even when
++	// the DOI translator won toolbar detection. Tab navigation resets tabInfo.
++	this.getPDFChildFrames = async function(pageURL, tab, frameId) {
++		const observed = this.getTabInfo(tab.id).pdfFrames;
++		if (!observed) return [];
++		const frames = await browser.webNavigation.getAllFrames({tabId: tab.id});
++		if (!frames?.some(frame => frame.frameId === frameId && frame.url === pageURL)) return [];
++		return frames.filter(frame => frame.parentFrameId === frameId
++			&& observed[frame.frameId] === frame.url.split('#')[0]);
++	};
++
+ 	/**
+ 	 * If there's a frame with a PDF mimeType this gets invoked
+ 	 * @param frameURL
+@@ -281,6 +292,7 @@ Zotero.Connector_Browser = new function() {
+ 	 */
+ 	this.onPDFFrame = function(frameURL, frameId, tabId) {
+ 		let tabInfo = this.getTabInfo(tabId);
++		(tabInfo.pdfFrames ||= {})[frameId] = frameURL.split('#')[0];
+ 		if (tabInfo.translators && tabInfo.translators.length) {
+ 			return;
+ 		}
+diff --git a/src/common/messages.js b/src/common/messages.js
+index 3141095..de01080 100644
+--- a/src/common/messages.js
++++ b/src/common/messages.js
+@@ -173,6 +173,7 @@ var MESSAGES = {
+ 		hasPermission: true,
+ 	},
+ 	Connector_Browser: {
++		getPDFChildFrames: true,
+ 		isLibraryTab: true,
+ 		refreshLibraryOrigin: true,
+ 		onSelect: true,
+diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
+index ef06f87..3c842d3 100644
+--- a/src/common/inject/pageSaving.js
++++ b/src/common/inject/pageSaving.js
+@@ -359,7 +359,7 @@ let PageSaving = {
+ 
+ 			if (this.sessionDetails.saveOptions?.fallbackOnFailure && document.location.href === data.url
+ 					&& await Zotero.Connector.getPref('downloadAssociatedFiles')) {
+-				const urls = Zotero.PagePDF.findURLs(document);
++				const urls = await Zotero.PagePDF.pageURLs(document);
+ 				if (urls.length && (await Zotero.Connector.callMethod('getSelectedCollection', { sessionID })).filesEditable) {
+ 					// saveSnapshot uses the page URL as the parent ID. The progress window uses 1.
+ 					await Zotero.PagePDF.save(urls, { id: data.url, attachments: [], pagePDFID: 'page-pdf' }, sessionID,
+diff --git a/src/common/itemSaver.js b/src/common/itemSaver.js
+index b4c0c10..9da6e19 100644
+--- a/src/common/itemSaver.js
++++ b/src/common/itemSaver.js
+@@ -227,17 +227,23 @@ ItemSaver.prototype = {
+ 	},
+ 	
+ 	async _saveAttachmentsToZotero(attachmentCallback) {
+-		const shouldAttemptToDownloadOAAttachments = await Zotero.Connector.getPref('downloadAssociatedFiles')
++		const downloadFiles = await Zotero.Connector.getPref('downloadAssociatedFiles');
+ 		for (let item of this._items) {
+-			item.hasPrimaryAttachment = false;
++			const primary = Zotero.PagePDF.primary(item);
++			const usePage = downloadFiles && this._items.length === 1 && this._itemType !== 'multiple'
++				&& this._baseURI === document.location.href && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType);
++			item.hasPrimaryAttachment = downloadFiles && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType)
++				&& !!(item.DOI || /^DOI:\s*\S+/im.test(item.extra || ''))
++				&& await this.saveAttachmentFromResolver(item, primary, attachmentCallback);
+ 			for (let attachment of item.attachments) {
+ 				if (attachment.snapshot === false) {
+ 					attachmentCallback(attachment, 100);
+ 					continue;
+ 				}
+ 
+-				attachmentCallback(attachment, 0);
+ 				if (attachment.isOpenAccess) continue;
++				if (attachment === primary && usePage) attachment.validatePDF = true;
++				attachmentCallback(attachment, 0);
+ 				try {
+ 					Zotero.debug(`ItemSaver.saveAttachmentsToZotero: Saving attachment ${attachment.url} of mimeType ${attachment.mimeType}`);
+ 					if (PRIMARY_ATTACHMENT_TYPES.has(attachment.mimeType)) {
+@@ -248,14 +254,14 @@ ItemSaver.prototype = {
+ 					// fetch the attachment in the content script
+ 					await ItemSaver.fetchAttachmentSafari(attachment);
+ 					await Zotero.ItemSaver.saveAttachmentToZotero(attachment, this._sessionID)
+-					if (attachment.isPrimary) {
++					if (attachment === primary || (!primary && attachment.isPrimary && attachment.mimeType !== 'application/pdf')) {
+ 						item.hasPrimaryAttachment = true;
+ 					}
+ 					attachmentCallback(attachment, 100);
+ 				}
+ 				catch (e) {
+ 					Zotero.debug(`ItemSaver.saveAttachmentsToZotero: Failed to save attachment ${attachment.url}: ${e}`);
+-					if (attachment.isPrimary && shouldAttemptToDownloadOAAttachments) {
++					if (attachment === primary && usePage) {
+ 						attachmentCallback(attachment, 0);
+ 					}
+ 					else {
+@@ -265,67 +271,34 @@ ItemSaver.prototype = {
+ 					}
+ 				}
+ 			}
+-			if (!item.hasPrimaryAttachment) {
+-				if (!shouldAttemptToDownloadOAAttachments) continue;
+-				if (this._items.length === 1 && this._itemType !== 'multiple'
+-						&& this._baseURI === document.location.href
+-						&& await Zotero.PagePDF.save(Zotero.PagePDF.findURLs(document), item, this._sessionID, attachmentCallback)) {
+-					continue;
+-				}
+-				await this.saveAttachmentFromResolver(item, attachmentCallback);
++			if (usePage && !item.hasPrimaryAttachment) {
++				const saved = await Zotero.PagePDF.save(await Zotero.PagePDF.pageURLs(document),
++					item, this._sessionID, attachmentCallback, primary);
++				if (!saved && primary) attachmentCallback(primary, false, 'PDF download failed');
+ 			}
+ 		}
+ 	},
+-	
+-	async saveAttachmentFromResolver(item, attachmentCallback) {
+-		let attachment = item.attachments.find(a => a.isPrimary);
+-		try {
+-			// Check if we can get an OA PDF from Zotero
+-			if (typeof item.hasAttachmentResolvers === "undefined") {
+-				item.hasAttachmentResolvers = await Zotero.Connector.callMethod('hasAttachmentResolvers', {
+-					sessionID: this._sessionID,
+-					itemID: item.id
+-				});
+-			}
+-			if (!item.hasAttachmentResolvers) {
+-				if (attachment) {
+-					attachmentCallback(attachment, false, "PDF fetch failed and no resolvers found");
+-				}
+-				return;
+-			}
+-			
+-			let title = await Zotero.Connector.callMethod('saveAttachmentFromResolver', {
+-				sessionID: this._sessionID,
+-				itemID: item.id,
+-			});
+ 
+-			// Translator didn't provide a primary attachment, but we've found an OA one so add an attachment to the item
++	async saveAttachmentFromResolver(item, attachment, attachmentCallback) {
++		try {
++			const request = {sessionID: this._sessionID, itemID: item.id};
++			if (!(await Zotero.Connector.callMethod('hasAttachmentResolvers', request))) return false;
++			const id = attachment?.id || ('page-pdf-' + item.id);
++			const title = await Zotero.Connector.callMethod({method: 'saveAttachmentFromResolver', timeout: 40000},
++				{...request, attachmentID: id});
+ 			if (!attachment) {
+-				attachment = {
+-					id: Zotero.Utilities.randomString(),
+-					parentItem: item.id,
+-					title: title,
+-					mimeType: 'application/pdf',
+-					isPrimary: true,
+-					isOpenAccess: true,
+-				};
++				attachment = {id, parentItem: item.id, mimeType: 'application/pdf'};
+ 				item.attachments.push(attachment);
+ 			}
+-			else {
+-				attachment = Object.assign(attachment, {
+-					title,
+-					isOpenAccess: true,
+-				});
+-			}
++			Object.assign(attachment, {title, isPrimary: true, isOpenAccess: true});
+ 			attachmentCallback(attachment, 100);
++			return true;
+ 		} catch (e) {
+-			if (attachment) {
+-				attachmentCallback(attachment, false, e);
+-				Zotero.logError(e);
+-			}
++			Zotero.debug('Open-access PDF unavailable: ' + e);
++			return false;
+ 		}
+ 	},
+-	
++
+ 	/**
+ 	 * Return true if the attachment URL fuzzy matches the window location
+ 	 *
+diff --git a/src/common/itemSaver_background.js b/src/common/itemSaver_background.js
+index ee7aa8e..b6fa9a8 100644
+--- a/src/common/itemSaver_background.js
++++ b/src/common/itemSaver_background.js
+@@ -87,7 +87,17 @@ Zotero.ItemSaver.saveAttachmentToZotero = async function(attachment, sessionID,
+ 	}
+ 	if (!arrayBuffer) {
+ 		if (attachment.pagePDFSource) {
+-			const pdf = await readPublisherPDF(tab.id, attachment.url, attachment.pagePDFSource, frameId);
++			let source = attachment.pagePDFSource;
++			let sourceFrame = frameId;
++			if (new URL(attachment.url).origin !== new URL(source).origin) {
++				const frames = await Zotero.Connector_Browser.getPDFChildFrames(source, tab, frameId);
++				const child = frames.find(frame => frame.url.split('#')[0] === attachment.url);
++				if (child) {
++					source = child.url;
++					sourceFrame = child.frameId;
++				}
++			}
++			const pdf = await readPublisherPDF(tab.id, attachment.url, source, sourceFrame);
+ 			arrayBuffer = await pdf.blob.arrayBuffer();
+ 			attachment.filename = pdf.filename;
+ 		} else {
+@@ -100,6 +110,7 @@ Zotero.ItemSaver.saveAttachmentToZotero = async function(attachment, sessionID,
+ 		url: attachment.url,
+ 		contentType: attachment.mimeType,
+ 		parentItemID: attachment.parentItem,
++		validatePDF: attachment.validatePDF || (attachment.pagePDFSource ? true : undefined),
+ 		title: this._rfc2047Encode(attachment.title),
+ 		filename: this._rfc2047Encode(attachment.filename),
+ 	});

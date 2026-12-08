@@ -76,9 +76,14 @@ const site = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>${fallbackTitle}</title>
       <meta name="citation_journal_title" content="Field studies"><meta name="citation_title" content="${fallbackTitle}">
       <meta name="citation_pdf_url" content="/stale.pdf"><a href="${chapterDownload}">Download</a>`);
+  } else if (req.url === '/embedded') {
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>Embedded article PDF</title>
+      <meta name="citation_journal_title" content="Field studies"><meta name="citation_title" content="Embedded article PDF">
+      <iframe src="http://localhost:${site.address().port}${chapterDownload}#view=FitH"></iframe>`);
   } else if (req.url === '/index') {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>Proceedings</title>
-      <a href="/one.pdf">Download PDF</a><a href="/two.pdf">Download PDF</a>`);
+      <a href="/one.pdf">Download PDF</a><a href="/two.pdf">Download PDF</a>
+      <iframe src="/one.pdf"></iframe><iframe src="/two.pdf"></iframe>`);
   } else if (req.url === '/plain') {
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>${plainTitle}</title>
       <link rel="alternate" type="application/pdf" href="${chapterDownload}"><p>Article text</p>`);
@@ -277,15 +282,15 @@ async function main() {
     assert.equal((await detectChapter('/stable/j.ctvr7fdrv.1'))[0], 'JSTOR');
     assert.ok(!(await detectChapter('https://elsewhere.example/stable/j.ctvr7fdrv.1')).includes('JSTOR'));
 
-    for (const [pathname, expectedTitle] of [['/fallback', fallbackTitle], ['/plain', plainTitle]]) {
+    for (const [pathname, expectedTitle] of [['/fallback', fallbackTitle], ['/plain', plainTitle], ['/embedded', 'Embedded article PDF']]) {
       const page = await context.newPage();
       const url = new URL(pathname, articleURL).href;
       await page.goto(url);
-      const id = await poll(() => worker.evaluate(async url => {
+      const id = await poll(() => worker.evaluate(async ({url, expectArticle}) => {
         const tab = (await browser.tabs.query({})).find(t => t.url === url);
         const info = tab && Zotero.Connector_Browser.getTabInfo(tab.id);
-        return Array.isArray(info?.translators) && tab.id;
-      }, url), 'Translator detection did not finish for ' + pathname);
+        return Array.isArray(info?.translators) && (!expectArticle || info.translators.length > 0) && tab.id;
+      }, {url, expectArticle:pathname === '/embedded'}), 'Translator detection did not finish for ' + pathname);
       await worker.evaluate(async id => Zotero.Connector_Browser.onZoteroButtonElementClick(await browser.tabs.get(id)), id);
       const parent = await poll(async () => (await rows('/items/top')).find(row => row.data.title === expectedTitle),
         'Missing citation for ' + pathname);
