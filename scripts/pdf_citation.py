@@ -73,7 +73,7 @@ def xmp_fields(xml):
     return fields
 
 
-def read_page(page):
+def read_page(page, display_titles=None):
     # Exclude embedded images when reading font sizes and positions.
     blocks = page.get_text('dict', flags=3)['blocks']
     lines = []
@@ -84,43 +84,111 @@ def read_page(page):
             if text and spans:
                 x, y, _, _ = line['bbox']
                 lines.append((x, y, max(s['size'] for s in spans), text))
+    if display_titles is not None:
+        # Some journal PDFs start mid-issue. Gather typographically distinct
+        # heading blocks for corroborating a known work, without treating the
+        # surrounding article's imprint, authors or DOI as its metadata.
+        from collections import Counter
+        weights = Counter()
+        for _, _, size, text in lines:
+            weights[round(size)] += len(text)
+        body = weights.most_common(1)[0][0] if weights else 0
+        runs = []
+        for block in blocks:
+            for line in block.get('lines', []):
+                spans = line['spans']
+                size = max((s['size'] for s in spans), default=0)
+                if size < max(12, body * 1.18):
+                    continue
+                text = clean(''.join(s['text'] for s in spans if s['size'] >= size * .85))
+                if not text or len(text) > 320:
+                    continue
+                x, y, _, _ = line['bbox']
+                if runs and abs(runs[-1][0] - x) <= 16 and abs(runs[-1][2] - size) < .6 and 0 < y - runs[-1][1] <= 1.8 * size:
+                    runs[-1] = (x, y, size, runs[-1][3] + ' ' + text)
+                else:
+                    runs.append((x, y, size, text))
+        display_titles.extend(t for _, _, _, t in runs if 4 <= len(words(t).split()) <= 60 and len(t) <= 500)
     return sorted(lines, key=lambda row: (round(row[1] / 3), row[0]))
 
 
-def printed_title(lines, height, hint):
-    # Use a heading in a consistent type size. Exclude running heads, repository
-    # banners and the section headings commonly larger than an article's title.
+def printed_title(lines, height, hint, authors=()):
+    # Compare display headings before prose. A byline can distinguish an article
+    # from a larger journal masthead or repository name at the top of the page.
+    author_names = set()
+    for author in authors:
+        name = author.split(',', 1)
+        author_names.add(words(' '.join(reversed(name))))
+    author_names.discard('')
+    bylines = []
     candidates = []
-    for _, y, size, line in lines:
-        if y > height * .65 or size < 11:
+    separator = False
+    for index, (_, y, size, line) in enumerate(lines):
+        if y > height * .65:
+            continue
+        name = words(re.sub(r'[\d*†‡∗, ]+$', '', line))
+        next_line = lines[index + 1] if index + 1 < len(lines) else None
+        by_marker = (line.lower() == 'by' and next_line and 0 < next_line[1] - y < 50
+                     and next_line[3][:1].isupper() and 2 <= len(next_line[3].split()) <= 8)
+        if (by_marker or name in author_names or re.match(r'^(?:Author\(s\)|Authors?):\s*\S', line, re.I)
+                or (line.startswith('By ') and line[3:4].isupper() and 3 <= len(line.split()) <= 18)):
+            bylines.append(y)
+            continue
+        if size < 11:
+            continue
+        if re.fullmatch(r'[–—-]', line):
+            separator = True
             continue
         if re.search(r'https?://|www\.|[©@]|\b(?:downloaded|metadata|abstract|references)\b', line, re.I):
+            separator = False
             continue
-        if candidates and abs(candidates[-1][0] - size) < .6 and 0 < y - candidates[-1][1] <= size * 1.9:
-            candidates[-1] = (size, y, candidates[-1][2] + ' ' + line)
-        elif re.search(r'[^\W\d_]', line):
-            candidates.append((size, y, line))
-    ranked = sorted(candidates, key=lambda row: -row[0])
-    hint_words = words(hint)
-    # A masthead can be larger than the article heading. Accept an exact
-    # reference title among prominent front-matter headings, before prose
-    # begins. Do not authenticate a PDF from a reference in a body paragraph.
-    headings = [(size, y, text.strip(' *†‡')) for size, y, text in ranked
+        if candidates:
+            prev_size, top, last, prev = candidates[-1]
+            gap = y - last
+            if separator and 0 < gap <= 5 * prev_size and size >= .72 * prev_size:
+                candidates[-1] = (size, top, y, prev + ' — ' + line)
+                separator = False
+                continue
+            if abs(prev_size - size) < .6 and 0 < gap <= size * 1.9:
+                candidates[-1] = (size, top, y, prev + ' ' + line)
+                separator = False
+                continue
+        separator = False
+        if re.search(r'[^\W\d_]', line):
+            candidates.append((size, y, y, line))
+
+    headings = [(size, top, last, text.strip(' *†‡∗')) for size, top, last, text in candidates
                 if len(words(text)) >= 8 and len(text) <= 500]
     if not headings:
         return ''
+    headings.sort(key=lambda row: -row[0])
     largest = headings[0][0]
     prose = next((y for _, y, size, line in lines if size < 14 and len(line.split()) >= 16), height)
-    for size, y, text in headings:
+    hint_words = words(hint)
+    for size, top, last, text in headings:
         prominent = size >= 14 and size >= largest * .68
-        first_line = y <= height * .20 and not any(py < y and ps > size + .6 for ps, py, _ in headings)
-        if y > prose or not (prominent or first_line):
+        first_line = top <= height * .20 and not any(py < top and ps > size + .6 for ps, py, _, _ in headings)
+        if last > prose or not (prominent or first_line):
             continue
         normalized = words(text)
         if hint_words and (normalized == hint_words or len(hint_words) >= 12 and normalized.startswith(hint_words + ' ')):
             return text
-    size, _, text = headings[0]
-    if size >= 15 and 4 <= len(words(text).split()) <= 60:
+    # Use the heading immediately above a printed author. Intervening text
+    # disqualifies an earlier masthead, even if it uses the largest font.
+    credited = set()
+    for byline in bylines:
+        previous = [(last, text) for size, top, last, text in headings
+                    if last < prose and 0 < byline - last <= max(70, 4 * size)
+                    and 2 <= len(words(text).split()) <= 60
+                    and not any(last + 2 < y < byline - 2 and words(t) for _, y, _, t in lines)]
+        if previous:
+            credited.add(max(previous)[1])
+    if len(credited) == 1:
+        return credited.pop()
+    if credited:
+        return ''
+    size, _, last, text = headings[0]
+    if last <= prose and size >= 15 and 4 <= len(words(text).split()) <= 60:
         return text
     return ''
 
@@ -133,16 +201,21 @@ def extract(doc, hint=''):
     # contains the reference title; do not pool DOIs across unrelated pages.
     hint_words = words(hint)
     page = doc[0]
-    lines = read_page(page)
+    display_titles = []
+    lines = read_page(page, display_titles)
     text = '\n'.join(row[3] for row in lines)
+    page_number = 0
     for number in range(1, min(3, len(doc))):
         if (hint_words and hint_words in words(text)) or (not hint_words and len(words(text)) > 100):
             break
         candidate = doc[number]
-        next_lines = read_page(candidate)
+        next_headings = []
+        next_lines = read_page(candidate,next_headings)
         next_text = '\n'.join(row[3] for row in next_lines)
         if (hint_words and hint_words in words(next_text)) or (not words(text) and words(next_text)):
             page, lines, text = candidate, next_lines, next_text
+            page_number = number
+            display_titles = next_headings
     # Stop before a bibliography so reference-list DOIs cannot identify this PDF.
     front = re.split(r'^\s*(?:references|bibliography|literature cited)\s*$', text, maxsplit=1, flags=re.I | re.M)[0]
     visible = words(front)
@@ -150,11 +223,27 @@ def extract(doc, hint=''):
     # Require the document to corroborate this generic packaging field.
     if fields.get('publisher') and words(fields['publisher']) not in visible:
         fields.pop('publisher')
-    heading = printed_title(lines, page.rect.height, hint)
+    authors = fields.get('authors', []) + [clean((doc.metadata or {}).get('author'))]
+    heading = printed_title(lines, page.rect.height, hint, authors)
+    # Repository slips often abbreviate the article title but print a full
+    # citation and author. Keep those fields while checking the immediately
+    # following title page for an explicitly subtitled form of the same title.
+    cover_author = re.search(r'^Author(?:\(s\)|s)?:\s*(.{2,200})$', front, re.I | re.M)
+    if cover_author and re.search(r'^Source:\s*\S', front, re.I | re.M) and re.search(r'^Stable URL:\s*https?://',front,re.I | re.M):
+        names = [name.strip() for name in cover_author[1].split(';')]
+        if all(name and name.count(',') <= 1 and not re.search(r'\band\b|&|\bet al\.',name,re.I) for name in names):
+            fields.setdefault('authors', names)
+        short = heading or clean((doc.metadata or {}).get('title'))
+        if len(doc) > 1 and page_number == 0 and len(words(short).split()) >= 2:
+            following = doc[1]
+            extended = printed_title(read_page(following), following.rect.height, '', [cover_author[1]])
+            if ':' in extended and words(extended.split(':',1)[0]) == words(short):
+                heading = extended
+
     embedded = fields.pop('title', '') or clean((doc.metadata or {}).get('title'))
     if (embedded and len(embedded) <= 500 and len(words(embedded)) >= 6
             and (words(embedded) in visible or words(embedded) == words(hint))):
-        fields['title'] = embedded
+        fields['title'] = heading if heading and ':' in heading and words(heading.split(':',1)[0]) == words(embedded) else embedded
     elif heading:
         fields['title'] = heading
     # On a report cover, a publication date can stand alone. Require a short
@@ -176,6 +265,24 @@ def extract(doc, hint=''):
                 fields.setdefault('reportNumber', numbered[1])
             elif line in subject.split(';') and re.fullmatch(r'[A-Z][A-Za-z]{1,12} \(\d{2,4}\) \d{1,6}', line):
                 fields.setdefault('reportNumber', line)
+
+        series = re.search(r'^([^\n]{0,96}\b(?:paper series|(?:working|research|discussion) paper))'
+                           r'\s+(?:no[.:]?\s*)?(\d{2,4}[-/]\d{1,5})$', front, re.I | re.M)
+        if series:
+            fields.setdefault('seriesTitle', series[1])
+            fields.setdefault('reportNumber', series[2])
+            issue_dates = {t for _, _, _, t in lines if re.fullmatch(month + ' ' + YEAR,t,re.I)}
+            if len(issue_dates) == 1:
+                fields.setdefault('date', issue_dates.pop())
+
+    # An isolated date between an article heading and its abstract is a
+    # common working-paper imprint. Ignore copyright and dates inside prose.
+    abstract = next((i for i, row in enumerate(lines) if row[3].strip(':').lower() == 'abstract'), 0)
+    if heading and 2 <= abstract <= 12:
+        before = [row[3] for row in lines[:abstract]]
+        if (words(heading) in words(' '.join(before[:-1])) and re.fullmatch(YEAR, before[-1])
+                and not re.search(r'\b(?:received|revised|accepted|accessed|downloaded|copyright)\b|©',before[-2],re.I)):
+            fields.setdefault('date', before[-1])
 
     author = clean((doc.metadata or {}).get('author'))
     if author and len(author) <= 200 and words(author) and (' ' + words(author) + ' ') in (' ' + visible + ' '):
@@ -269,7 +376,7 @@ def extract(doc, hint=''):
         hits = set(re.findall(pattern, front, re.I))
         if len(hits) == 1:
             identifiers[kind] = hits.pop()
-    return {'fields': fields, 'titles': titles, 'identifiers': identifiers, 'text': visible[:24000],
+    return {'fields': fields, 'titles': titles, 'headings': display_titles[:24], 'identifiers': identifiers, 'text': visible[:24000],
             'structuredDOI': bool(embedded_doi and fields.get('DOI'))}
 
 

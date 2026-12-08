@@ -57,6 +57,41 @@ class CitationTests(unittest.TestCase):
                                      (10, 150, 12, title)])])
         self.assertEqual(extract(background, title)['fields']['title'], 'Inland trade across national borders')
 
+    def test_standalone_title_above_byline_beats_larger_masthead(self):
+        doc=Document([Page([(20,30,36,'Safety Solutions Workplace Culture'),(20,130,10,'CONTACT HOURS'),
+                            (20,220,30,'Rebuilding trust in just culture'),(20,278,10,'By Linda Paradiso, DNP, RN')])])
+        self.assertEqual(extract(doc)['fields']['title'],'Rebuilding trust in just culture')
+
+    def test_title_on_repository_slip_and_printed_working_paper_series(self):
+        doc=Document([Page([(20,30,24,'University of Virginia School of Law'),(20,60,12,'Legal Theory Paper Series 2020-49'),
+                            (20,95,14,'May 2020'),(20,302,22,'Coding the Law of Armed Conflict: First Steps'),
+                            (20,352,10,'By'),(20,379,18,'Ashley Deeks')])])
+        result=extract(doc)['fields']
+        self.assertEqual(result['title'],'Coding the Law of Armed Conflict: First Steps')
+        self.assertEqual((result['reportNumber'],result['date']),('2020-49','May 2020'))
+
+    def test_identified_author_can_corroborate_a_small_title(self):
+        doc=Document([Page([(20,55,12,'Change Management Interventions: Taking Stock'),(20,100,10,'Christina Hagl1')])])
+        doc.metadata={'author':'Hagl, Christina'}
+        self.assertEqual(extract(doc)['fields']['title'],'Change Management Interventions: Taking Stock')
+
+    def test_jstor_cover_retains_imprint_and_checks_next_pages_subtitle(self):
+        doc=Document([Page([(20,35,12,'Deconstructing Wonderland'),(20,64,12,'Author(s): Joseph Craig'),
+                            (20,100,12,'Source: Law Journal, 2017, Vol. 32'),(20,160,12,'Stable URL: https://www.jstor.org/stable/123')]),
+                      Page([(20,62,18,'DECONSTRUCTING WONDERLAND: MAKING SENSE'),(20,84,18,'OF SOFTWARE PATENTS')])])
+        doc.metadata={'title':'Deconstructing Wonderland'}
+        result=extract(doc)['fields']
+        self.assertEqual(result['title'],'DECONSTRUCTING WONDERLAND: MAKING SENSE OF SOFTWARE PATENTS')
+        self.assertEqual((result['authors'],result['volume']),(['Joseph Craig'],'32'))
+
+    def test_pre_abstract_imprint_year_is_preserved_separately_from_registry_date(self):
+        doc=Document([Page([(25,40,20,'Library methods for research practice'),(25,85,14,'Dana Chen'),
+                            (25,120,14,'2012'),(25,160,12,'Abstract'),(25,190,11,'Research findings from 2017')])])
+        self.assertEqual(extract(doc)['fields']['date'],'2012')
+        doc[0].lines.insert(2,(25,100,14,'Received 2011'))
+        doc[0].lines[3]=(25,120,14,'© 2012')
+        self.assertNotIn('date',extract(doc)['fields'])
+
     def test_xmp_namespaces_properties_and_attribute_forms(self):
         xml = """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
             xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:p="http://prismstandard.org/namespaces/basic/2.0/">
