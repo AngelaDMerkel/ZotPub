@@ -2,7 +2,7 @@ import io
 import unittest
 from unittest.mock import patch
 
-from fetch_linked_pdf import download, public_address, response_filename
+from fetch_linked_pdf import PDFLocation, download, public_address, response_filename
 
 
 class PublicPDFTests(unittest.TestCase):
@@ -10,6 +10,17 @@ class PublicPDFTests(unittest.TestCase):
         self.assertEqual(response_filename("attachment; filename=fallback.pdf; filename*=UTF-8''M%C3%A9moire.pdf"), 'Mémoire.pdf')
         self.assertEqual(response_filename('attachment; filename="Field report.pdf"'), 'Field report.pdf')
         self.assertIsNone(response_filename(None))
+
+    def test_repository_landing_page_uses_an_unambiguous_pdf_location(self):
+        page = PDFLocation()
+        page.feed('<base href="/files/"><link rel="alternate" type="application/pdf" href="draft.pdf">'
+                  '<meta name="citation_pdf_url" content="published.pdf">')
+        self.assertEqual(page.target('https://archive.example/items/123'), 'https://archive.example/files/published.pdf')
+        ambiguous = PDFLocation()
+        ambiguous.feed('<link rel="alternate" type="application/pdf" href="one.pdf">'
+                       '<link rel="alternate" type="application/pdf" href="two.pdf">')
+        with self.assertRaises(ValueError):
+            ambiguous.target('https://archive.example/')
 
     def test_public_networks(self):
         for address in ('127.0.0.1', '10.1.2.3', '100.64.0.1', '169.254.169.254', '224.0.0.1',
