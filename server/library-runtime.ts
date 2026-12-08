@@ -4,6 +4,7 @@ import { changeFeed } from './changes.ts';
 import { retryFileCleanup } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { migratePdfBundles } from './pdf-bundle.ts';
+import { repairParentedWrappers } from './legacy-parent-files.ts';
 import { linkedPDFs } from './linked-pdfs.ts';
 import { recoverConnectorCaptures } from './connector.ts';
 import { automaticMerges } from './automatic-merge.ts';
@@ -29,7 +30,11 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
   const naming = await createPdfNaming(db,root);
   try { await migratePdfBundles(root); }
   catch (error) { console.warn('Working file migration pending:',(error as Error).message.slice(0,400)); }
-  const flush = async () => { retryFileCleanup(db,root); await naming.flush(); };
+  const flush = async () => {
+    if (canMerge()) repairParentedWrappers(db,root);
+    retryFileCleanup(db,root);
+    await naming.flush();
+  };
   await flush();
   const exports = await createDesktopExports(root,config?.groupID ? '/groups/' + config.groupID + '/api/desktop-exports' : undefined);
   const revisions = fileRevisions(db, root);
