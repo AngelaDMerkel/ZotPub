@@ -99,3 +99,16 @@ test('a title-only record cannot join or bridge two different editions in any se
     assert.ok(result.sources.every(source=>source.work === source.key));
   }
 });
+
+test('missing registered bytes identify the attachment without changing the selection', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(),'missing-citation-')), db=openLibrary(dataDir);
+  t.after(()=>{db.close();rmSync(dataDir,{recursive:true,force:true});});
+  const lib = {dataDir,db} as LibraryRuntime, signal = new AbortController().signal;
+  const items = [{key:'MISSING1',itemType:'attachment',linkMode:'imported_file',filename:'research.pdf',contentType:'application/pdf'},
+    {key:'SIBLING1',itemType:'attachment',linkMode:'linked_file',title:'Notes on the research'}];
+  await webWrite(new Request('http://lib/users/1/items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(items)}),db,dataDir);
+  db.prepare("INSERT INTO attachments VALUES('MISSING1','MISSING1','research.pdf','application/pdf','files/research.pdf')").run();
+  await assert.rejects(previewParentCitation(lib,items.map(item=>item.key),signal),{status:409,message:/research\.pdf.*MISSING1.*missing/});
+  assert.equal(currentIndex(db).items.get('MISSING1')!.data.parentItem,undefined);
+  assert.equal(currentIndex(db).items.get('SIBLING1')!.data.parentItem,undefined);
+});

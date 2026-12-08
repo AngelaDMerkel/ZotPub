@@ -63,6 +63,16 @@ function state(library: LibraryRuntime, key: string) {
   return {child,parent};
 }
 
+function openCitationPDF(library: LibraryRuntime, key: string) {
+  try { return openPrimary(library,key); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const item = currentIndex(library.db).items.get(key);
+    const name = item?.data.filename || item?.data.title || key;
+    throw new RequestError(409,`The stored PDF “${name}” (${key}) is missing. Restore the file before reviewing it.`);
+  }
+}
+
 function changed(): never { throw new RequestError(409,'The reference or PDF changed. Open a new citation review.'); }
 
 export async function translatedRecord(value: string | undefined, operation: 'search' | 'web', signal: AbortSignal) {
@@ -86,7 +96,7 @@ export async function translatedRecord(value: string | undefined, operation: 'se
 
 export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal) {
   const title = String(sourceTitle(source) || '');
-  const {fd,stored,path,item} = openPrimary(library,key);
+  const {fd,stored,path,item} = openCitationPDF(library,key);
   const pages = [source.url, item.data.url].map(u=>articleURL(u)).filter((u): u is string=>!!u);
   let evidence: Evidence;
   let readError: RequestError | undefined;
@@ -217,7 +227,7 @@ export function applyPDFCitation(library: LibraryRuntime, key: string, token: un
     const {parent,child} = state(library,key);
     if (parent.key !== review.parent || parent.version !== review.parentVersion || child.version !== review.childVersion) changed();
     if (hasPendingFileWrites(db,[key])) throw new RequestError(409,'A replacement PDF is being uploaded. Review the file after the upload finishes.');
-    const {fd} = openPrimary(library,key);
+    const {fd} = openCitationPDF(library,key);
     try {
       if (fileStamp(fstatSync(fd,{bigint:true})) !== review.stamp) changed();
       const patch = Object.fromEntries(selected.map(field=>{
