@@ -166,3 +166,23 @@ test('a failed primary landing page does not hide a corroborated attachment page
   const r=await lookupCitationRecords(parent,{fields:{title},identifiers:{},text:title,structuredDOI:false},list,new AbortController().signal);
   assert.equal(r.pageURL,list[1]);assert.equal(r.pageRecord?.date,'2019');assert.deepEqual(seen,list);
 });
+
+test('an ISBN or arXiv lookup must identify the requested edition or preprint', async t => {
+  const {lookupCitationRecords} = await import('./pdf-citation.ts');
+  let record:Record<string, string> = {itemType:'book',title,ISBN:'9783161528149'};
+  t.mock.method(globalThis,'fetch',async()=>Response.json([record]));
+  const ev = {...evidence,structuredDOI:false,fields:{title},identifiers:{ISBN:'9780141439518'}};
+  const signal = new AbortController().signal;
+  const book = () => lookupCitationRecords({},ev,[],signal);
+  assert.equal((await book()).verifiedIdentifier,undefined);
+  record.ISBN = '9783161528149; 0-14-143951-3';
+  assert.equal((await book()).verifiedIdentifier?.ISBN,'0-14-143951-3');
+  const arxiv = (version='') => lookupCitationRecords({},{...ev,identifiers:{}},['https://arxiv.org/abs/2401.11111'+version],signal);
+  record = {itemType:'preprint',title,url:'https://arxiv.org/abs/2401.99999',archiveID:'2401.99999'};
+  const wrong = await arxiv(); assert.equal(wrong.verifiedIdentifier,undefined); assert.equal(wrong.pageRecord,undefined);
+  record.url = 'https://arxiv.org/abs/2401.11111v2';
+  assert.equal((await arxiv()).verifiedIdentifier,undefined);
+  record.archiveID = 'arXiv:2401.11111 [cs.CV]';
+  assert.equal((await arxiv('v2')).verifiedIdentifier?.title,title);
+  assert.equal((await arxiv('v1')).verifiedIdentifier,undefined);
+});

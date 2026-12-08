@@ -109,6 +109,21 @@ export async function pdfEvidence(library: LibraryRuntime, key: string, source: 
   return {evidence, ...records, stamp, readError};
 }
 
+// An arXiv translator may identify the preprint through its record URL,
+// repository accession, or DataCite DOI. Every supplied arXiv ID must agree.
+function matchesArxiv(lookup: string, record: Data) {
+  const normalize = (id:string) => id.toLowerCase().replace(/^arxiv:\s*/, '')
+    .replace(/^(math|cs|nlin|q-bio)\.[a-z]{2}\//,'$1/');
+  const expected = normalize(lookup);
+  const returned = [articleIdentifier(record.url), record.archiveID, normalizedDOI(record.DOI).match(/^10\.48550\/arxiv\.(.+)$/)?.[1]]
+    .filter((value): value is string => typeof value === 'string')
+    .map(value=>normalize(value.trim()).replace(/\s+\[[^\]]+\]$/,''))
+    .filter(value=>/^(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*\/\d{7})(?:v\d+)?$/.test(value));
+  const base = (id:string) => id.replace(/v\d+$/,'');
+  return returned.length > 0 && returned.every(id=>base(id) === base(expected)) &&
+    (!/v\d+$/.test(expected) || returned.includes(expected) && returned.every(id=>id === expected || id === base(expected)));
+}
+
 export async function lookupCitationRecords(source:Data, evidence:Evidence, pages:string[], signal:AbortSignal, attachmentTitle?:string) {
   const urls = [...new Set(pages)];
   const doi = normalizedDOI(evidence.fields.DOI);
@@ -138,6 +153,15 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
       if (requestedDOI && normalizedDOI(record.DOI) !== requestedDOI) continue;
       if (lookup.startsWith('PMID:') && String(record.PMID) !== lookup.slice(5)) continue;
       if (lookup.startsWith('PMCID:') && record.PMCID !== lookup.slice(6)) continue;
+      if (lookup.startsWith('arXiv:') && !matchesArxiv(lookup,record)) continue;
+      const isbn = bookISBN({itemType:'book',ISBN:lookup});
+      if (isbn) {
+        if (record.itemType !== 'book') continue;
+        const returned = String(record.ISBN || '').match(/\b(?:97[89](?:[-\s]?\d){10}|\d(?:[-\s]?\d){8}[-\s]?[\dX])\b/gi) || [];
+        const matched = returned.find(value=>bookISBN({itemType:'book',ISBN:value}) === isbn);
+        if (!matched) continue;
+        if (returned.length > 1) record.ISBN = matched;
+      }
       const lookupURL = urls.find(url => articleIdentifier(url) === lookup);
       const found = {verifiedIdentifier:record, lookup, lookupURL};
       first ??= found;
@@ -152,6 +176,8 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
       if (until.aborted) break;
       const record = await retrieve(url,'web');
       if (!record) continue;
+      const articleID = articleIdentifier(url);
+      if (articleID?.startsWith('arXiv:') && !matchesArxiv(articleID,record)) continue;
       const found = {pageRecord:record,pageURL:url};
       first ??= found;
       if (citationSources(parent,evidence,undefined,record,'',url,undefined,attachmentTitle)
