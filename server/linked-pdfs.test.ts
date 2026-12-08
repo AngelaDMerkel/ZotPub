@@ -44,13 +44,16 @@ test('converts verified linked PDFs atomically, preserving parentage, metadata, 
   enable(true);
   db.prepare("INSERT INTO items(id,data,updated) VALUES('NOTE0001',?,?)").run(
     JSON.stringify({itemType:'note',parentItem:job.key,note:'Child note'}),new Date().toISOString());
-  const stored = worker.replace(current.key,current.token,bytes);
+  const damaged = Buffer.from(bytes.toString().replace('startxref\n29','startxref\n12'));
+  assert.throws(()=>worker.replace(current.key,current.token,damaged),/complete PDF/);
+  const stored = worker.replace(current.key,current.token,bytes,'Publisher edition.pdf');
   assert.notEqual(stored,job.key);
   const item = webEntity(db,'items',stored)!.data;
   assert.equal(item.parentItem,'PARENT01');
   assert.equal(item.linkMode,'imported_url');
   assert.equal(item.url,job.url);
-  assert.equal(item.filename,'Updated.pdf');
+  assert.equal(item.filename,'Publisher edition.pdf');
+  assert.equal(item.title,'Updated.pdf');
   assert.equal(item.note,'Attachment note');
   assert.deepEqual(item.tags,[{tag:'fieldwork'}]);
   assert.equal(webEntity(db,'items','NOTE0001')!.data.parentItem,stored);
@@ -67,7 +70,7 @@ test('background downloads pick up new links and preserve inaccessible, trashed 
   const {dir,db,put,enable} = fixture(t);
   let attempts = 0, committed = 0;
   const worker = linkedPDFs(db,dir,async()=>{ committed++; },()=>true,async()=>true,15,
-    async url => { attempts++; if (url.endsWith('/1')) throw new Error('403'); return bytes; });
+    async url => { attempts++; if (url.endsWith('/1')) throw new Error('403'); return {bytes}; });
   t.after(()=>worker.close());
   enable(true);
   for (const [key,url,mime,deleted] of [
@@ -102,4 +105,29 @@ test('a browser upload is bound to its original library and an active write gran
   writable = true;
   b.put('PARENT01',{deleted:1});
   assert.throws(()=>second.replace(other.key,other.token,bytes),/changed/);
+});
+
+test('restoring an explicitly standalone link does not create a second stored copy', async t => {
+  const {dir,db,put,enable} = fixture(t);
+  put('STAND001',{itemType:'attachment',linkMode:'linked_url',parentItem:false,
+    url:'https://publisher.example/report.pdf',title:'Report'});
+  const worker=linkedPDFs(db,dir,async()=>{});
+  t.after(()=>worker.close());
+  enable(true);
+  const job=worker.selected('STAND001')!;
+  worker.replace(job.key,job.token,bytes);
+  put(job.key,{deleted:0});
+  assert.equal(worker.selected(job.key),undefined);
+});
+
+test('an opted-in worker renews an expired group grant before retrieving files',async t=>{
+  const {dir,db,enable}=fixture(t);
+  let permitted=false, downloads=0, stored=0;
+  const worker=linkedPDFs(db,dir,async()=>{stored++;},()=>permitted,async()=>{permitted=true;return true;},10,
+    async()=>{assert.equal(permitted,true);downloads++;return {bytes};});
+  t.after(()=>worker.close());
+  enable(true);
+  for(let i=0;i<100 && !stored;i++) await delay(15);
+  assert.equal(downloads,1);
+  assert.equal(stored,1);
 });

@@ -188,7 +188,7 @@ const server = createServer(async (req, res) => {
     }
     const exportRequest = scopedPath === '/api/desktop-exports' || scopedPath.startsWith('/api/desktop-exports/');
     const fileRequest = scopedPath.startsWith('/files/') || /\/items\/[^/]+\/file(?:\/|$)/.test(scopedPath);
-    const need = exportRequest ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
+    const need = scopedPath.startsWith('/api/linked-pdfs/') ? 'filesWrite' : exportRequest ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
     const library = groupID ? await groups.require(groupID,need,res) : personal;
     const {db,dataDir,naming,events,desktopExports,zoteroSync} = library;
     verifyLibraryMount(db, dataDir);
@@ -206,27 +206,27 @@ const server = createServer(async (req, res) => {
       return await translateWebInput(req, res, path === '/search' ? 'search' : 'import');
     }
     if (method === 'GET' && path === '/connector/linkedPDFs') {
-      const jobs = personal.pdfLinks.jobs().map(job => ({...job,group:0}));
-      for (const entry of await groups.list()) {
-        if (!entry.writable) continue;
-        const group = entry.group.id;
-        try {
-          const scoped = await groups.require(group,'filesRead');
-          for (const job of scoped.pdfLinks.jobs()) jobs.push({...job,group});
-        } catch (error) {
-          // A group may have been revoked since discovery. Other libraries can still be processed.
-          if (!(error instanceof RequestError) || ![403,404].includes(error.status)) throw error;
-        }
-      }
-      return json(res,200,jobs);
+      return json(res,200,personal.pdfLinks.jobs().map(job => ({...job,group:0})));
     }
-    const linkedPDF = /^\/api\/linked-pdfs\/([A-Z0-9]{8})$/.exec(path);
+    const linkedPDF = /^\/api\/linked-pdfs\/([A-Za-z0-9_-]{1,128})$/.exec(path);
+    if (groupID && method === 'GET' && linkedPDF) {
+      const job = library.pdfLinks.selected(linkedPDF[1]);
+      if (job) return json(res,200,job);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
     if (method === 'POST' && linkedPDF) {
       const token = req.headers['if-match'];
       if (typeof token !== 'string' || !/^"[a-f0-9]{64}"$/.test(token)) throw new RequestError(428,'A linked PDF revision is required.');
       const bytes = await readBody(req,linkedPDFLimit);
       if (groupID) await groups.require(groupID,'filesWrite');
-      const key = library.pdfLinks.replace(linkedPDF[1],token.slice(1,-1),bytes);
+      let filename;
+      const supplied = req.headers['x-zotpub-filename'];
+      if (typeof supplied === 'string') {
+        try { filename = decodeURIComponent(supplied); } catch { /* fall back to the link metadata */ }
+      }
+      const key = library.pdfLinks.replace(linkedPDF[1],token.slice(1,-1),bytes,filename);
       await naming.flush();
       return json(res,201,{key});
     }

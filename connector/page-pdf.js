@@ -50,14 +50,15 @@ Zotero.PagePDF = {
 	},
 
 	async save(urls, item, sessionID, progress) {
-		const alreadyTried = new Set(item.attachments.map(attachment => attachment.url));
+		// A translator PDF that failed in the worker can still succeed in the publisher tab.
+		const alreadyTried = new Set(item.attachments.filter(a => a.snapshot === false || !a.isPrimary).map(a => a.url));
 		const candidates = urls.filter(url => !alreadyTried.has(url));
 		if (!candidates.length) return false;
 
 		const previous = item.attachments.find(attachment => attachment.isPrimary && attachment.snapshot !== false);
 		const file = {
 			id: previous?.id || item.pagePDFID || (item.pagePDFID = Zotero.Utilities.randomString(8)),
-			parentItem: item.id, title: 'Full Text PDF', mimeType: 'application/pdf',
+			pagePDFSource: location.href, parentItem: item.id, title: 'Full Text PDF', mimeType: 'application/pdf',
 			isPrimary: true,
 		};
 		let error;

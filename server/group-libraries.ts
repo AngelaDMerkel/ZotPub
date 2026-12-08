@@ -36,6 +36,8 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
   const streams = new Map<ServerResponse,{id:number;need:Requirement}>();
   let current: Access = {userID:0,groups:[]}, expires = 0, closed = false, epoch = 0;
   let refreshing: Promise<Access> | undefined;
+  const pendingPDFGroups = new Set<number>();
+  let nextPDFProbe = 0;
   const controller = new AbortController();
   const paired = () => db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_state'").get() &&
     db.prepare('SELECT account,approved,enabled FROM zotero_sync_state WHERE id=1').get();
@@ -131,8 +133,12 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     expires = Date.now() + lifetime;
     epoch++;
     updateOpened();
-    for (const row of registered()) if (canSync(row,access(row)) && !opened.has(row.id)) {
-      void open(row).catch(error => console.warn('Group library could not start:',row.id,(error as Error).message));
+    for (const row of registered()) {
+      const group = access(row);
+      if (!opened.has(row.id) && (canSync(row,group) || pendingPDFGroups.has(row.id) && fullAccess(group))) {
+        void open(row).then(() => pendingPDFGroups.delete(row.id))
+          .catch(error => console.warn('Group library could not start:',row.id,error.message));
+      }
     }
   }
   async function refresh(fresh = false) {
@@ -152,8 +158,20 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     try {
       updateOpened();
       const rows = registered();
+      // An opted-in group must resume after restart even with cloud sync off and no browser connected.
+      if (config && Date.now() >= nextPDFProbe) {
+        nextPDFProbe = Date.now()+60000;
+        pendingPDFGroups.clear();
+        for (const row of rows) {
+          if (opened.has(row.id)) continue;
+          try {
+            const {value} = inspect(row, probe => probe.prepare("SELECT data FROM web_settings WHERE key='nasDownloadLinkedPDFs'").get()?.data);
+            if (value === 'true') pendingPDFGroups.add(row.id);
+          } catch { /* Unavailable group storage is retried on the next probe. */ }
+        }
+      }
       if (rows.length && expires - Date.now() < 10_000 &&
-          (paired()?.enabled || streams.size || rows.some(r => r.enabled && r.independentAccount === r.account))) void refresh(true);
+          (paired()?.enabled || streams.size || pendingPDFGroups.size || rows.some(r => r.enabled && r.independentAccount === r.account))) void refresh(true);
     } catch (error) { console.warn('Group library refresh deferred:', (error as Error).message); }
   },5000);
   timer.unref();

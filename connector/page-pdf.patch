@@ -64,7 +64,22 @@ diff --git a/src/common/itemSaver_background.js b/src/common/itemSaver_backgroun
 index f558dfb..f7d975c 100644
 --- a/src/common/itemSaver_background.js
 +++ b/src/common/itemSaver_background.js
-@@ -278,6 +278,11 @@ Zotero.ItemSaver._fetchAttachment = async function(attachment, tab, attemptBotPr
+@@ -82,2 +82,2 @@
+-Zotero.ItemSaver.saveAttachmentToZotero = async function(attachment, sessionID, tab) {
++Zotero.ItemSaver.saveAttachmentToZotero = async function(attachment, sessionID, tab, frameId) {
+ 	let arrayBuffer;
+@@ -88,3 +88,9 @@
+ 	if (!arrayBuffer) {
+-		arrayBuffer = await this._fetchAttachment(attachment, tab);
++		if (attachment.pagePDFSource) {
++			const pdf = await readPublisherPDF(tab.id, attachment.url, attachment.pagePDFSource, frameId);
++			arrayBuffer = await pdf.blob.arrayBuffer();
++			attachment.filename = pdf.filename;
++		} else {
++			arrayBuffer = await this._fetchAttachment(attachment, tab);
++		}
+ 	}
+@@ -278,6 +284,11 @@ Zotero.ItemSaver._fetchAttachment = async function(attachment, tab, attemptBotPr
  };
  
  Zotero.ItemSaver._validateResponse = function(attachment, xhr, contentType) {

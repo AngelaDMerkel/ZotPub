@@ -181,7 +181,7 @@ The Web Library opens PDFs, EPUBs and saved HTML snapshots in Zotero’s reader.
 
 ## Attachment filenames on disk
 
-**Settings → Download Linked PDFs** applies to existing and newly added PDF links in the selected library. It starts off. When enabled, ZotPub downloads publicly accessible files in the background. For a publisher that requires sign-in or a browser check, open the publisher in Chrome with the paired Connector. After verifying the PDF on disk, ZotPub creates a stored attachment under the original citation and moves the old link to Trash. Unavailable or incomplete downloads keep their links and can be retried.
+**Settings → Download Linked PDFs** applies to existing and newly added PDF links in the selected library. It starts off. When enabled, ZotPub downloads publicly accessible files in the background. For a publisher that requires sign-in or a browser check, open the publisher in Chrome with the paired Connector. For a shared group, also select the linked attachment in that group’s Web Library. After verifying the PDF on disk, ZotPub creates a stored attachment under the original citation and moves the old link to Trash. Unavailable or incomplete downloads keep their links and can be retried.
 
 **Settings → Rename Source Files** controls physical placement in the NAS data directory. With a host bind mount configured through `LIBRARY_DATA`, the primary PDF is an ordinary file such as `files/2024/Chen - 2024 - Mapping the urban forest.pdf`. The same naming worker handles EPUB, HTML, and recognized document and bibliographic formats. Images, media and archives keep readable original filenames where supplied. New libraries start with renaming on. A library upgraded with existing PDFs starts with renaming off until you enable it.
 

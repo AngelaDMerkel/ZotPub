@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { withStoredCapture } from './connector.ts';
+import { attachmentBasename, withStoredCapture } from './connector.ts';
 import { key as newKey, RequestError } from './library.ts';
 import { retireReplacedAttachment } from './item-merge.ts';
 import { itemWrite } from './library-writer.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
-import { setWebFileHash } from './web-versions.ts';
+import { setWebFileHash, webVersion } from './web-versions.ts';
 
 export const linkedPDFLimit = 128 * 1024 * 1024;
 type Link = { key: string; data: string; updated: string; version: number };
@@ -25,7 +25,7 @@ const selection = `SELECT i.id AS key,i.data,i.updated,coalesce(v.version,1) AS 
     AND (coalesce(i.data->>'$.parentItem','') IN ('',0) OR p.id IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id=i.id)
     AND NOT EXISTS (SELECT 1 FROM linked_pdf_replacements r WHERE r.item=i.id AND r.url=i.data->>'$.url'
-      AND r.parent=coalesce(i.data->>'$.parentItem',''))`;
+      AND r.parent=coalesce(nullif(i.data->>'$.parentItem',0),''))`;
 
 function jobFor(link: Link, library: string): PDFJob | undefined {
   const data = JSON.parse(link.data);
@@ -39,7 +39,9 @@ function jobFor(link: Link, library: string): PDFJob | undefined {
   return {key:link.key,url:url.href,token};
 }
 
-function filename(title: unknown, url: string) {
+function filename(title: unknown, url: string, supplied?: string) {
+  const provided = attachmentBasename(supplied);
+  if (provided) return provided;
   let last = new URL(url).pathname.split('/').pop() || '';
   try { last = decodeURIComponent(last); } catch { /* retain encoded name */ }
   for (const name of [title,last]) {
@@ -51,13 +53,22 @@ function filename(title: unknown, url: string) {
 export function validPDF(bytes: Buffer) {
   if (bytes.length < 20 || bytes.length > linkedPDFLimit || !/^\s*%PDF-\d\.\d/.test(bytes.toString('latin1',0,64))) return false;
   const end = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(bytes.toString('latin1',Math.max(0,bytes.length-2048)));
-  return !!end && Number(end[1]) > 0 && Number(end[1]) < bytes.length;
+  if (!end) return false;
+  const offset = Number(end[1]);
+  if (offset <= 0 || offset >= bytes.length) return false;
+  const target = bytes.toString('latin1',offset,offset+128);
+  // Traditional cross-reference tables start with xref. PDF 1.5+ can point to a stream object.
+  return /^(?:xref\b|\d+\s+\d+\s+obj\b)/.test(target);
 }
 
 export function linkedPDFs(db: DatabaseSync, dir: string, afterWrite: () => Promise<void>,
   canWrite = () => true, authorize = async () => true, interval = 5000,
-  download = async (url: string, signal: AbortSignal) =>
-    (await execute('python3',[script,url], {encoding:'buffer',maxBuffer:linkedPDFLimit,timeout:45000,signal})).stdout) {
+  download = async (url: string, signal: AbortSignal): Promise<{bytes: Buffer; filename?: string}> => {
+    const {stdout} = await execute('python3',[script,url], {encoding:'buffer',maxBuffer:linkedPDFLimit+4096,timeout:45000,signal});
+    const newline = stdout.indexOf(10);
+    if (newline < 0 || newline > 4096) throw new Error('Missing PDF download metadata.');
+    return {bytes:stdout.subarray(newline+1),filename:JSON.parse(stdout.toString('utf8',0,newline)) ?? undefined};
+  }) {
   db.exec(`CREATE TABLE IF NOT EXISTS linked_pdf_attempts(
     item TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, token TEXT NOT NULL, retry INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS linked_pdf_replacements(item TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
@@ -71,17 +82,38 @@ export function linkedPDFs(db: DatabaseSync, dir: string, afterWrite: () => Prom
   const retry = db.prepare('SELECT retry FROM linked_pdf_attempts WHERE item=? AND token=?');
   const controller = new AbortController();
   let running: Promise<void> | undefined;
-  function jobs(publicOnly = false, limit = Infinity) {
+  let checkedVersion = -1, nextScan = 0;
+  function selected(key: string) {
+    if (!enabled() || !canWrite()) return;
+    const row = one.get(key) as Link | undefined;
+    return row && jobFor(row,identity);
+  }
+  function jobs() {
+    if (!enabled() || !canWrite()) return [];
     const result: PDFJob[] = [];
-    if (!enabled() || !canWrite()) return result;
     for (const row of links.iterate() as Iterable<Link>) {
       const job = jobFor(row,identity);
-      if (job && !(publicOnly && Number(retry.get(job.key,job.token)?.retry) > Date.now())) result.push(job);
-      if (result.length >= limit) break;
+      if (job) result.push(job);
     }
     return result;
   }
-  function replace(key: string, token: string, bytes: Buffer) {
+  function publicJobs() {
+    const version = webVersion(db), now = Date.now();
+    if (version === checkedVersion && now < nextScan) return [];
+    const result: PDFJob[] = [];
+    checkedVersion = version;
+    nextScan = Infinity;
+    for (const row of links.iterate() as Iterable<Link>) {
+      const job = jobFor(row,identity);
+      if (!job) continue;
+      const at = Number(retry.get(job.key,job.token)?.retry || 0);
+      if (at > now) { nextScan = Math.min(nextScan,at); continue; }
+      result.push(job);
+      if (result.length === 4) { nextScan = 0; break; }
+    }
+    return result;
+  }
+  function replace(key: string, token: string, bytes: Buffer, suppliedName?: string) {
     if (!validPDF(bytes)) throw new RequestError(422,'The download is not a complete PDF.');
     return withStoredCapture(db, dir, bytes, '.pdf', createHash('sha256').update(bytes).digest('hex'), stage => {
       if (!enabled() || !canWrite() || controller.signal.aborted) throw new RequestError(409,'Linked PDF downloads are paused.');
@@ -90,7 +122,7 @@ export function linkedPDFs(db: DatabaseSync, dir: string, afterWrite: () => Prom
       const job = row && jobFor(row,identity);
       if (!row || !job || job.token !== token) throw new RequestError(409,'The linked attachment changed.');
       const original = JSON.parse(row.data);
-      const id = newKey(db), name = filename(original.title,job.url);
+      const id = newKey(db), name = filename(original.title,job.url,suppliedName);
       const { key:_key, version:_version, dateModified:_modified, collections:_collections,
         notes, annotations, ...metadata } = original;
       const collections = original.parentItem ? [] : db.prepare('SELECT collection_id FROM memberships WHERE item_id=?')
@@ -109,24 +141,32 @@ export function linkedPDFs(db: DatabaseSync, dir: string, afterWrite: () => Prom
     });
   }
   async function tick() {
-    for (const job of jobs(true,4)) {
-      if (!enabled() || !canWrite() || controller.signal.aborted) break;
+    if (!enabled()) return;
+    const batch = publicJobs();
+    if (batch.length && !canWrite() && !await authorize()) { nextScan = Date.now()+60000; return; }
+    for (const job of batch) {
+      if (!enabled() || !canWrite() || controller.signal.aborted) { nextScan = 0; break; }
       try {
-        const bytes = await download(job.url,controller.signal);
-        if (!await authorize()) return;
-        replace(job.key,job.token,bytes);
+        const file = await download(job.url,controller.signal);
+        if (!await authorize()) { nextScan = Date.now()+60000; return; }
+        replace(job.key,job.token,file.bytes,file.filename);
         await afterWrite();
       } catch {
         if (controller.signal.aborted) return;
         // Browser-assisted downloads remain eligible while anonymous attempts back off.
+        const at = Date.now()+6*60*60*1000;
+        nextScan = Math.min(nextScan,at);
         if (one.get(job.key)) db.prepare('INSERT OR REPLACE INTO linked_pdf_attempts VALUES(?,?,?)')
-          .run(job.key,job.token,Date.now()+6*60*60*1000);
+          .run(job.key,job.token,at);
       }
     }
   }
   const timer = setInterval(() => {
-    if (!running) running = tick().catch(() => console.warn('Linked PDF scan deferred.')).finally(() => { running = undefined; });
+    if (!running) running = tick().catch(() => {
+      nextScan = 0;
+      console.warn('Linked PDF scan deferred.');
+    }).finally(() => { running = undefined; });
   },interval);
   timer.unref();
-  return { jobs, replace, async close() { clearInterval(timer); controller.abort(); await running; } };
+  return { jobs, selected, replace, async close() { clearInterval(timer); controller.abort(); await running; } };
 }

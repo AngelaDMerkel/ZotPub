@@ -97,6 +97,18 @@ test('group discovery, settings, files, range reads and upload capabilities stay
   assert.equal((await get('/groups/71/api/collections',format)).status,201);
   assert.equal((await (await get('/api/collections')).json()).length,0);
   assert.equal((await (await get('/groups/72/api/collections')).json()).length,0);
+  const linkKey = 'legacy-pdf_1';
+  const link = {key:linkKey,itemType:'attachment',title:'Group PDF',parentItem:item,linkMode:'linked_url',
+    contentType:'application/pdf',url:'https://publisher.example/fulltext'};
+  const make = await get('/zapi/groups/71/items',{...format,body:JSON.stringify([link])});
+  assert.deepEqual((await make.json()).failed,{});
+  await get('/zapi/groups/71/settings/nasDownloadLinkedPDFs',{...format,method:'PUT',body:JSON.stringify({value:true})});
+  const selected = '/api/linked-pdfs/'+linkKey;
+  assert.deepEqual(await (await get('/connector/linkedPDFs')).json(),[]);
+  assert.equal((await get('/groups/72'+selected)).status,204);
+  const selectedJob = await (await get('/groups/71'+selected)).json();
+  assert.equal(selectedJob.key,linkKey);
+  assert.equal(selectedJob.url,link.url);
   const bytes = Buffer.from('%PDF-1.7 private group');
   const reg=await get('/zapi/groups/71/items/'+upload+'/file',{method:'POST',headers:{'If-None-Match':'*',
     'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({filename:'draft.pdf',md5:md5(bytes),

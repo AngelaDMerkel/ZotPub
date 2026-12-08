@@ -635,7 +635,7 @@ type Upload = {
   bytes: Uint8Array;
   filename?: string;
 };
-function basename(value: unknown) {
+export function attachmentBasename(value: unknown) {
   return typeof value === 'string' && value && value !== '.' && value !== '..' &&
     !/[/\\\x00-\x1f\x7f]/.test(value) && !/^[a-z]:/i.test(value) && Buffer.byteLength(value) <= 255 ? value : undefined;
 }
@@ -644,10 +644,10 @@ function sourceFilename(file: Pick<Upload, 'url' | 'title' | 'filename'>, extens
   const hasExtension = (value: string) => extension === '.html' ? /\.x?html?$/i.test(value) :
     value.toLowerCase().endsWith(extension);
   try {
-    const name = basename(decodeURIComponent(new URL(file.url).pathname.split('/').pop() || ''));
+    const name = attachmentBasename(decodeURIComponent(new URL(file.url).pathname.split('/').pop() || ''));
     if (name && hasExtension(name) && !/\.(?:cgi|php|aspx?|jsp|do|action)$/i.test(name)) return name;
   } catch { /* Some translators supply a title without a file URL. */ }
-  const title = basename(file.title) || 'Attachment';
+  const title = attachmentBasename(file.title) || 'Attachment';
   return hasExtension(title) ? title : title + extension;
 }
 // The temporary hard link is the ownership receipt on either side of SQLite COMMIT.
@@ -819,7 +819,7 @@ async function binary(req: Request, db: DatabaseSync, dataDir: string, standalon
     url,
     mime,
     title: decodedTitle(meta.title),
-    filename: basename(decodedHeader(meta.filename)),
+    filename: attachmentBasename(decodedHeader(meta.filename)),
     bytes,
   }, standalone);
 }
@@ -838,7 +838,7 @@ function singleFile(db: DatabaseSync, dir: string, data: Fields) {
     url,
     mime: 'text/html',
     title: decodedTitle(data.title) || 'Snapshot',
-    filename: basename(data.filename),
+    filename: attachmentBasename(data.filename),
     bytes: Buffer.from(data.snapshotContent),
   }, false);
 }

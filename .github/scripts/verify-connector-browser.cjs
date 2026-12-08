@@ -66,7 +66,7 @@ const site = createServer((req, res) => {
       .end('<title>Publisher session</title>');
   } else if (req.url === '/protected.pdf') {
     if (req.headers.cookie?.includes('publisher_access=yes') && !req.headers.authorization) {
-      res.writeHead(200, { 'Content-Type': 'application/pdf' }).end(pdf);
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="publisher-original.pdf"' }).end(pdf);
     } else res.writeHead(403).end();
   } else if (req.url === '/stale.pdf') {
     res.writeHead(200, { 'Content-Type': 'application/pdf' }).end('<html>Sign in</html>');
@@ -278,6 +278,7 @@ async function main() {
       return check.result;
     }, index.url());
     assert.deepEqual(ambiguous, []);
+    await request('/api/settings/rename-source-files', 'PUT', {enabled:false});
     const protectedURL = new URL('/protected.pdf', articleURL).href;
     const link = await (await request(api+'/items','POST',[{
       itemType:'attachment', linkMode:'linked_url', parentItem:capture.key, title:'Publisher edition.pdf',
@@ -298,6 +299,7 @@ async function main() {
     assert.notEqual(stored.key,link.success[0]);
     assert.equal((await rows('/items/'+link.success[0])).data.deleted,1);
     assert.equal(stored.data.parentItem,capture.key);
+    assert.equal(stored.data.filename,'publisher-original.pdf');
     assert.deepEqual(Buffer.from(await (await request('/files/'+stored.key)).arrayBuffer()),pdf);
     console.log('Linked PDF setting passed: saved a cookie-protected PDF, verified parent, bytes and original link in Trash.');
     console.log('Chrome capture passed: article, collection move, stable edited note, PDF readback, native HTML upload, and sandboxed snapshot rendering.');

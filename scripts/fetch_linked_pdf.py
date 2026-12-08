@@ -1,6 +1,9 @@
 """Fetch a public attachment without credentials, pinning DNS on each redirect."""
 import http.client
+from email.message import Message
+from email.utils import collapse_rfc2231_value
 import ipaddress
+import json
 import socket
 import sys
 from urllib.parse import quote, urljoin, urlsplit
@@ -16,6 +19,17 @@ def public_address(address):
         if ip not in ipaddress.ip_network('2000::/3') or ip.sixtofour or ip.teredo:
             return False
     return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def response_filename(header):
+    if not header:
+        return None
+    disposition = Message()
+    disposition['Content-Disposition'] = header
+    names = [value for key, value in disposition.get_params(header='content-disposition') or [] if key.lower() == 'filename']
+    extended = next((v for v in names if isinstance(v, tuple)), None)
+    name = collapse_rfc2231_value(extended) if extended else disposition.get_filename()
+    return name if name and len(name.encode('utf-8', errors='replace')) <= 255 else None
 
 
 def download(url):
@@ -46,6 +60,9 @@ def download(url):
             length = res.getheader('Content-Length')
             if res.status != 200 or (length is not None and int(length) > LIMIT):
                 raise ValueError('Publisher did not return a downloadable file')
+            filename = response_filename(res.getheader('Content-Disposition'))
+            # A bounded JSON line precedes the unmodified PDF bytes on stdout.
+            sys.stdout.buffer.write(json.dumps(filename).encode('ascii') + b'\n')
             size = 0
             while chunk := res.read(65536):
                 size += len(chunk)
