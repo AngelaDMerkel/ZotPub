@@ -26,6 +26,7 @@ git apply "$tools_dir/item-actions.patch" "$tools_dir/tag-deletion.patch"
 git apply "$tools_dir/item-list-shortcuts.patch"
 git apply "$tools_dir/duplicate-selection.patch"
 git apply "$tools_dir/pdf-citation.patch"
+git apply "$tools_dir/parent-citation.patch"
 cp "$tools_dir/features/duplicate-selection.js" src/js/component/nas-duplicate-selection.js
 cp "$tools_dir/features/item-list-shortcuts.js" src/js/component/nas-item-list-shortcuts.js
 cp -R "$tools_dir/icons/." src/static/icons/
@@ -34,9 +35,10 @@ cp "$tools_dir/features/snapshot-reader.js" src/js/common/nas-snapshot-reader.js
 cp "$tools_dir/features/identifiers.js" src/js/common/nas-identifiers.js
 ZOTERO_UTILITIES_PATH="$PWD/modules/web-common/modules/zotero-utilities/utilities.js" \
     node --test "$tools_dir/tests/identifiers.test.mjs"
-for feature in library-import pdf-naming item-merge cloud-sync pdf-citation; do
+for feature in library-import pdf-naming item-merge cloud-sync pdf-citation parent-citation; do
     cp -R "$tools_dir/features/$feature" "src/js/component/nas-$feature"
 done
+cp "$tools_dir/../server/parent-citation-fields.js" src/js/component/nas-parent-citation/
 cp "$tools_dir/../server/merge-fields.js" "$tools_dir/../server/web-schema.json" src/js/component/nas-item-merge/
 npm ci --include=dev --no-audit --no-fund
 

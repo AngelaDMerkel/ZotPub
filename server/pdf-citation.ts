@@ -17,7 +17,7 @@ import { schema } from './web-schema.ts';
 import { objectVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
-type Evidence = { fields: Data; text: string; structuredDOI: boolean; identifiers: Record<string, string> };
+type Evidence = { titles?: {source:string; value:string}[]; fields: Data; text: string; structuredDOI: boolean; identifiers: Record<string, string> };
 type Review = { key: string; parent: string; parentVersion: number; childVersion: number; stamp: string; fields: Data };
 const reviews = new WeakMap<DatabaseSync, Map<string, Review>>();
 const script = fileURLToPath(new URL('../scripts/pdf_citation.py', import.meta.url));
@@ -27,7 +27,7 @@ const bibliographicFields = ['title','date','publicationTitle','volume','issue',
   'bookTitle','proceedingsTitle','conferenceName','edition','series','place','language','abstractNote',
   'PMID','PMCID','journalAbbreviation','url','articleNumber','reportNumber'];
 
-function matchesTitle(a: unknown, b: unknown) {
+export function matchesTitle(a: unknown, b: unknown) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const x = fold(a), y = fold(b);
   if (!x || !y) return false;
@@ -103,9 +103,14 @@ export function citationSuggestions(parent: Data, evidence: Evidence, identifier
   }
   // The title choice compares the printed or embedded title whenever available.
   if (trustPDF && local.title) source.title = local.title;
+  return availableCitationFields(parent, source);
+}
+
+export function availableCitationFields(parent: Data, source: Data) {
+  const spec = schema.itemTypes[parent.itemType];
   const result: Data = {};
   for (const field of bibliographicFields) {
-    const value = source[field];
+    const value = field === 'title' ? sourceTitle({...source,itemType:parent.itemType}) : source[field];
     const native = field === 'title' ? spec.titleField || 'title' : field;
     if (field === 'creators') {
       if (empty(parent.creators) && Array.isArray(value) && value.length && value.every(c => c &&
@@ -133,23 +138,37 @@ async function parsePDF(fd: number, title: string, signal: AbortSignal): Promise
   return JSON.parse(output);
 }
 
+export function isStoredPDF(data: Data) {
+  return ['imported_file','imported_url'].includes(data.linkMode) &&
+    (String(data.contentType || '').split(';')[0].trim().toLowerCase() === 'application/pdf' || /\.pdf$/i.test(data.filename));
+}
+
 function state(library: LibraryRuntime, key: string) {
   const index = currentIndex(library.db), child = index.items.get(key);
   const parent = child && index.items.get(child.data.parentItem);
   if (!child || !parent || !isSource(parent.data) || child.data.deleted || !index.files.has(key) ||
-      !['imported_file','imported_url'].includes(child.data.linkMode) ||
-      !(String(child.data.contentType || '').split(';')[0].trim().toLowerCase() === 'application/pdf' ||
-        /\.pdf$/i.test(child.data.filename)))
+      !isStoredPDF(child.data))
     throw new RequestError(409,'Select a stored PDF attached to an active reference.');
   return {child,parent};
 }
 
 function changed(): never { throw new RequestError(409,'The reference or PDF changed. Open a new citation review.'); }
 
-export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal) {
-  const {child,parent} = state(library,key), title = String(sourceTitle(parent.data) || '');
-  const {fd,stored,path} = openPrimary(library,key);
-  const pageURL = articleURL(parent.data.url, child.data.url);
+export async function translatedRecord(value: string | undefined, operation: 'search' | 'web', signal: AbortSignal) {
+  if (!value) return;
+  try {
+    const results = await translateCitationText(value, signal, operation);
+    if (results.length === 1) return results[0];
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof CitationTranslationError)) throw error;
+  }
+}
+
+export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal) {
+  const title = String(sourceTitle(source) || '');
+  const {fd,stored,path,item} = openPrimary(library,key);
+  const pageURL = articleURL(source.url, item.data.url);
   let evidence: Evidence;
   let readError: RequestError | undefined;
   const stamp = fileStamp(fstatSync(fd,{bigint:true}));
@@ -162,35 +181,30 @@ export async function previewPDFCitation(library: LibraryRuntime, key: string, s
       } finally { await reader.close(); }
     } else evidence = await parsePDF(fd,title,signal);
   } catch (error) {
-    if (!pageURL || !(error instanceof RequestError) || error.status !== 422) throw error;
+    if (!(error instanceof RequestError) || error.status !== 422) throw error;
     readError = error;
     evidence = {fields:{}, identifiers:{}, text:'', structuredDOI:false};
   } finally { closeSync(fd); }
-  const doi = normalizedDOI(evidence.fields.DOI) || normalizedDOI(parent.data.DOI);
+  const doi = normalizedDOI(evidence.fields.DOI) || normalizedDOI(source.DOI);
   const lookup = doi || evidence.identifiers.arXiv && 'arXiv:' + evidence.identifiers.arXiv ||
     evidence.identifiers.PMID && 'PMID:' + evidence.identifiers.PMID ||
-    bookISBN({itemType:parent.data.itemType, ISBN:evidence.identifiers.ISBN});
-  async function translated(value: string | undefined, operation: 'search' | 'web') {
-    if (!value) return;
-    try {
-      const results = await translateCitationText(value, signal, operation);
-      if (results.length === 1) return results[0];
-    } catch (error) {
-      signal.throwIfAborted();
-      if (!(error instanceof CitationTranslationError)) throw error;
-      // Local evidence and the other translator remain independently usable.
-    }
-  }
+    bookISBN({itemType:source.itemType || 'book', ISBN:evidence.identifiers.ISBN});
   const consistentIdentifier = (evidence.text || evidence.structuredDOI) &&
-    !(parent.data.DOI && doi && normalizedDOI(parent.data.DOI) !== doi);
+    !(source.DOI && doi && normalizedDOI(source.DOI) !== doi);
   const [identifierRecord, pageRecord] = await Promise.all([
-    translated(consistentIdentifier ? lookup : undefined, 'search'),
-    translated(pageURL, 'web'),
+    translatedRecord(consistentIdentifier ? lookup : undefined, 'search', signal),
+    translatedRecord(pageURL, 'web', signal),
   ]);
-  const live = state(library,key);
-  if (currentStamp(path) !== stamp || live.child.version !== child.version || live.parent.key !== parent.key ||
-      live.parent.version !== parent.version) changed();
+  if (currentStamp(path) !== stamp) changed();
   const verifiedIdentifier = !doi || normalizedDOI(identifierRecord?.DOI) === doi ? identifierRecord : undefined;
+  return {evidence, verifiedIdentifier, pageRecord, stamp, readError};
+}
+
+export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal) {
+  const {child,parent} = state(library,key), title = String(sourceTitle(parent.data) || '');
+  const {evidence, verifiedIdentifier, pageRecord, stamp, readError} = await pdfEvidence(library,key,parent.data,signal);
+  const live = state(library,key);
+  if (live.child.version !== child.version || live.parent.key !== parent.key || live.parent.version !== parent.version) changed();
   const fields = citationSuggestions(parent.data, evidence, verifiedIdentifier, pageRecord);
   if (readError && !Object.keys(fields).length) throw readError;
   const token = randomUUID(), cache = reviews.get(library.db) || new Map<string,Review>();

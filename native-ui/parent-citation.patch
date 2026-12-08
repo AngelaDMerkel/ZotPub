@@ -1,0 +1,40 @@
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -14,2 +14,3 @@
+ import { MergeButton } from '../nas-item-merge';
++import { ParentCitationButton } from '../nas-parent-citation';
+ import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
+@@ -249,3 +250,4 @@
+ 						)}
+-						{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
++						<ParentCitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
++					{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
+ 						{!isTrash && (
+--- a/src/js/component/item/actions/more-actions.jsx
++++ b/src/js/component/item/actions/more-actions.jsx
+@@ -4,2 +4,3 @@
+ 
++import { useCanCreateMetadataParent, useOpenMetadataParent } from '../../nas-parent-citation';
+ import { getDOIURL } from '../../../utils';
+@@ -11,2 +12,4 @@
+ const useMoreActionsGroups = toggleRef => {
++	const canCreateMetadataParent = useCanCreateMetadataParent();
++	const openMetadataParent = useOpenMetadataParent();
+ 	const dispatch = useDispatch();
+@@ -62,3 +65,5 @@
+ 			isTouchOrSmall && isRecognizerAvailable && canRecognize && { key: 'retrieve-metadata', label: 'Retrieve Metadata', onClick: handleRetrieveMetadata },
+-			canCreateParent && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
++			canCreateMetadataParent && (isTouchOrSmall || selectedCount > 1) && { key: 'create-metadata-parent',
++				label: 'Create Parent from Metadata…', onClick: () => openMetadataParent(toggleRef?.current) },
++			canCreateParent && !(canCreateMetadataParent && selectedCount > 1) && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
+ 			canReparent && { key: 'change-parent', label: 'Change Parent Item', onClick: handleChangeParentItemDropdownClick },
+--- a/src/js/component/modal-manager.jsx
++++ b/src/js/component/modal-manager.jsx
+@@ -23,2 +23,3 @@
+ import CitationDialog, { PDF_CITATION } from './nas-pdf-citation';
++import ParentCitationDialog, { PARENT_CITATION } from './nas-parent-citation';
+ import SettingsModal from './modal/settings';
+@@ -37,2 +38,3 @@
+ 	[PDF_CITATION]: CitationDialog,
++	[PARENT_CITATION]: ParentCitationDialog,
+ 	[ADD_RELATED]: AddRelatedModal,

@@ -21,6 +21,7 @@ import { citationFileLimit, CitationTranslationError, translateCitationText } fr
 
 import { readBody, readJsonObject } from './http-body.ts';
 import { staticAsset, webPolicy } from './http-assets.ts';
+import { createParentCitation, previewParentCitation } from './parent-citation.ts';
 import { previewPDFCitation, applyPDFCitation } from './pdf-citation.ts';
 import { shell } from './web-shell.ts';
 import { groupLibraries } from './group-libraries.ts';
@@ -190,7 +191,8 @@ const server = createServer(async (req, res) => {
     const exportRequest = scopedPath === '/api/desktop-exports' || scopedPath.startsWith('/api/desktop-exports/');
     const citationPDF = /^\/api\/items\/([\w-]+)\/pdf-citation$/.exec(scopedPath);
     const fileRequest = (read && !!citationPDF) || scopedPath.startsWith('/files/') || /\/items\/[^/]+\/file(?:\/|$)/.test(scopedPath);
-    const need = exportRequest ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
+    const parentPreview = scopedPath === '/api/items/parent-citation/preview';
+    const need = exportRequest || parentPreview ? 'filesRead' : fileRequest ? (read ? 'filesRead' : 'filesWrite') : read ? 'read' : 'write';
     const library = groupID ? await groups.require(groupID,need,res) : personal;
     const {db,dataDir,naming,events,desktopExports,zoteroSync} = library;
     verifyLibraryMount(db, dataDir);
@@ -224,6 +226,19 @@ const server = createServer(async (req, res) => {
     if (path === '/api/desktop-exports' || path.startsWith('/api/desktop-exports/')) {
       await desktopExports.handle(req, res, groupID ? url.pathname : path);
       return;
+    }
+    if (method === 'POST' && parentPreview) {
+      const body = await readJsonObject(req,1048576);
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      return json(res,200,await previewParentCitation(library,body.keys,client.signal));
+    }
+    if (method === 'POST' && path === '/api/items/parent-citation') {
+      const body = await readJsonObject(req,65536);
+      if (groupID) await groups.require(groupID,'write');
+      const result = createParentCitation(library,body);
+      await naming.flush();
+      return json(res,201,{...result, version:webVersion(db)});
     }
     if (citationPDF) {
       if (method === 'GET') {
