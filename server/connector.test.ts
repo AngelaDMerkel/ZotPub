@@ -453,3 +453,60 @@ test('a stopped Connector publisher retires only its abandoned payload before re
   assert.equal(readdirSync(join(dir,'files')).length,1);
   assert.deepEqual(readdirSync(join(dir,'.connector-staging')),[]);
 });
+
+test('open-access resolution binds a verified file to its capture and replays the same child', async t => {
+  const {db, dir, post, upload, close} = fixture();
+  t.after(close);
+  const doi = '10.1234/example';
+  await post('saveItems', {sessionID:'oa', items:[
+    {id:'article', itemType:'journalArticle', DOI:'https://doi.org/' + doi, title:'Field report'},
+    {id:'other', itemType:'book', title:'Independent citation'},
+  ]});
+  const params = {sessionID:'oa', itemID:'article', attachmentID:'publisher-pdf'};
+  assert.equal(await (await post('hasAttachmentResolvers', params)).json(), true);
+  assert.equal(await (await post('hasAttachmentResolvers', {...params, itemID:'other'})).json(), false);
+  const bytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n29\n%%EOF\n');
+  const url = 'https://archive.example/article.pdf';
+  let lookups = 0;
+  const resolve = async (id: string) => {
+    assert.equal(id, doi);
+    lookups++;
+    return {bytes, url, filename:'Repository copy.pdf'};
+  };
+  const request = () => new Request('http://nas/connector/saveAttachmentFromResolver', {method:'POST', body:JSON.stringify(params)});
+  const [first, concurrent] = await Promise.all([connector(request(), db, dir, resolve), connector(request(), db, dir, resolve)]);
+  assert.equal(first.status, 201);
+  assert.equal(await first.json(), 'Open-Access PDF');
+  assert.equal(concurrent.status, 201);
+  const attempts = lookups;
+  assert.equal((await connector(request(), db, dir, resolve)).status, 201);
+  assert.equal(lookups, attempts);
+  const attachments = db.prepare('SELECT id,path FROM attachments').all();
+  assert.equal(attachments.length, 1);
+  const child = webEntity(db, 'items', String(attachments[0].id))!.data;
+  assert.equal(child.parentItem, db.prepare("SELECT item_id FROM connector_items WHERE source='article'").get()!.item_id);
+  assert.equal(child.url, url);
+  assert.equal(child.filename, 'Repository copy.pdf');
+  assert.deepEqual(readFileSync(join(dir, String(attachments[0].path))), bytes);
+  // A lost success response followed by a browser fallback cannot add a second file.
+  assert.equal((await upload('saveAttachment','oa',{id:params.attachmentID,parentItemID:'article'},'%PDF-1.7\nother')).status,409);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
+});
+
+test('an unsuccessful resolver leaves the same source ID available for a verified browser PDF', async t => {
+  const {db, dir, post, upload, close} = fixture();
+  t.after(close);
+  await post('saveItems', {sessionID:'fallback',items:[{id:'paper',itemType:'journalArticle',title:'Study',DOI:'10.1234/study'}]});
+  const params = {sessionID:'fallback', itemID:'paper', attachmentID:'page-pdf'};
+  const request = () => new Request('http://nas/connector/saveAttachmentFromResolver', {method:'POST',body:JSON.stringify(params)});
+  assert.equal((await connector(request(), db, dir, async () => undefined)).status, 404);
+  assert.equal((await connector(request(), db, dir, async () => {throw Error('Service unavailable');})).status, 404);
+  const meta = {parentItemID:'paper',id:'page-pdf',validatePDF:true};
+  assert.equal((await upload('saveAttachment','fallback',meta,'%PDF-1.4\ntruncated')).status,422);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 0);
+  const header = '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n';
+  const pdf = header + 'xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n' + header.length + '\n%%EOF\n';
+  assert.equal((await upload('saveAttachment','fallback',meta,pdf)).status,201);
+  assert.equal((await upload('saveAttachment','fallback',meta,pdf)).status,201);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
+});

@@ -2,6 +2,7 @@
 import http.client
 from email.message import Message
 from email.utils import collapse_rfc2231_value
+from html.parser import HTMLParser
 import ipaddress
 import json
 import socket
@@ -32,7 +33,33 @@ def response_filename(header):
     return name if name and len(name.encode('utf-8', errors='replace')) <= 255 else None
 
 
-def download(url):
+class PDFLocation(HTMLParser):
+    """Read the explicit full-text location on an open-access repository page."""
+
+    def __init__(self):
+        super().__init__()
+        self.base = None
+        self.metadata = set()
+        self.alternates = set()
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        if tag == 'base' and not self.base:
+            self.base = attrs.get('href')
+        if tag == 'meta' and (attrs.get('name') or '').lower() == 'citation_pdf_url' and attrs.get('content'):
+            self.metadata.add(attrs['content'])
+        if tag == 'link' and 'alternate' in (attrs.get('rel') or '').lower().split() and (
+                attrs.get('type') or '').lower() == 'application/pdf' and attrs.get('href'):
+            self.alternates.add(attrs['href'])
+
+    def target(self, url):
+        for urls in (self.metadata, self.alternates):
+            if len(urls) == 1:
+                return urljoin(urljoin(url, self.base or ''), next(iter(urls)))
+        raise ValueError('Landing page did not identify a PDF')
+
+
+def download(url, landing_page=False):
     for _ in range(6):
         parts = urlsplit(url)
         if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None or parts.password is not None:
@@ -52,7 +79,8 @@ def download(url):
             path = quote(parts.path or '/', safe="/%:@!$&'()*+,;=-._~")
             if parts.query:
                 path += '?' + quote(parts.query, safe="/%?:@!$&'()*+,;=-._~")
-            conn.request('GET', path, headers={'Accept': 'application/pdf', 'User-Agent': 'ZotPub/1.0'})
+            accept = 'application/pdf, text/html;q=0.8' if landing_page else 'application/pdf'
+            conn.request('GET', path, headers={'Accept': accept, 'User-Agent': 'ZotPub/1.0'})
             res = conn.getresponse()
             if res.status in (301, 302, 303, 307, 308) and res.getheader('Location'):
                 url = urljoin(url, res.getheader('Location'))
@@ -60,9 +88,18 @@ def download(url):
             length = res.getheader('Content-Length')
             if res.status != 200 or (length is not None and int(length) > LIMIT):
                 raise ValueError('Publisher did not return a downloadable file')
+            if landing_page and (res.getheader('Content-Type') or '').split(';')[0].lower() in ('text/html', 'application/xhtml+xml'):
+                html = res.read(2 * 1024 * 1024 + 1)
+                if len(html) > 2 * 1024 * 1024:
+                    raise ValueError('Landing page too large')
+                page = PDFLocation()
+                page.feed(html.decode('utf-8', errors='replace'))
+                url = page.target(url)
+                landing_page = False
+                continue
             filename = response_filename(res.getheader('Content-Disposition'))
             # A bounded JSON line precedes the unmodified PDF bytes on stdout.
-            sys.stdout.buffer.write(json.dumps(filename).encode('ascii') + b'\n')
+            sys.stdout.buffer.write(json.dumps({'filename': filename, 'url': url}).encode('ascii') + b'\n')
             size = 0
             while chunk := res.read(65536):
                 size += len(chunk)
@@ -79,6 +116,6 @@ def download(url):
 
 if __name__ == '__main__':
     try:
-        download(sys.argv[1])
+        download(sys.argv[1], '--landing-page' in sys.argv[2:])
     except (OSError, ValueError, http.client.HTTPException) as error:
         sys.exit(type(error).__name__)

@@ -1,10 +1,9 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { downloadPublicPDF, validPDF } from './public-pdf.ts';
+export { linkedPDFLimit, validPDF } from './public-pdf.ts';
 import { attachmentBasename, withStoredCapture } from './connector.ts';
 import { key as newKey, RequestError } from './library.ts';
 import { retireReplacedAttachment } from './item-merge.ts';
@@ -12,11 +11,8 @@ import { itemWrite } from './library-writer.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
 import { setWebFileHash, webVersion } from './web-versions.ts';
 
-export const linkedPDFLimit = 128 * 1024 * 1024;
 type Link = { key: string; data: string; updated: string; version: number };
 export type PDFJob = { key: string; url: string; token: string };
-const execute = promisify(execFile);
-const script = fileURLToPath(new URL('../scripts/fetch_linked_pdf.py', import.meta.url));
 const selection = `SELECT i.id AS key,i.data,i.updated,coalesce(v.version,1) AS version FROM items i
   LEFT JOIN web_versions v ON v.kind='items' AND v.key=i.id
   LEFT JOIN items p ON p.id=i.data->>'$.parentItem'
@@ -50,25 +46,9 @@ function filename(title: unknown, url: string, supplied?: string) {
   return 'Full Text.pdf';
 }
 
-export function validPDF(bytes: Buffer) {
-  if (bytes.length < 20 || bytes.length > linkedPDFLimit || !/^\s*%PDF-\d\.\d/.test(bytes.toString('latin1',0,64))) return false;
-  const end = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(bytes.toString('latin1',Math.max(0,bytes.length-2048)));
-  if (!end) return false;
-  const offset = Number(end[1]);
-  if (offset <= 0 || offset >= bytes.length) return false;
-  const target = bytes.toString('latin1',offset,offset+128);
-  // Traditional cross-reference tables start with xref. PDF 1.5+ can point to a stream object.
-  return /^(?:xref\b|\d+\s+\d+\s+obj\b)/.test(target);
-}
-
 export function linkedPDFs(db: DatabaseSync, dir: string, afterWrite: () => Promise<void>,
   canWrite = () => true, authorize = async () => true, interval = 5000,
-  download = async (url: string, signal: AbortSignal): Promise<{bytes: Buffer; filename?: string}> => {
-    const {stdout} = await execute('python3',[script,url], {encoding:'buffer',maxBuffer:linkedPDFLimit+4096,timeout:45000,signal});
-    const newline = stdout.indexOf(10);
-    if (newline < 0 || newline > 4096) throw new Error('Missing PDF download metadata.');
-    return {bytes:stdout.subarray(newline+1),filename:JSON.parse(stdout.toString('utf8',0,newline)) ?? undefined};
-  }) {
+  download: (url: string, signal: AbortSignal) => Promise<{bytes: Buffer; filename?: string}> = downloadPublicPDF) {
   db.exec(`CREATE TABLE IF NOT EXISTS linked_pdf_attempts(
     item TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, token TEXT NOT NULL, retry INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS linked_pdf_replacements(item TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,

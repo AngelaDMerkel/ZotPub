@@ -1,4 +1,6 @@
 import { itemWrite, writeItemRecord, WriteError } from './library-writer.ts';
+import { isSource, normalizedDOI } from './duplicate-matching.ts';
+import { findOpenAccessPDF, validPDF } from './public-pdf.ts';
 import { NoteLinks } from './note-links.ts';
 import { ensureWebVersions, setWebFileHash } from './web-versions.ts';
 import { CitationTranslationError, translateCitationText } from './citation-translation.ts';
@@ -626,6 +628,7 @@ function decodedTitle(raw: unknown) {
 }
 
 type Upload = {
+  linkMode?: 'imported_url';
   session: string;
   source: string;
   parent: string;
@@ -776,7 +779,8 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
     const filename = sourceFilename(file, suffix);
     db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
     const metadata = {
-      itemType: 'attachment', linkMode: 'imported_file', filename, title: name, contentType: file.mime,
+      itemType: 'attachment', linkMode: file.linkMode || 'imported_file', filename, title: name, contentType: file.mime,
+      ...(file.linkMode === 'imported_url' && {url:file.url}),
       ...(standalone ? {} : { parentItem: owner }),
     };
     itemWrite(db, id, metadata, false, undefined);
@@ -796,6 +800,51 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
   return json(standalone ? { canRecognize: false } : {}, 201);
 }
 
+async function attachmentResolver(request: Request, db: DatabaseSync, dir: string, save: boolean,
+  resolvePDF: typeof findOpenAccessPDF) {
+  const data = object(parse(await request.text()));
+  const session = textField(data.sessionID, 'SESSION_ID_REQUIRED', 256);
+  const parent = textField(String(data.itemID ?? ''), 'ITEM_ID_REQUIRED', 32768);
+  const source = textField(data.attachmentID ?? 'resolver-pdf', 'ATTACHMENT_ID_REQUIRED', 32768);
+  const item = db.prepare(`SELECT i.id,i.data FROM connector_items c JOIN items i ON c.item_id=i.id
+    WHERE c.session_id=? AND c.source=?`);
+  const readTarget = () => {
+    const row = item.get(session, parent);
+    if (!row) return;
+    const fields = JSON.parse(String(row.data));
+    if (!isSource(fields)) return;
+    const doi = normalizedDOI(fields.DOI) || normalizedDOI(/^DOI:\s*(\S+)/im.exec(String(fields.extra || ''))?.[1]);
+    if (doi) return {id:row.id, doi};
+  };
+  const target = readTarget();
+  if (!save) return json(!!target);
+  if (!target) throw new BadRequest('NO_ATTACHMENT_RESOLVER', 404);
+
+  // The same source ID is used by the browser fallback. A delayed response or replay
+  // must not attach a second version of the article to this save session.
+  const receipt = db.prepare(`SELECT coalesce(d.data->>'$.title',a.name) AS title FROM connector_uploads u
+    JOIN attachments a ON a.id=u.attachment_id LEFT JOIN web_file_data d ON d.key=a.id
+    WHERE u.session_id=? AND u.source=?`);
+  const saved = () => receipt.get(session, attachmentIdentity(parent, source));
+  const previous = saved();
+  if (previous) return json(previous.title, 201);
+  let file;
+  try {
+    file = await resolvePDF(target.doi, request.signal);
+  } catch { /* A service failure leaves the browser's page-file fallback available. */ }
+  const current = readTarget();
+  if (current?.id !== target.id || current?.doi !== target.doi) throw new BadRequest('RESOLVER_ITEM_CHANGED', 409);
+  const completed = saved();
+  if (completed) return json(completed.title, 201);
+  if (!file || request.signal.aborted) throw new BadRequest('OPEN_ACCESS_PDF_UNAVAILABLE', 404);
+  const title = 'Open-Access PDF';
+  storeUpload(db, dir, {session, parent, source, title, mime:'application/pdf',
+    bytes:file.bytes, filename:attachmentBasename(file.filename), url:file.url, linkMode:'imported_url'}, false);
+  const stored = saved();
+  if (!stored) throw new BadRequest('RESOLVER_ATTACHMENT_NOT_STORED', 409);
+  return json(stored.title, 201);
+}
+
 async function binary(req: Request, db: DatabaseSync, dataDir: string, standalone: boolean) {
   const meta = object(parse(req.headers.get('x-metadata') || 'null'));
   const session = textField(
@@ -811,7 +860,8 @@ async function binary(req: Request, db: DatabaseSync, dataDir: string, standalon
   if (!/^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/.test(mime)) {
     throw new BadRequest('INVALID_CONTENT_TYPE');
   }
-  const bytes = new Uint8Array(await req.arrayBuffer());
+  const bytes = Buffer.from(await req.arrayBuffer());
+  if (meta.validatePDF === true && mime === 'application/pdf' && !validPDF(bytes)) throw new BadRequest('INCOMPLETE_PDF', 422);
   return storeUpload(db, dataDir, {
     session,
     source,
@@ -843,7 +893,7 @@ function singleFile(db: DatabaseSync, dir: string, data: Fields) {
   }, false);
 }
 
-export async function connector(request: Request, db: DatabaseSync, dataDir: string): Promise<Response> {
+export async function connector(request: Request, db: DatabaseSync, dataDir: string, resolvePDF = findOpenAccessPDF): Promise<Response> {
   const action = new URL(request.url).pathname.slice('/connector/'.length);
   try {
     initializeConnector(db);
@@ -875,7 +925,8 @@ export async function connector(request: Request, db: DatabaseSync, dataDir: str
       case 'getRecognizedItem':
         return new Response(null, { status: 204, headers: connectorHeaders });
       case 'hasAttachmentResolvers':
-        return json(false);
+      case 'saveAttachmentFromResolver':
+        return await attachmentResolver(request, db, dataDir, action === 'saveAttachmentFromResolver', resolvePDF);
       case 'import':
         return await importCitations(request, db);
       case 'saveItems':
