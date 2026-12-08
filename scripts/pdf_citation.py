@@ -217,6 +217,10 @@ def credited_authors(lines, heading):
                     or not (t[0].isupper() or t.lower() in ('de','del','der','di','du','la','van','von'))
                     for t in tokens):
                 return []
+            # A comma between two full names is ambiguous with an inverted
+            # personal name. Do not combine multiple authors into one creator.
+            if ',' in raw and all(len(part.split()) > 1 for part in raw.split(',')):
+                return []
             if raw.count(',') == 1 or re.search(r'\b(?:council|committee|commission|university|institute|group|team|association)\b', raw, re.I):
                 names.append(raw)
             elif ',' in raw:
@@ -243,10 +247,12 @@ def extract(doc, hint=''):
     text = '\n'.join(row[3] for row in lines)
     page_number = 0
     authors = fields.get('authors', []) + [clean((doc.metadata or {}).get('author'))]
+    embedded_title = words(fields.get('title') or (doc.metadata or {}).get('title'))
     for number in range(1, min(3, len(doc))):
         visible = words(text)
         cover_label = re.fullmatch(r'(?:repository|publisher) cover(?: page| sheet)?', visible)
         sparse_cover = (not hint_words and len(visible) <= 100 and
+                        not (embedded_title and embedded_title in visible) and
                         not re.search(r'\b(?:doi|isbn|pmid|arxiv|published)\b|10\.\d{4,9}/', text, re.I) and
                         (cover_label or not printed_title(lines, page.rect.height, '', authors)))
         if (hint_words and hint_words in visible) or (not hint_words and not sparse_cover):

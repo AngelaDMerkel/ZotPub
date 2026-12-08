@@ -79,6 +79,14 @@ class CitationTests(unittest.TestCase):
         other = [(10, 30, 24, 'Lessons from a coastal community'), (10, 60, 11, 'Abstract'),
                  (10, 95, 12, 'By Jane Rivera')]
         self.assertNotIn('authors', extract(Document([Page(other)]))['fields'])
+        ambiguous = [lines[0], (10, 70, 12, 'By Jane Rivera, Ada Smith')]
+        self.assertNotIn('authors', extract(Document([Page(ambiguous)]))['fields'])
+
+    def test_short_verified_title_page_survives_a_second_page_heading(self):
+        doc = Document([Page([(10, 60, 16, 'Tidal zones')]),
+                        Page([(10, 60, 18, 'Methods and results of fieldwork')])])
+        doc.metadata = {'title':'Tidal zones'}
+        self.assertEqual(extract(doc)['fields']['title'], 'Tidal zones')
 
     def test_identified_author_can_corroborate_a_small_title(self):
         doc=Document([Page([(20,55,12,'Change Management Interventions: Taking Stock'),(20,100,10,'Christina Hagl1')])])
