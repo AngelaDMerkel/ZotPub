@@ -91,7 +91,7 @@ index ef06f87..b99b174 100644
  			}
  
 diff --git a/src/common/itemSaver.js b/src/common/itemSaver.js
-index b4c0c10..a5f4e95 100644
+index b4c0c10..d3451cc 100644
 --- a/src/common/itemSaver.js
 +++ b/src/common/itemSaver.js
 @@ -227,17 +227,26 @@ ItemSaver.prototype = {
@@ -105,7 +105,7 @@ index b4c0c10..a5f4e95 100644
 +			const usePage = downloadFiles && this._items.length === 1 && this._itemType !== 'multiple'
 +				&& this._baseURI === document.location.href && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType);
 +			const urls = usePage ? await Zotero.PagePDF.pageURLs(document, this._baseURI) : [];
-+			const primary = Zotero.PagePDF.primary(item, urls, this._baseURI);
++			const primary = Zotero.PagePDF.primary(item, urls, this._baseURI, document);
 +			const resolved = downloadFiles && !PRIMARY_ATTACHMENT_TYPES.has(document.contentType)
 +				&& !!(item.DOI || /^DOI:\s*\S+/im.test(item.extra || ''))
 +				&& await this.saveAttachmentFromResolver(item, primary, attachmentCallback);
@@ -124,11 +124,13 @@ index b4c0c10..a5f4e95 100644
  				try {
  					Zotero.debug(`ItemSaver.saveAttachmentsToZotero: Saving attachment ${attachment.url} of mimeType ${attachment.mimeType}`);
  					if (PRIMARY_ATTACHMENT_TYPES.has(attachment.mimeType)) {
-@@ -248,14 +257,14 @@ ItemSaver.prototype = {
+@@ -248,14 +257,15 @@ ItemSaver.prototype = {
  					// fetch the attachment in the content script
  					await ItemSaver.fetchAttachmentSafari(attachment);
- 					await Zotero.ItemSaver.saveAttachmentToZotero(attachment, this._sessionID)
+-					await Zotero.ItemSaver.saveAttachmentToZotero(attachment, this._sessionID)
 -					if (attachment.isPrimary) {
++					await Zotero.PagePDF.saveTranslatorAttachment(attachment, this._sessionID,
++						attachment === primary ? [] : urls, this._baseURI);
 +					if (attachment === primary || (!primary && attachment.isPrimary && attachment.mimeType !== 'application/pdf')) {
  						item.hasPrimaryAttachment = true;
  					}
@@ -141,7 +143,7 @@ index b4c0c10..a5f4e95 100644
  						attachmentCallback(attachment, 0);
  					}
  					else {
-@@ -265,67 +274,39 @@ ItemSaver.prototype = {
+@@ -265,67 +275,39 @@ ItemSaver.prototype = {
  					}
  				}
  			}
