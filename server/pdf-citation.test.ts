@@ -114,6 +114,8 @@ test('only canonical individual article URLs provide fallback identifiers', asyn
   assert.equal(articleIdentifier('https://www.sciencedirect.com/science/article/abs/pii/S0048733307001369'),'PII:S0048733307001369');
   assert.equal(articleIdentifier('https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2425100'),'10.2139/ssrn.2425100');
   assert.equal(articleIdentifier('https://doi.org/10.1234%2Fexample'),'10.1234/example');
+  assert.equal(articleIdentifier('https://onlinelibrary.wiley.com/doi/abs/10.1111/j.1747-1796.2009.00390.x'),'10.1111/j.1747-1796.2009.00390.x');
+  assert.equal(articleIdentifier('https://onlinelibrary.wiley.com/doi/suppl/10.1111/example'),undefined);
   for(const url of ['https://pubmed.ncbi.nlm.nih.gov.evil.example/33737854/', 'https://user@pubmed.ncbi.nlm.nih.gov/33737854/',
     'https://pmc.ncbi.nlm.nih.gov/articles/PMC7966357/figure/F1', 'https://papers.ssrn.com/sol3/papers.cfm?abstract_id=22&abstract_id=33',
     'https://www.sciencedirect.com/search?pii=S0048733307001369']) assert.equal(articleIdentifier(url),undefined);

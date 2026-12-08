@@ -14,6 +14,10 @@ export function articleIdentifier(value?: string) {
     id = (host === 'pmc.ncbi.nlm.nih.gov' ? /^\/articles\/(PMC[1-9]\d*)\/?$/i : /^\/pmc\/articles\/(PMC[1-9]\d*)\/?$/i).exec(path)?.[1];
     if (id) return 'PMCID:' + id.toUpperCase();
   }
+  if (host === 'onlinelibrary.wiley.com' || host.endsWith('.onlinelibrary.wiley.com')) {
+    id = /^\/doi\/(?:abs\/|full\/)?(10\.\d{4,9}\/[-\w.();:+]+)\/?$/i.exec(path)?.[1];
+    if (id) return id.toLowerCase();
+  }
   if (host === 'www.sciencedirect.com' || host === 'sciencedirect.com') {
     id = /^\/science\/article\/(?:abs\/)?pii\/([SB][A-Z0-9]{15,19})\/?$/.exec(path)?.[1];
     if (id) return 'PII:' + id;
