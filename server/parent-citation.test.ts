@@ -98,6 +98,13 @@ test('a title-only record cannot join or bridge two different editions in any se
     assert.equal(result.works.length,3);
     assert.ok(result.sources.every(source=>source.work === source.key));
   }
+  // A DOI on the undated, edition-less record does not tell us which of the
+  // two other records it describes. Two copies bearing that DOI do agree.
+  const bridge = {...records[1],identity:{...records[1].identity,DOI:'10.1234/book'}};
+  const copy = {...bridge,key:'COPY',sources:bridge.sources.map(source=>({...source,key:'COPY'}))};
+  const reviewed = groupCitationWorks([bridge,records[2],copy,records[0]]);
+  assert.equal(reviewed.works.length,3);
+  assert.equal(reviewed.sources.find(s=>s.key==='COPY')!.work,reviewed.sources.find(s=>s.key===bridge.key)!.work);
 });
 
 test('missing registered bytes identify the attachment without changing the selection', async t => {

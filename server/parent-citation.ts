@@ -79,19 +79,35 @@ export function groupCitationWorks(results: Awaited<ReturnType<typeof sourceMeta
   if (!contributors.length) contributors = results.filter(r=>r.fallback.fields.title).map(r=>({
     ...r, sources:[r.fallback], identity:{itemType:'document',title:r.fallback.fields.title},
   }));
-  // Establish the most specific editions first, so a title-only record that
-  // fits several editions stays independent in every selection order.
-  function specificity({identity}: typeof contributors[number]) {
-    return (Object.keys(workIdentifiers(identity)).length ? 4 : 0) +
-      (identity.edition ? 2 : 0) + (identity.creators?.length ? 1 : 0);
+  const ids = new Map(contributors.map(r=>[r,workIdentifiers(r.identity)]));
+  type Group = typeof contributors;
+  function combine(groups:Group[], requireIdentifier:boolean) {
+    const pending = new Set(groups), combined:Group[] = [];
+    function compatible(left:Group, right:Group) {
+      return left.every(a=>right.every(b=>sameCitationWork(a.identity,b.identity) &&
+        (!requireIdentifier || Object.keys(ids.get(a)!).some(k=>ids.get(a)![k] === ids.get(b)![k]))));
+    }
+    for (const seed of pending) {
+      const connected = [seed];
+      pending.delete(seed);
+      for (const group of connected) {
+        for (const peer of pending) if (compatible(group,peer)) {
+          connected.push(peer);
+          pending.delete(peer);
+        }
+      }
+      // An ambiguous bridge connects two incompatible works. Keep their
+      // existing groups intact so its evidence requires an explicit choice.
+      if (connected.every((g,i)=>connected.slice(i+1).every(peer=>compatible(g,peer)))) {
+        combined.push(connected.flat());
+      } else for (const group of connected) combined.push(group);
+    }
+    return combined;
   }
-  const ordered = [...contributors].sort((a,b)=>specificity(b) - specificity(a) || a.key.localeCompare(b.key));
-  const groups: (typeof ordered)[] = [];
-  for (const result of ordered) {
-    const matches = groups.filter(group=>group.every(peer=>sameCitationWork(peer.identity,result.identity)));
-    if (matches.length === 1) matches[0].push(result);
-    else groups.push([result]);
-  }
+  const ordered = [...contributors].sort((a,b)=>Object.keys(ids.get(b)!).length - Object.keys(ids.get(a)!).length ||
+    a.key.localeCompare(b.key));
+  const identified = combine(ordered.map(r=>[r]),true);
+  const groups = combine(identified,false);
   const sources:CitationSource[] = [], works:Work[] = [];
   for (const group of groups) {
     const first = group[0], id = first.key;
