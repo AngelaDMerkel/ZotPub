@@ -6,7 +6,7 @@ import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks, redirectRelated } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
-import { compatibleAttachmentGroups, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, checkSourceUploads, compareStrictFiles } from './strict-duplicates.ts';
+import { captureDate, compatibleAttachmentGroups, linkedAttachmentGroups, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, checkSourceUploads, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueBundleRemoval } from './pdf-bundle.ts';
 import { queueFileRemoval } from './managed-files.ts';
@@ -199,6 +199,12 @@ function redirectLinks(db: DatabaseSync, redirects: Map<string, string>, now: st
   }
 }
 
+function mergeMemberships(db: DatabaseSync, retired: string[], keeper: string) {
+  db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships
+    WHERE item_id IN (SELECT value FROM json_each(?))`).run(keeper, JSON.stringify(retired));
+  transferPendingMemberships(db, retired, keeper);
+}
+
 function reparentChildren(db: DatabaseSync, ids: string, target: string, now: string) {
   const selected = '(SELECT value FROM json_each(?))';
   for (const [table, column] of [['items', 'id'], ['web_file_data', 'key']]) {
@@ -276,7 +282,8 @@ function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], mer
     for (const { tag } of normalizedTags(data.tags)) insert.run(key, 'tags', tag.trim());
     for (const field of ['note', 'url', 'accessDate', 'rights']) {
       const value = data[field];
-      if (typeof value === 'string' && value && (field === 'note' || value === merged[field])) {
+      const retained = field === 'note' || value === merged[field] || (field === 'accessDate' && captureDate(value));
+      if (retained && typeof value === 'string' && value) {
         const flags = field === 'note' ? links.flags(key, value) : [];
         const scope = flags.map(f => f === null ? '?' : f ? '1' : '0').join('');
         const receipt = (scope ? 'scoped-note' : field) + ':' + createHash('sha256').update(scope ? scope + '\0' + value : value).digest('hex');
@@ -293,11 +300,7 @@ function encodeUpdatedItem(data: Data, previousBytes: number, updated: string, n
   return [encodeMergedItem(data, previousBytes), updated];
 }
 
-function mergeAttachmentCopies(
-  db: DatabaseSync, root: string, files: { id: string; path: string; stamp: string; memberStamps?: ReadonlyMap<string, string> }[],
-  now: string, links: NoteLinks,
-) {
-  const copies = attachmentCopies(db, files, now);
+function mergeAttachmentMetadata(db: DatabaseSync, copies: (Source & { hasItem: boolean })[], now: string, links: NoteLinks) {
   const [keep, ...others] = copies;
   for (const copy of copies) promoteChildren(db, copy, keep.key);
   Object.assign(keep.data, combineTagsAndRelations(db, copies));
@@ -313,11 +316,18 @@ function mergeAttachmentCopies(
     notes.push(note);
     for (const local of scope) flags.push(local);
   }
-  if (notes.length) keep.data.note = notes.join('\n');
   for (const field of ['url', 'accessDate', 'rights']) {
     const value = copies.find(copy => copy.data[field])?.data[field];
     if (value) keep.data[field] = value;
   }
+  // Zotero has one accessDate field. Keep other capture times readable and
+  // exportable in the attachment note, once per distinct timestamp.
+  for (const date of new Set(others.map(copy => copy.data.accessDate))) {
+    if (!captureDate(date) || date === keep.data.accessDate) continue;
+    const paragraph = '<p>Also accessed on ' + date + '</p>';
+    if (!notes.some(note => note.includes(paragraph))) notes.push(paragraph);
+  }
+  if (notes.length) keep.data.note = notes.join('\n');
   keep.data.dateAdded ||= keep.updated;
   keep.data.dateModified = now;
   const encoded = encodeMergedItem(keep.data);
@@ -330,8 +340,19 @@ function mergeAttachmentCopies(
     db.prepare('INSERT INTO web_file_data VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data')
       .run(keep.key, encoded);
   }
-  const ids = JSON.stringify(others.map(copy => copy.key));
+  const retired = others.map(copy => copy.key);
+  const ids = JSON.stringify(retired);
   reparentChildren(db, ids, keep.key, now);
+  return ids;
+}
+
+function mergeAttachmentCopies(
+  db: DatabaseSync, root: string, files: { id: string; path: string; stamp: string; memberStamps?: ReadonlyMap<string, string> }[],
+  now: string, links: NoteLinks,
+) {
+  const copies = attachmentCopies(db, files, now);
+  const ids = mergeAttachmentMetadata(db, copies, now, links);
+  const keep = copies[0];
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_zip_formats'").get()) {
     // Preserve a known entry page before deleting the donor's format row.
     db.prepare(`INSERT OR IGNORE INTO zotero_zip_formats(id,primaryPath,contentType)
@@ -373,7 +394,8 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     if (mode !== 'manual') assertStrictPair(db, current);
     const duplicates = mode !== 'manual' || input.preserveAttachmentMetadata === true
       ? compatibleAttachmentGroups(db, files.duplicates, mode !== 'manual') : files.duplicates;
-    if (mode === 'manual') checkPendingReplacements(db, duplicates);
+    const linked = linkedAttachmentGroups(db, sources.map(source => source.key));
+    if (mode === 'manual') checkPendingReplacements(db, [...duplicates, ...linked]);
     else checkSourceUploads(db, sources.map(s => s.key));
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
@@ -398,12 +420,19 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
       if (!ensureAttachmentOwner(db, String(move.owner))) throw new RequestError(409, 'The attachment owner could not be identified.');
       db.prepare('UPDATE attachments SET item_id=? WHERE id=?').run(move.owner, move.id);
     }
-    db.prepare(`INSERT OR IGNORE INTO memberships SELECT ?,collection_id FROM memberships WHERE item_id IN ${selected}`)
-      .run(keep.key, ids);
-    transferPendingMemberships(db, retired, keep.key);
-    reparentChildren(db, ids, keep.key, now);
+    mergeMemberships(db, retired, keep.key);
     const links = new NoteLinks(db);
     const redirects = new Map(retired.map(key => [key, keep.key]));
+    for (const group of linked) {
+      const copies = group.map(({ id, data, updated }) => ({ key: id, data, updated, hasItem: true }));
+      const keys = group.map(link => link.id);
+      mergeConnectorItems(db, keys, keys[0]);
+      mergeMemberships(db, keys.slice(1), keys[0]);
+      const retiredLinks = mergeAttachmentMetadata(db, copies, now, links);
+      db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?))').run(retiredLinks);
+      for (const copy of copies.slice(1)) redirects.set(copy.key, copies[0].key);
+    }
+    reparentChildren(db, ids, keep.key, now);
     for (const copies of duplicates) {
       mergeAttachmentCopies(db, dataDir, copies, now, links);
       for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
