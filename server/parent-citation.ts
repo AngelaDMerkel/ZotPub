@@ -112,7 +112,8 @@ export function groupCitationWorks(results: Awaited<ReturnType<typeof sourceMeta
   for (const group of groups) {
     const first = group[0], id = first.key;
     const identity = group.find(peer=>sourceTitle(peer.identity))?.identity;
-    works.push({id,itemType:first.itemType,title:identity && sourceTitle(identity) || first.fallback.fields.title || id,
+    const typed = group.find(peer=>!['document','webpage'].includes(peer.itemType)) || first;
+    works.push({id,itemType:typed.itemType,title:identity && sourceTitle(identity) || first.fallback.fields.title || id,
       identifier:Object.values(workIdentifiers(first.identity))[0] || id});
     for (const peer of group) {
       for (const source of peer.sources) sources.push({...source,work:id});

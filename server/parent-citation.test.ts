@@ -107,6 +107,20 @@ test('a title-only record cannot join or bridge two different editions in any se
   assert.equal(reviewed.sources.find(s=>s.key==='COPY')!.work,reviewed.sources.find(s=>s.key===bridge.key)!.work);
 });
 
+
+test('a matched article supplies the parent type when another attachment has only a title', () => {
+  const title = 'Shared coasts and changing climates';
+  const docs = ['document','journalArticle'].map((itemType,i)=>{
+    const key = 'ATTACH0' + i;
+    const fields = {title,...(i ? {publicationTitle:'Coastal Studies',volume:'33'} : {})};
+    return {key,itemType,identity:{itemType,...fields},sources:[{key,itemType,label:'Publisher page',fields}],
+      fallback:{key,itemType:'document',label:'Filename',fields:{title}}};
+  });
+  const {works} = groupCitationWorks(docs);
+  assert.equal(works.length,1);
+  assert.equal(works[0].itemType,'journalArticle');
+});
+
 test('missing registered bytes identify the attachment without changing the selection', async t => {
   const dataDir = mkdtempSync(join(tmpdir(),'missing-citation-')), db=openLibrary(dataDir);
   t.after(()=>{db.close();rmSync(dataDir,{recursive:true,force:true});});
