@@ -1,31 +1,40 @@
 --- a/src/js/component/item/actions.jsx
 +++ b/src/js/component/item/actions.jsx
-@@ -14,2 +14,3 @@
+@@ -14,2 +14,4 @@
  import { MergeButton } from '../nas-item-merge';
 +import { ParentCitationButton } from '../nas-parent-citation';
++import { CitationButton } from '../nas-pdf-citation';
  import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
-@@ -249,3 +250,4 @@
+@@ -249,2 +251,4 @@
  						)}
--						{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
 +						<ParentCitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
-+					{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
- 						{!isTrash && (
++						<CitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
+ 						{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
+--- a/src/js/component/touch-footer.jsx
++++ b/src/js/component/touch-footer.jsx
+@@ -6,2 +6,4 @@
+ import { MergeButton } from './nas-item-merge';
++import { ParentCitationButton } from './nas-parent-citation';
++import { CitationButton } from './nas-pdf-citation';
+ import { MoreActionsDropdownTouch } from './item/actions/more-actions';
+@@ -38,2 +40,4 @@
+ 									)}
++								<ParentCitationButton size={24} />
++								<CitationButton size={24} />
+ 								{!isTrash && <MergeButton size={24} />}
 --- a/src/js/component/item/actions/more-actions.jsx
 +++ b/src/js/component/item/actions/more-actions.jsx
 @@ -4,2 +4,3 @@
  
-+import { useCanCreateMetadataParent, useOpenMetadataParent } from '../../nas-parent-citation';
++import { useCanCreateMetadataParent } from '../../nas-parent-citation';
  import { getDOIURL } from '../../../utils';
-@@ -11,2 +12,4 @@
+@@ -11,2 +12,3 @@
  const useMoreActionsGroups = toggleRef => {
 +	const canCreateMetadataParent = useCanCreateMetadataParent();
-+	const openMetadataParent = useOpenMetadataParent();
  	const dispatch = useDispatch();
-@@ -62,3 +65,5 @@
+@@ -62,3 +64,3 @@
  			isTouchOrSmall && isRecognizerAvailable && canRecognize && { key: 'retrieve-metadata', label: 'Retrieve Metadata', onClick: handleRetrieveMetadata },
 -			canCreateParent && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
-+			canCreateMetadataParent && (isTouchOrSmall || selectedCount > 1) && { key: 'create-metadata-parent',
-+				label: 'Create Parent from Metadata…', onClick: () => openMetadataParent(toggleRef?.current) },
 +			canCreateParent && !(canCreateMetadataParent && selectedCount > 1) && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
  			canReparent && { key: 'change-parent', label: 'Change Parent Item', onClick: handleChangeParentItemDropdownClick },
 --- a/src/js/component/modal-manager.jsx

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
-import { Button, FocusTrap } from 'web-common/components';
+import { Button, FocusTrap, Icon } from 'web-common/components';
 import { navigate, remoteLibraryUpdate, toggleModal, triggerSelectMode } from '../../actions';
 import { setModalFocusRestore } from '../../common/modal-focus-restore';
 import Modal from '../ui/modal';
@@ -27,7 +27,7 @@ export function useCanCreateMetadataParent() {
   });
 }
 
-export function useOpenMetadataParent() {
+function useOpenMetadataParent() {
   const dispatch = useDispatch(), store = useStore();
   return element => {
     const { libraryKey, itemKeys } = store.getState().current;
@@ -36,10 +36,12 @@ export function useOpenMetadataParent() {
   };
 }
 
-export function ParentCitationButton({onKeyDown, tabIndex}) {
+export function ParentCitationButton({size = 16, onKeyDown, tabIndex}) {
   const available = useCanCreateMetadataParent(), open = useOpenMetadataParent();
-  return available && <Button className="btn-default" aria-haspopup="dialog" onKeyDown={onKeyDown}
-    tabIndex={tabIndex} onClick={event=>open(event.currentTarget)}>Create Parent from Metadata…</Button>;
+  return <Button icon disabled={!available} title="Create Parent from Metadata" aria-label="Create Parent from Metadata"
+    aria-haspopup="dialog" onKeyDown={onKeyDown} tabIndex={tabIndex} onClick={event => open(event.currentTarget)}>
+    <Icon type="16/create-metadata-parent" width={size} height={size} />
+  </Button>;
 }
 
 function ParentReview({libraryKey, keys}) {
