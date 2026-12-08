@@ -1,4 +1,5 @@
 // Optional local acceptance check. Run with Node 24, Docker, Playwright, and Chrome for Testing.
+// Set CONNECTOR_HEADED=1 to also exercise focus changes between native Chrome windows.
 // LIBRARY_IMAGE=<built image> CONNECTOR_DIR=<unpacked extension> CHROME_EXECUTABLE=<binary>
 // PLAYWRIGHT_MODULE=<installed module path, defaults to playwright> node .github/scripts/verify-connector-browser.cjs
 const assert = require('node:assert/strict');
@@ -15,6 +16,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const { LIBRARY_IMAGE, CONNECTOR_DIR, CHROME_EXECUTABLE, ACCEPTANCE_SCREENSHOT } = process.env;
 assert.ok(LIBRARY_IMAGE && CONNECTOR_DIR && CHROME_EXECUTABLE,
   'Set LIBRARY_IMAGE, CONNECTOR_DIR, and CHROME_EXECUTABLE');
+const headed = process.env.CONNECTOR_HEADED === '1';
 const extension = resolve(CONNECTOR_DIR);
 assert.ok(existsSync(join(extension, 'manifest.json')), 'Unpack the Connector build first');
 assert.ok(!existsSync(join(extension, 'nas-endpoint.json')), 'Use an unpaired Connector build');
@@ -123,7 +125,7 @@ async function main() {
     await once(site, 'listening');
 
     context = await chromium.launchPersistentContext(join(run, 'profile'), {
-      executablePath: CHROME_EXECUTABLE, headless: true, viewport: { width: 1280, height: 800 },
+      executablePath: CHROME_EXECUTABLE, headless: !headed, viewport: { width: 1280, height: 800 },
       args: [
         '--load-extension=' + extension, '--disable-extensions-except=' + extension,
         '--disable-background-networking', '--disable-component-update', '--no-proxy-server',
@@ -326,6 +328,47 @@ async function main() {
     assert.equal(stored.data.parentItem,capture.key);
     assert.equal(stored.data.filename,'publisher-original.pdf');
     assert.deepEqual(Buffer.from(await (await request('/files/'+stored.key)).arrayBuffer()),pdf);
+    if (headed) {
+      // Keep a library and publisher selected in separate Chrome windows.
+      const nextPage = context.waitForEvent('page');
+      await worker.evaluate(() => chrome.windows.create({url: 'about:blank'}));
+      const otherLibrary = await nextPage;
+      await otherLibrary.goto(origin + '/library');
+      await checkLibraryCapture(otherLibrary);
+      const publisherWindow = await worker.evaluate(async id => (await chrome.tabs.get(id)).windowId, tabId);
+      await article.bringToFront();
+      await worker.evaluate(id => chrome.windows.update(id, {focused: true}), publisherWindow);
+      const hasSaveMenu = () => worker.evaluate(async () => {
+        try {
+          await browser.contextMenus.update('zotero-context-menu-webpage-withSnapshot-save', {});
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      await poll(hasSaveMenu, 'Publisher save menu was missing after switching windows');
+      await otherLibrary.reload();
+      await checkLibraryCapture(otherLibrary);
+      assert.ok(await hasSaveMenu(), 'Background library navigation removed the publisher save menu');
+      await otherLibrary.close();
+    }
+
+    // A second address for the same test server lets us verify the old tab can save to the new pairing.
+    await prefs.bringToFront();
+    await prefs.locator('[data-edit]').click();
+    await prefs.getByLabel('Server address').fill(origin.replace('127.0.0.1', 'localhost'));
+    await prefs.getByLabel('Library token').fill(token);
+    await prefs.getByRole('button', {name: 'Connect', exact: true}).click();
+    await prefs.getByText('Connected', {exact: true}).waitFor();
+    await library.bringToFront();
+    const previousURL = library.url();
+    const oldTabId = await poll(() => worker.evaluate(async url => {
+      const tab = (await chrome.tabs.query({active: true, lastFocusedWindow: true}))[0];
+      return tab?.url === url && await chrome.action.isEnabled(tab.id) && tab.id;
+    }, previousURL), 'Previous library tab stayed disabled after re-pairing');
+    await worker.evaluate(async id => Zotero.Connector_Browser.onZoteroButtonElementClick(await chrome.tabs.get(id)), oldTabId);
+    await poll(async () => (await rows('/items/top')).some(row => row.data.url === previousURL),
+      'Previously excluded tab did not save to the new pairing');
     console.log('Linked PDF setting passed: saved a cookie-protected PDF, verified parent, bytes and original link in Trash.');
     console.log('Chrome capture passed: article, collection move, stable edited note, PDF readback, native HTML upload, and sandboxed snapshot rendering.');
   } finally {
