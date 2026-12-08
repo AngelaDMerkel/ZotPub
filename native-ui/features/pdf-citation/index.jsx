@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import { Button, FocusTrap, Icon } from 'web-common/components';
 import { fetchChildItems, remoteLibraryUpdate, toggleModal } from '../../actions';
@@ -19,6 +19,7 @@ function storedPDF(item) {
 
 export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
   const dispatch = useDispatch();
+  const store = useStore();
   const libraryKey = useSelector(state => state.current.libraryKey);
   const items = useSelector(state => state.libraries[libraryKey]?.dataObjects);
   const selectedPDF = useSelector(state => state.current.attachmentKey || state.current.itemKey);
@@ -32,17 +33,23 @@ export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
     return isRegularItem(reference) && !reference.deleted && reference[Symbol.for('links')]?.attachment ? reference : null;
   });
   const parentKey = parent?.key;
-  const { keys, pointer, isFetched, isFetching } = useItemsState(['libraries', libraryKey, 'itemsByParent', parentKey]);
-  const requested = useRef(null);
+  const { keys, pointer, isFetched } = useItemsState(['libraries', libraryKey, 'itemsByParent', parentKey]);
   useEffect(() => {
-    if (!parentKey || isFetched) { requested.current = null; return; }
-    if (isFetching) return;
+    if (!parentKey || isFetched) return;
+    let active = true;
     const start = pointer || 0;
-    const page = JSON.stringify([libraryKey, parentKey, parent.version, start]);
-    if (requested.current === page) return;
-    requested.current = page;
-    dispatch(fetchChildItems(parentKey, { start, limit: 100 }, { current: { libraryKey } }));
-  }, [dispatch, libraryKey, parentKey, parent?.version, pointer, isFetched, isFetching]);
+    async function loadPage() {
+      const page = store.getState().libraries[libraryKey]?.itemsByParent?.[parentKey];
+      if (!page?.isFetching && (page?.pointer || 0) === start) {
+        await dispatch(fetchChildItems(parentKey, { start, limit: 100 }, { current: { libraryKey } }));
+      }
+      // Upstream handles request backoff. Retry the same page while it is
+      // selected, including when a different component's request failed.
+      if (active) timer = setTimeout(loadPage, 3000);
+    }
+    let timer = setTimeout(loadPage, 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [dispatch, store, libraryKey, parentKey, parent?.version, pointer, isFetched]);
 
   const sources = parentKey && isFetched ? (keys || []).map(key => items?.[key]).filter(item =>
     storedPDF(item) && item.parentItem === parentKey) : [];
