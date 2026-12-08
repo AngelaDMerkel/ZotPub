@@ -8,7 +8,7 @@ import { itemWrite, transferPendingMemberships, WriteError, writeItemRecord } fr
 import { currentStamp, existingManagedFile, hasPendingFileWrites } from './managed-files.ts';
 import { parentFieldOptions } from './parent-citation-fields.js';
 import { articleURL, isStoredPDF, pdfEvidence, lookupCitationRecords } from './pdf-citation.ts';
-import { citationSources, sameCitationWork, conflictingWorkIDs, workIdentifiers, type CitationSource, type Evidence } from './citation-evidence.ts';
+import { citationSources, sameCitationWork, workIdentifiers, type CitationSource, type Evidence } from './citation-evidence.ts';
 import { moveWrappedFile, wrappedFile } from './legacy-parent-files.ts';
 import { currentIndex } from './web-read.ts';
 import { schema } from './web-schema.ts';
@@ -78,12 +78,16 @@ export function groupCitationWorks(results: Awaited<ReturnType<typeof sourceMeta
   if (!contributors.length) contributors = results.filter(r=>r.fallback.fields.title).map(r=>({
     ...r, sources:[r.fallback], identity:{itemType:'document',title:r.fallback.fields.title},
   }));
-  const ordered = [...contributors].sort((a,b)=>Number(!!Object.keys(workIdentifiers(b.identity)).length) -
-    Number(!!Object.keys(workIdentifiers(a.identity)).length));
+  // Establish the most specific editions first, so a title-only record that
+  // fits several editions stays independent in every selection order.
+  function specificity({identity}: typeof contributors[number]) {
+    return (Object.keys(workIdentifiers(identity)).length ? 4 : 0) +
+      (identity.edition ? 2 : 0) + (identity.creators?.length ? 1 : 0);
+  }
+  const ordered = [...contributors].sort((a,b)=>specificity(b) - specificity(a) || a.key.localeCompare(b.key));
   const groups: (typeof ordered)[] = [];
   for (const result of ordered) {
-    const matches = groups.filter(group=>group.every(peer=>!conflictingWorkIDs(peer.identity,result.identity)) &&
-      group.some(peer=>sameCitationWork(peer.identity,result.identity)));
+    const matches = groups.filter(group=>group.every(peer=>sameCitationWork(peer.identity,result.identity)));
     if (matches.length === 1) matches[0].push(result);
     else groups.push([result]);
   }

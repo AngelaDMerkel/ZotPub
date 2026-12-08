@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openLibrary } from './library.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
-import { createParentCitation, previewParentCitation } from './parent-citation.ts';
+import { createParentCitation, groupCitationWorks, previewParentCitation } from './parent-citation.ts';
 import { currentIndex } from './web-read.ts';
 import { webWrite } from './web-write.ts';
 
@@ -82,4 +82,20 @@ test('the selected work governs defaults and borrowing requires an explicit choi
   assert.equal(parent.title,docs[1].title); assert.equal(parent.DOI,docs[1].DOI);
   assert.equal(parent.date,docs[1].date); assert.equal(parent.issue,'7'); assert.equal(parent.volume,'12');
   assert.throws(()=>createParentCitation(library,{...input,work:keys[0]}),/already created/);
+});
+
+test('a title-only record cannot join or bridge two different editions in any selection order', () => {
+  const title = 'An introduction to coastal law';
+  const records = ['1', '', '2'].map((edition,i) => {
+    const key = 'SOURCE0' + i, itemType = 'book';
+    const fields = {title,...(edition && {edition})};
+    const source = {key,itemType,label:'Publisher page',fields};
+    return {key,itemType,identity:{itemType,...fields},sources:[source],fallback:{key,itemType,label:'Attachment',fields:{title}}};
+  });
+  for (const a of records) for (const b of records.filter(r=>r!==a)) {
+    const c = records.find(r=>r!==a && r!==b)!;
+    const result = groupCitationWorks([a,b,c]);
+    assert.equal(result.works.length,3);
+    assert.ok(result.sources.every(source=>source.work === source.key));
+  }
 });
