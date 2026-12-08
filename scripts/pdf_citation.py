@@ -187,10 +187,42 @@ def printed_title(lines, height, hint, authors=()):
         return credited.pop()
     if credited:
         return ''
-    size, _, last, text = headings[0]
+    size, top, last, text = headings[0]
+    # Working papers often use a modest display size for a capitalized heading
+    # before a smaller byline and a clearly marked abstract.
+    if (text.isupper() and 4 <= len(words(text).split()) <= 50 and top <= height * .22
+            and any(t.lower() == 'abstract' and last < y < height * .45 and size >= ps * 1.12
+                    for _, y, ps, t in lines) and last < prose):
+        return text
     if last <= prose and size >= 15 and 4 <= len(words(text).split()) <= 60:
         return text
     return ''
+
+
+def author_names(value):
+    names = []
+    for raw in re.split(r'\s+(?:and|&)\s+|;\s*', value):
+        raw = re.sub(r'(?:,\s*(?:Ph\.?D\.?|M\.?D\.?|DNP|RN))+$', '', raw.strip(), flags=re.I)
+        tokens = raw.replace(',', ' ').split()
+        if not 2 <= len(tokens) <= 7 or any(
+                not re.fullmatch(r"[^\W\d_][^\W\d_.'’–-]*\.?(?:['’–-][^\W\d_]+)*", t)
+                or not (t[0].isupper() or t.lower() in ('de','del','der','di','du','la','van','von'))
+                for t in tokens):
+            return []
+        # A comma between two full names is ambiguous with an inverted
+        # personal name. Do not combine multiple authors into one creator.
+        if ',' in raw and all(len(part.split()) > 1 for part in raw.split(',')):
+            return []
+        if raw.count(',') == 1 or re.search(r'\b(?:council|committee|commission|university|institute|group|team|association|press|department|office|foundation)\b', raw, re.I):
+            names.append(raw)
+        elif ',' in raw:
+            return []
+        else:
+            split = len(tokens) - 1
+            while split > 1 and tokens[split - 1][0].islower():
+                split -= 1
+            names.append(' '.join(tokens[split:]) + ', ' + ' '.join(tokens[:split]))
+    return names
 
 
 def credited_authors(lines, heading):
@@ -204,34 +236,64 @@ def credited_authors(lines, heading):
             continue
         marker = re.fullmatch(r'(?:by\b|authors?(?:\(s\))?:)\s*(.*)', line, re.I)
         if not marker:
-            continue
+            marker = re.fullmatch(r'(?:Dr|Prof)\.?\s+([^,]+),\s*(?:[A-Za-z.]+,\s*)*(?:PhD|MD|LLD|Attorney at Law)', line)
+            if not marker:
+                continue
         value = marker[1]
         if not value and index + 1 < len(lines) and 0 < lines[index + 1][1] - y < 50:
             value = lines[index + 1][3]
-        names = []
-        for raw in re.split(r'\s+(?:and|&)\s+|;\s*', value):
-            raw = re.sub(r'(?:,\s*(?:Ph\.?D\.?|M\.?D\.?|DNP|RN))+$', '', raw.strip(), flags=re.I)
-            tokens = raw.replace(',', ' ').split()
-            if not 2 <= len(tokens) <= 7 or any(
-                    not re.fullmatch(r"[^\W\d_][^\W\d_.'’–-]*\.?(?:['’–-][^\W\d_]+)*", t)
-                    or not (t[0].isupper() or t.lower() in ('de','del','der','di','du','la','van','von'))
-                    for t in tokens):
-                return []
-            # A comma between two full names is ambiguous with an inverted
-            # personal name. Do not combine multiple authors into one creator.
-            if ',' in raw and all(len(part.split()) > 1 for part in raw.split(',')):
-                return []
-            if raw.count(',') == 1 or re.search(r'\b(?:council|committee|commission|university|institute|group|team|association)\b', raw, re.I):
-                names.append(raw)
-            elif ',' in raw:
-                return []
-            else:
-                split = len(tokens) - 1
-                while split > 1 and tokens[split - 1][0].islower():
-                    split -= 1
-                names.append(' '.join(tokens[split:]) + ', ' + ' '.join(tokens[:split]))
-        return names
+        return author_names(value)
     return []
+
+
+def jstor_chapter(lines):
+    """Use the labelled citation before the JSTOR stable URL, including wrapped titles."""
+    values = {}
+    current = None
+    for _, _, _, line in lines[:35]:
+        label = re.match(r'^(Chapter Title|Chapter Author(?:\(s\))?|Book Title|Book Subtitle|'
+                         r'Book (?:Author|Editor)(?:\(s\))?|Published by|Stable URL):\s*(.*)', line, re.I)
+        if label:
+            current = label[1].lower().replace('(s)', '')
+            if current in values:
+                return
+            values[current] = label[2]
+            if current == 'stable url':
+                break
+        elif current:
+            if re.match(r'^[A-Z][^:]{1,32}:', line):
+                current = None
+            else:
+                values[current] += ' ' + line
+    stable = re.fullmatch(r'https?://(?:www\.)?jstor\.org/stable/(10\.\d{4,9}/)?(j\.[a-z0-9]+\.\d+)',
+                          values.get('stable url', ''), re.I)
+    if not stable or not values.get('chapter title') or not values.get('book title'):
+        return
+    fields = {'title': values['chapter title'], 'bookTitle': values['book title'], 'url': values['stable url']}
+    if values.get('book subtitle'):
+        fields['bookTitle'] += ': ' + values['book subtitle']
+    if stable[1]:
+        fields['DOI'] = stable[1] + stable[2]
+    imprint = re.fullmatch(r'(.+?)\.?\s*\((' + YEAR + r')\)\.?', values.get('published by', ''))
+    if imprint:
+        fields.update(publisher=imprint[1], date=imprint[2])
+    elif values.get('published by'):
+        fields['publisher'] = values['published by']
+    creators = []
+    for label, role in [('chapter author', 'author'), ('book author', 'bookAuthor'), ('book editor', 'editor')]:
+        credit = values.get(label, '')
+        if not credit:
+            continue
+        for name in author_names(credit) or [credit]:
+            if ', ' in name and name.count(',') == 1:
+                last, first = name.split(', ', 1)
+                creators.append({'creatorType': role, 'lastName': last, 'firstName': first})
+            else:
+                creators.append({'creatorType': role, 'name': name})
+    if creators:
+        fields['creators'] = creators
+    return {'fields': fields, 'itemType': 'bookSection', 'structuredDOI': bool(fields.get('DOI')),
+            'source': 'PDF cover', 'text': '', 'identifiers': {}}
 
 
 def extract(doc, hint=''):
@@ -244,6 +306,9 @@ def extract(doc, hint=''):
     page = doc[0]
     display_titles = []
     lines = read_page(page, display_titles)
+    chapter = jstor_chapter(lines)
+    if chapter:
+        return chapter
     text = '\n'.join(row[3] for row in lines)
     page_number = 0
     authors = fields.get('authors', []) + [clean((doc.metadata or {}).get('author'))]
@@ -429,15 +494,25 @@ def extract(doc, hint=''):
         hits = set(re.findall(pattern, front, re.I))
         if len(hits) == 1:
             identifiers[kind] = hits.pop()
+    ssrn = {m[1] for _, _, _, line in lines if (m := re.fullmatch(
+        r'Electronic copy available at:\s*https?://(?:www\.)?ssrn\.com/abstract=([1-9]\d*)/?', line, re.I))}
+    if len(ssrn) == 1:
+        fields.setdefault('url', 'https://ssrn.com/abstract=' + ssrn.pop())
     return {'fields': fields, 'titles': titles, 'headings': display_titles[:24], 'identifiers': identifiers, 'text': visible[:24000],
             'structuredDOI': bool(embedded_doi and fields.get('DOI'))}
 
 
 if __name__ == '__main__':
-    import fitz
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (12, 12))
     resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
     # The server passed an opened managed file descriptor, not a client path.
-    with fitz.open('/dev/fd/3') as document:
-        print(json.dumps(extract(document, sys.argv[1]), ensure_ascii=False))
+    if sys.argv[2:] == ['snapshot']:
+        from snapshot_citation import extract_snapshot
+        with open(3, 'rb') as snapshot:
+            result = extract_snapshot(snapshot)
+    else:
+        import fitz
+        with fitz.open('/dev/fd/3') as document:
+            result = extract(document, sys.argv[1])
+    print(json.dumps(result, ensure_ascii=False))

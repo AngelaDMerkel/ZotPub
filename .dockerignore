@@ -22,3 +22,5 @@ server/*.test.ts
 !scripts/desktop-template.sqlite.gz
 !scripts/desktop-template-COPYING
 !scripts/fetch_linked_pdf.py
+!scripts/pdf_citation.py
+!scripts/snapshot_citation.py

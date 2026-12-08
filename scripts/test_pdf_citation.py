@@ -1,4 +1,7 @@
 import unittest
+from io import BytesIO
+
+from snapshot_citation import extract_snapshot
 
 from pdf_citation import extract, xmp_fields
 
@@ -24,6 +27,31 @@ class Document(list):
 
 
 class CitationTests(unittest.TestCase):
+    def test_jstor_chapter_labels_identify_the_work_and_credit_book_authors(self):
+        lines = ['Chapter Title: Sharing Libraries', 'Across Borders', 'Book Title: Library Networks',
+                 'Book Subtitle: A History', 'Chapter Author(s): Alex Chen', 'Book Author(s): Maria J. Diaz',
+                 'Published by: Scholarly Press. (2021)', 'Stable URL: https://www.jstor.org/stable/10.5555/j.ctvabc.5']
+        def read(cover):
+            return extract(Document([Page([(20, 20+i*18, 12, line) for i, line in enumerate(cover)])]))
+        result = read(lines)
+        self.assertEqual(result['itemType'], 'bookSection')
+        self.assertEqual(result['fields']['title'], 'Sharing Libraries Across Borders')
+        self.assertEqual(result['fields']['bookTitle'], 'Library Networks: A History')
+        self.assertEqual(result['fields']['creators'], [
+            {'creatorType':'author','firstName':'Alex','lastName':'Chen'},
+            {'creatorType':'bookAuthor','firstName':'Maria J.','lastName':'Diaz'}])
+        self.assertEqual(result['fields']['DOI'], '10.5555/j.ctvabc.5')
+        self.assertEqual(result['fields']['publisher'], 'Scholarly Press')
+        self.assertNotEqual(read(lines[:-1]).get('itemType'), 'bookSection')
+
+    def test_snapshot_reads_bibliographic_head_only_and_rejects_ambiguous_identity(self):
+        head = b'<meta name="dc.title" content="Shared collections"><meta name="dc.date" content="2002-08-01Z">'
+        doi = b'<meta name="dc.identifier" content="10.5555/example">'
+        body = b'<body><meta name="citation_doi" content="10.5555/irrelevant"></body>'
+        result = extract_snapshot(BytesIO(b'<head>'+head+doi+b'</head>'+body))
+        self.assertEqual(result['fields'], {'title':'Shared collections','date':'2002-08-01','DOI':'10.5555/example'})
+        self.assertEqual(extract_snapshot(BytesIO(head+doi+doi.replace(b'example',b'other')+body))['fields'], {})
+
     def test_printed_issue_imprint_after_repository_cover(self):
         doc = Document([Page([(8, 20, 12, 'Repository cover')]), Page([
             (20, 60, 22, 'Shared coasts and changing climates'), (20, 620, 8, '2014'),
