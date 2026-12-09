@@ -719,21 +719,34 @@ def same_creation(left, right):
 
 
 def verified_link_aliases(db, aliases, incoming, held):
+    keys = [key for key in aliases.keys() & incoming.keys() if incoming[key].get('linkMode') == 'linked_url']
+    if not keys:
+        return {}
+    # Downloading a merged link creates a fresh stored item carrying the merge
+    # history. The download receipt ties its file key to the original link URL.
+    converted = set()
+    if pdf_naming.has_table(db, 'linked_pdf_replacements'):
+        targets = json.dumps(sorted({aliases[key] for key in keys}))
+        converted.update(db.execute("""
+            SELECT r.stored,r.url FROM linked_pdf_replacements r JOIN attachments a ON a.id=r.stored
+            WHERE r.stored IN (SELECT value FROM json_each(?)) AND a.mime='application/pdf'
+        """, (targets,)))
     links = {}
-    for key in aliases.keys() & incoming.keys():
-        data = incoming[key]
-        if data.get('linkMode') != 'linked_url':
-            continue
+    for key in keys:
         target = aliases[key]
-        row = db.execute('SELECT data FROM items WHERE id=?', (target,)).fetchone()
-        survivor = json.loads(row[0]) if row else {}
-        if survivor.get('linkMode') != 'linked_url':
-            continue
-        if not data.get('url') or survivor.get('url') != data['url']:
+        row = db.execute("""SELECT i.data,f.data FROM items i LEFT JOIN web_file_data f ON f.key=i.id
+                            WHERE i.id=?""", (target,)).fetchone()
+        survivor = {**json.loads(row[0]), **json.loads(row[1] or '{}')} if row else {}
+        url = incoming[key].get('url')
+        if not url or survivor.get('url') != url:
             held[key] = 'The merged link has a different URL from attachment ' + target
-            del aliases[key]
-        else:
+        elif survivor.get('linkMode') == 'linked_url' or (
+                survivor.get('linkMode') == 'imported_url' and (target, url) in converted):
             links[key] = target
+            continue
+        else:
+            held[key] = 'Could not verify the merged link against attachment ' + target
+        del aliases[key]
     return links
 
 
