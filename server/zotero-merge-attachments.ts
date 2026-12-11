@@ -4,7 +4,7 @@ import { MissingCompanionError, bundleFiles, pdfBundle } from './pdf-bundle.ts';
 import { currentIndex } from './web-read.ts';
 import type { Fields, RemoteLibrary } from './zotero-client.ts';
 import { type Baseline, changes, fingerprint, project, reconcile, same, type SyncKeys } from './zotero-data.ts';
-import { activeAttachment, isStoredAttachment } from './zotero-files.ts';
+import { activeItem, isStoredAttachment } from './zotero-files.ts';
 import { keeperEditCheck, opposingEdition, type sourceMergeTargets } from './zotero-merge-history.ts';
 
 // Add verified attachment destinations to the source merge plan. Keep evidence
@@ -50,15 +50,20 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
   function attachmentTargets() {
     for (const [old, claims] of cloudRetired) {
       const source = local.get(old), prior = bases.get('items/' + old);
-      if (claims.size === 0 || !source || !isStoredAttachment(source) || held.has(old) ||
+      if (claims.size !== 1 || !source || unpublished.has(old) || held.has(old) ||
           remote.items.has(old) && !remote.items.get(old)!.data.deleted) continue;
-      const from = fileEdition(old);
       if (prior?.local?.deleted && !source.deleted) continue;
-      if (claims.size !== 1 || unpublished.has(old)) continue;
+      const link = source.itemType === 'attachment' && source.linkMode === 'linked_url';
+      if (!link && !isStoredAttachment(source)) continue;
       const [keep] = claims;
       const row = remote.items.get(keep)!;
-      if (!activeAttachment(remote.items, keep) || row.data.contentType !== source.contentType ||
-          local.get(keep)?.deleted || held.has(keep)) continue;
+      const localKeeper = local.get(keep);
+      if (link) {
+        if (row.data.itemType !== 'attachment' || row.data.linkMode !== 'linked_url' || !source.url || source.url !== row.data.url ||
+            localKeeper && (localKeeper.linkMode !== 'linked_url' || localKeeper.url !== source.url)) continue;
+      } else if (!isStoredAttachment(row.data)) continue;
+      if (!activeItem(remote.items, keep) || row.data.contentType !== source.contentType ||
+          localKeeper?.deleted || held.has(keep)) continue;
       const uploadIds = [keys.local('items', old), keys.local('items', keep)];
       if (hasPendingFileWrites(db, uploadIds)) {
         holdFile(old, 'Waiting for the Web Library upload on a merged attachment');
@@ -78,34 +83,45 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
         source, local.get(keep), target, bases.get('items/' + keep));
       if (check === false) continue;
 
-      const to = fileEdition(keep), hash = row.data.md5;
-      const agreed = from?.receipt?.md5 || sourceHashes.get(old + '/' + keep);
-      if (!agreed || hash !== agreed || from && !from.current() || to && (!to.current() || to.receipt?.md5 !== hash)) continue;
-      // Plain PDF/EPUB annotations address the primary document. For other
-      // formats and recorded packages require matching verified whole-file
-      // or tree receipts, including the current online destination revision.
-      const document = ['application/pdf','application/epub+zip'].includes(source.contentType) &&
-        (!from || from.receipt?.format === 'plain') && (!to || to.receipt?.format === 'plain');
-      if (from && to && from.receipt?.sha !== to.receipt?.sha) continue;
-      if (!document) {
-        if (!from?.receipt || !to?.receipt || from.receipt.format !== to.receipt.format) continue;
-        if (to.receipt.version !== row.version) {
-          // A metadata-only merge increments the keeper version too. Let the
-          // file worker verify its full package before choosing a counterpart.
-          if (filesEnabled) {
-            holdFile(old, 'Waiting for the replacement file edition on ' + keep);
-            waitingForFile.set(old, { key:keep, version:row.version });
+      let verifyEdition: () => boolean;
+      if (link) {
+        // A legacy wrapper may own a payload under a different item key.
+        const stored = db.prepare('SELECT 1 FROM attachments WHERE id IN (?,?) OR item_id IN (?,?) LIMIT 1');
+        const [donor, keeper] = uploadIds;
+        verifyEdition = () => !stored.get(donor, keeper, donor, keeper);
+        if (!verifyEdition()) continue;
+      } else {
+        const from = fileEdition(old);
+        const to = fileEdition(keep), hash = row.data.md5;
+        const agreed = from?.receipt?.md5 || sourceHashes.get(old + '/' + keep);
+        if (!agreed || hash !== agreed || from && !from.current() || to && (!to.current() || to.receipt?.md5 !== hash)) continue;
+        // Plain PDF/EPUB annotations address the primary document. For other
+        // formats and recorded packages require matching verified whole-file
+        // or tree receipts, including the current online destination revision.
+        const document = ['application/pdf','application/epub+zip'].includes(source.contentType) &&
+          (!from || from.receipt?.format === 'plain') && (!to || to.receipt?.format === 'plain');
+        if (from && to && from.receipt?.sha !== to.receipt?.sha) continue;
+        if (!document) {
+          if (!from?.receipt || !to?.receipt || from.receipt.format !== to.receipt.format) continue;
+          if (to.receipt.version !== row.version) {
+            // A metadata-only merge increments the keeper version too. Let the
+            // file worker verify its full package before choosing a counterpart.
+            if (filesEnabled) {
+              holdFile(old, 'Waiting for the replacement file edition on ' + keep);
+              waitingForFile.set(old, { key:keep, version:row.version });
+            }
+            continue;
           }
-          continue;
         }
+        if (opposing && from && !to && !filesEnabled) continue;
+        verifyEdition = () => (!from || from.current()) && (!to || to.current());
       }
       if (opposing) {
-        if (from && !to && !filesEnabled) continue;
         restoreKeepers.add(keep);
         awaitingKeeper.set(old, { key:keep, expected:{} });
       } else if (check) awaitingKeeper.set(old, check);
       survivors.set(old, keep);
-      proofs.set(old, () => !hasPendingFileWrites(db, uploadIds) && (!from || from.current()) && (!to || to.current()));
+      proofs.set(old, () => !hasPendingFileWrites(db, uploadIds) && verifyEdition());
     }
   }
   const recordedTitle = db.prepare(`SELECT coalesce(f.data->>'$.title',i.data->>'$.title') AS title

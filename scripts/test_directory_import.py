@@ -479,6 +479,83 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertNotIn('tags', data)
         self.assertNotIn('rights', data)
 
+    def replay_updated_catalog(self):
+        for entry in self.manifest['files']:
+            if entry['path'] == 'zotero.sqlite':
+                entry['size'] = self.input.stat().st_size
+        return self.run_job('import')
+
+    def import_and_merge_links(self):
+        self.manifest['allowMissing'] = True
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.executescript("""
+                INSERT INTO fields VALUES(17,'url');
+                INSERT INTO itemDataValues VALUES(80,'https://example.org/entry');
+                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+                    VALUES(51,2,1,'LINK0001','2024','2024'),(52,2,1,'LINK0002','2024','2024');
+                INSERT INTO itemAttachments(itemID,parentItemID,linkMode,contentType) VALUES(51,1,3,'text/html'),(52,1,3,'text/html');
+                INSERT INTO itemData VALUES(51,17,80),(52,17,80);
+            """)
+        self.replay_updated_catalog()
+        with self.dst:
+            self.dst.execute("DELETE FROM items WHERE id='LINK0002'")
+            self.dst.execute("UPDATE items SET data=json_set(data,'$.relations',json(?)) WHERE id='LINK0001'",
+                             (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/LINK0002'}),))
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.executescript("""
+                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(53,3,1,'NEWNOTE2','2025','2025');
+                INSERT INTO itemNotes VALUES(53,52,'Later child','Later child'),(52,NULL,'Later attachment note','');
+            """)
+
+    def test_merged_link_replay_keeps_new_notes_with_the_matching_destination(self):
+        self.import_and_merge_links()
+        for _ in range(2):
+            self.replay_updated_catalog()
+            self.assertEqual(self.dst.execute("SELECT data->>'$.parentItem' FROM items WHERE id='NEWNOTE2'").fetchone(), ('LINK0001',))
+            self.assertEqual(self.dst.execute("SELECT data->>'$.note' FROM items WHERE id='LINK0001'").fetchone(), ('Later attachment note',))
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.executescript("""
+                INSERT INTO itemDataValues VALUES(81,'https://example.org/other');
+                UPDATE itemData SET valueID=81 WHERE itemID=52 AND fieldID=17;
+                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(54,3,1,'NEWNOTE3','2025','2025');
+                INSERT INTO itemNotes VALUES(54,52,'Different link','Different link');
+            """)
+        report = self.replay_updated_catalog()
+        self.assertFalse(self.dst.execute("SELECT id FROM items WHERE id='NEWNOTE3'").fetchone())
+        self.assertTrue(any(r['key']=='NEWNOTE3' and 'different URL' in r.get('reason','') for r in report['records']))
+
+    def test_replay_routes_link_notes_to_a_verified_pdf_conversion(self):
+        self.import_and_merge_links()
+        url = 'https://example.org/entry'
+        with self.dst:
+            self.dst.executescript("""
+                INSERT INTO items SELECT 'PDF00001',json_set(data,'$.key','PDF00001','$.linkMode','imported_url',
+                    '$.contentType','application/pdf','$.filename','article.pdf'),updated,version FROM items WHERE id='LINK0001';
+                UPDATE items SET data=json_set(data,'$.deleted',1) WHERE id='LINK0001';
+                INSERT INTO attachments VALUES('PDF00001','PAPER001','article.pdf','application/pdf','files/article.pdf');
+                CREATE TABLE linked_pdf_replacements(item TEXT PRIMARY KEY,url TEXT,parent TEXT,stored TEXT);
+            """)
+        payload = b'%PDF-1.4 local copy'
+        (self.data / 'files/article.pdf').write_bytes(payload)
+        def assert_held(reason):
+            report = self.replay_updated_catalog()
+            self.assertTrue(any(r.get('key') == 'NEWNOTE2' and reason in r.get('reason', '') for r in report['records']))
+            self.assertIsNone(self.dst.execute("SELECT id FROM items WHERE id='NEWNOTE2'").fetchone())
+            self.assertIsNone(self.dst.execute("SELECT data->>'$.note' FROM items WHERE id='PDF00001'").fetchone()[0])
+        assert_held('Could not verify')
+        with self.dst:
+            self.dst.execute("INSERT INTO linked_pdf_replacements VALUES('LINK0001',?,'PAPER001','PDF00001')", (url,))
+            self.dst.execute("INSERT INTO web_file_data VALUES('PDF00001',?)", (json.dumps({'url':url + '?other'}),))
+        assert_held('different URL')
+        with self.dst:
+            self.dst.execute("DELETE FROM web_file_data WHERE key='PDF00001'")
+        for _ in range(2):
+            self.replay_updated_catalog()
+            self.assertEqual(self.dst.execute("SELECT data->>'$.parentItem' FROM items WHERE id='NEWNOTE2'").fetchone(), ('PDF00001',))
+            self.assertEqual(self.dst.execute("SELECT data->>'$.note' FROM items WHERE id='PDF00001'").fetchone(), ('Later attachment note',))
+            path, = self.dst.execute("SELECT path FROM attachments WHERE id='PDF00001'").fetchone()
+            self.assertEqual((self.data / path).read_bytes(), payload)
+
     def test_known_alias_routes_children_after_type_change(self):
         self.set_source_doi()
         self.local_reference('DEST0001', DOI='10.1234/canopy')

@@ -68,6 +68,22 @@ function filesFor(db: DatabaseSync, keys: string[], root: string): FileRow[] {
   return [...files.values()];
 }
 
+// Related copies can represent deliberately separate editions with the same content.
+export function unrelatedCopies<T extends { id: string; related: string[] }>(db: DatabaseSync, group: T[]): T[] {
+  const prefix = '://zotero.org' + apiPrefix(localLibrary(db)) + '/items/';
+  const ids = new Set(group.map(file => file.id));
+  const separate = new Set<string>();
+  for (const file of group) {
+    for (const uri of file.related) {
+      const target = uri.replace(/^https?/, '');
+      if (!target.startsWith(prefix)) continue;
+      const key = target.slice(prefix.length);
+      if (key !== file.id && ids.has(key)) { separate.add(file.id); separate.add(key); }
+    }
+  }
+  return group.filter(file => !separate.has(file.id));
+}
+
 function changed(): never {
   throw new RetryMergeError('An attachment changed during comparison. Review the merge again.');
 }
@@ -151,18 +167,7 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
     }
     for (const group of byHash.values()) {
       if (group.length < 2) continue;
-      const prefix = '://zotero.org' + apiPrefix(localLibrary(db)) + '/items/';
-      const ids = new Set(group.map(file => file.id));
-      const separate = new Set<string>();
-      for (const file of group) {
-        for (const uri of file.related) {
-          const target = uri.replace(/^https?/, '');
-          if (!target.startsWith(prefix)) continue;
-          const key = target.slice(prefix.length);
-          if (key !== file.id && ids.has(key)) { separate.add(file.id); separate.add(key); }
-        }
-      }
-      const eligible = group.filter(file => !separate.has(file.id));
+      const eligible = unrelatedCopies(db, group);
       if (eligible.length > 1) duplicates.push(eligible);
     }
   }

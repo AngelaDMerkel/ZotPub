@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { RequestError, RetryMergeError } from './library.ts';
 import { hasPendingFileWrites, hasPendingSourceUploads } from './managed-files.ts';
-import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
+import { attachmentCopies, compareMergeFiles, unrelatedCopies, type FileDigests } from './merge-files.ts';
 import { schema } from './web-schema.ts';
 import { refreshIdentifiers, uniqueIdentifierPair } from './duplicate-identifiers.ts';
 import { bookISBN, citationText as text, isSource, normalizedCreators, normalizedDOI, sourceDate, sourceTitle } from './duplicate-matching.ts';
@@ -140,19 +140,20 @@ export function checkSourceUploads(db: DatabaseSync, keys: string[]) {
 
 // A manual merge may fill an empty scalar from another copy. Preserve this
 // behavior when every copy in the original byte group is compatible.
-function compatibleManualMetadata(copies: ReturnType<typeof attachmentCopies>) {
+function compatibleManualMetadata(copies: Data[]) {
   const [keep, ...others] = copies;
   for (const field of ['url', 'rights', 'accessDate']) {
     // The merger keeps the first truthy value, including whitespace in older records.
-    const retained = copies.find(copy => copy.data[field])?.data[field];
-    if (copies.some(copy => !empty(copy.data[field]) && copy.data[field] !== retained)) {
+    if (field === 'accessDate' && copies.every(copy => empty(copy.accessDate) || datedCapture(copy))) continue;
+    const retained = copies.find(copy => copy[field])?.[field];
+    if (copies.some(copy => !empty(copy[field]) && copy[field] !== retained)) {
       return false;
     }
   }
   for (const copy of others) {
-    for (const [field, value] of Object.entries(copy.data)) {
+    for (const [field, value] of Object.entries(copy)) {
       if (managedFields.has(field) || ['url', 'rights', 'accessDate', 'note'].includes(field) || empty(value)) continue;
-      if (!isDeepStrictEqual(keep.data[field], value)) return false;
+      if (!isDeepStrictEqual(keep[field], value)) return false;
     }
   }
   return true;
@@ -161,6 +162,7 @@ function compatibleManualMetadata(copies: ReturnType<typeof attachmentCopies>) {
 function metadataKey(data: Data) {
   const fields = Object.fromEntries(Object.entries(data).filter(([field, value]) =>
     !attachmentIgnoredFields.has(field) && !empty(value)));
+  if (datedCapture(data)) delete fields.accessDate;
   // Object key order varies across importers. Array order is significant.
   return JSON.stringify(fields, (_field, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
@@ -168,26 +170,76 @@ function metadataKey(data: Data) {
   });
 }
 
+// Only actual capture timestamps can be carried into the attachment note as dates.
+export function captureDate(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(value);
+}
+
+function datedCapture(data: Data) {
+  return !!data.url && ['imported_url', 'linked_url'].includes(data.linkMode) && captureDate(data.accessDate);
+}
+
+// The caller holds the merge transaction. A linked URL has no file to hash.
+// Compare its complete URL (including the fragment) and its descriptive fields.
+export function linkedAttachmentGroups(db: DatabaseSync, parents: string[]) {
+  const rows = db.prepare(`SELECT i.id,i.data,i.updated FROM json_each(?) p JOIN items i ON json_extract(i.data,'$.parentItem')=p.value
+    WHERE i.data->>'$.itemType'='attachment' AND i.data->>'$.linkMode'='linked_url' AND NOT coalesce(i.data->>'$.deleted',0)
+    AND NOT EXISTS(SELECT 1 FROM attachments a WHERE a.id=i.id OR a.item_id=i.id)
+    AND NOT EXISTS(SELECT 1 FROM zotero_sync_preserved_items s WHERE s.key=i.id)
+    ORDER BY p.key,i.rowid`).iterate(JSON.stringify(parents));
+  type Link = { id: string; data: Data; updated: string; related: string[] };
+  const byURL = new Map<string, Link[]>();
+  for (const row of rows) {
+    const data = JSON.parse(String(row.data));
+    if (typeof data.url !== 'string' || !URL.canParse(data.url) || data.accessDate === 'CURRENT_TIMESTAMP') continue;
+    const related = [data.relations?.['dc:relation']].flat().filter(uri => typeof uri === 'string');
+    const group = byURL.get(data.url) ?? [];
+    group.push({ id: String(row.id), updated: String(row.updated), data, related });
+    byURL.set(data.url, group);
+  }
+  const duplicates: Link[][] = [];
+  for (const group of byURL.values()) {
+    if (group.length < 2) continue;
+    const partitions = new Map<string, Link[]>();
+    for (const link of unrelatedCopies(db, group)) {
+      const signature = metadataKey(link.data);
+      const matches = partitions.get(signature) ?? [];
+      matches.push(link);
+      partitions.set(signature, matches);
+    }
+    for (const matches of partitions.values()) if (matches.length > 1) duplicates.push(matches);
+  }
+  return duplicates;
+}
+
 export function compatibleAttachmentGroups<T extends { id: string }>(db: DatabaseSync, groups: T[][], requireEqual: boolean): T[][] {
   if (!groups.length) return [];
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const originalName = has.get('pdf_naming_originals') ? '(SELECT name FROM pdf_naming_originals WHERE id=a.id)' : 'NULL';
-  const stored = db.prepare(`SELECT mime, coalesce(${originalName},name) AS original FROM attachments a WHERE id=?`);
+  const stored = db.prepare(`SELECT name, mime, coalesce(${originalName},name) AS original FROM attachments a WHERE id=?`);
   const snapshot = has.get('zotero_zip_formats') ? db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?') : null;
   const result: T[][] = [];
   for (const group of groups) {
     const copies = attachmentCopies(db, group);
     const partitions = new Map<string, T[]>();
     const formats = new Set<string>();
+    const comparable: Data[] = [];
     for (const [index, copy] of copies.entries()) {
       if (copy.data.accessDate === 'CURRENT_TIMESTAMP') continue;
-      const format = JSON.stringify([stored.get(copy.key), snapshot?.get(copy.key)]);
+      const { name, mime, original } = stored.get(copy.key)!;
+      const fields = { ...copy.data };
+      // The naming worker writes its disk name into filename. Compare the recorded
+      // original when the item still agrees with that managed name.
+      if (fields.filename === name) fields.filename = original;
+      if (mime === 'application/pdf' && (fields.title === name || fields.title === original)) fields.title = 'PDF';
+      comparable.push(fields);
+      const format = JSON.stringify([mime, original, snapshot?.get(copy.key)]);
       formats.add(format);
-      const signature = JSON.stringify([format, metadataKey(copy.data)]);
+      const signature = JSON.stringify([format, metadataKey(fields)]);
       const partition = partitions.get(signature);
       if (partition) partition.push(group[index]); else partitions.set(signature, [group[index]]);
     }
-    if (!requireEqual && formats.size === 1 && copies.every(c => c.data.accessDate !== 'CURRENT_TIMESTAMP') && compatibleManualMetadata(copies)) {
+    if (!requireEqual && formats.size === 1 && comparable.length === copies.length && compatibleManualMetadata(comparable)) {
       result.push(group);
     } else {
       for (const partition of partitions.values()) if (partition.length > 1) result.push(partition);

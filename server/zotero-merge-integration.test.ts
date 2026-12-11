@@ -511,3 +511,26 @@ test('a Desktop replay waits for an authorized Web Library upload and keeps the 
   assert.equal((await nas.first()).phase,'Up to date');
   assert.deepEqual(nas.cloud.files.get(pdf),replacement);
 });
+
+test('a peer redirects an offline note to the surviving linked URL', async t => {
+  const first = fixture(t), second = fixture(t, false, 86400000, first.cloud);
+  const link = { itemType:'attachment', linkMode:'linked_url', title:'PubMed entry', url:'https://example.org/entry' };
+  for (const [parentItem, key, year] of [[keep,pdf,'2020'],[old,donor,'2021']]) {
+    first.cloud.save(parentItem,{...capture, dateAdded:year+'-01-01T00:00:00Z'});
+    first.cloud.save(key,{...link,parentItem});
+  }
+  await first.first();
+  second.svc.enable(true);
+  await second.svc.settle();
+  await synced(second);
+  const select = 'zotero://select/library/items/';
+  await second.write({key:note, itemType:'note', parentItem:keep, note:select+donor});
+  await mergeCaptures(first);
+  await synced(first);
+  await synced(second);
+  await second.restart();
+  await synced(second);
+  assert.equal(item(second,note).note,select+pdf);
+  assert.equal(first.cloud.items.get(note)!.data.note,select+pdf);
+  assert.equal(item(second,donor).deleted,1);
+});

@@ -1358,3 +1358,94 @@ test('a punctuation-only title cannot establish an exact capture without an iden
   assert.equal((await previewDuplicates(db, dir)).eligible.length, 0);
   await assert.rejects(mergeItems(db, {items:selection('A','B')}, dir, 'strict'), {status:409});
 });
+
+for (const mode of ['strict', 'manual'] as const) {
+  test(mode + ' merge reduces repeated article captures to one PDF, snapshot and link', async t => {
+    const { db, dir, add, item, selection } = fixture(t);
+    const early = '2021-01-11 21:00:32', late = '2021-01-11 21:00:44';
+    db.exec('CREATE TABLE pdf_naming_originals(id TEXT PRIMARY KEY,name TEXT NOT NULL)');
+    for (const parent of ['A','B']) {
+      add(parent, article);
+      for (const [key, original, title, date, mime] of [
+        ['PDF'+parent, 'article.pdf', parent === 'A' ? 'PDF' : 'article.pdf', early, 'application/pdf'],
+        ['FIRST'+parent, 'fulltext.html', 'Snapshot', early, 'text/html'],
+        ['LAST'+parent, 'fulltext.html', 'Snapshot', late, 'text/html'],
+      ]) {
+        const filename = 'Citation [' + key + '].' + original.split('.').pop();
+        add(key, { itemType:'attachment', parentItem:parent, linkMode:'imported_url', contentType:mime,
+          title, filename, url:'https://example.test/' + original, accessDate:date,
+          ...(mime === 'application/pdf' && { note:'<p>Contents</p>' }) });
+        writeFileSync(join(dir,'files',filename),original);
+        db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(key,parent,filename,mime,'files/'+filename);
+        db.prepare('INSERT INTO pdf_naming_originals VALUES(?,?)').run(key,original);
+      }
+      add('LINK'+parent, { itemType:'attachment', parentItem:parent, linkMode:'linked_url',
+        title:'PubMed entry', url:'https://pubmed.ncbi.nlm.nih.gov/27733281/', tags:[parent], note:'<p>'+parent+'</p>' });
+    }
+    add('HIGHLIGHT', { itemType:'annotation', parentItem:'PDFB', annotationText:'Marked on the other copy' });
+    add('REF', { itemType:'note', parentItem:'LINKB', note:'zotero://select/library/items/LINKB' });
+    const input = { items:selection('A','B'), ...(mode === 'manual' && { preserveAttachmentMetadata:true }) };
+    await mergeItems(db,input,dir,mode);
+    const children = await webRead(new Request('http://test/users/1/items/A/children?format=keys'),db,dir);
+    assert.deepEqual((await children!.text()).split('\n').sort(), ['FIRSTA','LINKA','PDFA']);
+    assert.equal(item('FIRSTA').accessDate, early);
+    assert.equal(item('FIRSTA').note, '<p>Also accessed on '+late+'</p>');
+    assert.equal(item('PDFA').note, '<p>Contents</p>');
+    assert.equal(item('HIGHLIGHT').parentItem, 'PDFA');
+    assert.equal(item('LINKA').note, '<p>A</p>\n<p>B</p>');
+    assert.deepEqual(item('LINKA').tags, [{tag:'A'},{tag:'B'}]);
+    assert.equal(item('LINKA').relations['dc:replaces'], 'http://zotero.org/users/1/items/LINKB');
+    assert.equal(item('REF').parentItem,'LINKA');
+    assert.equal(item('REF').note,'zotero://select/library/items/LINKA');
+    cleanDeletedFiles(db,dir);
+    assert.deepEqual(readdirSync(join(dir,'files')).sort(), ['Citation [FIRSTA].html','Citation [PDFA].pdf']);
+    assert.equal(readFileSync(join(dir,'files',item('FIRSTA').filename),'utf8'),'fulltext.html');
+    assert.equal(readFileSync(join(dir,'files',item('PDFA').filename),'utf8'),'article.pdf');
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  });
+}
+
+test('matching links retain different destinations, labels, protected editions and file wrappers', async t => {
+  const { db, dir, add, selection } = fixture(t);
+  add('A',article); add('B',article);
+  const url = 'https://example.test/paper';
+  const link = (key: string, parentItem: string, fields: Record<string,unknown> = {}) =>
+    add(key,{itemType:'attachment', linkMode:'linked_url', parentItem, url, title:'Entry', ...fields});
+  link('KEEP','A'); link('COPY','B');
+  link('FRAGMENT','B',{url:url+'#appendix'});
+  link('QUERY','B',{url:url+'?edition=2'});
+  link('LABEL','B',{title:'Reviewer copy'});
+  link('PROTECTED','B');
+  db.prepare('INSERT INTO zotero_sync_preserved_items VALUES(?)').run('PROTECTED');
+  link('RELATED1','A',{relations:{'dc:relation':'http://zotero.org/users/1/items/RELATED2'}});
+  link('RELATED2','B');
+  link('WRAPPER','B');
+  db.prepare("INSERT INTO attachments VALUES('PAYLOAD','WRAPPER','source.html','text/html','files/source.html')").run();
+  writeFileSync(join(dir,'files','source.html'),'snapshot');
+  await mergeItems(db,{items:selection('A','B')},dir,'strict');
+  const result = await webRead(new Request('http://test/users/1/items/A/children?format=keys'),db,dir);
+  assert.deepEqual((await result!.text()).split('\n').sort(), ['FRAGMENT','KEEP','LABEL','PROTECTED','QUERY','RELATED1','RELATED2','WRAPPER']);
+  assert.equal(webEntity(db,'items','PAYLOAD')!.data.parentItem,'WRAPPER');
+  assert.equal(readFileSync(join(dir,'files','source.html'),'utf8'),'snapshot');
+});
+
+test('a Connector can edit its existing note after its linked URL is merged', async t => {
+  const {db,dir,add,item,selection} = fixture(t);
+  const send = (route: string, body: unknown) => connector(new Request('http://test/connector/'+route,
+    {method:'POST',body:JSON.stringify(body)}),db,dir);
+  const link = { id:'entry',itemType:'attachment',linkMode:'linked_url',title:'Entry',url:'https://example.org/entry' };
+  for (const parentItem of ['A','B']) {
+    add(parentItem,article);
+    assert.equal((await send('saveItems',{sessionID:parentItem,items:[{...link,parentItem}]})).status,201);
+  }
+  const donor = db.prepare("SELECT item_id FROM connector_items WHERE session_id='B'").get()!.item_id;
+  db.prepare("UPDATE items SET data=json_set(data,'$.notes',json(?)) WHERE id=?")
+    .run(JSON.stringify([{key:'DRAFT222',note:'Original draft'}]),donor);
+  db.exec("UPDATE connector_items SET added_note='Original draft',added_note_key='DRAFT222' WHERE session_id='B'");
+  await mergeItems(db,{items:selection('A','B')},dir);
+  const binding = db.prepare("SELECT note_key FROM connector_promoted_notes WHERE session_id='B'").get();
+  assert.equal(binding?.note_key,'DRAFT222');
+  await send('updateSession',{sessionID:'B',target:'L1',note:'Edited draft'});
+  assert.equal(item('DRAFT222').note,'Edited draft');
+  assert.equal(db.prepare("SELECT count(*) n FROM items WHERE data->>'$.itemType'='note'").get()!.n,1);
+});
