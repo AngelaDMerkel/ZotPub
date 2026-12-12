@@ -1,4 +1,4 @@
-// Optional local acceptance check. Run with Node 24, Docker, Playwright, and Chrome for Testing.
+// Packaged acceptance check. Run with Node 24, Docker, Playwright, and Chrome for Testing.
 // Set CONNECTOR_HEADED=1 to also exercise focus changes between native Chrome windows.
 // LIBRARY_IMAGE=<built image> CONNECTOR_DIR=<unpacked extension> CHROME_EXECUTABLE=<binary>
 // PLAYWRIGHT_MODULE=<installed module path, defaults to playwright> node .github/scripts/verify-connector-browser.cjs
@@ -371,6 +371,54 @@ async function main() {
     assert.equal(discovered.data.parentItem,candidate.success[0]);
     assert.deepEqual(Buffer.from(await (await request('/files/'+discovered.key)).arrayBuffer()),articleBytes);
     await publisher.close();
+    // The selected attachment can appear while the naming worker is still
+    // placing the upload. Open review directly, without waiting for the file.
+    const manuscript = execFileSync('docker', ['exec', container, 'python3', '-c', `import fitz, sys
+doc = fitz.open()
+page = doc.new_page()
+for x, y, size, line in [(90, 95, 14, 'Seasonal patterns in coastal'),
+                         (190, 112, 14, 'ecosystems'),
+                         (110, 145, 12, 'Mei Chen'), (240, 145, 12, 'Amy Diaz'),
+                         (130, 172, 11, 'Department of Earth Sciences'),
+                         (210, 230, 14, 'Abstract')]:
+    page.insert_text((x,y), line, fontsize=size)
+sys.stdout.buffer.write(doc.tobytes())`]);
+    const trashTitles = ['Batch removal A', 'Batch removal B'];
+    const trash = await (await request(api + '/items','POST',
+      trashTitles.map(title => ({itemType:'book',title,deleted:1})))).json();
+    assert.deepEqual(trash.failed, {});
+    const review = await context.newPage();
+    await review.goto(origin + '/library');
+    await review.getByTitle('New Item', {exact:true}).first().click();
+    await review.locator('.dropdown-menu .btn-file').filter({hasText:'Upload File'}).locator('input').setInputFiles({
+      name:'manuscript.pdf', mimeType:'application/pdf', buffer:manuscript,
+    });
+    await review.keyboard.press('Escape');
+    await review.getByText('manuscript.pdf',{exact:true}).first().click();
+    await review.getByRole('button',{name:'Create Parent from Metadata'}).first().click();
+    const dialog = review.getByRole('dialog').filter({hasText:'Create parent from metadata'});
+    await dialog.getByText(/Mei Chen, Amy Diaz/).waitFor();
+    const source = (await rows('/items/top')).find(row => row.data.filename === 'manuscript.pdf');
+    await dialog.getByRole('button',{name:'Create parent',exact:true}).click();
+    await dialog.waitFor({state:'hidden'});
+    const filed = (await rows('/items/' + source.key)).data;
+    const record = (await rows('/items/' + filed.parentItem)).data;
+    assert.equal(record.title, 'Seasonal patterns in coastal ecosystems');
+    assert.deepEqual(record.creators.map(c => c.lastName), ['Chen','Diaz']);
+    assert.deepEqual(Buffer.from(await (await request('/files/'+source.key)).arrayBuffer()),manuscript);
+
+    await review.getByText('Trash',{exact:true}).first().click();
+    await review.getByText(trashTitles[0],{exact:true}).first().click();
+    await review.getByText(trashTitles[1],{exact:true}).first().click({modifiers:['Shift']});
+    const removal = review.waitForResponse(r => r.request().method() === 'DELETE' && r.url().includes('itemKey='));
+    await review.getByTitle('Delete Permanently',{exact:true}).first().click();
+    const removed = await removal;
+    assert.equal(removed.status(),204);
+    assert.ok(Number(removed.request().headers()['if-unmodified-since-version']) > 0);
+    assert.deepEqual(new URL(removed.url()).searchParams.get('itemKey').split(',').sort(), Object.values(trash.success).sort());
+    assert.equal((await rows('/items/'+link.success[0])).data.deleted,1);
+    await review.close();
+    console.log('Web Library verified immediate parent review, stored PDF readback and versioned batch deletion.');
     if (headed) {
       // Keep a library and publisher selected in separate Chrome windows.
       const nextPage = context.waitForEvent('page');
