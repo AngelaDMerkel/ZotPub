@@ -53,10 +53,10 @@ test('records each distinct choice with its attachment and source, and preserves
   const page={...record,date:'2014-06',volume:'12',issue:'2'};
   const result=options(parent,evidence,record,page);
   assert.deepEqual(result.date.map(o=>[o.value,o.sources[0].label]),[
-    ['2014','PDF'],['2014-06','Publisher page'],['2014-05','Identifier lookup']]);
-  assert.deepEqual(result.publicationTitle[0].sources.map(s=>s.label),['Publisher page','Identifier lookup']);
+    ['2014-05','Identifier lookup'],['2014','PDF'],['2014-06','Publisher page']]);
+  assert.deepEqual(result.publicationTitle[0].sources.map(s=>s.label),['Identifier lookup','Publisher page']);
   assert.equal(result.DOI[0].value,record.DOI);
-  assert.equal(result.title[0].value,evidence.fields.title);
+  assert.deepEqual(result.title.map(option=>option.value),[record.title,evidence.fields.title]);
   assert.equal(result.pages,undefined);
   assert.equal(options(parent,evidence).DOI,undefined);
   for(const wrong of [{...page,DOI:'10.5678/other'},{...page,title:'Publisher sign in'},{...page,itemType:'webpage'}])

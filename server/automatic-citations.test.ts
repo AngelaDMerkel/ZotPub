@@ -53,6 +53,7 @@ async function library(t:TestContext) {
 
 test('manuscript review reads column bylines and requires independent support for automatic creation',needsParser,async t=>{
   const {db,root,setting,start,standalone,item,index,naming}=await library(t);
+  t.mock.method(globalThis,'fetch',async()=>Response.json([]));
   const catalog = {db,dataDir:root,naming} as LibraryRuntime;
   const manuscript = (contact:string) => execFileSync('python3',['-c',`import fitz,sys
 doc=fitz.open()
@@ -336,6 +337,7 @@ test('an independent verified identifier can fill a gap without borrowing fields
 
 test('standalone files reuse a unique local citation and keep the file key, annotations and bytes',needsParser,async t=>{
   const {root,add,setting,start,standalone,index,item}=await library(t);
+  t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:503}));
   const bytes=pdf();
   await standalone('ARTICLEP',bytes);
   await add({key:'ARTICLE1',...record},{key:'HIGHLIGH',itemType:'annotation',parentItem:'ARTICLEP',annotationType:'highlight',annotationText:'Keep'});

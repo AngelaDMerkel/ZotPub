@@ -67,7 +67,8 @@ async function sourceMetadata(library: LibraryRuntime, member: Member, signal: A
   if (document) member.file = {key,version:file.version,stamp:document.stamp};
   const evidence = document?.evidence || emptyEvidence;
   const {verifiedIdentifier, pageRecord, lookup, lookupURL, pageURL} = document ||
-    await lookupCitationRecords({},evidence,url ? [url] : [],signal,child.data.title);
+    await lookupCitationRecords({},evidence,url ? [url] : [],signal,child.data.title,false,false,
+      {manual:true, attachment:child.data});
   const {sources,itemType,identity} = citationSources(undefined,evidence,verifiedIdentifier,pageRecord,key,pageURL,lookup,child.data.title,lookupURL);
   const attachmentTitle = String(child.data.title || '').trim();
   const filename = String(child.data.filename || '');

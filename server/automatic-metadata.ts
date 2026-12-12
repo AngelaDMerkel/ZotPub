@@ -1,13 +1,13 @@
 import { articleIdentifier } from './article-identifier.ts';
-import { availableCitationFields, citationSources, conflictingWorkIDs, corroboratedCitation, evidenceOptions, matchesTitle, workIdentifiers,
+import { availableCitationFields, citationSources, conflictingWorkIDs, corroboratedCitation, documentFields, evidenceOptions, matchesTitle, sameCitationWork, workIdentifiers,
   type Evidence } from './citation-evidence.ts';
-import { isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
+import { isSource, sourceTitle } from './duplicate-matching.ts';
 import { wrappedFile } from './legacy-parent-files.ts';
 import { itemWrite } from './library-writer.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
 import { currentStamp, hasPendingFileWrites, hasPendingSourceUploads } from './managed-files.ts';
 import { fileAttachments } from './parent-citation.ts';
-import { lookupCitationRecords, readCitationDocument, translatedRecord } from './pdf-citation.ts';
+import { lookupCitationRecords, lookupDOIs, readCitationDocument, translatedRecord } from './pdf-citation.ts';
 import { currentIndex } from './web-read.ts';
 import { schema } from './web-schema.ts';
 
@@ -83,44 +83,39 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
     ? prepareMetadata(library,key,undefined,signal,translate) : undefined;
   if (document?.readError) return referenceOnly();
   const evidence = document?.evidence || blank;
-  const parsed = citationSources(undefined,evidence,undefined,undefined,key);
-  const local:Data = {...evidence.fields, creators:parsed.identity.creators, itemType:evidence.itemType};
+  const local:Data = {...documentFields(evidence),itemType:evidence.itemType};
+  // The worker only uses these addresses to derive known identifiers.
+  // It never submits article titles or visits arbitrary landing pages.
+  const urls = [local.url,item.data.url,document?.item.data.url].filter(url=>!!articleIdentifier(url));
+  const dois = lookupDOIs(parent || {},evidence,urls,document?.item.data);
   const hasTitle = !!sourceTitle(local);
   const trustedCover = evidence.source === 'PDF cover' && evidence.itemType === 'bookSection';
   // An explicitly numbered report or a full journal imprint can stand on
   // its own. Unverified DOIs in extracted text never become citation fields.
   const printed = evidence.titles?.some(t=>t.source==='PDF cover' && t.value===local.title);
   const imprint = printed && local.creators?.length && /\b(?:18|19|20)\d{2}\b/.test(local.date || '') &&
-    !local.DOI && (local.reportNumber || local.publicationTitle && local.volume && local.pages);
+    !dois.length && (local.reportNumber || local.publicationTitle && local.volume && local.pages);
   if (imprint && !local.itemType) local.itemType = local.reportNumber ? 'report' : 'journalArticle';
   if (parent && !isSource(parent)) return;
   if (parent && (!agrees(parent,local) || local.itemType && local.itemType !== parent.itemType)) return referenceOnly();
-  // Unattended lookups use the private translator's identifier search. Never
-  // fetch an arbitrary landing page supplied by an imported item or document.
-  const addressURL = [local.url,item.data.url,document?.item.data.url].find(url=>articleIdentifier(url));
-  const address = articleIdentifier(addressURL);
   // A manuscript with no lookup identifier can supply a Document parent.
   // Never use this evidence to select an existing parent or infer a venue.
-  const manuscript = standalone && printed && evidence.confirmedByline && !address && !local.DOI &&
+  const manuscript = standalone && printed && evidence.confirmedByline && !urls.length && !dois.length &&
     !local.itemType && !imprint && !Object.keys(evidence.identifiers).length &&
     local.title.length >= 20 && local.title.split(/\s+/).length >= 4;
-  const inferredDOI = normalizedDOI(address);
-  const query = {...parent};
-  if (address?.startsWith('PMID:') && !query.PMID) query.PMID = address.slice(5);
-  if (address?.startsWith('PMCID:') && !query.PMCID) query.PMCID = address.slice(6);
-  if (!query.DOI && !local.DOI && inferredDOI) query.DOI = inferredDOI;
-  const localMatch = standalone && (hasTitle || evidence.structuredDOI) && destination(index,local,false);
-  const lookup = localMatch ? undefined : await lookupCitationRecords(query,evidence,[],signal,undefined,false,!document,translate);
+  const localMatch = standalone && !dois.length && hasTitle && destination(index,local,false);
+  const lookup = localMatch ? undefined : await lookupCitationRecords(parent || {},evidence,urls,signal,undefined,false,!document,
+    {manual:false,translate,attachment:document?.item.data});
   const record = lookup?.verifiedIdentifier;
   if (record && parent && !agrees(parent,record)) return;
   if (record && (!agrees(record,local) || local.itemType && local.itemType !== record.itemType)) return referenceOnly();
   const remote = record && (parent && sharedIdentifier(parent,record) ||
     hasTitle && matchesTitle(sourceTitle(local),sourceTitle(record)) ||
     evidence.structuredDOI && sharedIdentifier(local,record) ||
-    parent && matchesTitle(sourceTitle(parent),sourceTitle(record)) && sharedIdentifier(query,record)) ? record : undefined;
+    parent && matchesTitle(sourceTitle(parent),sourceTitle(record)) && lookup?.lookupURL) ? record : undefined;
   const verified = remote && isSource(remote) && sourceTitle(remote) ? remote : undefined;
   const source = citationSources(parent,evidence,verified,undefined,fileKey || key,undefined,lookup?.lookup,
-    undefined,addressURL,false,!document);
+    undefined,lookup?.lookupURL,false,!document);
   const options = evidenceOptions(source.sources);
   if (parent && verified && document && sharedIdentifier(parent,verified) &&
       !source.sources.some(s=>s.label==='Identifier lookup') && !Object.keys(options).length) return referenceOnly();
@@ -141,7 +136,16 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
     if (standalone && document) {
       const work = verified || local;
       if (!hasTitle && !evidence.structuredDOI) return false;
-      const match = destination(live,work,!!(verified && Object.keys(workIdentifiers(verified)).length || trustedCover || imprint || manuscript));
+      let match;
+      if (!verified && !evidence.structuredDOI && evidence.labelledDOI && dois.length === 1) {
+        // Offline, an explicit imprint can locate an existing record. Require
+        // independent agreement with the PDF before filing. Never write the
+        // unverified DOI or use it to create a new record.
+        match = destination(live,{...local, DOI:evidence.labelledDOI},false);
+        if (!match?.existing || !sameCitationWork(local,live.items.get(match.existing)!.data)) return false;
+      } else {
+        match = destination(live,work,!!(verified && Object.keys(workIdentifiers(verified)).length || trustedCover || imprint || manuscript));
+      }
       if (!match || match.existing && (hasPendingSourceUploads(db,[match.existing]) ||
           db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?').get(match.existing))) return false;
       const itemType = work.itemType || source.itemType;

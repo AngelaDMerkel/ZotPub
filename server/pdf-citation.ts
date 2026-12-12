@@ -9,7 +9,8 @@ import { openPrimary } from './attachment-download.ts';
 import { isStoredPDF, isStoredSnapshot } from './metadata-review.ts';
 export { isStoredPDF } from './metadata-review.ts';
 import { articleIdentifier } from './article-identifier.ts';
-import { translateCitationText, CitationTranslationError } from './citation-translation.ts';
+import { crossrefTitleCandidates, translateCitationText, CitationTranslationError } from './citation-translation.ts';
+import { citationTitleQuery } from './citation-title.js';
 import { bookISBN, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
 import { libraryTransaction, RequestError } from './library.ts';
 import { itemWrite, WriteError } from './library-writer.ts';
@@ -20,7 +21,8 @@ import { schema } from './web-schema.ts';
 import { objectVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
-import { citationSources, evidenceOptions, type Evidence, type CitationOption } from './citation-evidence.ts';
+import { citationDOI, citationSources, documentFields, evidenceOptions, matchesBibliography, matchesTitle,
+  workIdentifiers, type Evidence, type CitationOption } from './citation-evidence.ts';
 type Review = { key: string; parent: string; parentVersion: number; childVersion: number; stamp?: string; options: Record<string,CitationOption[]> };
 const reviews = new WeakMap<DatabaseSync, Map<string, Review>>();
 const script = fileURLToPath(new URL('../scripts/pdf_citation.py', import.meta.url));
@@ -30,7 +32,7 @@ export function articleURL(...candidates: unknown[]) {
     if (typeof value !== 'string' || value.length > 8192 || !URL.canParse(value)) continue;
     const url = new URL(value);
     if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password &&
-        !/\.pdf(?:$|\/)/i.test(url.pathname)) return url.href;
+        (!/\.pdf(?:$|\/)/i.test(url.pathname) || citationDOI(articleIdentifier(value)))) return url.href;
   }
 }
 
@@ -126,7 +128,8 @@ export async function readCitationDocument(library: Pick<LibraryRuntime,'db'|'da
 
 export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal, corrections = false) {
   const {evidence,pages,stamp,readError,path,item} = await readCitationDocument(library,key,source,signal);
-  const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title,corrections);
+  const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title,corrections,false,
+    {manual:true, attachment:item.data});
   if (currentStamp(path) !== stamp) changed();
   return {evidence, ...records, stamp, readError};
 }
@@ -146,19 +149,39 @@ function matchesArxiv(lookup: string, record: Data) {
     (!/v\d+$/.test(expected) || returned.includes(expected) && returned.every(id=>id === expected || id === base(expected)));
 }
 
+type LookupOptions = { manual?:boolean; attachment?:Data; translate?:typeof translatedRecord };
+
+export function lookupDOIs(source:Data, evidence:Evidence, pages:string[], attachment?:Data) {
+  const printed = evidence.doiCandidates ?? [evidence.fields.DOI];
+  const ids = [workIdentifiers(source).DOI, evidence.structuredDOI && evidence.fields.DOI,
+    attachment && workIdentifiers(attachment).DOI, ...printed.slice(0,8),
+    ...pages.map(articleIdentifier), articleIdentifier(evidence.fields.url),
+    attachment?.title];
+  return [...new Set(ids.map(citationDOI).filter(Boolean))];
+}
+
+function bibliography(source:Data, evidence:Evidence, referenceOnly:boolean) {
+  if (referenceOnly) return source;
+  const local = documentFields(evidence);
+  if (!local.title || source.title && !matchesTitle(source.title, local.title)) return;
+  return {...local, itemType:evidence.itemType || source.itemType || 'document',
+    creators:local.creators?.length ? local.creators : source.creators, date:local.date || source.date};
+}
+
 export async function lookupCitationRecords(source:Data, evidence:Evidence, pages:string[], signal:AbortSignal,
-  attachmentTitle?:string, corrections = false, referenceOnly = false, translate = translatedRecord) {
+  attachmentTitle?:string, corrections = false, referenceOnly = false, options:LookupOptions = {}) {
+  const translate = options.translate || translatedRecord;
   const urls = [...new Set(pages)];
-  const doi = normalizedDOI(evidence.fields.DOI);
+  const dois = lookupDOIs(source,evidence,urls,options.attachment);
   const pmid = String(source.PMID || ''), pmcid = String(source.PMCID || '').toUpperCase();
-  const candidates = [...new Set([
-    normalizedDOI(source.DOI), /^[1-9]\d{0,8}$/.test(pmid) && 'PMID:' + pmid,
+  const secondary = [...new Set([
+    /^[1-9]\d{0,8}$/.test(pmid) && 'PMID:' + pmid,
     /^PMC[1-9]\d*$/.test(pmcid) && 'PMCID:' + pmcid,
-    bookISBN(source), evidence.structuredDOI && doi, ...urls.map(articleIdentifier), doi,
+    bookISBN(source), ...urls.map(articleIdentifier),
     evidence.identifiers.arXiv && 'arXiv:' + evidence.identifiers.arXiv,
     evidence.identifiers.PMID && 'PMID:' + evidence.identifiers.PMID,
     bookISBN({itemType:source.itemType || 'book', ISBN:evidence.identifiers.ISBN}),
-  ].filter(Boolean))] as string[];
+  ].filter(id=>id && !citationDOI(id)))] as string[];
   const until = AbortSignal.timeout(30000);
   const bounded = AbortSignal.any([signal,until]);
   async function retrieve(id: string | undefined, op: 'web' | 'search') {
@@ -166,14 +189,14 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
     catch (error) { signal.throwIfAborted(); if (!until.aborted) throw error; }
   }
   const parent = source.itemType ? source : undefined;
-  async function search() {
-    let first;
-    for (const lookup of candidates) {
+  async function search(ids: string[], byTitle?: Data) {
+    for (const lookup of ids) {
       if (until.aborted) break;
       const record = await retrieve(lookup,'search');
       if (!record) continue;
-      const requestedDOI = normalizedDOI(lookup);
-      if (requestedDOI && normalizedDOI(record.DOI) !== requestedDOI) continue;
+      const requestedDOI = citationDOI(lookup);
+      if (requestedDOI && citationDOI(record.DOI) !== requestedDOI) continue;
+      if (byTitle && !matchesBibliography(byTitle,record)) continue;
       if (lookup.startsWith('PMID:') && String(record.PMID) !== lookup.slice(5)) continue;
       if (lookup.startsWith('PMCID:') && record.PMCID !== lookup.slice(6)) continue;
       if (lookup.startsWith('arXiv:') && !matchesArxiv(lookup,record)) continue;
@@ -186,13 +209,11 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
         if (returned.length > 1) record.ISBN = matched;
       }
       const lookupURL = urls.find(url => articleIdentifier(url) === lookup);
-      const found = {verifiedIdentifier:record, lookup, lookupURL};
-      first ??= found;
-      // Rank candidates with the same evidence rules that will populate this review.
-      if (citationSources(parent,evidence,record,undefined,'',urls[0],lookup,attachmentTitle,lookupURL,corrections,referenceOnly)
-        .sources.some(s=>s.label === 'Identifier lookup')) return found;
+      // A DOI in a reference or a stale metadata block is not the work's
+      // identifier merely because the registry can resolve it.
+      const review = citationSources(parent,evidence,record,undefined,'',urls[0],lookup,attachmentTitle,lookupURL,corrections,referenceOnly);
+      if (review.identity === record) return {verifiedIdentifier:record, lookup, lookupURL};
     }
-    return first;
   }
   async function webpage() {
     let first;
@@ -209,7 +230,30 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
     }
     return first;
   }
-  const [found, page] = await Promise.all([search(),webpage()]);
+  let found = await search(dois);
+  // Title discovery is opt-in at the two interactive review entry points.
+  // An existing trusted DOI remains authoritative even during provider outages.
+  if (options.manual && !found && !workIdentifiers(source).DOI && !evidence.structuredDOI && !until.aborted) {
+    const work = bibliography(source,evidence,referenceOnly);
+    const title = citationTitleQuery(work);
+    if (title && work) {
+      const rows = await crossrefTitleCandidates(title,bounded).catch(error => {
+        signal.throwIfAborted();
+        if (!until.aborted) throw error;
+        return [];
+      });
+      const matches = new Set(rows.filter(row=>matchesBibliography(work,row)).map(row=>citationDOI(row.DOI)).filter(Boolean));
+      if (matches.size === 1) {
+        const [doi] = matches;
+        if (!dois.includes(doi)) found = await search([doi],work);
+      }
+    }
+  }
+  found ??= await search(secondary);
+  // A verified DOI takes priority over page metadata. Other identifiers
+  // retain the existing publisher-page fallback and comparison.
+  const page = options.manual === false || (found && citationDOI(found.lookup)) ? undefined : await webpage();
+  signal.throwIfAborted();
   return {verifiedIdentifier:found?.verifiedIdentifier, lookup:found?.lookup, lookupURL:found?.lookupURL,
     pageRecord:page?.pageRecord, pageURL:page?.pageURL || urls[0]};
 }
@@ -221,7 +265,7 @@ export async function previewPDFCitation(library: LibraryRuntime, key: string, s
   const url = articleURL(parent.data.url);
   const document = referenceOnly ? undefined : await pdfEvidence(library,key,parent.data,signal,corrections);
   const {verifiedIdentifier,pageRecord,pageURL,lookup,lookupURL} = document ||
-    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal,undefined,corrections,referenceOnly);
+    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal,undefined,corrections,referenceOnly,{manual:true});
   const live = state(library,key,corrections);
   if (live.child.version !== child.version || live.parent.key !== parent.key || live.parent.version !== parent.version) changed();
   const {sources} = citationSources(parent.data,document?.evidence || empty,verifiedIdentifier,pageRecord,key,pageURL,lookup,undefined,lookupURL,corrections,referenceOnly);
