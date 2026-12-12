@@ -27,6 +27,28 @@ class Document(list):
 
 
 class CitationTests(unittest.TestCase):
+    def test_multiline_title_with_parallel_names_and_affiliation_before_abstract(self):
+        lines = [(75, 100, 14.35, 'A comparison of techniques for coastal'),
+                 (245, 118, 14.35, 'mapping'),
+                 (120, 151, 11.95, 'Ada J. Chen'), (248, 151, 11.95, 'Erin Lee'),
+                 (350, 151, 11.95, 'Paulo Diaz'), (155, 179, 11.95, 'Coastal Research Laboratory'),
+                 (170, 195, 11.95, 'Example University'), (180, 220, 11.95, '{achen, elee, pdiaz}@example.org'),
+                 (280, 263, 14.35, 'Abstract'), (84, 287, 11, 'We compare several methods of esti-'),
+                 (84, 301, 11, 'mating the change in the length of a coastline from a sequence of images.'),
+                 (72, 462, 14, '1'), (94, 462, 14, 'Introduction'), (72, 493, 11, 'Further text.')]
+        read = lambda: extract(Document([Page(lines)]))
+        result = read()
+        self.assertTrue(result['confirmedByline'])
+        self.assertEqual(result['fields'], {
+            'title': 'A comparison of techniques for coastal mapping',
+            'authors': ['Chen, Ada J.', 'Lee, Erin', 'Diaz, Paulo'],
+            'abstractNote': 'We compare several methods of estimating the change in the length of a coastline from a sequence of images.'})
+        lines[7] = (120, 220, 11.95, 'support@example.org')
+        self.assertFalse(read()['confirmedByline'])
+        del lines[2:5]
+        self.assertNotIn('authors', read()['fields'])
+        self.assertNotIn('title', read()['fields'])
+
     def test_jstor_chapter_labels_identify_the_work_and_credit_book_authors(self):
         lines = ['Chapter Title: Sharing Libraries', 'Across Borders', 'Book Title: Library Networks',
                  'Book Subtitle: A History', 'Chapter Author(s): Alex Chen', 'Book Author(s): Maria J. Diaz',

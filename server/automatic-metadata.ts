@@ -99,6 +99,11 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
   // fetch an arbitrary landing page supplied by an imported item or document.
   const addressURL = [local.url,item.data.url,document?.item.data.url].find(url=>articleIdentifier(url));
   const address = articleIdentifier(addressURL);
+  // A manuscript with no lookup identifier can supply a Document parent.
+  // Never use this evidence to select an existing parent or infer a venue.
+  const manuscript = standalone && printed && evidence.confirmedByline && !address && !local.DOI &&
+    !local.itemType && !imprint && !Object.keys(evidence.identifiers).length &&
+    local.title.length >= 20 && local.title.split(/\s+/).length >= 4;
   const inferredDOI = normalizedDOI(address);
   const query = {...parent};
   if (address?.startsWith('PMID:') && !query.PMID) query.PMID = address.slice(5);
@@ -136,10 +141,10 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
     if (standalone && document) {
       const work = verified || local;
       if (!hasTitle && !evidence.structuredDOI) return false;
-      const match = destination(live,work,!!(verified && Object.keys(workIdentifiers(verified)).length || trustedCover || imprint));
+      const match = destination(live,work,!!(verified && Object.keys(workIdentifiers(verified)).length || trustedCover || imprint || manuscript));
       if (!match || match.existing && (hasPendingSourceUploads(db,[match.existing]) ||
           db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?').get(match.existing))) return false;
-      const itemType = work.itemType;
+      const itemType = work.itemType || source.itemType;
       const create = match.existing ? {} : {itemType,...fields,...availableCitationFields({itemType},work)};
       if (!match.existing && !sourceTitle(create)) return false;
       const backing = wrappedFile(live,key);

@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { automaticCitations } from './automatic-citations.ts';
+import { createParentCitation, previewParentCitation } from './parent-citation.ts';
+import type { LibraryRuntime } from './library-runtime.ts';
 import { openLibrary } from './library.ts';
 import { currentIndex } from './web-read.ts';
 import { webWrite } from './web-write.ts';
@@ -48,6 +50,51 @@ async function library(t:TestContext) {
   t.after(async()=>{for(const w of workers) await w.close();db.close();rmSync(root,{recursive:true,force:true});});
   return {root,db,index,item,request,add,setting,standalone,start};
 }
+
+test('manuscript review reads column bylines and requires independent support for automatic creation',needsParser,async t=>{
+  const {db,root,setting,start,standalone,item,index}=await library(t);
+  const catalog = {db,dataDir:root} as LibraryRuntime;
+  const manuscript = (contact:string) => execFileSync('python3',['-c',`import fitz,sys
+doc=fitz.open()
+page=doc.new_page()
+for x,y,size,line in [(90,95,14.35,'Improving the prediction of coastal'),
+                       (213,113,14.35,'floods'),
+                       (110,147,12,'Mei Chen'),(260,147,12,'Amy K. Diaz'),
+                       (130,174,12,'Department of Earth Sciences'),
+                       (130,190,12,sys.argv[1]),(195,235,14,'Abstract'),
+                       (70,260,10,'We investigate how high water levels and heavy rain interact in coastal areas.'),
+                       (70,275,10,'Our observations show that seasonal changes affect these estimates.'),
+                       (70,310,14,'1 Introduction')]:
+    page.insert_text((x,y),line,fontsize=size)
+sys.stdout.buffer.write(doc.tobytes())`,contact]);
+  const unconfirmed = manuscript('info@example.org');
+  await standalone('REVIEW23', unconfirmed);
+  await setting('nasRetrieveMetadata');
+  const worker=start();
+  await worker.run();
+  assert.ok(!item('REVIEW23').data.parentItem);
+  const review=await previewParentCitation(catalog,['REVIEW23'],new AbortController().signal);
+  assert.equal(review.works[0].title,'Improving the prediction of coastal floods');
+  assert.equal(review.itemType,'document');
+  const bytes=manuscript('{mchen, adiaz}@example.org');
+  await standalone('CREDIT23',bytes);
+  await worker.run();
+  const parent=item(item('CREDIT23').data.parentItem).data;
+  assert.equal(parent.title,review.works[0].title);
+  assert.equal(parent.itemType,'document');
+  assert.deepEqual(parent.creators.map((c:any)=>[c.firstName,c.lastName]),[['Mei','Chen'],['Amy K.','Diaz']]);
+  assert.match(parent.abstractNote,/these estimates\.$/);
+  assert.ok(!parent.DOI && !parent.date);
+  assert.deepEqual(readFileSync(join(root,index().files.get('CREDIT23')!.path)),bytes);
+  await standalone('REPEAT23',bytes);
+  await worker.run();
+  assert.ok(!item('REPEAT23').data.parentItem);
+  // Automatic filing flushed the naming queue, invalidating the old review.
+  const latest=await previewParentCitation(catalog,['REVIEW23'],new AbortController().signal);
+  const {key}=createParentCitation(catalog,{token:latest.token,itemType:latest.itemType,choices:{}});
+  assert.equal(item('REVIEW23').data.parentItem,key);
+  assert.deepEqual(item(key).data.creators,parent.creators);
+});
 
 test('download fills an existing reference once, follows naming and respects a later deletion',needsParser,async t=>{
   const {root,db,index,item,add,setting,start}=await library(t);

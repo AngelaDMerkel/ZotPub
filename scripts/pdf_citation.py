@@ -188,6 +188,12 @@ def printed_title(lines, height, hint, authors=()):
         return credited.pop()
     if credited:
         return ''
+    # Many conference manuscripts use a 12–14 pt heading above a row of
+    # names. Compare it with its byline, not an absolute font threshold.
+    for size, top, last, title in headings:
+        if (top <= height * .28 and last < prose and 4 <= len(words(title).split()) <= 60
+                and academic_byline(lines, last, size)):
+            return title
     size, top, last, text = headings[0]
     # Working papers often use a modest display size for a capitalized heading
     # before a smaller byline and a clearly marked abstract.
@@ -249,6 +255,74 @@ def credited_authors(lines, heading):
             value = lines[index + 1][3]
         return author_names(value)
     return []
+
+
+def academic_byline(lines, last, size):
+    """Read one row of names between a display title and a labelled abstract."""
+    following = [row for row in lines if row[1] > last + 2][:16]
+    abstract = next((i for i, row in enumerate(following) if row[3].rstrip(':').lower() == 'abstract'), None)
+    if not abstract or following[0][1] - last > 4 * size:
+        return
+    first = following[0][1]
+    names = []
+    for _, y, font, text in following[:abstract]:
+        if y > first + 3:
+            break
+        if not size * .55 <= font <= size * .95:
+            return
+        if re.search(r'\b(?:institute|university|research|department|laboratory|college|school|faculty|centre|center|'
+                     r'conference|proceedings|journal|division|foundation|society|press|association|group|abstract)\b', text, re.I):
+            return
+        for person in chapter_creators(text.strip(' *†‡∗'), 'author'):
+            if not person.get('lastName') or not person.get('firstName'):
+                return
+            names.append(person['lastName'] + ', ' + person['firstName'])
+    if not names or len(names) != len(set(names)):
+        return
+    return names, following[abstract][1]
+
+
+def paper_front_matter(lines, heading, fields):
+    """Keep the byline separate from affiliations, correspondence and prose."""
+    for i, (_, y, size, text) in enumerate(lines[:14]):
+        if not words(text) or not (' ' + words(heading)).endswith(' ' + words(text)):
+            continue
+        if not words(' '.join(row[3] for row in lines[:i+1])).endswith(words(heading)):
+            continue
+        byline = academic_byline(lines, y, size)
+        if not byline:
+            continue
+        names, abstract = byline
+        fields.setdefault('authors', names)
+        # Stop at an explicit section heading. Never consume the first
+        # paragraph of the paper in lieu of an identifiable abstract.
+        body = []
+        for _, top, _, line in lines:
+            if top <= abstract + 2:
+                continue
+            if re.fullmatch(r'(?:(?:1|I)[.]?\s*)?Introduction|(?:Index terms|Key[ -]?words)\b.*', line, re.I):
+                if body and re.fullmatch(r'(?:1|I)\.?', body[-1]):
+                    body.pop()
+                summary = clean(re.sub(r'(?<=[a-z])-\n(?=[a-z])', '', '\n'.join(body)))
+                if 100 <= len(summary) <= 5000 and summary.endswith(('.', '!', '?')):
+                    fields.setdefault('abstractNote', summary)
+                break
+            body.append(line)
+        # Two independently corroborated names allow creation of an untyped
+        # document without guessing a publication or sending text off the NAS.
+        contact = ' '.join(t for _, top, _, t in lines if y < top < abstract and '@' in t)
+        accounts = set()
+        for match in re.finditer(r'(\{[^{}@]{1,250}\}|[\w.+-]+)@[\w.-]+\.\w+', contact.lower()):
+            accounts.update(a.strip() for a in match[1].strip('{}').split(','))
+        confirmed = set()
+        for name in names:
+            last, first = name.lower().split(', ')
+            first = first.split()[0]
+            if len(last) >= 3 and len(first) >= 2 and accounts.intersection(
+                    (first[0] + last, first + '.' + last, first + last, last)):
+                confirmed.add(last)
+        return len(confirmed) >= 2 and fields['authors'] == names and bool(fields.get('abstractNote'))
+    return False
 
 
 def chapter_creators(credit, role):
@@ -448,6 +522,7 @@ def extract(doc, hint=''):
     author = clean((doc.metadata or {}).get('author'))
     if author and len(author) <= 200 and words(author) and (' ' + words(author) + ' ') in (' ' + visible + ' '):
         fields.setdefault('authors', [author])
+    confirmed_byline = bool(heading and heading == fields.get('title') and paper_front_matter(lines, heading, fields))
     if heading and not fields.get('authors'):
         byline = credited_authors(lines, heading)
         if byline:
@@ -546,6 +621,7 @@ def extract(doc, hint=''):
     if len(ssrn) == 1:
         fields.setdefault('url', 'https://ssrn.com/abstract=' + ssrn.pop())
     return {'fields': fields, 'titles': titles, 'headings': display_titles[:24], 'identifiers': identifiers, 'text': visible[:24000],
+            'confirmedByline': confirmed_byline,
             'structuredDOI': bool(embedded_doi and fields.get('DOI'))}
 
 
