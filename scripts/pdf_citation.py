@@ -268,7 +268,9 @@ def academic_byline(lines, last, size):
     for _, y, font, text in following[:abstract]:
         if y > first + 3:
             break
-        if not size * .55 <= font <= size * .95:
+        # Explicit credits use credited_authors, which understands labels,
+        # honorifics and ambiguous inverted names.
+        if not size * .55 <= font <= size * .95 or re.match(r'^(?:by\b|authors?(?:\(s\))?:|dr\.?\s|prof\.?\s)', text, re.I):
             return
         if re.search(r'\b(?:institute|university|research|department|laboratory|college|school|faculty|centre|center|'
                      r'conference|proceedings|journal|division|foundation|society|press|association|group|abstract)\b', text, re.I):

@@ -171,6 +171,9 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(result['authors'], ['Deeks, Ashley'])
 
     def test_only_credit_the_selected_heading(self):
+        labelled = [(20, 50, 18, 'Migration across a changing coast'), (44, 85, 12, 'By Jane Rivera and Anna Zhou'),
+                    (30, 108, 11, 'Example University'), (40, 130, 12, 'Abstract')]
+        self.assertEqual(extract(Document([Page(labelled)]))['fields']['authors'], ['Rivera, Jane', 'Zhou, Anna'])
         lines = [(10, 30, 24, 'Lessons from a coastal community'), (10, 70, 12, 'By Jane Rivera and Ada van Dijk')]
         self.assertEqual(extract(Document([Page(lines)]))['fields']['authors'], ['Rivera, Jane', 'van Dijk, Ada'])
         other = [(10, 30, 24, 'Lessons from a coastal community'), (10, 60, 11, 'Abstract'),
