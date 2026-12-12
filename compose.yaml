@@ -11,7 +11,7 @@ services:
     restart: unless-stopped
     user: "${LIBRARY_USER:-${LIBRARY_UID:-1000}:${LIBRARY_GID:-1000}}"
     ports:
-      - "${LIBRARY_BIND_ADDRESS:-0.0.0.0}:51234:8080"
+      - "${LIBRARY_BIND_ADDRESS:-127.0.0.1}:51234:8080"
     env_file: .env
     environment:
       APP_DATA: /data

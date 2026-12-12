@@ -44,6 +44,8 @@ With the Web Library item list focused, press `/` to search, `N` for New Item, o
 
 Start with the [NAS setup guide](DEPLOY.md#start-on-the-nas). It covers release downloads, local builds, storage and backups. To save from Chrome, [install and pair the ZotPub Connector](connector/README.md).
 
+Compose now binds to `127.0.0.1` by default. Before upgrading a NAS reached from other devices, check the [proxy and bind address instructions](DEPLOY.md#start-on-the-nas).
+
 ## License
 
 ZotPub is licensed under [AGPL-3.0-only](LICENSE). Bundled third-party components retain their own licenses.

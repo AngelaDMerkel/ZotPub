@@ -30,11 +30,16 @@ My Library owns `library.sqlite` and `files/` at the mount root. Each imported g
 
 For a packaged install, download `compose.yaml` and the matching `zotero-connector.zip` from the same [GitHub release](https://github.com/AngelaDMerkel/ZotPub/releases). For a source install, use the repository’s `compose.yaml` and follow [Build the services from source](#build-the-services-from-source).
 
-Create a `.env` file beside `compose.yaml`. Replace the example path with your NAS data directory and paste the output of `openssl rand -hex 32` after `LIBRARY_TOKEN=`.
+**Choose an encrypted connection before signing in.** For access from another device, use an [HTTPS reverse proxy or Tailscale Serve](#remote-access-over-https) on the NAS. The library listens on the Docker host’s loopback address by default. Set `APP_ORIGIN` to the address you open in the browser. For local testing on the host, omit it and use `http://127.0.0.1:51234`.
+
+**Upgrading from a release that listened on all interfaces?** If your proxy runs on another machine or in a separate container, configure `LIBRARY_BIND_ADDRESS` with a specific NAS interface reachable by that proxy and restrict access to the proxy. A host-only listener cannot accept direct LAN connections. Keep the backend connection on a trusted private network or encrypted tunnel.
+
+Create a `.env` file beside `compose.yaml`. Replace the example address and data directory, then paste the output of `openssl rand -hex 32` after `LIBRARY_TOKEN=`.
 
 ```dotenv
 LIBRARY_DATA=/absolute/path/to/your/library
 LIBRARY_TOKEN=
+APP_ORIGIN=https://research.example.net
 ```
 
 Each published release uses library and translation images tested on Linux AMD64 and ARM64. Each release’s Compose download pins a multi-platform digest for each service, so Docker selects the matching image for your NAS. To upgrade, stop the library and back up the entire data directory, or take a consistent filesystem snapshot. Replace the Compose file with the new release’s copy and reapply any custom host port before running `docker compose pull` and `docker compose up -d`. Keep the previous Compose file with its matching backup for recovery.
@@ -45,7 +50,7 @@ For a new installation, create the intended directory using your NAS file manage
 
 The library publishes host port `51234` by default. To choose another port, edit `51234` in the library service’s `ports` entry in `compose.yaml`. The final `8080` is the port inside the container. To let Docker assign a host port, use `0` and run `docker compose port library 8080` after startup to find it.
 
-Start the services with `docker compose up -d`. Open `http://SERVER-IP:51234` (or use your chosen host port) and sign in as `library` with the token. For remote access, configure [HTTPS](#remote-access-over-https) or [Tailscale Serve](#http-with-tailscale-serve).
+Start the services with `docker compose up -d`. Open your configured address and sign in as `library` with the token. Use the same address when pairing Chrome. Avoid sending the token over plain HTTP outside a private encrypted tunnel or loopback.
 
 ### Build the services from source
 
@@ -69,7 +74,7 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | --- | --- | --- |
 | `LIBRARY_USERNAME`, `LIBRARY_PASSWORD` | `library`, value of `LIBRARY_TOKEN` | Override either browser login setting. The Connector uses the token. |
 | `LIBRARY_USER` | `1000:1000` | Set the numeric user and group IDs that can write to the NAS directory, for example `1026:100`. |
-| `LIBRARY_BIND_ADDRESS` | `0.0.0.0` | Set the host address on which Docker publishes the library port. Use `127.0.0.1` for host-only access. |
+| `LIBRARY_BIND_ADDRESS` | `127.0.0.1` | Set the host interface on which Docker publishes the library port. Keep the default for a same-host proxy. |
 | `APP_ORIGIN` | Empty | Set the base address users open, including scheme and port. |
 | `ZOTERO_API_KEY` | Read from `/run/secrets/zotero-api-key` if mounted | Supply a dedicated key for [account sync](#sync-with-zoteroorg). |
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
