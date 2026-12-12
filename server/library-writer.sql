@@ -1,7 +1,5 @@
 -- Shared catalog definitions and connection-local writes for the server and Desktop worker.
 -- Callers hold the write transaction across their records, files and retry receipts.
-CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
 CREATE VIEW IF NOT EXISTS web_attachment_owners AS
   SELECT a.id, a.item_id AS stored_owner, a.path,
     CASE WHEN json_type(f.data,'$.parentItem') IS NOT NULL

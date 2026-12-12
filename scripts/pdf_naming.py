@@ -15,6 +15,7 @@ import stat
 import unicodedata
 import zipfile
 
+from catalog_schema import DIRECTORY_FILES, WEB_FILE_DATA
 
 ITEM_TYPES = json.loads((Path(__file__).resolve().parents[1] / 'server' / 'web-schema.json').read_text())['itemTypes']
 NATIVE_CITATIONS = {
@@ -105,9 +106,7 @@ def initialize(db):
     """Install enqueue triggers before accepting library writes. No nested/implicit commit."""
     with locked(db):
         # A naming worker can open an existing library before the API tables are initialized.
-        db.execute(
-            'CREATE TABLE IF NOT EXISTS web_file_data(key TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))'
-        )
+        db.execute(WEB_FILE_DATA)
         if not has_table(db, 'pdf_naming_settings'):
             initialize_pdf_schema(db)
         initialize_document_formats(db)
@@ -757,9 +756,7 @@ def apply_plan(db, root, key, planned, index=None):
             if identity(entry(dst, new)) != (dev, ino):
                 raise NamingError('The destination is not the managed file.')
             if digest:
-                db.execute(
-                    'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
-                )
+                db.execute(DIRECTORY_FILES)
                 db.execute(
                     'INSERT INTO zotero_directory_files VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path,sha256=excluded.sha256',
                     (key, source, digest),

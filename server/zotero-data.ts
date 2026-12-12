@@ -3,6 +3,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { effectiveSyncKeysSQL } from './library-scope.ts';
 import { currentIndex } from './catalog.ts';
+import { desktopKeys } from './catalog-schema.ts';
 import { schema } from './web-schema.ts';
 import { mapNoteMarkup, NoteLinks } from './note-links.ts';
 import { type Fields, type RemoteLibrary, validKey } from './zotero-client.ts';
@@ -173,9 +174,7 @@ export class SyncKeys {
     this.db = db;
     this.user = user;
     this.notes = new NoteLinks(db);
-    db.exec(
-      'CREATE TABLE IF NOT EXISTS zotero_desktop_keys(kind TEXT,source TEXT,desktop TEXT NOT NULL,PRIMARY KEY(kind,source),UNIQUE(kind,desktop))',
-    );
+    db.exec(desktopKeys);
     for (const row of db.prepare(effectiveSyncKeysSQL).iterate()) {
       const kind = row.kind as WebKind;
       this.maps[kind].set(String(row.local), String(row.remote));

@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 import { openBoundLibrary } from './bind-library.ts';
+import { groups as groupSchema } from './catalog-schema.ts';
 import { bindGroup, libraryPage } from './library-scope.ts';
 import { RequestError } from './library.ts';
 import { libraryRuntime, type LibraryRuntime } from './library-runtime.ts';
@@ -21,9 +22,8 @@ const permissionDetail = 'Group sync is paused until the paired Zotero account h
 
 export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConfig,
   verify = verifyGroupAccess, fetcher = fetch) {
-  db.exec(`CREATE TABLE IF NOT EXISTS zotpub_groups(id INTEGER PRIMARY KEY,name TEXT NOT NULL,
-    metadata TEXT NOT NULL DEFAULT '{}',account INTEGER,writable INTEGER NOT NULL DEFAULT 0,file_writable INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS zotpub_group_preferences(id INTEGER PRIMARY KEY REFERENCES zotpub_groups(id) ON DELETE CASCADE,
+  db.exec(groupSchema);
+  db.exec(`CREATE TABLE IF NOT EXISTS zotpub_group_preferences(id INTEGER PRIMARY KEY REFERENCES zotpub_groups(id) ON DELETE CASCADE,
       enabled INTEGER NOT NULL,independentAccount INTEGER);`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('zotpub_group_preferences') WHERE name='independentAccount'").get()) {
     db.exec('ALTER TABLE zotpub_group_preferences ADD COLUMN independentAccount INTEGER');

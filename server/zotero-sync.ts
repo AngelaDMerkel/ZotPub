@@ -1,4 +1,6 @@
 import { activeAttachment, hasVerifiedFileReceipts, PreservedFileCopies } from './zotero-files.ts';
+import { initializeAttachmentForks } from './zotero-file-copies.ts';
+import { importValues, syncLease } from './catalog-schema.ts';
 import { preserveCounterparts, rememberAnnotationEdits } from './zotero-counterparts.ts';
 import { rewriteConnectorNote } from './connector.ts';
 import { matchesKeeper, observeMergeHistory, replacements } from './zotero-merge-history.ts';
@@ -92,20 +94,19 @@ function databaseBusy(error: unknown) {
   return code === 5 || code === 6;
 }
 function tables(db: DatabaseSync) {
+  db.exec(syncLease);
+  initializeAttachmentForks(db);
+  db.exec(importValues);
   db.exec(
     `CREATE TABLE IF NOT EXISTS zotero_sync_state(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER DEFAULT 0,account INTEGER,approved INTEGER DEFAULT 0,last TEXT DEFAULT '');
     INSERT OR IGNORE INTO zotero_sync_state(id) VALUES(1);
     CREATE TABLE IF NOT EXISTS zotero_sync_cache_owner(id INTEGER PRIMARY KEY CHECK(id=1),user INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS zotero_sync_lease(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_checkpoint(user INTEGER PRIMARY KEY,version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_base(kind TEXT,key TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_cache(kind TEXT,key TEXT,version INTEGER,data TEXT NOT NULL,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_conflicts(kind TEXT,key TEXT,signature TEXT,reason TEXT,local TEXT,remote TEXT,choice TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_conflict_copies(kind TEXT,original TEXT,copy TEXT,signature TEXT,
       PRIMARY KEY(kind,original,signature),UNIQUE(kind,copy));
-    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
-    CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,PRIMARY KEY(source,annotation));
     CREATE TABLE IF NOT EXISTS zotero_sync_merge_history(source TEXT,keeper TEXT,state TEXT NOT NULL,PRIMARY KEY(source,keeper));
     CREATE TABLE IF NOT EXISTS zotero_sync_retired_sources(key TEXT PRIMARY KEY,itemType TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS zotero_sync_merge_storage(source TEXT,keeper TEXT,md5 TEXT NOT NULL,PRIMARY KEY(source,keeper),
@@ -114,8 +115,7 @@ function tables(db: DatabaseSync) {
       FOREIGN KEY(source,keeper) REFERENCES zotero_sync_merge_history(source,keeper) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS zotero_sync_rejections(kind TEXT,key TEXT,signature TEXT,reason TEXT,PRIMARY KEY(kind,key));
     CREATE TABLE IF NOT EXISTS zotero_sync_snapshot_names(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,filename TEXT NOT NULL,contentType TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote));
-    CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value));`,
+    CREATE TABLE IF NOT EXISTS zotero_sync_bindings(kind TEXT,local TEXT,remote TEXT,PRIMARY KEY(kind,local),UNIQUE(kind,remote));`,
   );
 }
 

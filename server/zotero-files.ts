@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { hasPendingFileWrites, currentStamp, existingManagedFile, fileIdentity, fileStamp, isManagedFileReferenced, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
 import { RetryMergeError, transaction } from './catalog-storage.ts';
+import { syncLease } from './catalog-schema.ts';
 import { ensureAttachmentOwner } from './library-writer.ts';
 import { initializeFileCopies, planFileCopy } from './zotero-file-copies.ts';
 import { currentIndex } from './catalog.ts';
@@ -910,7 +911,7 @@ export async function recoverSyncParts(db: DatabaseSync, dir: string): Promise<b
   if (!pending) return true;
   const owner = 'recovery-' + randomUUID();
   const acquired = transaction(db, () => {
-    db.exec('CREATE TABLE IF NOT EXISTS zotero_sync_lease(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,expires INTEGER NOT NULL)');
+    db.exec(syncLease);
     const claim = db.prepare(`INSERT INTO zotero_sync_lease VALUES(1,?,unixepoch()+60)
       ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires WHERE expires<=unixepoch()`).run(owner);
     if (claim.changes) stageSchema(db);

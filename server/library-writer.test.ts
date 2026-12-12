@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { connector } from './connector.ts';
 import { openLibrary } from './library.ts';
+import { saveSourceDates } from './catalog-schema.ts';
 import { currentIndex } from './web-read.ts';
 import { ensureWebVersions, webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
@@ -119,6 +120,43 @@ test('Desktop import, Connector capture and Web API writes round-trip the same i
   assert.equal(currentIndex(db).items.get('LONGNOTE')!.data.note, longNote);
   assert.equal(currentIndex(db).items.get('LASTNOTE')!.data.parentItem, 'NEXTBOOK');
   assert.equal(webVersion(db), version + 1);
+});
+
+test('Desktop and sync share lazy receipts without committing an interrupted import', t => {
+  const root = mkdtempSync(join(tmpdir(), 'library-receipts-'));
+  const db = openLibrary(root);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  ensureWebVersions(db);
+  db.exec(`INSERT INTO items(id,data,updated) VALUES('LEGACY22','{"itemType":"case"}','2025-01-01');
+    CREATE TABLE zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value));
+    INSERT INTO zotero_import_values VALUES('LEGACY22','tags','existing')`);
+  const receipts = () => db.prepare('SELECT value FROM zotero_import_values ORDER BY value').all().map(r => r.value);
+  const hasDates = () => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_source_dates'").get();
+  assert.equal(hasDates(), false);
+  const write = (finish: 'commit' | 'rollback') => execFileSync('python3', ['-B', '-c', `
+import sqlite3, sys
+from desktop_export_data import reserve_desktop_keys
+from import_duplicates import ensure_source_dates, remember
+db = sqlite3.connect(sys.argv[1])
+db.execute('BEGIN IMMEDIATE')
+remember(db, 'LEGACY22', 'tags', ['new'])
+ensure_source_dates(db)
+reserve_desktop_keys(db, {'LEGACY22': {}}, {})
+db.execute(sys.argv[2])
+db.close()
+`, join(root, 'library.sqlite'), finish], {cwd: fileURLToPath(new URL('../scripts/', import.meta.url))});
+  write('rollback');
+  assert.equal(hasDates(), false);
+  assert.deepEqual(receipts(), ['existing']);
+  write('commit');
+  assert.equal(hasDates(), true);
+  assert.deepEqual(receipts(), ['existing','new']);
+  assert.equal(db.prepare("SELECT desktop FROM zotero_desktop_keys WHERE source='LEGACY22'").get()!.desktop,'LEGACY22');
+  const fields = {dateDecided:'2025-01-01 January 1, 2025'};
+  saveSourceDates(db, 'LEGACY22', fields);
+  assert.deepEqual(JSON.parse(String(db.prepare("SELECT fields FROM zotero_source_dates WHERE id='LEGACY22'").get()!.fields)), fields);
+  db.exec("DELETE FROM items WHERE id='LEGACY22'");
+  assert.equal(db.prepare('SELECT * FROM zotero_source_dates').get(), undefined);
 });
 
 test('a previous Connector standalone PDF retains its distinct wrapper and file identities on edit', async t => {

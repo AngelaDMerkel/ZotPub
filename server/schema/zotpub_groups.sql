@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS zotpub_groups (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
+  account INTEGER, writable INTEGER NOT NULL DEFAULT 0, file_writable INTEGER NOT NULL DEFAULT 0
+);

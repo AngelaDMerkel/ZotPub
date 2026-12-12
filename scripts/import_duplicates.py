@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 
+from catalog_schema import IMPORT_VALUES, SOURCE_DATES
 from pdf_naming import has_table, queue_owner_files
 
 
@@ -88,7 +89,7 @@ def identity(field, value):
 def remember(db, source, field, values):
     if not values:
         return
-    db.execute('CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))')
+    db.execute(IMPORT_VALUES)
     db.executemany('INSERT OR IGNORE INTO zotero_import_values VALUES(?,?,?)', ((source,field,v) for v in values))
 
 
@@ -378,8 +379,7 @@ def encode_merged(data, kind):
 
 
 def ensure_source_dates(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS zotero_source_dates(
-        id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)""")
+    db.execute(SOURCE_DATES)
 
 
 def apply_match(db, incoming, match, mode, allowed_fields=None, enrich=False):

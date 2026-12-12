@@ -19,12 +19,12 @@ import unicodedata
 import zipfile
 
 import desktop_data as shared
+from catalog_schema import DIRECTORY_FILES, WEB_COLLECTION_DATA, WRITER_SCHEMA
 import import_duplicates as duplicates
 import pdf_naming
 import pdf_bundle
 import import_scratch
 
-WRITER_SCHEMA = (Path(__file__).resolve().parents[1] / 'server' / 'library-writer.sql').read_text()
 EFFECTIVE_SYNC_KEYS = (Path(__file__).resolve().parents[1] / 'server' / 'effective-sync-keys.sql').read_text()
 MAX_BYTES = pdf_bundle.MAX_BYTES
 MODE = {0: 'imported_file', 1: 'imported_url', 2: 'imported_file', 3: 'linked_url', 4: 'embedded_image'}
@@ -445,9 +445,7 @@ def ensure_tracking(db):
         'CREATE TABLE IF NOT EXISTS zotero_imported(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id))'
     )
     db.execute('CREATE TABLE IF NOT EXISTS zotero_directory_seen(id TEXT PRIMARY KEY)')
-    db.execute(
-        'CREATE TABLE IF NOT EXISTS zotero_directory_files(id TEXT PRIMARY KEY,path TEXT NOT NULL,sha256 TEXT NOT NULL)'
-    )
+    db.execute(DIRECTORY_FILES)
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_collections(
         scope TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,managed INTEGER NOT NULL,
         PRIMARY KEY(scope,source))""")
@@ -621,8 +619,7 @@ def restore_trash(src, dst, records, collections, created_collections, inserted,
     dst.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_trash_agreements(
         scope TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,deleted INTEGER NOT NULL,
         PRIMARY KEY(scope,kind,id))""")
-    dst.execute("""CREATE TABLE IF NOT EXISTS web_collection_data(
-        key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))""")
+    dst.execute(WEB_COLLECTION_DATA)
     deleted_collections = set()
     if pdf_naming.has_table(src, 'deletedCollections'):
         deleted_collections = {key for key, in src.execute("""SELECT c.key FROM collections c

@@ -12,6 +12,7 @@ import { refreshIdentifiers } from './duplicate-identifiers.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { mergeFieldRecords } from './merge-fields.js';
 import { itemAccessDate, normalizedTags } from './catalog.ts';
+import { importValues, saveSourceDates } from './catalog-schema.ts';
 import { schema } from './web-schema.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
@@ -104,9 +105,7 @@ function saveMergedDates(db: DatabaseSync, keep: Source, dates: Map<string, Sour
     if (row ? JSON.parse(String(row.fields))[original] === value : pristine?.get(source.key)) baseline[field] = value;
   }
   if (!Object.keys(baseline).length && !stored?.get(keep.key)) return;
-  db.exec('CREATE TABLE IF NOT EXISTS zotero_source_dates(id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,fields TEXT NOT NULL)');
-  db.prepare('INSERT INTO zotero_source_dates VALUES(?,?) ON CONFLICT(id) DO UPDATE SET fields=excluded.fields')
-    .run(keep.key, JSON.stringify(baseline));
+  saveSourceDates(db, keep.key, baseline);
 }
 
 function combineTagsAndRelations(db: DatabaseSync, sources: Source[]) {
@@ -274,7 +273,7 @@ function encodeMergedItem(data: Data, previousBytes = 0) {
 
 // Share the importers' per-source value receipts so replay respects later library edits.
 function rememberAttachmentContributions(db: DatabaseSync, copies: Source[], merged: Data, keeper: string, links: NoteLinks) {
-  db.exec('CREATE TABLE IF NOT EXISTS zotero_import_values(source TEXT,field TEXT,value TEXT,PRIMARY KEY(source,field,value))');
+  db.exec(importValues);
   const insert = db.prepare('INSERT OR IGNORE INTO zotero_import_values VALUES(?,?,?)');
   const transfer = db.prepare("INSERT OR IGNORE INTO zotero_import_values SELECT ?,field,value FROM zotero_import_values WHERE source=? AND field='note-accounts'");
   for (const { key, data } of copies) {

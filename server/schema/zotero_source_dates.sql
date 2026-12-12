@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS zotero_source_dates (
+  id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  fields TEXT NOT NULL
+);

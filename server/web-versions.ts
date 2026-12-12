@@ -1,10 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-import { readFileSync } from 'node:fs';
+import { webCollectionData, writerSchema } from './catalog-schema.ts';
 import { randomZoteroKey } from './zotero-client.ts';
 import { initializeFileManifest } from './managed-file-manifest.ts';
-
-const writerSchema = readFileSync(new URL('./library-writer.sql', import.meta.url), 'utf8');
 
 export type WebKind = 'items' | 'collections';
 const initialized = new WeakSet<DatabaseSync>();
@@ -34,7 +32,6 @@ export function ensureWebVersions(db: DatabaseSync) {
       WHERE json_type(data,'$.notes')='array' OR json_type(data,'$.annotations')='array';
     CREATE INDEX IF NOT EXISTS web_item_versions_since ON web_versions(version,key) WHERE kind='items';
     CREATE INDEX IF NOT EXISTS web_item_deletions_since ON web_deleted(version,key) WHERE kind='items';
-    CREATE TABLE IF NOT EXISTS web_collection_data(key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)));
     CREATE TABLE IF NOT EXISTS web_file_hashes(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL,md5 TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_file_observations(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
       path TEXT NOT NULL, stamp TEXT NOT NULL, contents TEXT NOT NULL);
@@ -43,6 +40,7 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
     CREATE TABLE IF NOT EXISTS web_write_tokens(token TEXT PRIMARY KEY,created INTEGER NOT NULL);
   `);
+  db.exec(webCollectionData);
   db.exec(writerSchema);
   const tick = 'UPDATE web_clock SET version=coalesce(batch,version+1) WHERE id=1;';
   const version = '(SELECT version FROM web_clock WHERE id=1)';

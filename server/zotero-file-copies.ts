@@ -5,14 +5,20 @@ import { itemWrite } from './library-writer.ts';
 import type { Fields } from './zotero-client.ts';
 import type { SyncKeys } from './zotero-data.ts';
 import { currentIndex } from './catalog.ts';
+import { preservedItems } from './catalog-schema.ts';
+
+// The metadata planner reserves forks even when file transfer is disabled.
+export function initializeAttachmentForks(db: DatabaseSync) {
+  db.exec(preservedItems);
+  db.exec(`CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,
+      PRIMARY KEY(source,annotation));`);
+}
 
 export function initializeFileCopies(db: DatabaseSync) {
+  initializeAttachmentForks(db);
   db.exec(`CREATE TABLE IF NOT EXISTS zotero_sync_file_copies(
-      source TEXT NOT NULL,sha TEXT NOT NULL,sibling TEXT NOT NULL,savedSHA TEXT NOT NULL,PRIMARY KEY(source,sha));
-    CREATE TABLE IF NOT EXISTS zotero_sync_attachment_forks(source TEXT PRIMARY KEY,sibling TEXT NOT NULL UNIQUE);
-    CREATE TABLE IF NOT EXISTS zotero_sync_local_annotations(source TEXT NOT NULL,annotation TEXT NOT NULL,
-      PRIMARY KEY(source,annotation));
-    CREATE TABLE IF NOT EXISTS zotero_sync_preserved_items(key TEXT PRIMARY KEY);`);
+      source TEXT NOT NULL,sha TEXT NOT NULL,sibling TEXT NOT NULL,savedSHA TEXT NOT NULL,PRIMARY KEY(source,sha));`);
 }
 
 function copyName(filename: string, id: string) {

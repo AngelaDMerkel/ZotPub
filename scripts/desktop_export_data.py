@@ -10,6 +10,7 @@ import calendar
 from datetime import date, datetime, timezone
 from urllib.parse import quote, unquote
 
+from catalog_schema import DESKTOP_KEYS
 from directory_import import ANNOTATION_TYPES
 from import_duplicates import qualified_links, link_id, ownership_flags
 from pdf_naming import clean_filename
@@ -59,8 +60,7 @@ def reserve_desktop_keys(db, items, collections, group=None):
             match = re.fullmatch(r'https?://zotero\.org/' + owner + r'/items/([A-Za-z0-9_-]+)', uri)
             if match:
                 retired.add(match[1])
-    db.execute("""CREATE TABLE IF NOT EXISTS zotero_desktop_keys(
-        kind TEXT, source TEXT, desktop TEXT NOT NULL, PRIMARY KEY(kind,source), UNIQUE(kind,desktop))""")
+    db.execute(DESKTOP_KEYS)
     maps = {}
     for kind, keys in [('items', items.keys() | retired), ('collections', collections.keys())]:
         prior = dict(db.execute('SELECT source,desktop FROM zotero_desktop_keys WHERE kind=?', (kind,)))

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from catalog_schema import GROUPS
 import import_duplicates
 import import_scratch
 
@@ -96,9 +97,7 @@ def checked_group(data, group, account):
 
 def publish_group(data, target, stage, group, name, account):
     with contextlib.closing(sqlite3.connect(data / 'library.sqlite', timeout=30)) as db, pdf_naming.locked(db):
-        db.execute("""CREATE TABLE IF NOT EXISTS zotpub_groups(id INTEGER PRIMARY KEY,name TEXT NOT NULL,
-            metadata TEXT NOT NULL DEFAULT '{}',account INTEGER,writable INTEGER NOT NULL DEFAULT 0,
-            file_writable INTEGER NOT NULL DEFAULT 0)""")
+        db.execute(GROUPS)
         checked_group(data, group, account)
         if stage != target:
             if target.exists():

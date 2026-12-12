@@ -5,6 +5,7 @@ import { planMergeAttachments } from './zotero-merge-attachments.ts';
 import { redirectNote, redirectRelated } from './note-links.ts';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
 import { currentIndex } from './catalog.ts';
+import { saveSourceDates } from './catalog-schema.ts';
 import { schema } from './web-schema.ts';
 import type { WebKind } from './web-versions.ts';
 import { type Baseline, type Data, fingerprint, kinds, project, reconcile, same, SyncKeys } from './zotero-data.ts';
@@ -276,12 +277,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
           const value = l[field];
           if (typeof value === 'string' && /^\d{4}-\d\d-\d\d /.test(value) && value.slice(11) === r[field]) {
             const original = { ...dates.get(id), [field]: value };
-            db.exec(
-              'CREATE TABLE IF NOT EXISTS zotero_source_dates(id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, fields TEXT NOT NULL)',
-            );
-            db.prepare(
-              'INSERT INTO zotero_source_dates VALUES(?,?) ON CONFLICT(id) DO UPDATE SET fields=excluded.fields',
-            ).run(id, JSON.stringify(original));
+            saveSourceDates(db, id, original);
             dates.set(id, original);
             l[field] = r[field];
           }
