@@ -95,7 +95,7 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
     return comma < 0 ? {creatorType:'author',name} :
       {creatorType:'author',lastName:name.slice(0,comma).trim(),firstName:name.slice(comma+1).trim()};
   });
-  const hasParentIdentity = parent && (sourceTitle(parent) || Object.keys(workIdentifiers(parent)).length);
+  const hasParentIdentity = parent && (!empty(sourceTitle(parent)) || Object.keys(workIdentifiers(parent)).length);
   const lookupFromPage = !!lookup && articleIdentifier(lookupURL || pageURL) === lookup;
   const records: {record:Data;label:string;origin?:string}[] = [];
   for (const [record,label,origin] of [[page,'Publisher page',pageURL],[identifier,'Identifier lookup',lookup]] as const) {
@@ -111,8 +111,13 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
     const fileMatch = sameCitationWork({...local,itemType:record.itemType},record);
     if (conflictingWorkIDs({...local,itemType:record.itemType},record) &&
         (!hasParentIdentity || sameCitationWork(parent!,{...local,itemType:record.itemType}))) continue;
+    // An untitled web reference has no attachment title to compare. Require the translator
+    // to return the very same saved URL, including its path and query.
+    const savedPage = referenceOnly && record === page && parent?.itemType === 'webpage' && !!pageURL &&
+      URL.canParse(parent.url) && URL.canParse(record.url) &&
+      new URL(parent.url).href === pageURL && new URL(record.url).href === pageURL;
     const pageOnly = (record === page || record === identifier && lookupFromPage) && !sourceTitle(local) && !evidence.structuredDOI &&
-      (record.itemType !== 'webpage' || matchesTitle(record.title,attachmentTitle));
+      (record.itemType !== 'webpage' || savedPage || matchesTitle(record.title,attachmentTitle));
     if (hasParentIdentity) {
       if (!sameCitationWork(legacyReport ? {...parent,itemType:record.itemType} : parent!,record)) continue;
       // A parent DOI lookup alone is not evidence from the selected document.

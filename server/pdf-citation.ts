@@ -91,7 +91,7 @@ export async function translatedRecord(value: string | undefined, operation: 'se
   }
 }
 
-export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal) {
+export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal, corrections = false) {
   const title = String(sourceTitle(source) || '');
   const {fd,stored,path,item} = openCitationFile(library,key);
   const snapshot = isStoredSnapshot(item.data) && !isStoredPDF(item.data);
@@ -115,7 +115,7 @@ export async function pdfEvidence(library: LibraryRuntime, key: string, source: 
   if (evidence.fields.url && (evidence.itemType === 'bookSection' || articleIdentifier(evidence.fields.url)?.startsWith('10.2139/ssrn.'))) {
     pages.push(evidence.fields.url);
   }
-  const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title);
+  const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title,corrections);
   if (currentStamp(path) !== stamp) changed();
   return {evidence, ...records, stamp, readError};
 }
@@ -135,7 +135,8 @@ function matchesArxiv(lookup: string, record: Data) {
     (!/v\d+$/.test(expected) || returned.includes(expected) && returned.every(id=>id === expected || id === base(expected)));
 }
 
-export async function lookupCitationRecords(source:Data, evidence:Evidence, pages:string[], signal:AbortSignal, attachmentTitle?:string) {
+export async function lookupCitationRecords(source:Data, evidence:Evidence, pages:string[], signal:AbortSignal,
+  attachmentTitle?:string, corrections = false, referenceOnly = false) {
   const urls = [...new Set(pages)];
   const doi = normalizedDOI(evidence.fields.DOI);
   const pmid = String(source.PMID || ''), pmcid = String(source.PMCID || '').toUpperCase();
@@ -176,7 +177,8 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
       const lookupURL = urls.find(url => articleIdentifier(url) === lookup);
       const found = {verifiedIdentifier:record, lookup, lookupURL};
       first ??= found;
-      if (citationSources(parent,evidence,record,undefined,'',urls[0],lookup,attachmentTitle,lookupURL)
+      // Rank candidates with the same evidence rules that will populate this review.
+      if (citationSources(parent,evidence,record,undefined,'',urls[0],lookup,attachmentTitle,lookupURL,corrections,referenceOnly)
         .sources.some(s=>s.label === 'Identifier lookup')) return found;
     }
     return first;
@@ -191,7 +193,7 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
       if (articleID?.startsWith('arXiv:') && !matchesArxiv(articleID,record)) continue;
       const found = {pageRecord:record,pageURL:url};
       first ??= found;
-      if (citationSources(parent,evidence,undefined,record,'',url,undefined,attachmentTitle)
+      if (citationSources(parent,evidence,undefined,record,'',url,undefined,attachmentTitle,undefined,corrections,referenceOnly)
         .sources.some(s=>s.label === 'Publisher page')) return found;
     }
     return first;
@@ -206,9 +208,9 @@ export async function previewPDFCitation(library: LibraryRuntime, key: string, s
   const referenceOnly = parent.key === child.key;
   const empty: Evidence = {fields:{},identifiers:{},structuredDOI:false,text:''};
   const url = articleURL(parent.data.url);
-  const document = referenceOnly ? undefined : await pdfEvidence(library,key,parent.data,signal);
+  const document = referenceOnly ? undefined : await pdfEvidence(library,key,parent.data,signal,corrections);
   const {verifiedIdentifier,pageRecord,pageURL,lookup,lookupURL} = document ||
-    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal);
+    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal,undefined,corrections,referenceOnly);
   const live = state(library,key,corrections);
   if (live.child.version !== child.version || live.parent.key !== parent.key || live.parent.version !== parent.version) changed();
   const {sources} = citationSources(parent.data,document?.evidence || empty,verifiedIdentifier,pageRecord,key,pageURL,lookup,undefined,lookupURL,corrections,referenceOnly);
