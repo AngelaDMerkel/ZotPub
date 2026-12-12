@@ -372,7 +372,8 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           rememberAnnotationEdits(db, keys, entries);
           // First-sync preview is read-only. Persist both values and their key
           // reservation before issuing any version-conditional cloud write.
-          while (preserveCounterparts(db, keys, entries)) entries = plan(db, keys, remote, dir, client.filesEnabled);
+          const created = new Set<string>();
+          while (preserveCounterparts(db, keys, entries, created)) entries = plan(db, keys, remote, dir, client.filesEnabled);
         }
         recordConflicts(db, entries);
         return { keys, entries, version: webVersion(db), database: databaseVersion() };

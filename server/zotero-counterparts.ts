@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey } from './library.ts';
 import { collectionWrite, itemWrite } from './library-writer.ts';
 import { currentIndex } from './web-read.ts';
-import { changes, fingerprint, project, same, type SyncKeys } from './zotero-data.ts';
+import { changes, fingerprint, project, same, type Data, type SyncKeys } from './zotero-data.ts';
 import { replacements } from './zotero-merge-history.ts';
 import type { Entry } from './zotero-plan.ts';
 
@@ -22,11 +22,21 @@ export function rememberAnnotationEdits(db: DatabaseSync, keys: SyncKeys, entrie
   }
 }
 
-export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: Entry[]) {
+// Compare the edition without the provenance link generated when saving it.
+function removeOriginalLink(stored: Data, expected: Data, uri: string) {
+  if (!stored?.relations?.['dc:relation'] || expected?.relations?.['dc:relation']?.includes(uri)) return;
+  const related = stored.relations['dc:relation'].filter((value: string) => value !== uri);
+  if (related.length) stored.relations['dc:relation'] = related;
+  else delete stored.relations['dc:relation'];
+  if (!Object.keys(stored.relations).length) delete stored.relations;
+}
+
+export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: Entry[], created: Set<string>) {
   const receipt = db.prepare('SELECT copy FROM zotero_sync_conflict_copies WHERE kind=? AND original=? AND signature=?');
   const protect = db.prepare('INSERT OR IGNORE INTO zotero_sync_preserved_items VALUES(?)');
   if (!entries.some(e => e.counterpart)) return false;
   const index = currentIndex(db);
+  const planned = new Map(entries.map(e => [e.kind + '/' + e.id, e]));
   const allocated = new Set<string>();
   const copies = new Map<string, string>();
   const work: Entry[] = [];
@@ -35,6 +45,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
     // A lost cloud acknowledgment can add our accepted independent fields to
     // the remote snapshot. Identify the edition by the values it preserves.
     const { side, data, mergeFrom } = e.counterpart;
+    const originalURI = keys.itemPrefix(true) + e.key;
     // Keep the NAS edition's identity stable if the online destination changes
     // between reservation and publication. Also recognize destination-based
     // receipts written by earlier releases.
@@ -44,6 +55,24 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
     if (!copy && mergeFrom) {
       const previous = receipt.get(e.kind, e.id, fingerprint(side, data));
       if (previous) copy = String(previous.copy);
+    }
+    // A receipt identifies a past reservation. The owner may since have
+    // edited or removed that copy, locally or in this incoming snapshot.
+    // Keep outstanding file reservations until the byte worker finishes.
+    if (copy && !created.has(e.kind + '/' + copy) &&
+        !(e.kind === 'items' && db.prepare('SELECT 1 FROM zotero_sync_attachment_forks WHERE source=? AND sibling=?').get(e.id, copy))) {
+      const current = index[e.kind].get(copy);
+      const edit = planned.get(e.kind + '/' + copy);
+      let ambiguous = false;
+      const live = !current || current.data.deleted ? null : (edit ? edit.next :
+        keys.convert(current.data, copy, true, e.kind, () => { ambiguous = true; }));
+      const stored = live && project(e.kind, live);
+      if (stored && !data.dateAdded) delete stored.dateAdded;
+      if (e.kind === 'items') removeOriginalLink(stored, data, originalURI);
+      if (ambiguous || !same(stored, data)) {
+        db.prepare('DELETE FROM zotero_sync_conflict_copies WHERE kind=? AND original=? AND copy=?').run(e.kind, e.id, copy);
+        copy = undefined;
+      }
     }
     if (!copy && side === 'local' && data.itemType === 'attachment') {
       const pending = db.prepare(`SELECT r.signature,f.sibling FROM zotero_sync_attachment_forks f
@@ -65,13 +94,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
         // link we added to identify its original.
         let ambiguous = false;
         const stagedData = staged && project('items', keys.convert(staged, sibling, true, 'items', () => { ambiguous = true; }));
-        const originalURI = keys.itemPrefix(true) + e.key;
-        if (stagedData?.relations?.['dc:relation'] && !data.relations?.['dc:relation']?.includes(originalURI)) {
-          const related = stagedData.relations['dc:relation'].filter((uri: string) => uri !== originalURI);
-          if (related.length) stagedData.relations['dc:relation'] = related;
-          else delete stagedData.relations['dc:relation'];
-          if (!Object.keys(stagedData.relations).length) delete stagedData.relations;
-        }
+        if (stagedData) removeOriginalLink(stagedData, data, originalURI);
         if ((!ambiguous && same(stagedData, data)) ||
             [...parents].some(parentItem => fingerprint(side, { ...data, parentItem }) === pending.signature)) {
           copy = String(pending.sibling);
@@ -91,6 +114,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
       do { copy = newKey(db); } while (keys.remote[e.kind].has(copy) || keys.reverse[e.kind].has(copy) ||
           allocated.has(copy));
       db.prepare('INSERT INTO zotero_sync_conflict_copies VALUES(?,?,?,?)').run(e.kind, e.id, copy, signature);
+      created.add(e.kind + '/' + copy);
       allocated.add(copy);
       work.push(e);
     }

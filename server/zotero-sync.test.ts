@@ -61,6 +61,39 @@ test('first-sync review, non-overlapping changes, conflict and account pin survi
   assert.match((await f.run()).detail, /different Zotero account/);
 });
 
+for (const action of ['edit','trash','remove online','reuse']) {
+  test('a repeated conflict verifies its earlier copy after ' + action, async t => {
+    const f = fixture(t), key = 'AAAA2222';
+    await f.write({ key, itemType:'book', title:'Original' });
+    await f.first();
+    async function compete(title: string) {
+      await f.write({ key, title:'NAS edition' });
+      f.cloud.save(key, { ...f.cloud.items.get(key)!.data, title });
+      assert.equal((await f.run()).phase, 'Up to date');
+    }
+    await compete('First online edition');
+    const receipt = f.db.prepare("SELECT copy FROM zotero_sync_conflict_copies WHERE original=?");
+    const copy = String(receipt.get(key)!.copy);
+    if (action === 'edit') await f.write({ key:copy, title:'Edited copy' });
+    if (action === 'trash') await f.write({ key:copy, deleted:1 });
+    if (action === 'remove online') f.cloud.remove(copy);
+    await f.restart();
+    await compete('Second online edition');
+    const current = String(receipt.get(key)!.copy);
+    assert.equal(current === copy, action === 'reuse');
+    if (action === 'edit') assert.equal(webEntity(f.db,'items',copy)!.data.title,'Edited copy');
+    for (const [id, title] of [[key,'Second online edition'], [current,'NAS edition']]) {
+      const data = webEntity(f.db, 'items', id)!.data;
+      assert.ok(!data.deleted);
+      assert.equal(data.title, title);
+      assert.equal(f.cloud.items.get(id)!.data.title, title);
+    }
+    const writes = f.cloud.writes.length;
+    await f.run();
+    assert.equal(f.cloud.writes.length, writes);
+  });
+}
+
 test('overlapping sources keep their distinct keys until a merge propagates to both libraries', async (t) => {
   const f = fixture(t), old = 'AAAAAAAA', keep = 'BBBBBBBB', note = 'CCCCCCCC';
   const data = { itemType: 'journalArticle', title: 'Example', DOI: '10.1234/sample' };
