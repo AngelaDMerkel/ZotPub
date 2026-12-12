@@ -225,6 +225,13 @@ export function compatibleAttachmentGroups<T extends { id: string }>(db: Databas
   const result: T[][] = [];
   for (const group of groups) {
     const copies = attachmentCopies(db, group);
+    // Older file-only copies of a snapshot lack a transfer marker. A single
+    // known entry point on identical bytes can fill that gap during a manual
+    // merge. Never reinterpret a ZIP explicitly registered as a document.
+    const formatsByCopy = copies.map(copy => snapshot?.get(copy.key));
+    const snapshots = new Map(formatsByCopy.flatMap((format, index) =>
+      format?.primaryPath ? [[JSON.stringify(format), index] as const] : []));
+    const donor = !requireEqual && snapshots.size === 1 ? [...snapshots.values()][0] : undefined;
     const partitions = new Map<string, T[]>();
     const formats = new Set<string>();
     const comparable: Data[] = [];
@@ -245,7 +252,13 @@ export function compatibleAttachmentGroups<T extends { id: string }>(db: Databas
       // disk names. Keep an explicit title or a pending rename significant.
       const ignoreName = !requireEqual || ignorePDFBasename && mime === 'application/pdf' && fields.filename === original;
       if (ignoreName && fields.filename === original) delete fields.filename;
-      const format = JSON.stringify([mime, ignoreName ? null : original, snapshot?.get(copy.key)]);
+      let marker = formatsByCopy[index];
+      if (!marker && donor !== undefined && mime === 'application/zip' && !copy.hasItem &&
+          fields.linkMode === 'imported_file' && original === stored.get(copies[donor].key)?.original) {
+        marker = formatsByCopy[donor];
+        fields.linkMode = copies[donor].data.linkMode;
+      }
+      const format = JSON.stringify([mime, ignoreName ? null : original, marker]);
       formats.add(format);
       const signature = JSON.stringify([format, metadataKey(fields)]);
       const partition = partitions.get(signature);
