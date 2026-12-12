@@ -21,6 +21,41 @@ function translationEndpoint(path: string) {
   return new URL(path, process.env.TRANSLATION_SERVER_URL || 'http://127.0.0.1:1969');
 }
 
+type CrossrefCandidate = {
+  DOI: string; title: string; date?: string; itemType?: string;
+  creators: {creatorType:'author'; firstName:string; lastName:string}[];
+};
+
+/** Manual review only. Send the title, then compare the returned authors locally. */
+export async function crossrefTitleCandidates(title: string, signal: AbortSignal): Promise<CrossrefCandidate[]> {
+  signal.throwIfAborted();
+  const body = title.replace(/\s+/g, ' ').trim();
+  if (!body || body.length > 512 || /[\x00-\x1f\x7f]|\S+@\S+/.test(body)) return [];
+  try {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+    const response = await fetch(translationEndpoint('/search?text=0&crossref=title'), {
+      method: 'POST', headers: {'Content-Type':'text/plain'}, body, redirect: 'error', signal: deadline,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      signal.throwIfAborted();
+      return [];
+    }
+    const rows = await response.json();
+    deadline.throwIfAborted();
+    if (!Array.isArray(rows) || rows.length > 10 || !rows.every(row =>
+      typeof row?.DOI === 'string' && typeof row.title === 'string' &&
+      Array.isArray(row.creators) && row.creators.every((c: CrossrefCandidate['creators'][number]) =>
+        c?.creatorType === 'author' && typeof c.firstName === 'string' && typeof c.lastName === 'string') &&
+      (row.itemType === undefined || typeof row.itemType === 'string') &&
+      (row.date === undefined || typeof row.date === 'string'))) return [];
+    return rows;
+  } catch {
+    signal.throwIfAborted();
+    return [];
+  }
+}
+
 export async function exportCitationItems(format: string, items: Record<string, unknown>[], clientSignal: AbortSignal) {
   // Zotero Data Server returns an empty text page without invoking the translator.
   if (!items.length) return {bytes: new ArrayBuffer(0), contentType: 'text/plain'};

@@ -30,4 +30,37 @@ async function resolvePublicIdentifier(text, getJSON) {
 	return undefined;
 }
 
-module.exports = {resolvePublicIdentifier};
+const workTypes = new Map([
+	['journal-article', 'journalArticle'], ['proceedings-article', 'conferencePaper'],
+	['posted-content', 'preprint'], ['report', 'report'], ['dissertation', 'thesis'],
+	['book', 'book'], ['monograph', 'book'], ['book-chapter', 'bookSection'], ['dataset', 'dataset'],
+]);
+const clean = text => typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '';
+
+// These are candidates for local comparison, never records to save. Keep the
+// ordered author list intact and leave the final lookup to Zotero's DOI translator.
+async function crossrefTitleCandidates(text, getJSON) {
+	const title = clean(text);
+	if (!title || title.length > 512 || /[\x00-\x1f\x7f]|\S+@\S+/.test(title)) return [];
+	const url = new URL('https://api.crossref.org/works');
+	url.search = new URLSearchParams({
+		'query.title': title, rows: '10', select: 'DOI,title,subtitle,author,type,issued',
+	}).toString();
+	const items = (await getJSON(url.href))?.message?.items;
+	if (!Array.isArray(items)) return [];
+	return items.slice(0, 10).flatMap(row => {
+		const DOI = clean(row?.DOI).toLowerCase();
+		let title = Array.isArray(row?.title) && clean(row.title[0]);
+		if (!title || !/^10\.\d{4,9}\/[^\s\x00-\x1f\x7f]+$/.test(DOI)) return [];
+		const subtitle = Array.isArray(row.subtitle) && clean(row.subtitle[0]);
+		if (subtitle && !title.toLowerCase().endsWith(subtitle.toLowerCase())) title += ': ' + subtitle;
+		const creators = Array.isArray(row.author) ? row.author.map(author => ({
+			creatorType: 'author', firstName: clean(author?.given), lastName: clean(author?.family) || clean(author?.name),
+		})) : [];
+		const year = row.issued?.['date-parts']?.[0]?.[0];
+		const itemType = workTypes.get(row.type);
+		return [{DOI, title, creators, ...(itemType && {itemType}), ...(/^\d{4}$/.test(year) && {date: String(year)})}];
+	});
+}
+
+module.exports = {resolvePublicIdentifier, crossrefTitleCandidates};

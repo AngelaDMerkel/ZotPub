@@ -1,14 +1,19 @@
 --- a/src/searchEndpoint.js
 +++ b/src/searchEndpoint.js
-@@ -37,6 +37,25 @@
+@@ -37,6 +37,30 @@
  			ctx.throw(400, "POST data not provided\n");
  		}
  		
-+		const {resolvePublicIdentifier} = require('./public-identifiers.cjs');
-+		const mapped = await resolvePublicIdentifier(data.trim(), async url => {
-+			const result = await Zotero.HTTP.request('GET', url, {responseType:'json', timeout:12000});
++		const {resolvePublicIdentifier, crossrefTitleCandidates} = require('./public-identifiers.cjs');
++		const getJSON = async (url, timeout = 12000) => {
++			const result = await Zotero.HTTP.request('GET', url, {responseType:'json', timeout});
 +			return result.response;
-+		});
++		};
++		if (ctx.request.query.crossref === 'title') {
++			ctx.response.body = await crossrefTitleCandidates(data, url => getJSON(url, 6000));
++			return;
++		}
++		const mapped = await resolvePublicIdentifier(data.trim(), getJSON);
 +		if (mapped !== undefined) {
 +			if (!mapped) ctx.throw(501, 'No items returned for identifier', {expose:true});
 +			await this.handleIdentifier(ctx, mapped.identifier);
@@ -26,7 +31,7 @@
  		// Look for DOI, ISBN, etc.
  		var identifiers = Zotero.Utilities.extractIdentifiers(data);
  		
-@@ -57,11 +76,30 @@
+@@ -57,11 +81,30 @@
  	
  	
  	handleIdentifier: async function (ctx, identifier) {
