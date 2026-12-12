@@ -5,6 +5,8 @@ import { webVersion } from './web-versions.ts';
 /** Browser invalidations also cover commits made by a separate importer process. */
 export function changeFeed(db: DatabaseSync, refresh?: () => Promise<void>) {
   const clients = new Set<ServerResponse>();
+  const pendingReviews = new Set<ServerResponse>();
+  const reviewEvent = 'event: metadata-review\ndata: changed\n\n';
   let revision = webVersion(db), ticks = 0;
   const timer = setInterval(() => {
     if (!clients.size) return;
@@ -16,6 +18,8 @@ export function changeFeed(db: DatabaseSync, refresh?: () => Promise<void>) {
     } else if (ticks % 15 === 0) {
       for (const client of clients) client.write(': keepalive\n\n');
     }
+    for (const client of pendingReviews) client.write(reviewEvent);
+    pendingReviews.clear();
   }, 1000);
   timer.unref();
   return {
@@ -25,12 +29,21 @@ export function changeFeed(db: DatabaseSync, refresh?: () => Promise<void>) {
         'Cache-Control': 'no-store',
         'X-Accel-Buffering': 'no',
       });
-      res.write('retry: 1500\ndata: ' + webVersion(db) + '\n\n');
+      // Results may have changed while the stream was disconnected, even
+      // when no local item changed and the Zotero version stayed the same.
+      res.write('retry: 1500\ndata: ' + webVersion(db) + '\n\n' + reviewEvent);
       clients.add(res);
-      res.once('close', () => clients.delete(res));
+      res.once('close', () => {
+        clients.delete(res);
+        pendingReviews.delete(res);
+      });
+    },
+    reviewChanged() {
+      for (const client of clients) pendingReviews.add(client);
     },
     close() {
       clearInterval(timer);
+      pendingReviews.clear();
       for (const client of clients) client.end();
     },
   };

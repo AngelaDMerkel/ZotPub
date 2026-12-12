@@ -1,4 +1,3 @@
-import { needsMetadata } from './metadata-review.ts';
 import { localLibrary, libraryRoute, apiPrefix, citationIdentity, filePrefix, libraryPage, type LocalLibrary } from './library-scope.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
@@ -352,7 +351,7 @@ function ordered(items: Entity[], sort: string, direction: string) {
 
 type ExportSelection = { format: string; items: Fields[]; total: number; version: number; versionCoversIdentity: boolean };
 
-function read(req: Request, db: DatabaseSync, dataDir: string): Response | ExportSelection | undefined {
+function read(req: Request, db: DatabaseSync, dataDir: string, reviewKeys: () => ReadonlySet<string>): Response | ExportSelection | undefined {
   if (!['GET', 'HEAD'].includes(req.method)) return;
   const url = new URL(req.url),
     path = url.pathname.replace(/^\/zapi(?=\/)/, '').replace(/\/$/, ''),
@@ -500,7 +499,8 @@ function read(req: Request, db: DatabaseSync, dataDir: string): Response | Expor
     source = source.filter(record => candidates.has(record.key));
   }
   if (resource === 'items' && !parentKey && params.get('searchKey') === 'nas-metadata-review') {
-    source = source.filter(({data}) => needsMetadata(data));
+    const ready = reviewKeys();
+    source = source.filter(record => ready.has(record.key));
   }
   const keys = params.get(resource === 'items' ? 'itemKey' : 'collectionKey');
   const wanted = keys !== null ? new Set(keys.split(',')) : null;
@@ -598,8 +598,13 @@ export async function webRead(
   req: Request,
   db: DatabaseSync,
   dataDir: string,
+  review?: { ready: () => ReadonlySet<string> },
 ): Promise<Response | undefined> {
-  const snapshot = withLibrarySnapshot(db, () => read(req, db, dataDir));
+  let ready: ReadonlySet<string> | undefined;
+  const snapshot = withLibrarySnapshot(db, () => read(req, db, dataDir, () => {
+    ready = review?.ready() ?? new Set<string>();
+    return ready;
+  }));
   if (!snapshot) return;
   const result = snapshot instanceof Response ? snapshot : response(null, snapshot.version, snapshot.total);
   if (!(snapshot instanceof Response)) {
@@ -608,10 +613,16 @@ export async function webRead(
     result.headers.set('ETag', 'W/"' + snapshot.version + '-' + digest + '"');
   }
   const version = Number(result.headers.get('Last-Modified-Version'));
+  // Asynchronous lookup results have their own lifetime. A library version
+  // alone cannot validate this list or its associated tag and key requests.
+  if (ready) {
+    const digest = createHash('sha256').update(JSON.stringify([req.url, result.headers.get('ETag'), [...ready].sort()])).digest('base64url');
+    result.headers.set('ETag', 'W/"' + version + '-review-' + digest + '"');
+  }
   const since = req.headers.get('If-Modified-Since-Version');
   const tags = req.headers.get('If-None-Match')?.split(',').map((value) => value.trim());
-  const versionMatches = since !== null && /^\d+$/.test(since) && version <= Number(since);
-  const etagMatches = tags?.includes('*') || tags?.includes(result.headers.get('ETag')!);
+  const versionMatches = !ready && since !== null && /^\d+$/.test(since) && version <= Number(since);
+  const etagMatches = (!ready && tags?.includes('*')) || tags?.includes(result.headers.get('ETag')!);
   const unchanged = result.status === 200 && (etagMatches ||
     (versionMatches && (snapshot instanceof Response || (!tags && snapshot.versionCoversIdentity))));
   if (unchanged) return new Response(null, {status: 304, headers: result.headers});
