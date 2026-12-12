@@ -677,7 +677,6 @@ function decodedTitle(raw: unknown) {
 }
 
 type Upload = {
-  linkMode?: 'imported_url';
   session: string;
   source: string;
   parent: string;
@@ -811,6 +810,8 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       string
     >)[file.mime] ?? '';
   const name = file.title || 'Attachment';
+  const source = URL.parse(file.url);
+  const webSource = source && ['http:', 'https:'].includes(source.protocol) && !source.username && !source.password;
   withStoredCapture(db, dataDir, file.bytes, suffix, digest, stageFile => {
     if (standalone) {
       if (
@@ -818,7 +819,6 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
       ) {
         saveItem(db, readSession(db, file.session), file.parent, {
           itemType: 'attachment',
-          url: file.url,
           title: name,
           contentType: file.mime,
         });
@@ -846,8 +846,8 @@ function storeUpload(db: DatabaseSync, dataDir: string, file: Upload, standalone
     const filename = sourceFilename(file, suffix);
     db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,1)').run(id, owner, filename, file.mime, path);
     const metadata = {
-      itemType: 'attachment', linkMode: file.linkMode || 'imported_file', filename, title: name, contentType: file.mime,
-      ...(file.linkMode === 'imported_url' && {url:file.url}),
+      itemType: 'attachment', filename, title: name, contentType: file.mime,
+      ...(webSource ? { linkMode: 'imported_url', url: file.url } : { linkMode: 'imported_file' }),
       ...(standalone ? {} : { parentItem: owner }),
     };
     itemWrite(db, id, metadata, false, undefined);
@@ -902,7 +902,7 @@ async function attachmentResolver(request: Request, db: DatabaseSync, dir: strin
   if (!file || request.signal.aborted) throw new BadRequest('OPEN_ACCESS_PDF_UNAVAILABLE', 404);
   const title = 'Open-Access PDF';
   storeUpload(db, dir, {session, parent, source, title, mime:'application/pdf',
-    bytes:file.bytes, filename:attachmentBasename(file.filename), url:file.url, linkMode:'imported_url'}, false);
+    bytes:file.bytes, filename:attachmentBasename(file.filename), url:file.url}, false);
   const stored = saved();
   if (!stored) throw new BadRequest('RESOLVER_ATTACHMENT_NOT_STORED', 409);
   return json(stored.title, 201);

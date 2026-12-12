@@ -8,6 +8,7 @@ import { openLibrary } from './library.ts';
 import { spawnSync } from 'node:child_process';
 import { connector, initializeConnector, recoverConnectorCaptures } from './connector.ts';
 import { webEntity } from './web-read.ts';
+import { project } from './zotero-data.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
 function fixture() {
@@ -201,6 +202,8 @@ test('capture retains filenames, media types and primary hashes across attachmen
     const item = webEntity(db, 'items', String(stored.id))!.data;
     assert.deepEqual([item.filename, item.title, item.contentType, item.md5],
       [name, 'Appendix', mime, createHash('md5').update(bytes).digest('hex')]);
+    const synced = project('items', item);
+    assert.deepEqual([synced.linkMode, synced.url, synced.parentItem], ['imported_url', url, stored.item_id]);
     assert.equal(readFileSync(join(dir, String(stored.path)), 'utf8'), bytes);
   }
   assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, cases.length);
@@ -257,14 +260,19 @@ test('webpage snapshot and standalone PDF saves use stable session keys', async 
   const snapshot = { ...page, snapshotContent: '<!DOCTYPE html><title>Captured</title>' };
   assert.equal((await post('saveSingleFile', snapshot)).status, 201);
   assert.equal((await post('saveSingleFile', snapshot)).status, 201);
-  const file = db.prepare('SELECT name,mime,path FROM attachments').get()!;
+  const file = db.prepare('SELECT id,item_id,name,mime,path FROM attachments').get()!;
   assert.equal(file.name, 'Page.html');
   assert.equal(file.mime, 'text/html');
+  const child = webEntity(db, 'items', String(file.id))!.data;
+  assert.deepEqual([child.linkMode, child.url, child.parentItem], ['imported_url', page.url, file.item_id]);
   assert.equal(readFileSync(join(dir, file.path as string), 'utf8'), snapshot.snapshotContent);
   const meta = { url: 'https://example.org/study.pdf', title: 'Study' };
   const created = await upload('saveStandaloneAttachment', 's3', meta, '%PDF');
   assert.deepEqual(await created.json(), { canRecognize: false });
   assert.equal((await upload('saveStandaloneAttachment', 's3', meta, '%PDF')).status, 201);
+  const standalone = db.prepare('SELECT id FROM attachments WHERE id=item_id').get()!;
+  const saved = webEntity(db, 'items', String(standalone.id))!.data;
+  assert.deepEqual([saved.linkMode, saved.url, saved.parentItem], ['imported_url', meta.url, undefined]);
   assert.equal(db.prepare('SELECT count(*) AS n FROM items').get()?.n, 2);
   assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, 2);
   assert.equal((await post('unsupported', {})).status, 404);
@@ -600,6 +608,8 @@ test('an already committed PDF upload replays after a DOI edit with its original
   const bytes = '%PDF-1.4\ncommitted bytes';
   assert.equal((await upload('saveAttachment','saved',meta,bytes)).status,201);
   const stored = db.prepare('SELECT id,item_id,path FROM attachments').get()!;
+  const withoutURL = webEntity(db, 'items', String(stored.id))!.data;
+  assert.deepEqual([withoutURL.linkMode, withoutURL.url], ['imported_file', undefined]);
   const item = webEntity(db,'items',String(stored.item_id))!;
   const edit = await webWrite(new Request('http://nas/users/1/items/'+stored.item_id, {
     method:'PATCH',headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(item.version)},
