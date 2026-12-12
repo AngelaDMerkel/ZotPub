@@ -75,7 +75,8 @@ function ParentReview({libraryKey, keys, prepared}) {
       if (store.getState().modal === active) {
         close();
         dispatch(triggerSelectMode(false));
-        dispatch(navigate({items:[key], attachmentKey:null, noteKey:null, view:'item-details'},false));
+        dispatch(navigate({items:prepared ? [] : [key], attachmentKey:null, noteKey:null,
+          view:prepared ? 'item-list' : 'item-details'},false));
       }
     } catch (err) {
       setReview(null);

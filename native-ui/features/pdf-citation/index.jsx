@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import { Button, FocusTrap, Icon } from 'web-common/components';
-import { fetchChildItems, remoteLibraryUpdate, toggleModal } from '../../actions';
+import { fetchChildItems, navigate, remoteLibraryUpdate, toggleModal, triggerSelectMode } from '../../actions';
 import { isRegularItem } from '../../common/item';
 import { setModalFocusRestore } from '../../common/modal-focus-restore';
 import { useItemsState } from '../../hooks/use-items-state';
@@ -129,7 +129,14 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources:initialSour
     try {
       const { version } = await request(citationURL(review.key), 'POST', undefined, {token:review.token, fields:selected, choices}, undefined, libraryKey);
       dispatch(remoteLibraryUpdate(libraryKey, version));
-      if (store.getState().modal === activeModal) close();
+      const {modal,current} = store.getState();
+      if (modal === activeModal) {
+        close();
+        if (prepared && current.isMetadataReview && current.libraryKey === libraryKey) {
+          dispatch(triggerSelectMode(false));
+          dispatch(navigate({items:[], attachmentKey:null, noteKey:null, view:'item-list'},false));
+        }
+      }
     } catch (err) {
       setReview(null);
       setError(err.message);
