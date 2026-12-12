@@ -159,6 +159,33 @@ test('ready and empty results survive restart without another lookup or a librar
   assert.equal(events,2);
 });
 
+test('a pane opened after expiry learns when an identical suggestion becomes ready again',async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({...article,key});
+  const version = webVersion(db);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  let events = 0;
+  const start = ()=>metadataQueue(db,dir,()=>events++,{
+    interval:period,translate:async()=>({...article,date:'2024'}),
+  });
+  const first = start();
+  await first.run();
+  await first.close();
+  assert.equal(events,1);
+  t.mock.timers.setTime(Date.now()+2*day);
+  const reopened = start();
+  t.after(()=>reopened.close());
+  assert.equal(reopened.ready().size,0);
+  await reopened.run();
+  assert.deepEqual([...reopened.ready()],[key]);
+  assert.equal(events,2);
+  t.mock.timers.setTime(Date.now()+day);
+  await reopened.run();
+  assert.equal(events,2,'an uninterrupted refresh of the same result is silent');
+  assert.equal(webVersion(db),version);
+  assert.ok(!currentIndex(db).items.get(key)!.data.date);
+});
+
 test('an edit or access loss during lookup cannot publish or open stale metadata',async t=>{
   const {db,dir,write}=fixture(t);
   await write({...article,key});

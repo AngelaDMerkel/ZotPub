@@ -349,10 +349,11 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
           continue;
         }
         const now = Date.now(), same = prior?.signature === job.signature;
+        const wasVisible = same && prior.proposal != null && Number(prior.expires) > now;
         const failures = failed.size ? (same ? Number(prior.failures) : 0) + 1 : 0;
         const retry = localEmpty ? waitForChange : now + (failed.size ? retryDelay(failures) : refreshAfter);
         let proposal = result, until = now + maxAge;
-        if (failed.size && same && prior.proposal && Number(prior.expires) > now) {
+        if (failed.size && wasVisible) {
           // An outage on one source cannot resurrect another source's
           // withdrawn suggestion or hide a newly verified sibling.
           const previous = JSON.parse(String(prior.proposal)) as Proposal;
@@ -373,7 +374,8 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
         if (!payload) until = 0;
         save.run(job.key,receiptSignature(job.signature,retry),retry,payload,until,failures);
         if (until) expiry = Math.min(expiry,until);
-        notify ||= payload !== (prior?.proposal ?? null) || !!payload && job.signature !== prior?.signature;
+        // A pane opened after expiry saw no row, even if the new result is identical.
+        notify ||= payload !== (prior?.proposal ?? null) || (!!payload && !wasVisible);
       }
       return notify;
     });
