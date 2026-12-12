@@ -110,11 +110,29 @@ async function review(page,origin,request,article,touch) {
   await page.goto(origin+'/library/metadata-review');
   const row = await selectReview(page,article.title,touch);
   const route = '/api/items/'+article.key+'/citation';
-  const prepared = page.waitForResponse(r=>r.url()===origin+route+'?prepared=1' && r.request().method()==='GET');
-  await press(page.getByRole('button',{name:'Find Missing Citation Fields'}).first());
+  const previewURL = origin+route+'?prepared=1';
+  const open = page.getByRole('button',{name:'Find Missing Citation Fields'}).first();
+  const dialog = page.getByRole('dialog',{name:'Review citation fields'});
+  if (!touch) {
+    // An interrupted preview must be dismissible, and must not overwrite a
+    // later preview. The next request tests recovery from a failed lookup.
+    let pending;
+    await page.route(previewURL,route=>{ pending = route; },{times:1});
+    await press(open);
+    await waitFor(()=>pending,'Expected a cancellable citation preview');
+    const aborted = page.waitForEvent('requestfailed',r=>r===pending.request());
+    await press(dialog.getByRole('button',{name:'Cancel'}));
+    await pending.fulfill({status:200,json:{error:'stale response'}});
+    await aborted;
+    await dialog.waitFor({state:'hidden'});
+    await page.route(previewURL,route=>route.fulfill({status:409,json:{error:'Retry this preview.'}}),{times:1});
+    await press(open);
+    await dialog.getByRole('alert').filter({hasText:'Retry this preview.'}).waitFor();
+  }
+  const prepared = page.waitForResponse(r=>r.url()===previewURL && r.request().method()==='GET');
+  await press(touch ? open : dialog.getByRole('button',{name:'Review again'}));
   const proposal = await (await prepared).json();
   assert.deepEqual(proposal.fields,{date:article.date});
-  const dialog = page.getByRole('dialog',{name:'Review citation fields'});
   await dialog.getByRole('radio',{name:new RegExp('Identifier lookup.*'+article.date)}).waitFor();
   const path = '/zapi/users/1/items/'+article.key;
   assert.ok(!(await request(path)).data.date, 'A background lookup must wait for confirmation');
@@ -137,8 +155,26 @@ async function review(page,origin,request,article,touch) {
   await parent.getByText(article.heading,{exact:false}).first().waitFor();
   const attachment = '/zapi/users/1/items/'+article.file;
   assert.ok(!(await request(attachment)).data.parentItem);
+  const create = parent.getByRole('button',{name:'Create parent',exact:true});
+  if (touch) {
+    // Simulate an expired token at the server. A second preview cannot
+    // create a parent until the user confirms the new token.
+    const first = await (await opening).json();
+    await page.route(parentURL,route=>route.continue({
+      postData:JSON.stringify({...route.request().postDataJSON(),token:'expired'}),
+    }),{times:1});
+    const rejected = page.waitForResponse(r=>r.url()===parentURL);
+    await press(create);
+    assert.equal((await rejected).status(),409);
+    const reopened = page.waitForResponse(r=>r.url()===parentURL+'/preview');
+    await press(parent.getByRole('button',{name:'Review again'}));
+    const second = await (await reopened).json();
+    assert.notEqual(first.token,second.token);
+    await parent.getByText(article.heading,{exact:false}).first().waitFor();
+    assert.ok(!(await request(attachment)).data.parentItem);
+  }
   const creating = page.waitForResponse(r=>r.url()===parentURL && r.request().method()==='POST');
-  await press(parent.getByRole('button',{name:'Create parent',exact:true}));
+  await press(create);
   const created = await creating;
   assert.equal(created.status(),201);
   const {key} = await created.json();

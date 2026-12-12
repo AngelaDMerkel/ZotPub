@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import { Button, FocusTrap, Icon } from 'web-common/components';
-import { navigate, remoteLibraryUpdate, toggleModal, triggerSelectMode } from '../../actions';
+import { toggleModal } from '../../actions';
 import { setModalFocusRestore } from '../../common/modal-focus-restore';
 import Modal from '../ui/modal';
 import { displayValue } from '../nas-item-merge/comparison';
 import schema from '../nas-item-merge/web-schema.json';
-import { request } from '../nas-http.js';
+import { useCitationReview } from '../nas-pdf-citation/use-citation-review';
 import { parentFieldOptions } from './parent-citation-fields';
 
 export const PARENT_CITATION = 'NAS_PARENT_CITATION';
@@ -44,45 +44,19 @@ export function ParentCitationButton({size = 16, onKeyDown, tabIndex}) {
   </Button>;
 }
 
-function ParentReview({libraryKey, keys, prepared}) {
-  const dispatch = useDispatch(), store = useStore();
+function ParentReview({modal}) {
+  const {keys, prepared} = modal;
   const [work,setWork] = useState('');
-  const [review,setReview] = useState(null), [itemType,setItemType] = useState('document');
-  const [choices,setChoices] = useState({}), [error,setError] = useState('');
-  const [saving,setSaving] = useState(false), [attempt,setAttempt] = useState(0);
-  const close = () => dispatch(toggleModal(PARENT_CITATION,false));
-
-  useEffect(() => {
-    const client = new AbortController();
-    setError('');
-    setReview(null);
-    request(url + '/preview', 'POST', client.signal, prepared ? {keys, prepared:true} : {keys}, undefined, libraryKey).then(result => {
-      if (client.signal.aborted) return;
-      setWork(result.works.length === 1 ? result.works[0].id : '');
-      setItemType(result.itemType);
-      setChoices({});
-      setReview(result);
-    }).catch(err => { if (!client.signal.aborted) setError(err.message); });
-    return () => client.abort();
-  }, [libraryKey,keys,prepared,attempt]);
-
-  async function create() {
-    const active = store.getState().modal;
-    setSaving(true);
-    try {
-      const {key,version} = await request(url,'POST',undefined,{token:review.token,work,itemType,choices},undefined,libraryKey);
-      dispatch(remoteLibraryUpdate(libraryKey,version));
-      if (store.getState().modal === active) {
-        close();
-        dispatch(triggerSelectMode(false));
-        dispatch(navigate({items:prepared ? [] : [key], attachmentKey:null, noteKey:null,
-          view:prepared ? 'item-list' : 'item-details'},false));
-      }
-    } catch (err) {
-      setReview(null);
-      setError(err.message);
-    } finally { setSaving(false); }
-  }
+  const [itemType,setItemType] = useState('document');
+  const [choices,setChoices] = useState({});
+  const body = useMemo(() => prepared ? {keys, prepared:true} : {keys}, [keys, prepared]);
+  const initialize = useCallback(result => {
+    setWork(result.works.length === 1 ? result.works[0].id : '');
+    setItemType(result.itemType);
+    setChoices({});
+  }, []);
+  const { review, error, saving, close, retry, save } = useCitationReview(modal, url + '/preview', initialize, body);
+  const create = () => save(url, {work,itemType,choices});
 
   const options = review && work ? parentFieldOptions(review.sources,itemType,schema,work) : {};
   const titleField = schema.itemTypes[itemType].titleField || 'title';
@@ -141,7 +115,7 @@ function ParentReview({libraryKey, keys, prepared}) {
       </div>
       <div className="modal-footer justify-content-end">
         <Button className="btn-default" onClick={close} disabled={saving}>Cancel</Button>
-        {error ? <Button className="btn-secondary" onClick={()=>setAttempt(n=>n+1)}>Review again</Button> :
+        {error ? <Button className="btn-secondary" onClick={retry}>Review again</Button> :
           <Button className="btn-secondary" disabled={!options[titleField] || saving} onClick={create}>
             {saving ? 'Creating…' : 'Create parent'}
           </Button>}
@@ -152,5 +126,5 @@ function ParentReview({libraryKey, keys, prepared}) {
 
 export default function ParentCitationDialog() {
   const modal = useSelector(state=>state.modal);
-  return modal.id === PARENT_CITATION && <ParentReview libraryKey={modal.libraryKey} keys={modal.keys} prepared={modal.prepared} />;
+  return modal.id === PARENT_CITATION && <ParentReview modal={modal} />;
 }
