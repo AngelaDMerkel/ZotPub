@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/weekly-release-assets.sh"
 
 revision=$(git rev-parse HEAD)
 scan_tag=ci/weekly-scanned
@@ -14,7 +15,7 @@ save_scan() {
   git push --force-with-lease="$scan_ref:$previous" origin "$scan_ref"
 }
 
-# Only the weekly tag naming its exact target marks a published release.
+# A matching tag reserves a revision. Uploads and promotion may still be incomplete.
 weekly_revisions() {
   local tags tag object peeled commit
   tags=$(git for-each-ref "$1" HEAD --format='%(refname:strip=2) %(objectname) %(*objectname)' 'refs/tags/weekly-*') || return
@@ -30,9 +31,19 @@ if [[ "${1:-}" == confirm ]]; then
   # A failed publish job may be retried after a newer workflow has finished.
   git merge-base --is-ancestor HEAD refs/remotes/origin/main
   released=$(weekly_revisions --contains)
-  if [[ -z "$released" ]]; then
-    echo "publish=true" >> "$GITHUB_OUTPUT"
-  fi
+  if [[ -n "$released" && "$released" != "$revision" ]]; then exit 0; fi
+fi
+
+tag="refs/tags/weekly-$revision"
+if git show-ref --verify --quiet "$tag"; then
+  test "$(git rev-parse "$tag^{commit}")" = "$revision"
+  release=$(weekly_release "$revision")
+  if python3 "$scripts/verify-revision-assets.py" "$revision" --check-receipt <<< "$release"; then exit 0; fi
+  echo "publish=true" >> "$GITHUB_OUTPUT"
+  if [[ "${1:-}" != confirm ]]; then echo "revision=$revision" >> "$GITHUB_OUTPUT"; fi
+  exit 0
+elif [[ "${1:-}" == confirm ]]; then
+  echo "publish=true" >> "$GITHUB_OUTPUT"
   exit 0
 fi
 

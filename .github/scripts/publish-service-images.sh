@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/weekly-release-assets.sh"
 
 prefix=${1:?Set the image repository prefix}
 revision=${2:?Set the tested revision}
 compose=${3:?Set the release Compose output path}
+archive=${4:?Set the tested Connector ZIP path}
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 services=(library translation)
 architectures=(amd64 arm64)
+connector="$prefix-connector:$revision"
+test "$(git rev-parse HEAD)" = "$revision"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$connector")" = "$revision"
+test -s "$archive"
 
 # A release archive must contain both tested variants of both services.
 for service in "${services[@]}"; do
@@ -49,6 +55,14 @@ sed -e "s|ghcr.io/angeladmerkel/zotpub-library:latest|$library|g" \
     -e "s|ghcr.io/angeladmerkel/zotpub-translation:latest|$translation|g" compose.yaml > "$compose"
 grep -Fq "$library" "$compose"
 grep -Fq "$translation" "$compose"
+docker push "$connector"
+publish_assets "$revision" "$scratch" "$compose" compose.volume.yaml "$archive"
+
+# All three revision assets have been downloaded and matched byte-for-byte.
+# Save the completion receipt only once every mutable tag has been promoted.
 for service in "${services[@]}"; do
   docker buildx imagetools create --tag "$prefix-$service:latest" "$(cat "$scratch/$service")"
 done
+docker tag "$connector" "$prefix-connector:latest"
+docker push "$prefix-connector:latest"
+gh release edit "weekly-$revision" --latest --notes-file "$scratch/notes"
