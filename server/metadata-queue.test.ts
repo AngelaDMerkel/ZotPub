@@ -206,6 +206,35 @@ test('only actionable sources can be opened and a changed child invalidates its 
   assert.equal(reviews.ready().size,0);
 });
 
+test('the reference and its snapshots share a failed DOI request only until the next pass',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({key,...article});
+  const files = ['FIRST222','OTHER222','THIRD222'];
+  for (const id of files) {
+    writeFileSync(join(dir,'files',id),snapshot('2'));
+    db.prepare("INSERT INTO attachments VALUES(?,?,?,'text/html',?)").run(id,key,id+'.html','files/'+id);
+  }
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const calls:string[] = [];
+  let offline = true;
+  t.mock.method(globalThis,'fetch',async (_url:URL,init:RequestInit)=>{
+    calls.push(String(init.body));
+    return offline ? new Response('offline',{status:503}) : Response.json([{...article,date:'2024'}]);
+  });
+  const queue=metadataQueue(db,dir,()=>{},{interval:period});
+  t.after(()=>queue.close());
+  await queue.run();
+  assert.deepEqual(calls,[article.DOI]);
+  assert.equal(queue.ready().size,0);
+  assert.equal(queue.status().retrying,1);
+  offline = false;
+  t.mock.timers.setTime(Date.now()+60000);
+  await queue.run();
+  assert.deepEqual(calls,[article.DOI,article.DOI]);
+  assert.equal(queue.status().retrying,0);
+  assert.deepEqual(queue.openFields(key).sources.map(source=>source.key).sort(),[key,...files].sort());
+});
+
 test('a temporary failure on one source does not hide a current sibling or retain a withdrawn one',needsParser,async t=>{
   const {db,dir,write}=fixture(t);
   await write({key,itemType:'journalArticle',title});

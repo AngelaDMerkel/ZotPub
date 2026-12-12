@@ -90,11 +90,15 @@ export function metadataEvidence(library:Catalog, options:{
   function checkAccess() {
     if (!allowed()) throw new RequestError(409,'Metadata access changed.');
   }
-  function translator(onFailure:()=>void):typeof translatedRecord {
+  function translator(onFailure:()=>void, unavailable?:Set<string>):typeof translatedRecord {
     return async (id,operation,signal)=>{
       if (!id || operation !== 'search') throw new RequestError(409,'Only identifier searches run in the background.');
       signal.throwIfAborted();
       checkAccess();
+      // Sequential sources in this pass can ask for the same DOI after the
+      // first request has failed. Each source still needs its own retry flag.
+      if (unavailable?.has(id)) { onFailure(); return; }
+      const transient = () => { unavailable?.add(id); onFailure(); };
       const saved = results.get(id);
       let answer:LookupOutcome;
       try {
@@ -111,10 +115,10 @@ export function metadataEvidence(library:Catalog, options:{
           return outcome;
         },signal);
       } catch (error) {
-        if (signal.reason?.name === 'TimeoutError') onFailure();
+        if (signal.reason?.name === 'TimeoutError') transient();
         throw error;
       }
-      if (answer.kind === 'transient') onFailure();
+      if (answer.kind === 'transient') transient();
       return answer.kind === 'match' ? structuredClone(answer.record) : undefined;
     };
   }

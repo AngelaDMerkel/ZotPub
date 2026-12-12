@@ -165,9 +165,9 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
   }
 
   // Never run a title search or fetch a landing page in the background.
-  async function prepare(job:Target) {
+  async function prepare(job:Target, unavailable:Set<string>) {
     const failed = new Set<string>();
-    const lookup = (key:string)=>evidence.translator(()=>{ failed.add(key); });
+    const lookup = (key:string)=>evidence.translator(()=>{ failed.add(key); },unavailable);
     let result:Proposal|undefined;
     if (job.standalone) {
       const parent = await prepareParentReview(library,job.key,signal,lookup(job.key),evidence.readDocument);
@@ -245,6 +245,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     if (!pending.length || revision !== version) await plan(version);
     if (!active() || revision !== webVersion(db)) return;
     const batch:NonNullable<Awaited<ReturnType<typeof prepare>>>[] = [];
+    const unavailable = new Set<string>();
     const start = Date.now();
     // Do not hold a SQLite transaction across parsing or provider requests.
     for (let i=0; i<8 && pending.length && active(); i++) {
@@ -253,7 +254,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       if (busy(job)) { next = Math.min(next,Date.now()+15000); continue; }
       processing++;
       try {
-        const outcome = await prepare(job);
+        const outcome = await prepare(job,unavailable);
         if (outcome) batch.push(outcome);
       } catch (error) {
         if (!active()) { revision = -1; return; }
