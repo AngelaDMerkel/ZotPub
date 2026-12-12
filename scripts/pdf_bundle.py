@@ -27,20 +27,49 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 STAGE_PREFIX = '.pdf-stage-'
 
 
-def initialize(db):
-    # Read old receipts until each individual attachment has been converted.
-    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(
-        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primary_path TEXT NOT NULL,
-        path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, primary_md5 TEXT NOT NULL)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_working(
-        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primary_path TEXT NOT NULL,
-        source_sha256 TEXT NOT NULL, source_md5 TEXT NOT NULL, source_tree TEXT NOT NULL)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_members(
-        id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE, member TEXT NOT NULL,
-        path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, PRIMARY KEY(id,member))''')
+def _manifest_statements():
+    # executescript would commit the caller's open import or migration.
+    pending = ''
+    path = Path(__file__).resolve().parents[1] / 'server' / 'managed-file-manifest.sql'
+    for line in path.read_text().splitlines(keepends=True):
+        pending += line
+        if sqlite3.complete_statement(pending):
+            yield pending
+            pending = ''
+    if pending.strip():
+        raise ValueError('Incomplete managed file manifest schema.')
 
-    db.execute('''CREATE TABLE IF NOT EXISTS zotero_pdf_directories(
-        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, path TEXT NOT NULL UNIQUE)''')
+
+MANIFEST_SCHEMA = tuple(_manifest_statements())
+
+
+def initialize(db):
+    if db.execute("SELECT 1 FROM sqlite_temp_schema WHERE name='library_publish_bundle'").fetchone():
+        return
+    db.execute('SAVEPOINT initialize_file_manifest')
+    try:
+        for statement in MANIFEST_SCHEMA:
+            db.execute(statement)
+        if db.execute('SELECT version FROM zotpub_file_manifest_schema WHERE id=1').fetchone()[0] != 1:
+            raise ValueError('Unsupported managed file manifest version.')
+        db.execute('RELEASE initialize_file_manifest')
+    except BaseException:
+        db.execute('ROLLBACK TO initialize_file_manifest')
+        db.execute('RELEASE initialize_file_manifest')
+        raise
+
+
+def path_claims(db):
+    """Return the ownership view, including when inspecting a pre-upgrade catalog read-only."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='managed_file_paths'").fetchone():
+        return 'managed_file_paths'
+    # Older databases may predate either of the package tables.
+    claims = ["SELECT id,'primary' AS role,path,NULL AS member FROM attachments"]
+    if pdf_naming.has_table(db, 'zotero_pdf_members'):
+        claims.append("SELECT id,'companion',path,member FROM zotero_pdf_members")
+    if pdf_naming.has_table(db, 'zotero_pdf_bundles'):
+        claims.append("SELECT id,'archive',path,NULL FROM zotero_pdf_bundles")
+    return '(' + ' UNION ALL '.join(claims) + ')'
 
 
 class MissingPrimary(ValueError):
@@ -314,11 +343,8 @@ def discover_companions(db, root, key, *, persist=True):
     if not folder:
         return registered
     known = {entry['path'] for entry in registered}
-    for table in ('attachments', 'zotero_pdf_bundles', 'zotero_pdf_members'):
-        if pdf_naming.has_table(db, table):
-            condition = ' AND id<>?' if table == 'zotero_pdf_members' else ''
-            params = (folder + '/*', key) if condition else (folder + '/*',)
-            known.update(path for path, in db.execute('SELECT path FROM ' + table + ' WHERE path GLOB ?' + condition, params))
+    known.update(path for path, in db.execute(f"""SELECT path FROM {path_claims(db)}
+        WHERE path GLOB ? AND (role!='companion' OR id<>?)""", (folder + '/*', key)))
     # Directory enumeration on macOS can return a different canonical spelling.
     physical = {nfc(path) for path in known}
     names = {nfc(entry['member']) for entry in registered} | {nfc(package['primary_path'])}
@@ -490,10 +516,7 @@ def prune_companions(root, relative, db=None):
 
 
 def referenced(db, path):
-    for table in ('attachments', 'zotero_pdf_members', 'zotero_pdf_bundles'):
-        if pdf_naming.has_table(db, table) and db.execute(f'SELECT 1 FROM {table} WHERE path=?', (path,)).fetchone():
-            return True
-    return False
+    return db.execute(f'SELECT 1 FROM {path_claims(db)} WHERE path=? LIMIT 1', (path,)).fetchone() is not None
 
 
 class UnverifiedStage(ValueError):
@@ -779,11 +802,12 @@ def install_members(root, key, source, primary, *, token=None, primary_target=No
 
 
 def record(db, key, result):
-    db.execute('INSERT INTO zotero_pdf_directories VALUES(?,?) ON CONFLICT(id) DO NOTHING', (key, result['directory']))
-    db.execute('INSERT INTO zotero_pdf_working VALUES(?,?,?,?,?)',
-               (key, result['primary_path'], result['source_sha256'], result['source_md5'], result['source_tree']))
-    db.executemany('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)',
-                   ((key, r['member'], r['path'], r['sha256']) for r in result['members']))
+    if not db.in_transaction:
+        raise ValueError('Working file publication requires a transaction.')
+    initialize(db)
+    db.execute('INSERT INTO library_bundle_write VALUES(?,?,?,?,?,?,?)',
+               (key, result['primary_path'], result['source_sha256'], result['source_md5'], result['source_tree'],
+                result['directory'], json.dumps(result['members'], ensure_ascii=False)))
 
 
 def materialize(db, root, key, source, primary):
@@ -821,9 +845,7 @@ def receipt_identity(info):
 
 
 def queue_archive(db, relative, info):
-    db.execute('CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY)')
-    db.execute('''CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY
-                  REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL)''')
+    initialize(db)
     db.execute('INSERT OR IGNORE INTO web_pending_unlinks(path) VALUES(?)', (relative,))
     db.execute('INSERT OR REPLACE INTO web_unlink_identities VALUES(?,?)', (relative, receipt_identity(info)))
 

@@ -84,9 +84,7 @@ export function queueFileRemoval(db: DatabaseSync, root: string, relative: strin
 }
 
 export function isManagedFileReferenced(db: DatabaseSync, relative: string) {
-  return !!db.prepare(`SELECT 1 FROM attachments WHERE path=?
-    UNION ALL SELECT 1 FROM zotero_pdf_bundles WHERE path=?
-    UNION ALL SELECT 1 FROM zotero_pdf_members WHERE path=? LIMIT 1`).get(relative, relative, relative);
+  return !!db.prepare('SELECT 1 FROM managed_file_paths WHERE path=? LIMIT 1').get(relative);
 }
 
 function pruneCompanionDirectories(db: DatabaseSync, root: string, relative: string) {

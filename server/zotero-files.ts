@@ -25,6 +25,7 @@ import { RetryMergeError, transaction } from './catalog-storage.ts';
 import { ensureAttachmentOwner } from './library-writer.ts';
 import { initializeFileCopies, planFileCopy } from './zotero-file-copies.ts';
 import { currentIndex } from './catalog.ts';
+import { publishWorkingManifest, zipFormatSchema } from './managed-file-manifest.ts';
 import { objectVersion, setWebFileHash } from './web-versions.ts';
 import {
   CloudError,
@@ -109,9 +110,9 @@ function schema(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS zotero_sync_member_hashes(
       id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,source TEXT NOT NULL,member TEXT NOT NULL,
       observed TEXT NOT NULL,agreed TEXT,PRIMARY KEY(id,member));
-    CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);
-    CREATE TABLE IF NOT EXISTS zotero_zip_formats(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primaryPath TEXT,contentType TEXT);`,
+    CREATE INDEX IF NOT EXISTS zotero_sync_digest_md5 ON zotero_sync_digests(md5);`,
   );
+  db.exec(zipFormatSchema);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('zotero_sync_files') WHERE name='format'").get()) {
     db.exec('ALTER TABLE zotero_sync_files ADD COLUMN format TEXT');
   }
@@ -782,14 +783,14 @@ async function download(
         db.prepare('DELETE FROM zotero_pdf_working WHERE id=?').run(id);
         db.prepare('DELETE FROM zotero_pdf_bundles WHERE id=?').run(id);
       }
-      db.prepare(`INSERT INTO attachments(id,item_id,name,mime,path) VALUES(?,?,?,?,?) ON CONFLICT(id)
-        DO UPDATE SET item_id=excluded.item_id,name=excluded.name,mime=excluded.mime,path=excluded.path`)
+      db.prepare('INSERT INTO library_file_write VALUES(?,?,?,?,?,?)')
         .run(
           id,
           parent,
           compressed && !primaryPart ? (options.copy?.name || filename) + '.zip' : options.copy?.name || filename,
           compressed && !primaryPart ? 'application/zip' : contentType,
           primaryPart ?? part,
+          Number(!before),
         );
       if (pkg) {
         db.prepare('INSERT OR REPLACE INTO zotero_sync_snapshot_names VALUES(?,?,?)').run(
@@ -804,14 +805,9 @@ async function download(
           pkg.md5,
         );
         if (extracted) {
-          const { primary_path, source_sha256, source_md5, source_tree, members } = extracted;
-          db.prepare('INSERT INTO zotero_pdf_working(id,primary_path,source_sha256,source_md5,source_tree) VALUES(?,?,?,?,?)')
-            .run(id, primary_path, source_sha256, source_md5, source_tree);
-          db.prepare('INSERT INTO zotero_pdf_directories VALUES(?,?) ON CONFLICT(id) DO NOTHING').run(id, extracted.directory!);
-          const insert = db.prepare('INSERT INTO zotero_pdf_members(id,member,path,sha256) VALUES(?,?,?,?)');
-          for (const m of members) insert.run(id, m.member, m.path, m.sha256);
+          publishWorkingManifest(db, id, extracted);
           const receipt = db.prepare('INSERT INTO zotero_sync_member_hashes VALUES(?,?,?,?,?)');
-          for (const [member,sha] of incoming!.hashes!) receipt.run(id,source_sha256,member,sha,options.copy ? null : sha);
+          for (const [member,sha] of incoming!.hashes!) receipt.run(id,extracted.source_sha256,member,sha,options.copy ? null : sha);
           db.prepare('DELETE FROM zotero_zip_formats WHERE id=?').run(id);
         } else {
           db.prepare('INSERT OR REPLACE INTO zotero_zip_formats VALUES(?,?,?)').run(

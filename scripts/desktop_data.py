@@ -4,7 +4,7 @@ import binascii
 import hashlib
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import stat
 import unicodedata
@@ -15,6 +15,7 @@ import import_duplicates as duplicates
 import pdf_naming
 
 TYPE_DATES = {kind: spec['nativeDates'] for kind, spec in duplicates.SCHEMA.items() if 'nativeDates' in spec}
+ZIP_FORMAT_SCHEMA = (Path(__file__).resolve().parents[1] / 'server' / 'managed-zip-format.sql').read_text()
 
 
 class ImportProblem(ValueError):
@@ -243,7 +244,6 @@ def finish_pdf_naming(dst, root, keys, owners):
 
 def record_zip_format(dst, key, primary, content_type, *, preserve=False):
     """Distinguish a packaged website from an ordinary ZIP when exporting back to Desktop."""
-    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_zip_formats(
-        id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, primaryPath TEXT, contentType TEXT)""")
+    dst.execute(ZIP_FORMAT_SCHEMA)
     action = 'IGNORE' if preserve else 'REPLACE'
     dst.execute(f'INSERT OR {action} INTO zotero_zip_formats VALUES(?,?,?)', (key, primary, content_type))

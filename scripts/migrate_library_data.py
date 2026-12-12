@@ -14,7 +14,7 @@ import tempfile
 
 from desktop_data import safe_name
 from export_zotero import rename_new
-from pdf_bundle import receipt_identity
+from pdf_bundle import path_claims, receipt_identity
 from pdf_naming import has_table
 
 
@@ -96,15 +96,12 @@ def catalog_counts(root, expected_group, scope, files, missing):
             raise ValueError(f'The managed files directory is missing at {root}. Check the mount or restore it before migration.')
         # Include retained legacy packages as well as individually editable
         # companions. A file with the same path in another scope is unrelated.
-        for table in ('attachments', 'zotero_pdf_members', 'zotero_pdf_bundles'):
-            if not has_table(db, table):
-                continue
-            for key, relative in db.execute(f'SELECT id,path FROM {table} ORDER BY id,path'):
-                if not isinstance(relative, str) or not relative.startswith('files/'):
-                    raise ValueError(f'Invalid registered path for {key} in {scope}: {relative!r}')
-                path = scope / safe_name(relative)
-                if path not in files:
-                    missing.append(f'{key}: {path}')
+        for key, relative in db.execute(f'SELECT id,path FROM {path_claims(db)} ORDER BY id,path'):
+            if not isinstance(relative, str) or not relative.startswith('files/'):
+                raise ValueError(f'Invalid registered path for {key} in {scope}: {relative!r}')
+            path = scope / safe_name(relative)
+            if path not in files:
+                missing.append(f'{key}: {path}')
         return counts
 
 

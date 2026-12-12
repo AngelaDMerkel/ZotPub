@@ -101,12 +101,9 @@ def registered(db, key):
         kind, primary, saved = 'legacy', legacy[0], legacy[2]
         paths.append(('', legacy[1]))
     # A path can be unique in its own table yet also be claimed by a different table.
-    aliases = db.execute('''WITH mine(path) AS (SELECT path FROM attachments WHERE id=?
-        UNION ALL SELECT path FROM zotero_pdf_members WHERE id=? UNION ALL SELECT path FROM zotero_pdf_bundles WHERE id=?),
-        claims(path) AS (SELECT a.path FROM attachments a JOIN mine USING(path)
-          UNION ALL SELECT m.path FROM zotero_pdf_members m JOIN mine USING(path)
-          UNION ALL SELECT b.path FROM zotero_pdf_bundles b JOIN mine USING(path))
-        SELECT path FROM claims GROUP BY path HAVING count(*)>1 LIMIT 1''', (key, key, key)).fetchone()
+    claims = bundle.path_claims(db)
+    aliases = db.execute(f'''SELECT path FROM {claims} mine WHERE id=? AND
+        (SELECT count(*) FROM {claims} other WHERE other.path=mine.path)>1 LIMIT 1''', (key,)).fetchone()
     if aliases:
         raise ValueError('A registered file path has multiple owners.')
     revision = hashlib.sha256(json.dumps([key, row, versions, package, legacy, owned],

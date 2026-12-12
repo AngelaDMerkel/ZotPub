@@ -79,6 +79,9 @@ END;
 
 CREATE TEMP VIEW library_file_write(id,item_id,name,mime,path,creating) AS SELECT NULL,NULL,NULL,NULL,NULL,NULL WHERE 0;
 CREATE TEMP TRIGGER library_write_file INSTEAD OF INSERT ON library_file_write BEGIN
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM managed_file_paths WHERE path=NEW.path
+      AND (role!='primary' OR id!=NEW.id))
+    THEN RAISE(ABORT, 'Attachment path already registered') END;
   INSERT INTO attachments(id,item_id,name,mime,path)
     SELECT NEW.id,NEW.item_id,NEW.name,NEW.mime,NEW.path WHERE NEW.creating;
   UPDATE attachments SET item_id=NEW.item_id,name=NEW.name,mime=NEW.mime,path=NEW.path

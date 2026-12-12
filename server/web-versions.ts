@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { readFileSync } from 'node:fs';
 import { randomZoteroKey } from './zotero-client.ts';
+import { initializeFileManifest } from './managed-file-manifest.ts';
 
 const writerSchema = readFileSync(new URL('./library-writer.sql', import.meta.url), 'utf8');
 
@@ -22,6 +23,7 @@ export function storedTagNames(data: 'data' | 'NEW.data', embedded: boolean) {
 
 export function ensureWebVersions(db: DatabaseSync) {
   if (initialized.has(db)) return;
+  initializeFileManifest(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS zotpub_catalog_identity(id INTEGER PRIMARY KEY CHECK(id=1),localUserKey TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_clock(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, batch INTEGER);
@@ -37,20 +39,8 @@ export function ensureWebVersions(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS web_file_observations(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
       path TEXT NOT NULL, stamp TEXT NOT NULL, contents TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,data TEXT NOT NULL CHECK(json_valid(data)),version INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS zotero_pdf_bundles(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
-      primary_path TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,primary_md5 TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS zotero_pdf_working(
-      id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,primary_path TEXT NOT NULL,
-      source_sha256 TEXT NOT NULL,source_md5 TEXT NOT NULL,source_tree TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS zotero_pdf_members(
-      id TEXT NOT NULL REFERENCES zotero_pdf_working(id) ON DELETE CASCADE,member TEXT NOT NULL,
-      path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,PRIMARY KEY(id,member));
-    CREATE TABLE IF NOT EXISTS zotero_pdf_directories(
-      id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,path TEXT NOT NULL UNIQUE);
-    CREATE TABLE IF NOT EXISTS web_pending_unlinks(path TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS nas_trashed_duplicates(item TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE);
     CREATE TRIGGER IF NOT EXISTS web_enqueue_unlink AFTER DELETE ON attachments BEGIN INSERT OR IGNORE INTO web_pending_unlinks VALUES(old.path); END;
-    CREATE TABLE IF NOT EXISTS web_unlink_identities(path TEXT PRIMARY KEY REFERENCES web_pending_unlinks(path) ON DELETE CASCADE,identity TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_write_tokens(token TEXT PRIMARY KEY,created INTEGER NOT NULL);
   `);
   db.exec(writerSchema);

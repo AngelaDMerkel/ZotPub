@@ -13,6 +13,7 @@ import { isManagedFileReferenced, currentStamp, existingManagedFile, fileStamp, 
 import { RequestError, transaction, verifyLibraryMount } from './catalog-storage.ts';
 import { ensureAttachmentOwner, writeItemRecord } from './library-writer.ts';
 import { currentIndex } from './catalog.ts';
+import { publishWorkingManifest } from './managed-file-manifest.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
 const maxBytes = 128 * 1024 * 1024;
@@ -374,11 +375,7 @@ function finish(
     }
   }
   if (prepared) {
-    const b = prepared.data;
-    db.prepare('INSERT INTO zotero_pdf_working VALUES(?,?,?,?,?)').run(key, b.primary_path, b.source_sha256, b.source_md5, b.source_tree);
-    db.prepare('INSERT INTO zotero_pdf_directories VALUES(?,?) ON CONFLICT(id) DO NOTHING').run(key, b.directory!);
-    const member = db.prepare('INSERT INTO zotero_pdf_members VALUES(?,?,?,?)');
-    for (const m of b.members) member.run(key, m.member, m.path, m.sha256);
+    publishWorkingManifest(db, key, prepared.data);
     if (path !== upload.path) queueFileRemoval(db, dataDir, upload.path, incomingStamp);
   }
   setWebFileHash(db, key, path, upload.md5);
