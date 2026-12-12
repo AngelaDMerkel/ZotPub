@@ -4,7 +4,7 @@ import { articleIdentifier } from './article-identifier.ts';
 import { schema } from './web-schema.ts';
 
 type Data = Record<string, any>;
-export type Evidence = {itemType?:string; source?:string; embeddedFields?:string[]; headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
+export type Evidence = {itemType?:string; source?:string; pdfURL?:string; embeddedFields?:string[]; headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
   structuredDOI:boolean; identifiers:Record<string,string>};
 export type CitationSource = {key:string; label:string; origin?:string; itemType:string; fields:Data; work?:string};
 export type CitationOption = {value:unknown; sources:{label:string;key:string;origin?:string}[]};

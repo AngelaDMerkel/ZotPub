@@ -94,6 +94,10 @@ class CitationTests(unittest.TestCase):
         result = extract_snapshot(BytesIO(b'<head>'+head+doi+b'</head>'+body))
         self.assertEqual(result['fields'], {'title':'Shared collections','date':'2002-08-01','DOI':'10.5555/example'})
         self.assertEqual(extract_snapshot(BytesIO(head+doi+doi.replace(b'example',b'other')+body))['fields'], {})
+        link = b'<meta name="citation_pdf_url" content="/article.pdf">'
+        self.assertEqual(extract_snapshot(BytesIO(head+link))['pdfURL'], '/article.pdf')
+        self.assertNotIn('pdfURL', extract_snapshot(BytesIO(head+link+link.replace(b'article',b'other'))))
+        self.assertNotIn('pdfURL', extract_snapshot(BytesIO(link)))
 
     def test_printed_issue_imprint_after_repository_cover(self):
         doc = Document([Page([(8, 20, 12, 'Repository cover')]), Page([

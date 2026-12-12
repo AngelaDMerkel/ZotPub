@@ -45,8 +45,10 @@ async function library(t:TestContext) {
     db.prepare("INSERT INTO attachments VALUES(?,?,?,'application/pdf',?)").run(key,key,key+'.pdf','files/'+key);
   }
   const workers: ReturnType<typeof automaticCitations>[]=[];
-  function start(resolve?:typeof import('./public-pdf.ts').findOpenAccessPDF,authorize=async()=>true,pendingLink?:(key:string)=>boolean) {
-    const worker=automaticCitations(db,root,()=>naming.flush(),()=>true,authorize,{interval:600000,resolvePDF:resolve,pendingLink});
+  function start(resolve?:typeof import('./public-pdf.ts').findOpenAccessPDF,authorize=async()=>true,pendingLink?:(key:string)=>boolean,
+      download?:typeof import('./public-pdf.ts').downloadPublicPDF) {
+    const worker=automaticCitations(db,root,()=>naming.flush(),()=>true,authorize,{interval:600000,resolvePDF:resolve,pendingLink,
+      download:download || (async()=>{throw new Error('No public page in this fixture.');})});
     workers.push(worker);
     return worker;
   }
@@ -123,6 +125,96 @@ test('linked downloads get the first attempt and an existing PDF or recovery pla
     {key:'MISSING1',itemType:'attachment',linkMode:'imported_file',parentItem:'ARTICLE3',contentType:'application/pdf',filename:'lost.pdf'});
   await start(resolve).run();
   assert.equal(calls,1);
+});
+
+test('saved publisher metadata finds an article without a DOI and preserves the snapshot',needsParser,async t=>{
+  const {root,db,add,index,item,start,setting}=await library(t);
+  const {DOI:_,...article}=record;
+  await add({key:'ARTICLE1',...article,url:'https://publisher.example/study'});
+  await add({key:'SNAPSHOT',itemType:'attachment',parentItem:'ARTICLE1',filename:'paper.html',contentType:'text/html',linkMode:'imported_url'});
+  const html='<meta name="citation_title" content="'+title+'"><meta name="citation_pdf_url" content="/full.pdf">';
+  writeFileSync(join(root,'files','snapshot'),html);
+  db.exec("INSERT INTO attachments VALUES('SNAPSHOT','ARTICLE1','paper.html','text/html','files/snapshot')");
+  const bytes=pdf(''),seen:string[]=[];
+  const worker=start(undefined,undefined,undefined,async(url)=>{
+    seen.push(url); return {url,bytes,filename:'full.pdf'};
+  });
+  await setting('nasDownloadLinkedPDFs');
+  await worker.run();
+  assert.deepEqual(seen,['https://publisher.example/full.pdf']);
+  assert.equal(item('SNAPSHOT').data.parentItem,'ARTICLE1');
+  const key=index().children.get('ARTICLE1')!.find(k=>k!=='SNAPSHOT')!;
+  assert.equal(item(key).data.contentType,'application/pdf');
+  assert.deepEqual(readFileSync(join(root,index().files.get(key)!.path)),bytes);
+  assert.equal(readFileSync(join(root,index().files.get('SNAPSHOT')!.path),'utf8'),html);
+});
+
+test('a wrong repository paper falls through to publisher lookup without overwriting the citation',needsParser,async t=>{
+  const {add,index,item,start,setting}=await library(t);
+  const url='https://publisher.example/article';
+  await add({key:'ARTICLE1',...record,url});
+  const worker=start(async()=>({bytes:pdf('10.5555/other'),url:'https://archive.example',filename:'wrong.pdf'}),
+    undefined,undefined,async(page,signal,landing)=>{
+      assert.equal(page,url);assert.equal(landing,true);
+      return {bytes:pdf(),url:page+'/article.pdf',filename:'right.pdf'};
+    });
+  await setting('nasDownloadLinkedPDFs');
+  await worker.run();
+  assert.equal(index().files.size,1);
+  assert.equal(item(index().children.get('ARTICLE1')![0]).data.url,url+'/article.pdf');
+  assert.equal(item('ARTICLE1').data.url,url);
+});
+
+test('a publisher page reached through the canonical DOI can supply the missing document',needsParser,async t=>{
+  const {add,index,item,start,setting}=await library(t);
+  await add({key:'ARTICLE1',...record});
+  const seen:string[]=[];
+  const worker=start(async()=>undefined,undefined,undefined,async(url)=>{
+    seen.push(url);
+    return {bytes:pdf(),url:'https://publisher.example/download',filename:'paper.pdf'};
+  });
+  await setting('nasDownloadLinkedPDFs');
+  await worker.run();
+  assert.deepEqual(seen,['https://doi.org/'+DOI]);
+  assert.equal(item(index().children.get('ARTICLE1')![0]).data.url,'https://publisher.example/download');
+});
+
+test('an unchanged snapshot without a PDF declaration is parked until the source changes',async t=>{
+  const {root,db,add,item,start,setting}=await library(t);
+  await add({key:'ARTICLE1',itemType:'journalArticle',title});
+  await add({key:'SNAPSHOT',itemType:'attachment',filename:'paper.html',contentType:'text/html',
+    parentItem:'ARTICLE1',linkMode:'imported_file'});
+  writeFileSync(join(root,'files','snapshot'),'<meta name="citation_title" content="'+title+'">');
+  db.exec("INSERT INTO attachments VALUES('SNAPSHOT','ARTICLE1','paper.html','text/html','files/snapshot')");
+  const calls:string[]=[];
+  const worker=start(async(doi)=>{calls.push(doi);return undefined;});
+  await setting('nasDownloadLinkedPDFs');
+  await worker.run();
+  assert.equal(db.prepare("SELECT retry FROM nas_citation_attempts WHERE task='pdf'").get()?.retry,-2);
+  await add({key:'ARTICLE1',DOI,version:item('ARTICLE1').version});
+  await worker.run();
+  assert.deepEqual(calls,[DOI]);
+});
+
+test('browser-assisted discovery is bound to the article, version, setting and current files',needsParser,async t=>{
+  const {add,index,item,setting,start}=await library(t);
+  const url='https://publisher.example/study';
+  await add({key:'ARTICLE1',...record,url});
+  const worker=start();
+  assert.deepEqual(worker.articleJobs(),[]);
+  await setting('nasDownloadLinkedPDFs');
+  const [job]=worker.articleJobs();
+  assert.equal(job.url,url);
+  await add({key:'ARTICLE1',version:item('ARTICLE1').version,volume:'8'});
+  const bytes=pdf();
+  await assert.rejects(worker.acceptArticle(job.key,job.token,bytes),{status:409});
+  const [fresh]=worker.articleJobs();
+  await assert.rejects(worker.acceptArticle(fresh.key,fresh.token,pdf('10.5555/other')),{status:422});
+  const stored=await worker.acceptArticle(fresh.key,fresh.token,bytes);
+  assert.equal(item(stored).data.parentItem,fresh.key);
+  assert.deepEqual(worker.articleJobs(),[]);
+  await assert.rejects(worker.acceptArticle(fresh.key,fresh.token,bytes),{status:409});
+  assert.equal(index().files.size,1);
 });
 
 test('an identifier lookup is shared across a batch but cannot overwrite an intervening edit',async t=>{

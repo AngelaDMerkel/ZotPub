@@ -44,7 +44,7 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
   const merge = automaticMerges(db,root,flush,3000,canMerge,authorizePDF);
   const citations = automaticCitations(db,root,flush,canMerge,authorizePDF,{pendingLink:pdfLinks.awaitingPublicAttempt});
   const sync = createZoteroSync(db,root,config,{...options, files:attachmentSync(db,root),afterWrite:flush});
-  return { db,dataDir:root,naming,events,revisions,pdfLinks,desktopExports:exports,zoteroSync:sync,
+  return { db,dataDir:root,naming,events,revisions,pdfLinks,citations,desktopExports:exports,zoteroSync:sync,
     async close() {
       stopped = true;
       clearTimeout(timer);

@@ -2,22 +2,25 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { cachedTranslator, prepareMetadata } from './automatic-metadata.ts';
 import { articleIdentifier } from './article-identifier.ts';
-import { matchesTitle, workIdentifiers } from './citation-evidence.ts';
+import { workIdentifiers } from './citation-evidence.ts';
 import { withStoredCapture } from './connector.ts';
-import { isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
+import { isSource, normalizedDOI } from './duplicate-matching.ts';
 import { libraryTransaction, RequestError, verifyLibraryMount } from './library.ts';
 import { storeDownloadedPDF } from './linked-pdfs.ts';
-import { hasPendingFileWrites, hasPendingSourceUploads } from './managed-files.ts';
+import { currentStamp, hasPendingFileWrites, hasPendingSourceUploads } from './managed-files.ts';
 import { isStoredPDF, isStoredSnapshot, needsMetadata } from './metadata-review.ts';
-import { parseCitationFile } from './pdf-citation.ts';
-import { findOpenAccessPDF, validPDF } from './public-pdf.ts';
+import { readCitationDocument } from './pdf-citation.ts';
+import { discoverPDF, publisherPage, publicLocation, snapshotPDF, matchesPDF, type Discovery } from './publisher-pdf.ts';
+import { apiPrefix, localLibrary } from './library-scope.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
 import { currentIndex } from './web-read.ts';
 import { objectVersion, webVersion } from './web-versions.ts';
 
-type Job = {task:'parent'|'fields'|'pdf'; key:string; token:string; file?:string};
+type Job = {task:'parent'|'fields'|'pdf'; key:string; token:string; file?:string; doi?:string; page?:string};
 type Index = ReturnType<typeof currentIndex>;
 const hour = 3600000;
+// Positive retry values are timestamps. These outcomes wait for a changed input.
+const supplied = -1, noSnapshotLink = -2;
 
 // Work from the catalog. A registered PDF, even if offline, is a recovery
 // case. A trashed copy is not an invitation to download the file again.
@@ -43,22 +46,26 @@ function candidates(index:Index, metadata:boolean, downloads:boolean) {
       if (doc || Object.keys(workIdentifiers(data)).length || articleIdentifier(data.url))
         fields.push({task:'fields',key,file:doc?.key,token:JSON.stringify([version,doc?.key,doc?.version])});
     }
-    if (!downloads || !doi) continue;
+    if (!downloads) continue;
     if (children.some(c=>c.data.itemType === 'attachment' && isStoredPDF(c.data))) {
-      if (pdf) withFile.add(doi);
+      if (doi && pdf) withFile.add(doi);
       continue;
     }
-    pdfs.push({task:'pdf',key,token:doi});
+    const page=publisherPage(data);
+    const file=documents.find(c=>isStoredSnapshot(c.data))?.key;
+    if (!doi && !page && !file) continue;
+    const token=doi || createHash('sha256').update(JSON.stringify([page,file])).digest('hex');
+    pdfs.push({task:'pdf',key,token,doi,page,file});
   }
   // A library may have several captures of a work. Leave an existing copy
   // attached to its own record until the citation merger resolves ownership.
   return [...parents,...pdfs.filter(job=>!withFile.has(job.token)),...fields];
 }
 
-type Options = {interval?:number; resolvePDF?:typeof findOpenAccessPDF; pendingLink?:(key:string)=>boolean};
+type Options = Discovery & {interval?:number; pendingLink?:(key:string)=>boolean};
 export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>Promise<void>,
   canWrite=()=>true, authorize=async()=>true, options:Options={}) {
-  const {interval=5000,resolvePDF=findOpenAccessPDF,pendingLink} = options;
+  const {interval=5000,pendingLink} = options;
   db.exec(`CREATE TABLE IF NOT EXISTS nas_citation_attempts(
     task TEXT, item TEXT, token TEXT NOT NULL, failures INTEGER NOT NULL, retry INTEGER NOT NULL,
     PRIMARY KEY(task,item));
@@ -70,6 +77,7 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
   const read = db.prepare('SELECT token,failures,retry FROM nas_citation_attempts WHERE task=? AND item=?');
   const save = db.prepare('INSERT OR REPLACE INTO nas_citation_attempts VALUES(?,?,?,?,?)');
   const protectedItem = db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?');
+  const identity = db.prepare('SELECT localUserKey FROM zotpub_catalog_identity WHERE id=1').get()!.localUserKey;
   const translate = cachedTranslator();
   const controller = new AbortController(), {signal} = controller;
   let revision = -1, next = 0, running:Promise<void>|undefined;
@@ -81,15 +89,26 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
     save.run(task,key,token,failures,retry);
     next = Math.min(next,retry);
   }
-  function due(job:Job) {
+  function alreadySupplied(job:Job) {
     const prior = read.get(job.task,job.key);
     // A user may have detached or deleted a previously supplied attachment.
-    if (prior?.retry === -1 && (job.task === 'parent' || prior.token === job.token)) return false;
+    return prior?.retry === supplied && (job.task === 'parent' || prior.token === job.token);
+  }
+  function due(job:Job) {
+    if (alreadySupplied(job)) return false;
+    const prior = read.get(job.task,job.key);
+    if (prior?.retry === noSnapshotLink && prior.token === snapshotInput(job)) return false;
     const at = Math.max(prior?.token === job.token ? Number(prior.retry) : 0,
-      job.task === 'pdf' ? Number(read.get('doi',job.token)?.retry || 0) : 0);
+      job.doi && !job.page && !job.file ? Number(read.get('doi',job.doi)?.retry || 0) : 0);
     if (at <= Date.now()) return true;
     next = Math.min(next,at);
     return false;
+  }
+  // A local snapshot with no matching link cannot improve on a timer.
+  // Reconsider it after a file or reference revision, or when a DOI appears.
+  function snapshotInput(job:Job) {
+    if (job.task!=='pdf' || !job.file || job.doi || job.page) return;
+    return JSON.stringify([job.file,objectVersion(db,'items',job.file),objectVersion(db,'items',job.key)]);
   }
   function allowed(job:Job) {
     if (signal.aborted || !canWrite() || !(job.task === 'pdf' ? downloads() : metadata()) ||
@@ -101,7 +120,8 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
     const index = currentIndex(db), item = index.items.get(job.key);
     if (!item || item.data.deleted || item.data.parentItem) return false;
     if (job.task==='pdf') {
-      if (!isSource(item.data) || normalizedDOI(item.data.DOI)!==job.token) return false;
+      if (!isSource(item.data) || normalizedDOI(item.data.DOI)!==job.doi || publisherPage(item.data)!==job.page ||
+          job.file && index.items.get(job.file)?.data.parentItem!==job.key) return false;
     } else if (job.token!==JSON.stringify([item.version,job.file,job.file && index.items.get(job.file)?.version])) return false;
     // Connector capture has its own DOI resolver and browser fallback. Give
     // the original session time to publish its attachment and filing first.
@@ -114,27 +134,72 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
     return !hasPendingSourceUploads(db,[job.key]) && !hasPendingFileWrites(db,[job.key,job.file || job.key]);
   }
 
-  async function download(job:Job) {
-    const before = currentIndex(db).items.get(job.key)!;
-    const file = await resolvePDF(job.token,signal);
-    if (!file || !validPDF(file.bytes)) return false;
-    const title = sourceTitle(before.data);
-    const evidence = await parseCitationFile(file.bytes, String(title || ''),signal);
-    const found = normalizedDOI(evidence.fields.DOI);
-    if (found && found !== job.token) return false;
-    const sameTitle = matchesTitle(title,evidence.fields.title);
-    if (!sameTitle && (!found || title && evidence.fields.title)) return false;
+  async function publish(job:Job,version:number,file:{bytes:Buffer;url:string;filename?:string},
+    snapshot?:Awaited<ReturnType<typeof readCitationDocument>>) {
     if (!await authorize() || signal.aborted) throw new RequestError(409,'PDF download paused.');
     return withStoredCapture(db,dataDir,file.bytes,'.pdf',createHash('sha256').update(file.bytes).digest('hex'),stage=>{
       const index = currentIndex(db);
-      if (!allowed(job) || !due(job) || index.items.get(job.key)?.version !== before.version ||
-          !candidates(index,false,true).some(j=>j.key===job.key && j.token===job.token))
+      if (!allowed(job) || alreadySupplied(job) || index.items.get(job.key)?.version !== version ||
+          snapshot && (index.items.get(snapshot.item.key)?.version!==snapshot.item.version || currentStamp(snapshot.path)!==snapshot.stamp) ||
+          !candidates(index,false,true).some(j=>j.key===job.key && j.token===job.token && j.file===job.file))
         throw new RequestError(409,'The download target changed.');
-      storeDownloadedPDF(db,dataDir,stage,file.bytes,{itemType:'attachment',title:'Open-Access PDF',
+      const key=storeDownloadedPDF(db,dataDir,stage,file.bytes,{itemType:'attachment',title:'Full Text PDF',
         url:file.url,parentItem:job.key},file.filename);
-      save.run(job.task,job.key,job.token,0,-1);
-      return true;
+      save.run(job.task,job.key,job.token,0,supplied);
+      return key;
     });
+  }
+
+  async function download(job:Job) {
+    const before=currentIndex(db).items.get(job.key)!;
+    const locations:string[]=[];
+    let snapshot:Awaited<ReturnType<typeof readCitationDocument>>|undefined;
+    const input=snapshotInput(job);
+    if (job.file) {
+      snapshot=await readCitationDocument({db,dataDir},job.file,before.data,signal);
+      const saved=snapshotPDF(before.data,snapshot.evidence,publicLocation(snapshot.item.data.url) || job.page);
+      if (saved) locations.push(saved);
+      else if (input && !snapshot.readError && allowed(job) && input===snapshotInput(job) &&
+          currentStamp(snapshot.path)===snapshot.stamp) {
+        save.run(job.task,job.key,input,0,noSnapshotLink);
+        return null;
+      }
+    }
+    if (job.page) locations.push(job.page);
+    const doi=job.doi && Number(read.get('doi',job.doi)?.retry || 0)<=Date.now() ? job.doi : '';
+    const file=await discoverPDF(before.data,doi,locations,signal,options);
+    if (!file) {
+      if (doi) backoff('doi',doi,doi);
+      return false;
+    }
+    return publish(job,before.version,file,snapshot);
+  }
+
+  // Only a Connector that explicitly supports article jobs receives these.
+  // The personal queue never enumerates group records. A group requires an
+  // exact Web Library selection and a fresh grant again at publication.
+  function articleJobs(selected?:string) {
+    if (!downloads() || !canWrite() || signal.aborted || !selected && localLibrary(db).type==='group') return [];
+    const index=currentIndex(db);
+    return candidates(index,false,true).flatMap(job=>{
+      if (!job.page || selected && job.key!==selected || alreadySupplied(job) ||
+          protectedItem.get(job.key) || job.file && protectedItem.get(job.file)) return [];
+      const version=index.items.get(job.key)!.version;
+      const token=createHash('sha256').update(JSON.stringify([identity,apiPrefix(localLibrary(db)),job.key,version,
+        job.page,job.token,job.file,job.file && index.items.get(job.file)?.version])).digest('hex');
+      return [{key:job.key,url:job.page,article:true,token}];
+    });
+  }
+
+  async function acceptArticle(key:string,token:string,bytes:Buffer,filename?:string) {
+    const selected=articleJobs(key)[0];
+    const index=currentIndex(db),job=candidates(index,false,true).find(j=>j.key===key);
+    if (!selected || selected.token!==token || !job || !allowed(job))
+      throw new RequestError(409,'The selected article changed or is no longer eligible.');
+    const item=index.items.get(key)!;
+    if (!await matchesPDF(item.data,bytes,signal))
+      throw new RequestError(422,'The downloaded PDF could not be matched to this article.');
+    return publish(job,item.version,{bytes,filename,url:selected.url});
   }
 
   async function processJob(job:Job) {
@@ -147,7 +212,7 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
       if (!apply()) return false;
       const token = job.task==='fields' ? JSON.stringify([objectVersion(db,'items',job.key),job.file,
         job.file && objectVersion(db,'items',job.file)]) : job.token;
-      save.run(job.task,job.key,token,0,-1);
+      save.run(job.task,job.key,token,0,supplied);
       return true;
     });
   }
@@ -171,7 +236,9 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
       if (!allowed(job)) { next=Math.min(next,Date.now()+60000); continue; }
       count++;
       try {
-        if (await processJob(job)) {
+        const changed=await processJob(job);
+        if (changed===null) continue;
+        if (changed) {
           // The transaction and receipt are durable. A deferred rename must
           // never turn a successful publication into a failed lookup.
           try { await finish(); } catch { console.warn('Automatic file placement deferred.'); }
@@ -184,8 +251,7 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
         }
       }
       if (signal.aborted) break;
-      if (job.task==='pdf') backoff('doi',job.token,job.token);
-      else backoff(job.task,job.key,job.token);
+      backoff(job.task,job.key,job.token);
     }
   }
   const run = () => running ||= scan().finally(()=>{running=undefined;});
@@ -194,5 +260,5 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
     run().catch(()=>{ next=0; console.warn('Automatic citation processing deferred.'); });
   },interval);
   timer.unref();
-  return {run, async close(){ clearInterval(timer); controller.abort(); await running; }};
+  return {run,articleJobs,acceptArticle,async close(){ clearInterval(timer); controller.abort(); await running; }};
 }

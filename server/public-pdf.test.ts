@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {findOpenAccessPDF} from './public-pdf.ts';
+import {doiPage, publisherPage, snapshotPDF} from './publisher-pdf.ts';
+
+test('publisher discovery skips signed URLs, unrelated pages and inconsistent snapshots',()=>{
+  const source={itemType:'journalArticle',DOI:'10.5555/paper',title:'Example paper'};
+  for(const url of ['https://account:secret@publisher.example/p','https://x.local/p','file:///a.pdf',
+    'https://publisher.example/file.pdf?Signature=secret','https://doi.org/10.5555/other'])
+    assert.equal(publisherPage({...source,url}),undefined);
+  assert.equal(publisherPage({itemType:'webpage',url:'https://example.org/'}),undefined);
+  assert.equal(publisherPage({...source,url:'http://publisher.example/abstract#text'}),'https://publisher.example/abstract');
+  assert.equal(doiPage('doi:10.5555/Study?a#b'),'https://doi.org/10.5555/study%3Fa%23b');
+  assert.equal(doiPage('no DOI'),undefined);
+  const evidence={fields:{DOI:'10.5555/other',title:source.title},identifiers:{},text:'',structuredDOI:true,pdfURL:'/paper.pdf'};
+  assert.equal(snapshotPDF(source,evidence,'https://example.org'),undefined);
+});
 
 test('resolver checks returned locations in order and falls through incomplete PDFs and unavailable hosts', async t => {
   const landing = 'https://archive.example/study';

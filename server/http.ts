@@ -216,12 +216,14 @@ const server = createServer(async (req, res) => {
     if (method === 'POST' && (path === '/import' || path === '/search')) {
       return await translateWebInput(req, res, path === '/search' ? 'search' : 'import');
     }
+    const articles = req.headers['x-zotpub-article-pdf'] === '1';
     if (method === 'GET' && path === '/connector/linkedPDFs') {
-      return json(res,200,personal.pdfLinks.jobs().map(job => ({...job,group:0})));
+      const jobs = [...personal.pdfLinks.jobs(), ...(articles ? personal.citations.articleJobs() : [])];
+      return json(res,200,jobs.map(job=>({...job,group:0})));
     }
     const linkedPDF = /^\/api\/linked-pdfs\/([A-Za-z0-9_-]{1,128})$/.exec(path);
     if (groupID && method === 'GET' && linkedPDF) {
-      const job = library.pdfLinks.selected(linkedPDF[1]);
+      const job = library.pdfLinks.selected(linkedPDF[1]) || (articles && library.citations.articleJobs(linkedPDF[1])[0]);
       if (job) return json(res,200,job);
       res.writeHead(204);
       res.end();
@@ -237,7 +239,9 @@ const server = createServer(async (req, res) => {
       if (typeof supplied === 'string') {
         try { filename = decodeURIComponent(supplied); } catch { /* fall back to the link metadata */ }
       }
-      const key = library.pdfLinks.replace(linkedPDF[1],token.slice(1,-1),bytes,filename);
+      const key = articles
+        ? await library.citations.acceptArticle(linkedPDF[1],token.slice(1,-1),bytes,filename)
+        : library.pdfLinks.replace(linkedPDF[1],token.slice(1,-1),bytes,filename);
       await naming.flush();
       return json(res,201,{key});
     }

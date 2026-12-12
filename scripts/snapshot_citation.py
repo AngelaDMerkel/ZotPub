@@ -2,6 +2,7 @@
 import codecs
 import re
 from html.parser import HTMLParser
+from fetch_linked_pdf import PDFLocation
 
 
 class MetadataHead(HTMLParser):
@@ -70,5 +71,13 @@ def extract_snapshot(stream):
             fields['pages'] = first[0] + ('-' + last[0] if first != last else '')
     else:
         fields.clear()
-    return {'fields': fields, 'source': 'Saved snapshot', 'identifiers': {}, 'text': '',
-            'structuredDOI': bool(fields.get('DOI'))}
+    evidence = {'fields': fields, 'source': 'Saved snapshot', 'identifiers': {}, 'text': '',
+                'structuredDOI': bool(fields.get('DOI'))}
+    if fields:
+        page = PDFLocation()
+        try:
+            page.feed(text)
+            evidence['pdfURL'] = page.target('')
+        except ValueError:
+            pass
+    return evidence

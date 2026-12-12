@@ -5,6 +5,7 @@ from email.utils import collapse_rfc2231_value
 from html.parser import HTMLParser
 import ipaddress
 import json
+import re
 import socket
 import sys
 from urllib.parse import quote, urljoin, urlsplit
@@ -41,19 +42,48 @@ class PDFLocation(HTMLParser):
         self.base = None
         self.metadata = set()
         self.alternates = set()
+        self.embedded = set()
+        self.downloads = set()
+        self.anchor = None
+        self.in_head = True
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
-        if tag == 'base' and not self.base:
+        if tag == 'body':
+            self.in_head = False
+        if tag == 'a' and attrs.get('href'):
+            self.anchor = (attrs['href'], attrs.get('aria-label') or attrs.get('title') or '', [])
+        if tag == 'base' and self.in_head and not self.base:
             self.base = attrs.get('href')
-        if tag == 'meta' and (attrs.get('name') or '').lower() == 'citation_pdf_url' and attrs.get('content'):
+        if tag == 'meta' and self.in_head and (attrs.get('name') or '').lower() == 'citation_pdf_url' and attrs.get('content'):
             self.metadata.add(attrs['content'])
-        if tag == 'link' and 'alternate' in (attrs.get('rel') or '').lower().split() and (
+        if tag == 'link' and self.in_head and 'alternate' in (attrs.get('rel') or '').lower().split() and (
                 attrs.get('type') or '').lower() == 'application/pdf' and attrs.get('href'):
             self.alternates.add(attrs['href'])
+        if tag in ('iframe', 'object', 'embed'):
+            src = attrs.get('data' if tag == 'object' else 'src')
+            if src and ((attrs.get('type') or '').lower() == 'application/pdf' or
+                        urlsplit(src).path.lower().endswith('.pdf')):
+                self.embedded.add(src)
+
+    def handle_data(self, data):
+        if self.anchor and len(self.anchor[2]) < 16:
+            self.anchor[2].append(data[:256])
+
+    def handle_endtag(self, tag):
+        if tag == 'a' and self.anchor:
+            href, label, parts = self.anchor
+            self.anchor = None
+            label = ' '.join((label or ''.join(parts)).split())
+            if re.fullmatch(r'(?:(?:download|view|read|open) )?(?:(?:full[- ]text|article|chapter) )?pdf(?: \([^)]*\))?', label, re.I):
+                self.downloads.add(href)
+        if tag == 'head':
+            self.in_head = False
 
     def target(self, url):
-        for urls in (self.metadata, self.alternates):
+        for urls in (self.metadata, self.alternates, self.downloads | self.embedded):
+            if len(urls) > 1:
+                break
             if len(urls) == 1:
                 return urljoin(urljoin(url, self.base or ''), next(iter(urls)))
         raise ValueError('Landing page did not identify a PDF')
