@@ -165,6 +165,25 @@ sys.stdout.buffer.write(doc.tobytes())`,title]);
   assert.ok(!item('SECONDPF').data.parentItem);
 });
 
+test('an independent verified identifier can fill a gap without borrowing fields from a different PDF',needsParser,async t=>{
+  const {add,setting,start,standalone,item}=await library(t);
+  await add({key:'ARTICLE1',...source});
+  await standalone('WRONGPDF',pdf('10.5555/other','An unrelated transport study'));
+  await add({key:'WRONGPDF',version:item('WRONGPDF').version,parentItem:'ARTICLE1'});
+  const lookups:unknown[]=[];
+  t.mock.method(globalThis,'fetch',async(url:URL,init:RequestInit)=>{
+    lookups.push(init.body);
+    return Response.json([record]);
+  });
+  await setting('nasRetrieveMetadata');
+  await start().run();
+  assert.deepEqual(lookups,[DOI]);
+  assert.equal(item('ARTICLE1').data.publicationTitle,record.publicationTitle);
+  assert.equal(item('ARTICLE1').data.DOI,DOI);
+  assert.equal(item('ARTICLE1').data.title,title);
+  assert.equal(item('WRONGPDF').data.parentItem,'ARTICLE1');
+});
+
 test('standalone files reuse a unique local citation and keep the file key, annotations and bytes',needsParser,async t=>{
   const {root,add,setting,start,standalone,index,item}=await library(t);
   const bytes=pdf();

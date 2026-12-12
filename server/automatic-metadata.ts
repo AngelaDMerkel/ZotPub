@@ -70,12 +70,18 @@ function rememberFields(library:Catalog,key:string,fields:Data) {
   for (const field of Object.keys(fields)) save.run(key,field);
 }
 
-export async function prepareMetadata(library:Catalog, key:string, fileKey:string | undefined, signal:AbortSignal, translate:typeof translatedRecord) {
+export async function prepareMetadata(library:Catalog, key:string, fileKey:string | undefined, signal:AbortSignal,
+  translate:typeof translatedRecord):Promise<(()=>boolean)|undefined> {
   const {db} = library, index = currentIndex(db), item = index.items.get(key)!;
   const standalone = item.data.itemType === 'attachment';
   const parent = standalone ? undefined : item.data;
   const document = fileKey ? await readCitationDocument(library,fileKey,parent || {},signal) : undefined;
-  if (document?.readError) return;
+  if (document && (document.item.data.deleted || !standalone && document.item.data.parentItem!==key)) return;
+  // A conflicting attachment cannot donate fields. The reference can still
+  // be looked up independently by its own identifier, with no file evidence.
+  const referenceOnly = () => document && parent && sourceTitle(parent) && Object.keys(workIdentifiers(parent)).length
+    ? prepareMetadata(library,key,undefined,signal,translate) : undefined;
+  if (document?.readError) return referenceOnly();
   const evidence = document?.evidence || blank;
   const parsed = citationSources(undefined,evidence,undefined,undefined,key);
   const local:Data = {...evidence.fields, creators:parsed.identity.creators, itemType:evidence.itemType};
@@ -87,8 +93,8 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
   const imprint = printed && local.creators?.length && /\b(?:18|19|20)\d{2}\b/.test(local.date || '') &&
     !local.DOI && (local.reportNumber || local.publicationTitle && local.volume && local.pages);
   if (imprint && !local.itemType) local.itemType = local.reportNumber ? 'report' : 'journalArticle';
-  if (parent && (!isSource(parent) || !agrees(parent,local) || local.itemType && local.itemType !== parent.itemType)) return;
-  if (document && (document.item.data.deleted || !standalone && document.item.data.parentItem!==key)) return;
+  if (parent && !isSource(parent)) return;
+  if (parent && (!agrees(parent,local) || local.itemType && local.itemType !== parent.itemType)) return referenceOnly();
   // Unattended lookups use the private translator's identifier search. Never
   // fetch an arbitrary landing page supplied by an imported item or document.
   const addressURL = [local.url,item.data.url,document?.item.data.url].find(url=>articleIdentifier(url));
@@ -101,8 +107,8 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
   const localMatch = standalone && (hasTitle || evidence.structuredDOI) && destination(index,local,false);
   const lookup = localMatch ? undefined : await lookupCitationRecords(query,evidence,[],signal,undefined,false,!document,translate);
   const record = lookup?.verifiedIdentifier;
-  if (record && (!agrees(record,local) || parent && !agrees(parent,record) ||
-      local.itemType && local.itemType !== record.itemType)) return;
+  if (record && parent && !agrees(parent,record)) return;
+  if (record && (!agrees(record,local) || local.itemType && local.itemType !== record.itemType)) return referenceOnly();
   const remote = record && (parent && sharedIdentifier(parent,record) ||
     hasTitle && matchesTitle(sourceTitle(local),sourceTitle(record)) ||
     evidence.structuredDOI && sharedIdentifier(local,record) ||
@@ -111,6 +117,8 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
   const source = citationSources(parent,evidence,verified,undefined,fileKey || key,undefined,lookup?.lookup,
     undefined,addressURL,false,!document);
   const options = evidenceOptions(source.sources);
+  if (parent && verified && document && sharedIdentifier(parent,verified) &&
+      !source.sources.some(s=>s.label==='Identifier lookup') && !Object.keys(options).length) return referenceOnly();
   const fields:Data = {};
   for (const [name,values] of Object.entries(options)) {
     if (values.length !== 1 || name === 'extra') continue;
