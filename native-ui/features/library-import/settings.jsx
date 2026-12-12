@@ -55,12 +55,11 @@ export default function ImportSettings() {
   const compact = useSelector(state => state.device.isTouchOrSmall);
   return <>
     <LibrarySwitch setting="nasDownloadLinkedPDFs" label="Automatically Download PDFs" defaultValue={false} />
-    <LibrarySwitch setting="nasRetrieveMetadata" label="Automatically Retrieve Citation Metadata" defaultValue={false} />
     <LibrarySwitch setting="nasDeduplicateImports" label="Deduplicate Imports" defaultValue={true} />
     <LibrarySwitch setting="nasAutomaticallyMergeDuplicates" label="Automatically Merge Duplicate Records" defaultValue={false} />
     <LibrarySwitch setting="nasTrashDuplicateFiles" label="Automatically Trash Duplicate Files" defaultValue={false} />
     <p style={{fontSize:12,lineHeight:1.4,margin:'8px 0 12px',opacity:0.8,paddingInline:compact ? 8 : 0}}>
-      Automation applies to existing and new items in this library. You can restore duplicate files until you empty Trash. Notes and annotations stay with the kept file.
+      Merges move verified duplicate files to Trash. Automatic cleanup also checks individual references.
     </p>
     <SyncSetting />
   </>;

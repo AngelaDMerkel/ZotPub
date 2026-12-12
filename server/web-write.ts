@@ -178,6 +178,8 @@ function settingsWrite(db: DatabaseSync, key: string, method: string, input: unk
   } else {
     const data = record(input);
     if (!('value' in data)) reject(400, 'Missing setting value');
+    if (key === 'nasRetrieveMetadata' && data.value === true)
+      reject(409, 'Citation changes require approval in Metadata Review.');
     if (['nasDeduplicateImports', 'nasAutomaticallyMergeDuplicates', 'nasDownloadLinkedPDFs',
       'nasTrashDuplicateFiles', 'nasRetrieveMetadata'].includes(key) && typeof data.value !== 'boolean') reject(400, 'Expected a boolean setting');
     db.prepare(

@@ -56,6 +56,11 @@ test('metadata review prepares DOI changes before browsing and saves only after 
   };
   const items = '/zapi/users/1/items';
   const list = items + '/top?searchKey=nas-metadata-review';
+  const obsolete = await fetch(origin+'/zapi/users/1/settings/nasRetrieveMetadata', {
+    method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    body:JSON.stringify({value:true}),
+  });
+  assert.equal(obsolete.status,409);
   await request('/zapi/users/1/settings/nasRetrieveMetadata', {value:false}, 'PUT');
   const created = await request(items, [changed, same, failed, titleOnly]);
   assert.deepEqual(created.failed, {});
@@ -71,6 +76,10 @@ test('metadata review prepares DOI changes before browsing and saves only after 
     rows = await request(list);
   }
   assert.deepEqual(rows.map(row => row.key), [changed.key]);
+  const status = await request('/api/metadata-review/status');
+  assert.equal(status.ready,1);
+  assert.equal(status.retrying,1);
+  assert.ok(status.nextRetry > Date.now());
   assert.equal(rows[0].version, created.successful[0].version);
   assert.ok(!rows[0].data.date);
   const review = await request('/api/items/' + changed.key + '/citation?prepared=1');

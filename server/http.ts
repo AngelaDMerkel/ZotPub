@@ -352,6 +352,9 @@ const server = createServer(async (req, res) => {
       if (!result) throw new RequestError(501, 'This Web API operation is unavailable in this release.');
       return await sendWebResponse(res, result, method);
     }
+    if (path === '/api/metadata-review/status' && method === 'GET') {
+      return json(res,200,library.metadataReview.status());
+    }
     if (path === '/api/changes' && method === 'GET') {
       events.add(res);
       return;
