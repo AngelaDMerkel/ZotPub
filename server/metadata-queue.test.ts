@@ -421,6 +421,59 @@ test('a temporary failure on one source does not hide a current sibling or retai
   assert.equal(queue.status().retrying,1);
 });
 
+test('an expired source cannot hide a refreshed sibling or authorize an old selection',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({key,itemType:'journalArticle',title});
+  const old = 'FIRST222', fresh = 'OTHER222';
+  for (const id of [old,fresh]) {
+    await write({key:id,parentItem:key,itemType:'attachment',linkMode:'imported_url',
+      url:'https://doi.org/10.5555/'+id,filename:id+'.html',contentType:'text/html'});
+    writeFileSync(join(dir,'files',id),snapshot(''));
+    db.prepare("INSERT INTO attachments VALUES(?,?,?,'text/html',?)").run(id,key,id+'.html','files/'+id);
+  }
+  const start = Date.now(), version = webVersion(db);
+  t.mock.timers.enable({apis:['Date'],now:start});
+  const offline = new Set<string>();
+  const open = ()=>metadataQueue(db,dir,()=>{},{interval:period,evidence:metadataEvidence({db,dataDir:dir},{
+    lookup:async DOI=>{
+      const id = DOI.split('/')[1].toUpperCase();
+      return offline.has(id) ? {kind:'transient'} :
+        {kind:'match',record:{...article,DOI,volume:id===old ? '3' : '4'}};
+    },
+  })});
+  let queue = open();
+  t.after(()=>queue.close());
+  const sources = ()=>queue.openFields(key).sources.map(row=>row.key).sort();
+  await queue.run();
+  assert.deepEqual(sources(),[old,fresh]);
+  offline.add(old);
+  t.mock.timers.setTime(start+2*day-15000);
+  await queue.run();
+  assert.deepEqual(sources(),[old,fresh]);
+  await queue.close();
+  queue = open();
+  const selected = queue.openFields(key,old);
+  const healthy = queue.openFields(key,fresh);
+  assert.ok(queue.status().nextRetry! > start+2*day);
+  t.mock.timers.setTime(start+2*day);
+  await queue.run();
+  assert.deepEqual([...queue.ready()],[key]);
+  assert.deepEqual(sources(),[fresh]);
+  assert.equal(queue.openFields(key).fields.volume,'4');
+  assert.throws(()=>queue.openFields(key,old),{status:409});
+  const approve = (id:string,token:string)=>applyPDFCitation({db,dataDir:dir} as LibraryRuntime,id,token,['volume'],{},true);
+  assert.throws(()=>approve(old,selected.token),{status:409});
+  assert.equal(webVersion(db),version);
+  // The next outage cannot reset the earlier deadline or invalidate an
+  // unchanged selection from the source that was just reverified.
+  offline.add(fresh);
+  t.mock.timers.setTime(start+2*day+60000);
+  await queue.run();
+  assert.deepEqual(sources(),[fresh]);
+  approve(fresh,healthy.token);
+  assert.equal(currentIndex(db).items.get(key)!.data.volume,'4');
+});
+
 test('an overlay-only standalone attachment can be reviewed beside a reference',needsParser,async t=>{
   const {db,dir,write}=fixture(t);
   await write({key,...article});

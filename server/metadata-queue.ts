@@ -17,7 +17,10 @@ import { currentIndex, reviewTransaction } from './catalog.ts';
 import { changedItemKeys, webVersion } from './web-versions.ts';
 
 type Index = ReturnType<typeof currentIndex>;
-type Proposal = {parent:PreparedParentReview} | {fields:PreparedFieldReview[]};
+// The row expires with its last usable source. Only older results retained
+// during an outage need an earlier deadline. Existing rows have none.
+type StoredField = PreparedFieldReview & {expires?:number};
+type Proposal = {parent:PreparedParentReview} | {fields:StoredField[]};
 type Options = {
   interval?:number;
   translate?:typeof translatedRecord;
@@ -36,6 +39,26 @@ const parserVersion = createHash('sha256')
 
 function receiptSignature(signature:string, retry:number) {
   return retry === waitForChange ? signature + '/' + parserVersion : signature;
+}
+
+function retainFields(previous:StoredField[], previousExpiry:number, fresh:PreparedFieldReview[],
+  sources:string[], failed:Set<string>, now:number) {
+  const byKey = new Map<string,StoredField>(fresh.map(field=>[field.key,field]));
+  let until = fresh.length ? now + maxAge : 0;
+  for (const field of previous) {
+    const expires = field.expires ?? previousExpiry;
+    if (!failed.has(field.key) || expires <= now) continue;
+    byKey.set(field.key,{...field,expires});
+    until = Math.max(until,expires);
+  }
+  const fields:StoredField[] = [];
+  for (const key of sources) {
+    const field = byKey.get(key);
+    if (!field) continue;
+    const {expires,...review} = field;
+    fields.push(expires === until ? review : field);
+  }
+  return {proposal:fields.length ? {fields} : undefined,until};
 }
 
 // The cache is per catalog. It contains only proposals, never reusable write
@@ -143,40 +166,45 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     deferred.set(key,0);
     throw new RequestError(409,'The metadata suggestions changed. Reopen Metadata Review.');
   }
-  function proposal(key:string) {
+  function proposal(key:string, source?:string|null) {
     if (!active()) throw new RequestError(403,'Metadata review is unavailable for this library.');
     verifyLibraryMount(db,dataDir);
     const job = target(currentIndex(db),key), row = saved.get(key);
-    if (!row?.proposal || Number(row.expires) <= Date.now() || !job || row.signature !== job.signature || busy(job)) stale(key);
-    const payload = String(row.proposal);
-    return {entry:JSON.parse(payload) as Proposal, digest:createHash('sha256').update(payload).digest('hex')};
+    const now = Date.now();
+    if (!row?.proposal || Number(row.expires) <= now || !job || row.signature !== job.signature || busy(job)) stale(key);
+    const entry = JSON.parse(String(row.proposal)) as Proposal;
+    if ('parent' in entry) return {parent:entry.parent,digest:createHash('sha256').update(String(row.proposal)).digest('hex')};
+    const fields = entry.fields.flatMap(({expires,...field})=>expires !== undefined && expires <= now ? [] : [field]);
+    const review = source ? fields.find(field=>field.key === source) : fields[0];
+    if (!review || review.parent !== key) stale(key);
+    // Bind approval to the selected source. A sibling's expiry or refresh
+    // cannot change the values displayed for this selection.
+    return {review,fields,digest:createHash('sha256').update(JSON.stringify(review)).digest('hex')};
   }
   // Even an already-open token is invalidated by expiry or an authoritative
   // no-match. A failed refresh that retained the proposal keeps it usable.
-  function validate(key:string, digest:string) {
-    if (proposal(key).digest !== digest) stale(key);
+  function validate(key:string, digest:string, source?:string) {
+    if (proposal(key,source).digest !== digest) stale(key);
   }
   function openFields(key:string, source:string|null=null) {
-    const {entry,digest} = proposal(key);
-    if (!('fields' in entry)) stale(key);
-    const review = source ? entry.fields.find(field=>field.key === source) : entry.fields[0];
-    if (!review || review.parent !== key) stale(key);
+    const {fields,review,digest} = proposal(key,source);
+    if (!review) stale(key);
     const index = currentIndex(db);
-    const sources = entry.fields.map(({key:id})=>{
+    const sources = fields.map(({key:id})=>{
       const data = index.items.get(id)!.data;
       return {key:id, name:id === key ? 'Reference lookup' : data.filename || data.title || id};
     });
-    return {...openFieldReview(library,review,()=>validate(key,digest)),sources};
+    return {...openFieldReview(library,review,()=>validate(key,digest,review.key)),sources};
   }
   function openParents(keys:unknown) {
     if (!Array.isArray(keys) || !keys.length || keys.some(key=>typeof key !== 'string') || new Set(keys).size !== keys.length)
       throw new RequestError(400,'Select distinct attachment keys.');
     const receipts = new Map<string,string>();
     const parents = keys.map(key=>{
-      const {entry,digest} = proposal(key);
-      if (!('parent' in entry) || entry.parent.key !== key) stale(key);
+      const {parent,digest} = proposal(key);
+      if (!parent || parent.key !== key) stale(key);
       receipts.set(key,digest);
-      return entry.parent;
+      return parent;
     });
     return openParentReview(library,parents,()=>{ for (const [key,digest] of receipts) validate(key,digest); });
   }
@@ -361,13 +389,8 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
             proposal = previous;
             until = Number(prior.expires);
           } else {
-            const retained = previous.fields.filter(field=>failed.has(field.key));
-            if (retained.length) {
-              const fields = result && 'fields' in result ? result.fields : [];
-              const byKey = new Map([...fields,...retained].map(field=>[field.key,field]));
-              proposal = {fields:job.sources.flatMap(key=>byKey.get(key) ?? [])};
-              until = Number(prior.expires);
-            }
+            const fresh = result && 'fields' in result ? result.fields : [];
+            ({proposal,until} = retainFields(previous.fields,Number(prior.expires),fresh,job.sources,failed,now));
           }
         }
         const payload = proposal ? JSON.stringify(proposal) : null;
