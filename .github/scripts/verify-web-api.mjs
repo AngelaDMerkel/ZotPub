@@ -94,4 +94,12 @@ for (const key of [book.key, note.key, pdf.key, link.key, annotation.key]) {
 }
 const currentCollection = await request('GET', path('collections', collection.key));
 await request('DELETE', path('collections', collection.key), undefined, 204, ifVersion(currentCollection.version));
+const batch = await create('items', { itemType: 'book', title: 'Batch version check' });
+const batchPath = '/items?itemKey=' + batch.key + ',0aB1cDeF,tZ37uYyQ,8ECE13BC';
+// ZotPub requires a version on nonempty batches. Upstream currently tolerates omission.
+if (!process.env.WEB_API_LIBRARY_URL) await request('DELETE', batchPath, undefined, 428);
+await request('DELETE', batchPath, undefined, 412, ifVersion(batch.version - 1));
+await request('GET', item(batch.key));
+await request('DELETE', batchPath, undefined, 204, ifVersion(batch.version));
+await request('GET', item(batch.key), undefined, 404);
 console.log('Web API create, child parentage, edit versions, and cascading delete passed.');

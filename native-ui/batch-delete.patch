@@ -1,0 +1,16 @@
+--- a/src/js/actions/items-write.js
++++ b/src/js/actions/items-write.js
+@@ -346,4 +346,5 @@
+ 				const response = await api(config.apiKey, config.apiConfig)
+ 					.library(libraryKey)
++					.version(state.libraries[libraryKey].sync.version)
+ 					.items()
+ 					.delete(itemKeys);
+--- a/src/js/actions/collections.js
++++ b/src/js/actions/collections.js
+@@ -418,4 +418,5 @@
+ 				let response = await api(config.apiKey, config.apiConfig)
+ 					.library(libraryKey)
++					.version(getState().libraries[libraryKey].sync.version)
+ 					.collections()
+ 					.delete(collectionKeys);

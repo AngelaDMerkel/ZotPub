@@ -332,14 +332,20 @@ export async function webWrite(
               Boolean,
             );
           if (!keys.length || keys.length > 50) reject(400, 'Specify 1–50 object keys');
-          if (!key) condition(expected, base);
-          const selected = new Set(keys);
-          for (const id of selected) {
-            const entity = webEntity(db, kind, keyString(id));
-            if (!entity) reject(404, 'Object not found');
+          if (!key) condition(expected, base, true);
+          const selected = new Set<string>();
+          for (const id of keys) {
+            // Batch retries may include retired or unrecognized keys. Resolve
+            // against the catalog so legacy keys remain independently editable.
+            const entity = webEntity(db, kind, id);
+            if (!entity) {
+              if (key) reject(404, 'Object not found');
+              continue;
+            }
             if (key) condition(expected, Number(entity.version), true);
+            selected.add(keyString(id));
           }
-          if (kind === 'items') removeItems(db, selected, dataDir);
+          if (kind === 'items' && selected.size) removeItems(db, selected, dataDir);
           else for (const id of selected) removeObject(db, kind, id, dataDir);
           result = response(db, 204);
         } else {

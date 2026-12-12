@@ -22,7 +22,7 @@ git submodule update --init --depth 1 --jobs 4
 git submodule update --init --recursive --depth 1 --jobs 4 modules/web-common
 git apply "$tools_dir/nas-web-library.patch" "$tools_dir/directory-import.patch" "$tools_dir/pdf-naming.patch" "$tools_dir/item-merge.patch" "$tools_dir/duplicates-filter.patch"
 git apply "$tools_dir/cloud-sync.patch"
-git apply "$tools_dir/item-actions.patch" "$tools_dir/tag-deletion.patch"
+git apply "$tools_dir/item-actions.patch" "$tools_dir/tag-deletion.patch" "$tools_dir/batch-delete.patch"
 git apply "$tools_dir/item-list-shortcuts.patch"
 git apply "$tools_dir/duplicate-selection.patch"
 git apply "$tools_dir/pdf-citation.patch"

@@ -38,13 +38,24 @@ test('Web Library writes, stale edits, batch memberships, trash and out-of-band 
     assert.equal(repeated.failed[2].code, 400);
     assert.equal(repeated.successful[0].data.title, 'First');
     assert.equal(repeated.successful[3].data.parentItem, 'BATCHA23');
-    assert.equal((await send('DELETE', 'items?itemKey=BATCHA23,BATCHB23', undefined, webVersion(db))).status, 204);
+    const batch = 'items?itemKey=BATCHA23,BATCHB23,0aB1cDeF,tZ37uYyQ,8ECE13BC';
+    const batchVersion = webVersion(db);
+    assert.equal((await send('DELETE', batch)).status, 428);
+    assert.equal((await send('DELETE', batch, undefined, batchVersion-1)).status, 412);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM items").get()!.n, 2);
+    assert.equal((await send('DELETE', batch, undefined, batchVersion)).status, 204);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM items").get()!.n, 0);
+    assert.equal((await send('DELETE', 'items/BATCHA23', undefined, webVersion(db))).status, 404);
     const beforeEmpty = webVersion(db);
     assert.equal((await send('DELETE', 'items?itemKey=')).status, 204);
     assert.equal((await send('DELETE', 'items')).status, 400);
     assert.equal(webVersion(db), beforeEmpty);
     const col = await (await send('POST', 'collections', [{ name: 'Inbox' }])).json();
     const collection = col.success['0'];
+    const removeCollection = 'collections?collectionKey=' + collection;
+    assert.equal((await send('DELETE', removeCollection)).status, 428);
+    assert.equal((await send('DELETE', removeCollection, undefined, webVersion(db)-1)).status, 412);
+    assert.equal(db.prepare('SELECT id FROM collections').get()!.id, collection);
     assert.equal(col.successful['0'].data.name, 'Inbox');
     const post = await send(
       'POST',
