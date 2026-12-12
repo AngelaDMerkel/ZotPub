@@ -13,7 +13,9 @@ const worker = fileURLToPath(new URL('../scripts/export_zotero.py', import.meta.
 const prefix = '.zotpub-desktop-export-';
 const lifetime = 15 * 60_000;
 
-export async function createDesktopExports(root: string, endpoint = '/api/desktop-exports') {
+export async function createDesktopExports(root: string, groupID?: number) {
+  const endpoint = (groupID ? '/groups/' + groupID : '') + '/api/desktop-exports';
+  const filename = groupID ? 'Zotero Desktop - Group ' + groupID + '.zip' : 'Zotero Desktop.zip';
   const ready = new Map<string, { directory: string; timer: NodeJS.Timeout; readers: number; claimed: boolean; retired: boolean }>();
   let closing = false;
   let preparing: AbortController | undefined;
@@ -65,7 +67,7 @@ export async function createDesktopExports(root: string, endpoint = '/api/deskto
           ready.set(id, { directory, timer, readers: 0, claimed: false, retired: false });
           directory = undefined;
           res.writeHead(201, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ url: endpoint + '/' + id, missing }));
+          res.end(JSON.stringify({ url: endpoint + '/' + id, missing, filename }));
         } catch (err) {
           if (controller.signal.aborted) {
             if (res.destroyed) return;
@@ -90,7 +92,7 @@ export async function createDesktopExports(root: string, endpoint = '/api/deskto
         const file = await open(join(job.directory, 'archive.zip'), 'r');
         try {
           res.setHeader('Content-Type', 'application/zip');
-          res.setHeader('Content-Disposition', 'attachment; filename="Zotero Desktop.zip"');
+          res.setHeader('Content-Disposition', 'attachment; filename="' + filename + '"');
           const size = (await file.stat()).size;
           res.setHeader('Content-Length', size);
           if (req.method === 'HEAD') return res.end();

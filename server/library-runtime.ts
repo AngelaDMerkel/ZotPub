@@ -39,7 +39,7 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
     await naming.flush();
   };
   await flush();
-  const exports = await createDesktopExports(root,config?.groupID ? '/groups/' + config.groupID + '/api/desktop-exports' : undefined);
+  const exports = await createDesktopExports(root,config?.groupID);
   const revisions = fileRevisions(db, root);
   const events = changeFeed(db, () => revisions.refresh());
   const pdfLinks = linkedPDFs(db,root,flush,canMerge,authorizePDF);

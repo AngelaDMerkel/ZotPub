@@ -3,7 +3,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import { Button, FocusTrap, Icon } from 'web-common/components';
 import Modal from '../ui/modal';
 import { toggleNavbar } from '../../actions';
-import { request } from '../nas-http.js';
+import { libraryURL, request } from '../nas-http.js';
 
 export function TransferLauncher({ action, onKeyDown }) {
   const exporting = action === 'export';
@@ -30,6 +30,9 @@ export default function DesktopExport() {
   const dispatch = useDispatch();
   const small = useSelector(s => s.device.isTouchOrSmall);
   const [open, setOpen] = useState(false);
+  const [libraryKey, setLibraryKey] = useState(null);
+  const library = useSelector(s => s.config.libraries.find(l => l.key === libraryKey));
+  const groupID = /^g([1-9]\d*)$/.exec(libraryKey)?.[1];
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const pending = useRef(null);
@@ -38,7 +41,12 @@ export default function DesktopExport() {
   useEffect(() => {
     function route() {
       const active = location.hash === '#nas-export';
-      if (active) dispatch(toggleNavbar(false));
+      if (active) {
+        // Pin the same scope used by the route when the dialog opens.
+        const group = /^\/groups\/([1-9]\d*)(?:\/|$)/.exec(location.pathname);
+        setLibraryKey(group ? 'g' + group[1] : location.pathname.startsWith('/groups/') ? null : 'u1');
+        dispatch(toggleNavbar(false));
+      }
       else pending.current?.abort();
       setOpen(active);
       setMessage('');
@@ -62,17 +70,19 @@ export default function DesktopExport() {
   }, []);
 
   async function download() {
-    if (pending.current) return;
+    if (pending.current || !library) return;
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);
     setMessage('Preparing your download…');
     try {
-      const result = await request('/api/desktop-exports', 'POST', controller.signal);
+      const endpoint = '/api/desktop-exports';
+      const result = await request(endpoint, 'POST', controller.signal, undefined, undefined, libraryKey);
       if (controller.signal.aborted) return;
+      if (!result.url?.startsWith(libraryURL(endpoint, libraryKey) + '/')) throw new Error('The export library changed.');
       const link = document.createElement('a');
       link.href = result.url;
-      link.download = 'Zotero Desktop.zip';
+      link.download = result.filename || (groupID ? 'Zotero Desktop - Group ' + groupID + '.zip' : 'Zotero Desktop.zip');
       document.body.append(link);
       link.click();
       link.remove();
@@ -98,19 +108,19 @@ export default function DesktopExport() {
             <div className='modal-header-left'><Button className='btn-link' onClick={close}>Cancel</Button></div>
             <div className='modal-header-center'>{heading}</div>
             <div className='modal-header-right'><Button className='btn-link' aria-label='Download ZIP'
-              disabled={busy} onClick={download}>Download</Button></div>
+              disabled={busy || !library} onClick={download}>Download</Button></div>
           </> : <>
             {heading}
             <Button icon className='close' aria-label='Close dialog' onClick={close}><Icon type='16/close' width='16' height='16' /></Button>
           </>}
         </div>
         <div className='modal-body' ref={body} tabIndex={-1}>
-          <p>Download a copy of My Library to open in Zotero Desktop.</p>
+          <p>Download a copy of <strong>{groupID ? `${library?.name || 'Group'} (group ${groupID})` : 'My Library'}</strong> to open in Zotero Desktop.</p>
           <p>The ZIP contains <code>zotero.sqlite</code> and a <code>storage/</code> folder with your documents. Collections, notes, and annotations are included.</p>
           {message && <p role='status'>{message}</p>}
         </div>
         {!small && <div className='modal-footer justify-content-end'>
-          <Button className='btn-lg btn-secondary' disabled={busy} onClick={download}>Download ZIP</Button>
+          <Button className='btn-lg btn-secondary' disabled={busy || !library} onClick={download}>Download ZIP</Button>
         </div>}
       </FocusTrap>
     </Modal>
