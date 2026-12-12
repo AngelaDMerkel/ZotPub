@@ -9,6 +9,8 @@ import { linkedPDFs } from './linked-pdfs.ts';
 import { recoverConnectorCaptures } from './connector.ts';
 import { automaticMerges } from './automatic-merge.ts';
 import { automaticCitations } from './automatic-citations.ts';
+import { cachedTranslator } from './automatic-metadata.ts';
+import { metadataQueue } from './metadata-queue.ts';
 import { createDesktopExports } from './desktop-export.ts';
 import { attachmentSync, recoverSyncParts } from './zotero-files.ts';
 import { createZoteroSync } from './zotero-sync.ts';
@@ -42,14 +44,16 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
   const events = changeFeed(db, () => revisions.refresh());
   const pdfLinks = linkedPDFs(db,root,flush,canMerge,authorizePDF);
   const merge = automaticMerges(db,root,flush,3000,canMerge,authorizePDF);
-  const citations = automaticCitations(db,root,flush,canMerge,authorizePDF,{pendingLink:pdfLinks.awaitingPublicAttempt});
+  const translate = cachedTranslator();
+  const citations = automaticCitations(db,root,flush,canMerge,authorizePDF,{pendingLink:pdfLinks.awaitingPublicAttempt,translate});
+  const metadataReview = metadataQueue(db,root,events.reviewChanged,{canReview:canMerge,authorize:authorizePDF,translate});
   const sync = createZoteroSync(db,root,config,{...options, files:attachmentSync(db,root),afterWrite:flush});
-  return { db,dataDir:root,naming,events,revisions,pdfLinks,citations,desktopExports:exports,zoteroSync:sync,
+  return { db,dataDir:root,naming,events,revisions,pdfLinks,citations,metadataReview,desktopExports:exports,zoteroSync:sync,
     async close() {
       stopped = true;
       clearTimeout(timer);
       events.close();
-      await Promise.all([revisions.close(), exports.close(), merge.close(), citations.close(), pdfLinks.close(), sync?.close(),recovery]);
+      await Promise.all([revisions.close(), exports.close(), merge.close(), citations.close(), metadataReview.close(), pdfLinks.close(), sync?.close(),recovery]);
     },
   };
 }

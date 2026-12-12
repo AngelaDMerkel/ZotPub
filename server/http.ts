@@ -267,6 +267,7 @@ const server = createServer(async (req, res) => {
     }
     if (method === 'POST' && parentPreview) {
       const body = await readJsonObject(req,1048576);
+      if (body.prepared === true) return json(res,200,library.metadataReview.openParents(body.keys));
       const client = new AbortController();
       res.once('close', () => client.abort());
       return json(res,200,await previewParentCitation(library,body.keys,client.signal));
@@ -280,6 +281,8 @@ const server = createServer(async (req, res) => {
     }
     if (citationPDF) {
       if (method === 'GET') {
+        if (citationPDF[2] === 'citation' && url.searchParams.get('prepared') === '1')
+          return json(res,200,library.metadataReview.openFields(citationPDF[1],url.searchParams.get('source')));
         const client = new AbortController();
         res.once('close', () => client.abort());
         res.setHeader('Cache-Control','no-store');
@@ -335,7 +338,7 @@ const server = createServer(async (req, res) => {
       res.once('close', () => client.abort());
       const apiReq = await toWebRequest(req, normalized, limit, client.signal);
       let result;
-      if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir);
+      if (method === 'GET' || method === 'HEAD') result = await webRead(apiReq, db, dataDir, library.metadataReview);
       else {
         const registration = await webUpload(apiReq, db, dataDir, async () => {
           retryFileCleanup(db, dataDir);

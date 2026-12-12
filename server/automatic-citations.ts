@@ -62,7 +62,7 @@ function candidates(index:Index, metadata:boolean, downloads:boolean) {
   return [...parents,...pdfs.filter(job=>!withFile.has(job.token)),...fields];
 }
 
-type Options = Discovery & {interval?:number; pendingLink?:(key:string)=>boolean};
+type Options = Discovery & {interval?:number; pendingLink?:(key:string)=>boolean; translate?:ReturnType<typeof cachedTranslator>};
 export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>Promise<void>,
   canWrite=()=>true, authorize=async()=>true, options:Options={}) {
   const {interval=5000,pendingLink} = options;
@@ -78,7 +78,7 @@ export function automaticCitations(db:DatabaseSync, dataDir:string, finish:()=>P
   const save = db.prepare('INSERT OR REPLACE INTO nas_citation_attempts VALUES(?,?,?,?,?)');
   const protectedItem = db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?');
   const identity = db.prepare('SELECT localUserKey FROM zotpub_catalog_identity WHERE id=1').get()!.localUserKey;
-  const translate = cachedTranslator();
+  const translate = options.translate ?? cachedTranslator();
   const controller = new AbortController(), {signal} = controller;
   let revision = -1, next = 0, running:Promise<void>|undefined;
 

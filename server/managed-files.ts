@@ -5,6 +5,11 @@ import { RequestError, RetryMergeError, transaction } from './library.ts';
 
 const activeUploads = readFileSync(new URL('./active-file-uploads.sql', import.meta.url), 'utf8');
 
+export function pendingFileItems(db:DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='web_uploads'").get()) return [];
+  return db.prepare(activeUploads).all().map(row=>String(row.item));
+}
+
 export function hasPendingFileWrites(db: DatabaseSync, ids: string[]) {
   if (!ids.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='web_uploads'").get()) return false;
   return !!db.prepare(`SELECT 1 FROM (${activeUploads}) WHERE item IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids));

@@ -12,7 +12,8 @@ export function isStoredSnapshot(data: Data) {
     (/^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(data.contentType) || /\.x?html?$/i.test(data.filename));
 }
 
-// Listing uses catalog values. File reads and remote requests begin when the user opens a review.
+// A missing field can trigger automatic enrichment. Only completed proposals
+// from the separate review queue qualify for the Metadata Review list.
 export function needsMetadata(data: Data) {
   if (data.deleted || data.parentItem) return false;
   if (data.itemType === 'attachment') return isStoredPDF(data);
