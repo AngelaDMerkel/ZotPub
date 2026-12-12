@@ -49,6 +49,4 @@ with tarfile.open(archive) as tar:
 catalog.sort(key=lambda row: row['title'].casefold())
 encoded = json.dumps(catalog, ensure_ascii=False, separators=(',', ':'))
 (dest / 'styles.json').write_text(encoded, encoding='utf-8')
-(checkout / 'data').mkdir(exist_ok=True)
-(checkout / 'data/styles.json').write_text(encoded, encoding='utf-8')
 print('Prepared',len(catalog),'local citation styles')

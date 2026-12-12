@@ -5,8 +5,11 @@
 !server/
 !server/**
 server/*.test.ts
+# Keep the runtime worker allowlist here, including nested exclusions.
 !scripts/
+scripts/**
 !scripts/attachment_recovery.py
+!scripts/catalog_schema.py
 !scripts/pdf_bundle.py
 !scripts/desktop_data.py
 !scripts/sync_snapshot.py
