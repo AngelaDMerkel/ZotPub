@@ -58,19 +58,30 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
       const [keep] = claims;
       const row = remote.items.get(keep)!;
       const localKeeper = local.get(keep);
+      const opposing = opposedFiles.get(old) === keep;
       if (link) {
         if (row.data.itemType !== 'attachment' || row.data.linkMode !== 'linked_url' || !source.url || source.url !== row.data.url ||
             localKeeper && (localKeeper.linkMode !== 'linked_url' || localKeeper.url !== source.url)) continue;
       } else if (!isStoredAttachment(row.data)) continue;
-      if (!activeItem(remote.items, keep) || row.data.contentType !== source.contentType ||
-          localKeeper?.deleted || held.has(keep)) continue;
+      if (!activeItem(remote.items, keep) || row.data.contentType !== source.contentType || held.has(keep)) continue;
       const uploadIds = [keys.local('items', old), keys.local('items', keep)];
+      if (localKeeper?.deleted) {
+        // Opposite merges now leave both keys in the catalog. Only restore a
+        // counterpart retired in the same local write as its reciprocal claim.
+        // Separate manual Trash operations and later edits must remain held.
+        const base = bases.get('items/' + keep);
+        const version = index.items.get(uploadIds[0])?.version;
+        if (!opposing || !base?.local || base.local.deleted || !base.remote || base.remote.deleted ||
+            localKeeper.parentItem !== source.parentItem ||
+            !version || version !== index.items.get(uploadIds[1])?.version ||
+            Object.keys(changes(base.local, localKeeper)).some(field => !['deleted','parentItem'].includes(field)) ||
+            (!link && !db.prepare('SELECT 1 FROM nas_trashed_duplicates WHERE item=?').get(uploadIds[1]))) continue;
+      }
       if (hasPendingFileWrites(db, uploadIds)) {
         holdFile(old, 'Waiting for the Web Library upload on a merged attachment');
         continue;
       }
       const target = project('items', row.data);
-      const opposing = opposedFiles.has(old);
       const parent = survivors.get(source.parentItem) || source.parentItem;
       if (parent !== target.parentItem || held.has(source.parentItem) || held.has(parent)) continue;
       const changed = prior?.local ? Object.keys(changes(prior.local, source)) : Object.keys(source);
@@ -93,6 +104,7 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
       } else {
         const from = fileEdition(old);
         const to = fileEdition(keep), hash = row.data.md5;
+        if (localKeeper?.deleted && (!from || !to)) continue;
         const agreed = from?.receipt?.md5 || sourceHashes.get(old + '/' + keep);
         if (!agreed || hash !== agreed || from && !from.current() || to && (!to.current() || to.receipt?.md5 !== hash)) continue;
         // Plain PDF/EPUB annotations address the primary document. For other
@@ -121,7 +133,9 @@ export function planMergeAttachments(db: DatabaseSync, dir: string, keys: SyncKe
         awaitingKeeper.set(old, { key:keep, expected:{} });
       } else if (check) awaitingKeeper.set(old, check);
       survivors.set(old, keep);
-      proofs.set(old, () => !hasPendingFileWrites(db, uploadIds) && verifyEdition());
+      const proof = () => !hasPendingFileWrites(db, uploadIds) && verifyEdition();
+      proofs.set(old, proof);
+      if (localKeeper?.deleted) proofs.set(keep, proof);
     }
   }
   const recordedTitle = db.prepare(`SELECT coalesce(f.data->>'$.title',i.data->>'$.title') AS title

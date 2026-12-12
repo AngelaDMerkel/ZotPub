@@ -170,7 +170,7 @@ test('incoming source merges rewrite owned note and related-item links and rejec
   assert.equal(f.cloud.items.size, 3);
 });
 
-test('opposing source and PDF merges keep one readable attachment at the online keys', async t => {
+async function opposingMerges(t: TestContext, purge = false) {
   const { first, second } = await libraries(t);
   await second.write({ key:note, ...highlight, parentItem:pdf });
   // The online peer chose B and its PDF; the other peer chose A and its PDF.
@@ -178,16 +178,67 @@ test('opposing source and PDF merges keep one readable attachment at the online 
     key, version:webEntity(first.db,'items',key)!.version,
   }))}, first.dir);
   await mergeCaptures(second);
-  await synced(first);
-  await synced(second);
-  await second.restart();
-  await synced(second);
-  const active = [...first.cloud.items.values()].filter(r => !r.data.deleted);
-  assert.deepEqual(active.map(r => r.key).sort(), [old,note,donor].sort());
-  assert.equal(item(second, note).parentItem, donor);
-  assert.equal(item(second, donor).parentItem, old);
-  assert.deepEqual(readFileSync(path(second,donor)), bytes);
-});
+  for (const [peer,key] of [[first,pdf],[second,donor]] as const) {
+    assert.equal(item(peer, key).deleted, 1);
+    assert.deepEqual(readFileSync(path(peer,key)), bytes);
+    if (purge) {
+      // Reproduce the missing physical rows left by older ZotPub releases.
+      const result = await webWrite(new Request('http://nas/users/1/items/' + key, {method:'DELETE',
+        headers:{'If-Unmodified-Since-Version':String(item(peer,key).version)}}), peer.db, peer.dir);
+      assert.equal(result?.status, 204);
+      assert.equal(webEntity(peer.db,'items',key), null);
+      assert.equal(peer.db.prepare('SELECT 1 FROM attachments WHERE id=?').get(key), undefined);
+    }
+  }
+  return {first,second};
+}
+
+for (const purge of [false, true]) {
+  test('opposing PDF merges keep the online keys after ' + (purge ? 'explicit removal' : 'moving copies to Trash'), async t => {
+    const {first,second} = await opposingMerges(t,purge);
+    await synced(first);
+    await synced(second);
+    await second.restart();
+    await synced(second);
+    const active = [...first.cloud.items.values()].filter(r => !r.data.deleted);
+    assert.deepEqual(active.map(r => r.key).sort(), [old,note,donor].sort());
+    assert.equal(item(second, note).parentItem, donor);
+    assert.equal(item(second, note).annotationText, highlight.annotationText);
+    assert.equal(item(second, donor).parentItem, old);
+    assert.deepEqual(readFileSync(path(second,donor)), bytes);
+    if (!purge) {
+      assert.equal(item(second,pdf).deleted, 1);
+      assert.deepEqual(readFileSync(path(second,pdf)), bytes);
+      assert.equal(first.cloud.items.get(pdf)!.data.deleted, 1);
+    }
+  });
+}
+
+for (const change of ['file', 'metadata', 'explicit trash', 'missing receipt']) {
+  test('opposing merges hold an unverified trashed attachment after ' + change, async t => {
+    const {first,second} = await opposingMerges(t);
+    const edited = Buffer.from('independent NAS copy');
+    if (change === 'file') writeFileSync(path(second,donor), edited);
+    if (change === 'metadata') await second.write({key:donor, title:'Separate edition'});
+    if (change === 'explicit trash') {
+      await second.write({key:donor, deleted:0});
+      await second.write({key:donor, deleted:1});
+    }
+    if (change === 'missing receipt') second.db.prepare('DELETE FROM nas_trashed_duplicates WHERE item=?').run(donor);
+    await synced(first);
+    for (const restart of [false,true]) {
+      if (restart) await second.restart();
+      const result = await second.run();
+      assert.equal(result.phase, 'Review needed', result.detail);
+      assert.equal(item(second,donor).deleted, 1);
+      assert.equal(item(second,note).parentItem,pdf);
+      assert.equal(item(second,pdf).parentItem,keep);
+      assert.deepEqual(readFileSync(path(second,donor)), change === 'file' ? edited : bytes);
+      assert.deepEqual(first.cloud.files.get(donor),bytes);
+      if (change === 'metadata') assert.equal(item(second,donor).title,'Separate edition');
+    }
+  });
+}
 
 test('a metadata-only peer holds an offline highlight when the replacement PDF has different bytes', async t => {
   const { first, second } = await libraries(t, false);
@@ -512,7 +563,7 @@ test('a Desktop replay waits for an authorized Web Library upload and keeps the 
   assert.deepEqual(nas.cloud.files.get(pdf),replacement);
 });
 
-test('a peer redirects an offline note to the surviving linked URL', async t => {
+async function linkedPeers(t: TestContext) {
   const first = fixture(t), second = fixture(t, false, 86400000, first.cloud);
   const link = { itemType:'attachment', linkMode:'linked_url', title:'PubMed entry', url:'https://example.org/entry' };
   for (const [parentItem, key, year] of [[keep,pdf,'2020'],[old,donor,'2021']]) {
@@ -523,9 +574,16 @@ test('a peer redirects an offline note to the surviving linked URL', async t => 
   second.svc.enable(true);
   await second.svc.settle();
   await synced(second);
+  return { first, second, link };
+}
+
+test('a peer redirects an offline note to the surviving linked URL', async t => {
+  const { first, second, link } = await linkedPeers(t);
   const select = 'zotero://select/library/items/';
   await second.write({key:note, itemType:'note', parentItem:keep, note:select+donor});
   await mergeCaptures(first);
+  assert.equal(item(first,donor).deleted, 1);
+  assert.equal(item(first,donor).url, link.url);
   await synced(first);
   await synced(second);
   await second.restart();
@@ -533,4 +591,27 @@ test('a peer redirects an offline note to the surviving linked URL', async t => 
   assert.equal(item(second,note).note,select+pdf);
   assert.equal(first.cloud.items.get(note)!.data.note,select+pdf);
   assert.equal(item(second,donor).deleted,1);
+});
+
+test('reciprocal URL merges retain the online link and redirect the offline note after restart', async t => {
+  const {first, second, link} = await linkedPeers(t);
+  const select = 'zotero://select/library/items/';
+  await second.write({key:note, itemType:'note', parentItem:old, note:select+donor});
+  await mergeCaptures(first);
+  await mergeItems(second.db, {items:[old,keep].map(key => ({
+    key, version:webEntity(second.db,'items',key)!.version,
+  }))}, second.dir);
+  assert.equal(item(second,pdf).deleted,1);
+  await synced(first);
+  await synced(second);
+  await second.restart();
+  await synced(second);
+  assert.ok(!item(second,pdf).deleted);
+  assert.equal(item(second,pdf).url, link.url);
+  assert.equal(item(second,donor).deleted,1);
+  assert.equal(item(second,donor).url, link.url);
+  assert.equal(item(second,note).parentItem,keep);
+  assert.equal(item(second,note).note,select+pdf);
+  assert.equal(first.cloud.items.get(note)!.data.note,select+pdf);
+  assert.equal(first.cloud.storageCalls,0);
 });
