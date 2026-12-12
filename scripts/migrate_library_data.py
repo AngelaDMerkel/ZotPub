@@ -9,8 +9,10 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 
+from desktop_data import safe_name
 from export_zotero import rename_new
 from pdf_bundle import receipt_identity
 from pdf_naming import has_table
@@ -75,7 +77,7 @@ def verify_registered_groups(db, root):
                 raise ValueError(f'Registered group {group} has a different account identity. Check the source library.')
 
 
-def catalog_counts(root, expected_group=None):
+def catalog_counts(root, expected_group, scope, files, missing):
     with contextlib.closing(read_catalog(root)) as db:
         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',) or db.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('The SQLite catalog failed its integrity check.')
@@ -92,6 +94,17 @@ def catalog_counts(root, expected_group=None):
                   for table in ('items', 'attachments', 'collections', 'memberships')}
         if counts['attachments'] and not (root / 'files').is_dir():
             raise ValueError(f'The managed files directory is missing at {root}. Check the mount or restore it before migration.')
+        # Include retained legacy packages as well as individually editable
+        # companions. A file with the same path in another scope is unrelated.
+        for table in ('attachments', 'zotero_pdf_members', 'zotero_pdf_bundles'):
+            if not has_table(db, table):
+                continue
+            for key, relative in db.execute(f'SELECT id,path FROM {table} ORDER BY id,path'):
+                if not isinstance(relative, str) or not relative.startswith('files/'):
+                    raise ValueError(f'Invalid registered path for {key} in {scope}: {relative!r}')
+                path = scope / safe_name(relative)
+                if path not in files:
+                    missing.append(f'{key}: {path}')
         return counts
 
 
@@ -104,13 +117,23 @@ def catalog_scopes(files):
     return catalogs
 
 
-def check_backup(source):
+def verify_catalogs(root, files, *, allow_missing=False):
+    missing = []
+    counts = {scope: catalog_counts(root / scope, group, scope, files, missing)
+              for scope, group in catalog_scopes(files).items()}
+    if missing and not allow_missing:
+        raise ValueError('Missing registered files. Restore these files before migration or a complete backup:\n' +
+                         '\n'.join(missing))
+    return counts, missing
+
+
+def check_backup(source, *, allow_missing=False):
     """Check a stopped library before making a file-copy backup on another filesystem."""
     root = Path(source).resolve(strict=True)
     files, directories = inventory(root)
+    catalogs, missing = verify_catalogs(root, files, allow_missing=allow_missing)
     pending = []
-    for scope, group in catalog_scopes(files).items():
-        catalog_counts(root / scope, group)
+    for scope in catalogs:
         with contextlib.closing(read_catalog(root / scope)) as db:
             for table, column, condition in (
                 ('pdf_naming_moves', 'source', '1'), ('pdf_naming_cleanup', 'path', '1'),
@@ -132,6 +155,7 @@ def check_backup(source):
     if pending:
         raise ValueError('Pending file work prevents a portable backup: ' + ', '.join(pending[:8]) +
                          '. Resume or resolve these operations on the original library, stop it, and check again.')
+    return missing
 
 
 def migrate(source, destination):
@@ -144,8 +168,7 @@ def migrate(source, destination):
     if not (source / 'library.sqlite').is_file() or (source / 'library.sqlite').is_symlink():
         raise ValueError('The source must contain a regular ZotPub library.sqlite file.')
     files, directories = inventory(source)
-    catalogs = catalog_scopes(files)
-    expected = {path: catalog_counts(source / path, group) for path, group in catalogs.items()}
+    expected, _ = verify_catalogs(source, files)
     with tempfile.TemporaryDirectory(prefix='.zotpub-migration-', dir=parent) as temp:
         target = Path(temp) / 'verified'
         target.mkdir(mode=0o700)
@@ -164,9 +187,9 @@ def migrate(source, destination):
                 with dst.open('rb') as copied:
                     os.fsync(copied.fileno())
                 originals[stamp[:2]] = dst
-        for scope in catalogs:
+        for scope in expected:
             rebase_file_receipts(target, scope, source, files)
-        copied_counts = {path: catalog_counts(target / path, group) for path, group in catalogs.items()}
+        copied_counts, _ = verify_catalogs(target, inventory(target)[0])
         if copied_counts != expected or inventory(source) != (files, directories):
             raise ValueError('The source changed or catalog counts differ. Stop the library before migrating.')
         for directory in [*(target / entry for entry in reversed(directories)), target]:
@@ -264,14 +287,21 @@ if __name__ == '__main__':
     parser.add_argument('source')
     parser.add_argument('destination', nargs='?')
     parser.add_argument('--check-backup', action='store_true', help='inspect a stopped library before a portable file-copy backup')
+    parser.add_argument('--allow-missing', action='store_true',
+                        help='with --check-backup only, report missing files and permit a partial backup')
     args = parser.parse_args()
     try:
         if args.check_backup:
             if args.destination:
                 parser.error('--check-backup takes only the stopped source directory')
-            check_backup(args.source)
-            print('Stopped library is ready for a file-copy backup.')
+            missing = check_backup(args.source, allow_missing=args.allow_missing)
+            if missing:
+                print('Partial backup only. Missing registered files:', *missing, sep='\n', file=sys.stderr)
+            else:
+                print('Stopped library is ready for a file-copy backup.')
             raise SystemExit(0)
+        if args.allow_missing:
+            parser.error('--allow-missing requires --check-backup')
         if not args.destination:
             parser.error('a new destination directory is required for migration')
         counts, total = migrate(args.source, args.destination)

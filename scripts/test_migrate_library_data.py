@@ -2,11 +2,14 @@ import contextlib
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from migrate_library_data import migrate, checksum
+from migrate_library_data import check_backup, migrate, checksum
+import pdf_bundle
 from desktop_test_fixture import TARGET
 
 
@@ -73,6 +76,53 @@ class MigrationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'managed files directory is missing'):
             migrate(self.old, self.new)
         self.assertFalse(self.new.exists())
+
+    def test_missing_primary_requires_explicit_partial_backup_and_never_migrates(self):
+        with contextlib.closing(sqlite3.connect(self.old / 'library.sqlite')) as db, db:
+            db.execute("INSERT INTO attachments VALUES('FILE2222','SAMPLE01','absent.pdf','application/pdf','files/absent.pdf')")
+        for check in (lambda: check_backup(self.old), lambda: migrate(self.old, self.new)):
+            with self.assertRaisesRegex(ValueError, 'FILE2222: files/absent.pdf'):
+                check()
+        tool = [sys.executable, '-B', str(Path(__file__).with_name('migrate_library_data.py'))]
+        partial = subprocess.run(tool + ['--check-backup', '--allow-missing', str(self.old)],
+                                 text=True, capture_output=True, check=True)
+        self.assertIn('Partial backup only', partial.stderr)
+        self.assertIn('FILE2222: files/absent.pdf', partial.stderr)
+        self.assertNotIn('ready', partial.stdout)
+        denied = subprocess.run(tool + ['--allow-missing', str(self.old), str(self.new)], capture_output=True)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertFalse(self.new.exists())
+
+    def test_group_companions_and_legacy_bundles_require_files_in_their_own_scope(self):
+        self.register_group()
+        group = self.old / 'groups/71'
+        (group / 'files').mkdir(parents=True)
+        (group / 'files/primary.html').write_bytes(b'page')
+        with contextlib.closing(sqlite3.connect(group / 'library.sqlite')) as db, db:
+            db.executescript(TARGET)
+            pdf_bundle.initialize(db)
+            db.executescript("""
+                CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO zotpub_library_scope VALUES(71,'Example group');
+                INSERT INTO items(id,data,updated) VALUES('PARENT01','{}','2026-01-01');
+                INSERT INTO attachments VALUES('FILE3333','PARENT01','primary.html','text/html','files/primary.html');
+                INSERT INTO zotero_pdf_working VALUES('FILE3333','primary.html','','','');
+                INSERT INTO zotero_pdf_members VALUES('FILE3333','paper.pdf','files/paper.pdf','');
+                INSERT INTO attachments VALUES('FILE4444','PARENT01','old.pdf','application/pdf','files/old.pdf');
+                INSERT INTO zotero_pdf_bundles VALUES('FILE4444','old.pdf','files/old.zip','','');
+            """)
+        (group / 'files/old.pdf').write_bytes(b'old')
+        self.assertEqual(check_backup(self.old, allow_missing=True),
+                         ['FILE3333: groups/71/files/paper.pdf', 'FILE4444: groups/71/files/old.zip'])
+        with self.assertRaisesRegex(ValueError, 'FILE3333: groups/71/files/paper.pdf'):
+            migrate(self.old, self.new)
+        self.assertFalse(self.new.exists())
+        (group / 'files/paper.pdf').write_bytes(b'group bytes')
+        (group / 'files/old.zip').write_bytes(b'legacy bundle')
+        self.assertEqual(check_backup(self.old), [])
+        migrate(self.old, self.new)
+        self.assertEqual((self.new / 'groups/71/files/paper.pdf').read_bytes(), b'group bytes')
+        self.assertEqual((self.new / 'groups/71/files/old.zip').read_bytes(), b'legacy bundle')
 
     def test_changed_source_never_publishes_partial_migration(self):
         def change_after_copy(path):
