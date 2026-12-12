@@ -8,7 +8,8 @@ import { cleanDeletedFiles } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { connector } from './connector.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
-import { mergeItems } from './item-merge.ts';
+import { consolidateAttachments, mergeItems } from './item-merge.ts';
+import { automaticMerges } from './automatic-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
 import { webEntity, webRead } from './web-read.ts';
 import { webWrite } from './web-write.ts';
@@ -25,6 +26,65 @@ function fixture(t: test.TestContext) {
   const selection = (...keys: string[]) => keys.map(key => ({ key, version: objectVersion(db, 'items', key) }));
   return { dir, db, add, item, selection };
 }
+
+test('file-only automation verifies bytes, preserves child keys and keeps unrelated editions separate', async t => {
+  const {db,dir,add,item} = fixture(t);
+  for (const id of ['A','B']) add(id,{itemType:'journalArticle',title:'A paper'});
+  for (const [id,parent,contents] of [['F1','A','abc'],['F2','A','abc'],['F3','A','def'],['F4','B','abc'],['F5','A','abc']]) {
+    writeFileSync(join(dir,'files',id),contents);
+    db.prepare("INSERT INTO attachments VALUES(?,?,?,'application/pdf',?)").run(id,parent,id+'.pdf','files/'+id);
+  }
+  db.exec(`INSERT INTO web_file_data VALUES('F2','{"note":"a note"}'),('F5','{"rights":"different"}');
+    INSERT INTO web_settings VALUES('nasTrashDuplicateFiles','true',1)`);
+  add('MARK',{itemType:'annotation',parentItem:'F2',annotationText:'keep'});
+  const worker = automaticMerges(db,dir,async()=>{cleanDeletedFiles(db,dir);},10);
+  try {
+    for (let i=0;i<100 && !item('F2').deleted;i++) await new Promise(r=>setTimeout(r,10));
+    assert.equal(item('F2').deleted,1);
+    assert.equal(item('MARK').parentItem,'F1');
+    assert.equal(item('F1').note,'a note');
+    assert.match(JSON.stringify(item('F1').relations),/F2/);
+    assert.deepEqual(readdirSync(join(dir,'files')).sort(),['F1','F2','F3','F4','F5']);
+    assert.equal(readFileSync(join(dir,'files','F2'),'utf8'),'abc');
+    assert.deepEqual((await (await webRead(new Request('http://test/users/1/items/trash'),db,dir))!.json()).map(r=>r.key),['F2']);
+    const edit=async(method:string,deleted?:number)=>webWrite(new Request('http://test/users/1/items/F2',{
+      method,headers:{'Content-Type':'application/json','If-Unmodified-Since-Version':String(objectVersion(db,'items','F2'))},
+      body:deleted===undefined?undefined:JSON.stringify({deleted})}),db,dir);
+    assert.equal((await edit('PATCH',0))?.status,204);
+    assert.equal(await consolidateAttachments(db,dir,'A',async()=>true),false);
+    assert.equal(item('F2').deleted,0);
+    assert.equal((await edit('PATCH',1))?.status,204);
+    assert.equal((await edit('DELETE'))?.status,204);
+    cleanDeletedFiles(db,dir);
+    assert.equal(item('MARK').parentItem,'F1');
+    assert.deepEqual(readdirSync(join(dir,'files')).sort(),['F1','F3','F4','F5']);
+    assert.equal(readFileSync(join(dir,'files','F1'),'utf8'),'abc');
+    assert.equal(item('F4').parentItem,'B');
+    assert.ok(!item('B').deleted);
+  } finally { await worker.close(); }
+});
+
+test('duplicate file cleanup rechecks authorization, setting, uploads, conflict copies and file changes', async t => {
+  const {db,dir,add} = fixture(t);
+  add('A',{itemType:'book',title:'Book'});
+  for (const id of ['F1','F2']) {
+    writeFileSync(join(dir,'files',id),'abc');
+    db.prepare("INSERT INTO attachments VALUES(?,'A','a.pdf','application/pdf',?)").run(id,'files/'+id);
+  }
+  const run=(authorize=async()=>true)=>consolidateAttachments(db,dir,'A',authorize);
+  assert.equal(await run(),false);
+  db.exec("INSERT INTO web_settings VALUES('nasTrashDuplicateFiles','true',1)");
+  assert.equal(await run(async()=>false),false);
+  assert.equal(await run(async()=>{ db.exec("UPDATE web_settings SET data='false'"); return true; }),false);
+  db.exec(`UPDATE web_settings SET data='true'; CREATE TABLE web_uploads(item,phase,expires);
+    INSERT INTO web_uploads VALUES('F1','pending',unixepoch()+300)`);
+  await assert.rejects(run(),/replacement/);
+  db.exec("DELETE FROM web_uploads; INSERT INTO zotero_sync_preserved_items VALUES('F2')");
+  assert.equal(await run(),false);
+  db.exec('DELETE FROM zotero_sync_preserved_items');
+  await assert.rejects(run(async()=>{ writeFileSync(join(dir,'files','F2'),'def'); return true; }),/changed/);
+  assert.equal(db.prepare('SELECT count(*) n FROM attachments').get()!.n,2);
+});
 
 test('merge retains selected fields, collections, related links and independently editable children', async t => {
   const { db, dir, add, item, selection } = fixture(t);
@@ -1142,7 +1202,7 @@ test('automatic worker merges exact captures and retains distinct DOI representa
   const reviewKeys = async () => (await (await webRead(new Request('http://test/users/1/items/top?searchKey=nas-duplicates&format=keys'),db,dir))!.text()).split('\n').sort();
   const preview = await previewDuplicates(db,dir);
   assert.deepEqual(preview.eligible.map(p=>p.items[0].key).sort(), ['blogA','ihlA','journalA','readerA']);
-  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1),('nasTrashDuplicateFiles','true',2)");
   const worker = automaticMerges(db, dir, async () => {}, 10);
   try {
     const deadline = Date.now()+3000;
@@ -1156,7 +1216,10 @@ test('automatic worker merges exact captures and retains distinct DOI representa
     assert.equal(item('blogFile'+suffix).parentItem, 'blogA');
     assert.equal(readFileSync(join(dir,'files','snapshot'+suffix),'utf8'),'Snapshot '+suffix);
   }
-  const files = db.prepare('SELECT id,mime,path FROM attachments WHERE item_id=? ORDER BY id').all('readerA');
+  assert.equal(item('readerHTMLB').deleted,1);
+  assert.equal(item('readerHTMLB').parentItem,'readerA');
+  assert.equal(readFileSync(join(dir,'files','readerHTMLB'),'utf8'),'Snapshot');
+  const files = db.prepare('SELECT id,mime,path FROM attachments WHERE item_id=? ORDER BY id').all('readerA').filter(f=>!item(String(f.id)).deleted);
   assert.deepEqual(files.map(f=>[f.id, f.mime, readFileSync(join(dir,String(f.path)),'utf8')]), [
     ['readerHTMLA','text/html','Snapshot'],
     ['readerPDFA','application/pdf','PDF A'],

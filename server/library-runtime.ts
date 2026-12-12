@@ -40,7 +40,7 @@ export async function libraryRuntime(db: DatabaseSync, root: string, config: Syn
   const revisions = fileRevisions(db, root);
   const events = changeFeed(db, () => revisions.refresh());
   const pdfLinks = linkedPDFs(db,root,flush,canMerge,authorizePDF);
-  const merge = automaticMerges(db,root,flush,3000,canMerge);
+  const merge = automaticMerges(db,root,flush,3000,canMerge,authorizePDF);
   const sync = createZoteroSync(db,root,config,{...options, files:attachmentSync(db,root),afterWrite:flush});
   return { db,dataDir:root,naming,events,revisions,pdfLinks,desktopExports:exports,zoteroSync:sync,
     async close() {

@@ -319,7 +319,7 @@ for (const identical of [true, false]) {
       }
       f.onResponse(isAuthorization, async () => {
         f.db.prepare(
-          "INSERT INTO web_settings(key,data,version) VALUES('nasAutomaticallyMergeDuplicates','true',1)",
+          "INSERT INTO web_settings(key,data,version) VALUES('nasAutomaticallyMergeDuplicates','true',1),('nasTrashDuplicateFiles','true',2)",
         ).run();
         const worker = automaticMerges(f.db, f.dir, async () => {}, 10);
         try {
@@ -340,7 +340,11 @@ for (const identical of [true, false]) {
       assert.equal(f.cloud.items.get(annotation)!.data.parentItem, pdf);
       assert.equal(f.cloud.items.get(noteB)!.data.parentItem, identical ? pdf : fileB);
       if (!identical) assert.deepEqual(f.cloud.files.get(fileB), Buffer.from('separate edition'));
-      assert.equal(f.db.prepare('SELECT count(*) n FROM attachments').get()!.n, active.length);
+      if (identical) {
+        assert.equal(webEntity(f.db,'items',fileB)!.data.deleted,1);
+        assert.equal(f.cloud.items.get(fileB)!.data.deleted,1);
+      }
+      assert.equal(f.db.prepare('SELECT count(*) n FROM attachments').get()!.n, 2);
       assert.equal(f.cloud.bodyUploads, active.length);
     },
   );

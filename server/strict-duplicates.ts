@@ -212,11 +212,15 @@ export function linkedAttachmentGroups(db: DatabaseSync, parents: string[]) {
   return duplicates;
 }
 
-export function compatibleAttachmentGroups<T extends { id: string }>(db: DatabaseSync, groups: T[][], requireEqual: boolean): T[][] {
+export function compatibleAttachmentGroups<T extends { id: string }>(db: DatabaseSync, groups: T[][], requireEqual: boolean,
+  ignorePDFBasename = false): T[][] {
   if (!groups.length) return [];
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const originalName = has.get('pdf_naming_originals') ? '(SELECT name FROM pdf_naming_originals WHERE id=a.id)' : 'NULL';
   const stored = db.prepare(`SELECT name, mime, coalesce(${originalName},name) AS original FROM attachments a WHERE id=?`);
+  // An active, previously trashed key was deliberately restored. A durable
+  // receipt protects it even after restart, reparenting or a later record merge.
+  const restored = db.prepare('SELECT 1 FROM nas_trashed_duplicates WHERE item=?');
   const snapshot = has.get('zotero_zip_formats') ? db.prepare('SELECT primaryPath,contentType FROM zotero_zip_formats WHERE id=?') : null;
   const result: T[][] = [];
   for (const group of groups) {
@@ -225,6 +229,7 @@ export function compatibleAttachmentGroups<T extends { id: string }>(db: Databas
     const formats = new Set<string>();
     const comparable: Data[] = [];
     for (const [index, copy] of copies.entries()) {
+      if (requireEqual && restored.get(copy.key)) continue;
       if (copy.data.accessDate === 'CURRENT_TIMESTAMP') continue;
       const { name, mime, original } = stored.get(copy.key)!;
       const fields = { ...copy.data };
@@ -233,7 +238,11 @@ export function compatibleAttachmentGroups<T extends { id: string }>(db: Databas
       if (fields.filename === name) fields.filename = original;
       if (mime === 'application/pdf' && (fields.title === name || fields.title === original)) fields.title = 'PDF';
       comparable.push(fields);
-      const format = JSON.stringify([mime, original, snapshot?.get(copy.key)]);
+      // A repeated PDF download often has a different basename. Keep custom
+      // titles and descriptive fields significant, even for identical bytes.
+      const repeatedPDF = ignorePDFBasename && mime === 'application/pdf' && fields.filename === original;
+      if (repeatedPDF) delete fields.filename;
+      const format = JSON.stringify([mime, repeatedPDF ? null : original, snapshot?.get(copy.key)]);
       formats.add(format);
       const signature = JSON.stringify([format, metadataKey(fields)]);
       const partition = partitions.get(signature);

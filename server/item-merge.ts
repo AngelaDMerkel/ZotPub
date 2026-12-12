@@ -2,7 +2,8 @@ import { apiPrefix, localLibrary } from './library-scope.ts';
 import { itemWrite, transferPendingMemberships, writeItemRecord } from './library-writer.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction } from './library.ts';
+import { ensureAttachmentOwner, key as newKey, object, RequestError, transaction, verifyLibraryMount } from './library.ts';
+import { isSource } from './duplicate-matching.ts';
 import { bindPromotedNotes, mergeConnectorItems, rewriteConnectorNote } from './connector.ts';
 import { NoteLinks, redirectRelated } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
@@ -347,7 +348,7 @@ function mergeAttachmentMetadata(db: DatabaseSync, copies: (Source & { hasItem: 
 
 function mergeAttachmentCopies(
   db: DatabaseSync, root: string, files: { id: string; path: string; stamp: string; memberStamps?: ReadonlyMap<string, string> }[],
-  now: string, links: NoteLinks,
+  now: string, links: NoteLinks, trash = false,
 ) {
   const copies = attachmentCopies(db, files, now);
   for (const copy of copies) promoteChildren(db, copy, copies[0].key);
@@ -362,6 +363,18 @@ function mergeAttachmentCopies(
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_uploads'").get()) {
     db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
   }
+  if (trash) {
+    // Keep the original key and registered bytes (including companions). Only
+    // an explicit permanent deletion should issue an unlink receipt. Children
+    // have already moved to the survivor, including promoted legacy notes.
+    for (const copy of copies.slice(1)) {
+      const data = {...copy.data,deleted:1,dateModified:now};
+      writeItemRecord(db,copy.key,data,now,!copy.hasItem);
+      db.prepare('DELETE FROM web_file_data WHERE key=?').run(copy.key);
+      db.prepare('INSERT OR IGNORE INTO nas_trashed_duplicates VALUES(?)').run(copy.key);
+    }
+    return;
+  }
   for (const file of files.slice(1)) {
     queueBundleRemoval(db, root, file.id, file.memberStamps);
     queueFileRemoval(db, root, file.path, file.stamp);
@@ -370,7 +383,45 @@ function mergeAttachmentCopies(
   }
 }
 
-export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' | 'automatic' = 'manual', cache?: FileDigests) {
+export function trashDuplicateFilesEnabled(db: DatabaseSync) {
+  return db.prepare("SELECT data FROM web_settings WHERE key='nasTrashDuplicateFiles'").get()?.data === 'true';
+}
+
+// A single source needs no citation merge, retirement or change of parent.
+// Share the complete-file comparison and history with source merges.
+export async function consolidateAttachments(db: DatabaseSync, root: string, owner: string,
+  authorize: () => Promise<boolean>, cache?: FileDigests, signal?: AbortSignal) {
+  const version = objectVersion(db,'items',owner);
+  const files = await compareStrictFiles(db,root,[owner],signal,cache);
+  if (!files.duplicates.length || !await authorize()) return false;
+  return transaction(db, () => {
+    signal?.throwIfAborted();
+    verifyLibraryMount(db,root);
+    checkMountedImport(root);
+    const parent = db.prepare(`SELECT data FROM items WHERE id=? AND NOT EXISTS
+      (SELECT 1 FROM zotero_sync_preserved_items WHERE key=items.id)`).get(owner);
+    if (!trashDuplicateFilesEnabled(db) || !parent || !isSource(JSON.parse(String(parent.data))) ||
+        version !== objectVersion(db,'items',owner)) return false;
+    checkSourceUploads(db,[owner]);
+    files.verify();
+    const groups = compatibleAttachmentGroups(db,files.duplicates,true,true);
+    if (!groups.length) return false;
+    db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
+    const links = new NoteLinks(db), redirects = new Map<string,string>();
+    const now = new Date().toISOString();
+    for (const copies of groups) {
+      mergeAttachmentCopies(db,root,copies,now,links,true);
+      for (const copy of copies.slice(1)) redirects.set(copy.id,copies[0].id);
+    }
+    redirectLinks(db,redirects,now,links);
+    queueMergedFiles(db,owner);
+    db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
+    return true;
+  });
+}
+
+export async function mergeItems(db: DatabaseSync, input: Record<string, unknown>, dataDir: string, mode: 'manual' | 'strict' | 'automatic' = 'manual', cache?: FileDigests,
+  authorize?: () => Promise<boolean>) {
   ensureWebVersions(db);
   if (mode !== 'manual' && (Object.keys(input).some(field => field !== 'items') ||
       !Array.isArray(input.items) || input.items.length !== 2)) {
@@ -386,13 +437,16 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
   const { data, dates } = combineMetadata(db, sources, object(input.fields ?? {}));
   const compare = mode !== 'manual' ? compareStrictFiles : compareMergeFiles;
   const files = await compare(db, dataDir, sources.map(source => source.key), undefined, cache);
+  if (authorize && !await authorize()) throw new RequestError(403,'The library is no longer writable.');
   return transaction(db, () => {
+    if (mode === 'automatic') verifyLibraryMount(db,dataDir);
     const current = readSources(db, input.items);
     files.verify();
     checkMountedImport(dataDir);
     if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
     if (mode !== 'manual') assertStrictPair(db, current);
-    const duplicates = mode !== 'manual' || input.preserveAttachmentMetadata === true
+    const trash = trashDuplicateFilesEnabled(db);
+    const duplicates = mode === 'automatic' && !trash ? [] : mode !== 'manual' || input.preserveAttachmentMetadata === true
       ? compatibleAttachmentGroups(db, files.duplicates, mode !== 'manual') : files.duplicates;
     const linked = linkedAttachmentGroups(db, sources.map(source => source.key));
     if (mode === 'manual') checkPendingReplacements(db, [...duplicates, ...linked]);
@@ -435,7 +489,7 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     }
     reparentChildren(db, ids, keep.key, now);
     for (const copies of duplicates) {
-      mergeAttachmentCopies(db, dataDir, copies, now, links);
+      mergeAttachmentCopies(db, dataDir, copies, now, links,trash);
       for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
     }
     redirectLinks(db, redirects, now, links);

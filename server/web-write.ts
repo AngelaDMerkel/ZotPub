@@ -177,7 +177,8 @@ function settingsWrite(db: DatabaseSync, key: string, method: string, input: unk
   } else {
     const data = record(input);
     if (!('value' in data)) reject(400, 'Missing setting value');
-    if (['nasDeduplicateImports', 'nasAutomaticallyMergeDuplicates', 'nasDownloadLinkedPDFs'].includes(key) && typeof data.value !== 'boolean') reject(400, 'Expected a boolean setting');
+    if (['nasDeduplicateImports', 'nasAutomaticallyMergeDuplicates', 'nasDownloadLinkedPDFs',
+      'nasTrashDuplicateFiles', 'nasRetrieveMetadata'].includes(key) && typeof data.value !== 'boolean') reject(400, 'Expected a boolean setting');
     db.prepare(
       'INSERT INTO web_settings VALUES(?,?,(SELECT batch FROM web_clock)) ON CONFLICT(key) DO UPDATE SET data=excluded.data,version=excluded.version',
     ).run(key, JSON.stringify(data.value));
