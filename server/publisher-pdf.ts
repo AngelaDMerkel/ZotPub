@@ -56,7 +56,9 @@ export async function matchesPDF(source:Data, bytes:Buffer, signal:AbortSignal) 
   const found=normalizedDOI(evidence.fields.DOI);
   if (doi && found && found!==doi) return false;
   const sameTitle=matchesTitle(title,evidence.fields.title);
-  if (doi && found===doi && (!title || !evidence.fields.title || sameTitle)) return true;
+  // The opening page may cite another paper in prose. Only a structured
+  // identifier can stand on its own when one of the titles is missing.
+  if (doi && found===doi && (sameTitle || (evidence.structuredDOI && (!title || !evidence.fields.title)))) return true;
   const normalized=words(title);
   if (normalized.length<20 || normalized.split(' ').length<4) return false;
   const heading=[evidence.fields.title,...(evidence.headings||[])].some(t=>t && words(t)===normalized);

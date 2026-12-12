@@ -81,6 +81,24 @@ test('download fills an existing reference once, follows naming and respects a l
   assert.equal(calls,1);
 });
 
+test('a DOI mentioned in prose cannot identify a PDF without a matching heading',needsParser,async t=>{
+  const {add,setting,start,index}=await library(t);
+  const unrelated=execFileSync('python3',['-c',`import fitz,sys
+doc=fitz.open()
+page=doc.new_page()
+page.insert_text((20,80),'Our findings build on another paper at doi:'+sys.argv[1],fontsize=10)
+sys.stdout.buffer.write(doc.tobytes())`,DOI]);
+  const url='https://publisher.example/article';
+  await add({key:'ARTICLE1',...source,url});
+  await setting('nasDownloadLinkedPDFs');
+  const worker=start(async()=>({bytes:unrelated,url,filename:'other.pdf'}));
+  await worker.run();
+  assert.equal(index().files.size,0);
+  const [job]=worker.articleJobs();
+  await assert.rejects(worker.acceptArticle(job.key,job.token,unrelated),{status:422});
+  assert.equal(index().files.size,0);
+});
+
 test('rejects unrelated, stale, disabled and unauthorized downloads and remembers failed DOI attempts',needsParser,async t=>{
   const {add,setting,start,index,item}=await library(t);
   await add({key:'ARTICLE1',...source},{key:'ARTICLE2',...source});
