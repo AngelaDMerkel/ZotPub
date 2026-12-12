@@ -322,7 +322,7 @@ async function main() {
     await index.goto(new URL('/publisher', articleURL).href);
     await library.locator('.settings-toggle').filter({visible:true}).first().click();
     const settings = library.getByRole('dialog',{name:'Settings'});
-    await settings.getByText('Download Linked PDFs',{exact:true}).click();
+    await settings.getByText('Automatically Download PDFs',{exact:true}).click();
     await poll(async () => (await rows('/settings')).nasDownloadLinkedPDFs?.value === true,'PDF setting did not persist');
     if (process.env.LINKED_PDF_SCREENSHOT) await settings.screenshot({path:process.env.LINKED_PDF_SCREENSHOT,animations:'disabled'});
     const alarm = await worker.evaluate(() => chrome.alarms.get('nas-linked-pdfs'));
