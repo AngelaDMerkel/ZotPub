@@ -2,6 +2,7 @@ import contextlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 
@@ -13,6 +14,77 @@ from export_zotero import export_library
 
 
 class LibraryFidelityTest(unittest.TestCase):
+    def test_stale_desktop_export_cannot_reverse_item_or_collection_trash(self):
+        for initial in (0, 1):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                nas, a, b = root/'nas', root/'a', root/'b'
+                subprocess.run(['node', '--input-type=module', '-e', """
+                    import {openLibrary,libraryTransaction} from './server/library.ts';
+                    import {writeItemRecord} from './server/library-writer.ts';
+                    const db = openLibrary(process.argv[1]), deleted = Number(process.argv[2]);
+                    const dateAdded = '2026-01-20T00:00:00Z';
+                    libraryTransaction(db, () => {
+                        writeItemRecord(db,'PAPER222',{itemType:'book',title:'Test',deleted,dateAdded},dateAdded,true);
+                        writeItemRecord(db,'NATE2222',{itemType:'note',parentItem:'PAPER222',note:'Child',dateAdded},dateAdded,true);
+                        db.exec("INSERT INTO library_collection_write VALUES('local-shelf','Shelf',NULL,1)");
+                        db.prepare("INSERT INTO web_collection_data VALUES('local-shelf',?)").run(JSON.stringify({deleted}));
+                    });
+                    db.close();
+                """, str(nas), str(initial)], cwd=Path(__file__).resolve().parents[1], check=True)
+                for profile in (a, b):
+                    export_library(nas, profile)
+
+                def replay(source):
+                    manifest = {'files': [dict(path=f.relative_to(source).as_posix(), size=f.stat().st_size)
+                                          for f in source.rglob('*') if f.is_file()]}
+                    scan = execute('scan', source, nas, manifest)
+                    manifest['duplicateReview'] = {d['key']: dict(target=d['target'], fields=list(d['fields']))
+                                                   for d in scan['duplicates']}
+                    report = execute('import', source, nas, manifest)
+                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+                        state, version = db.execute("SELECT coalesce(data->>'$.deleted',0),version FROM items WHERE id='PAPER222'").fetchone()
+                        self.assertEqual(db.execute("SELECT data->>'$.parentItem' FROM items WHERE id='NATE2222'").fetchone(), ('PAPER222',))
+                        shelf = db.execute("SELECT coalesce(data->>'$.deleted',0) FROM web_collection_data WHERE key='local-shelf'").fetchone()[0]
+                        versions = db.execute("SELECT kind,key,version FROM web_versions ORDER BY kind,key").fetchall()
+                    return (state,shelf,version,versions), report
+
+                self.assertEqual(replay(a)[0][:2], (initial,initial))
+                with contextlib.closing(sqlite3.connect(a/'zotero.sqlite')) as db, db:
+                    if initial:
+                        db.execute('DELETE FROM deletedItems')
+                        db.execute('DELETE FROM deletedCollections')
+                    else:
+                        db.execute("INSERT INTO deletedItems(itemID) SELECT itemID FROM items WHERE key='PAPER222'")
+                        db.execute("INSERT INTO deletedCollections(collectionID) SELECT collectionID FROM collections")
+                changed, _ = replay(a)
+                self.assertEqual(changed[:2], (1-initial,1-initial))
+                for _ in range(2):
+                    after, report = replay(b)
+                    self.assertEqual(after, changed)
+                    self.assertEqual({r['kind'] for r in report['records'] if 'NAS Trash state' in r.get('reason','')},
+                                     {'collection','reference'})
+
+    def test_unscoped_trash_receipt_cannot_authorize_the_first_replay(self):
+        f = fixtures.DirectoryImport()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.use_local_profile()
+        f.manifest['allowMissing'] = True
+        f.run_job('import')
+        with f.dst:
+            f.dst.executescript("""DROP TABLE zotero_directory_trash_agreements;
+                CREATE TABLE zotero_directory_trash(kind TEXT,id TEXT,deleted INTEGER,PRIMARY KEY(kind,id));
+                INSERT INTO zotero_directory_trash VALUES('item','PAPER001',0),('collection','COLLECT1',0);""")
+        with contextlib.closing(sqlite3.connect(f.input)) as db, db:
+            db.execute('INSERT INTO deletedItems(itemID) VALUES(1)')
+            db.execute('INSERT INTO deletedCollections(collectionID) VALUES(1)')
+        for _ in range(2):
+            f.run_job('import')
+            self.assertIsNone(f.dst.execute("SELECT data->>'$.deleted' FROM items WHERE id='PAPER001'").fetchone()[0])
+            self.assertIsNone(f.dst.execute("SELECT data FROM web_collection_data WHERE key='COLLECT1'").fetchone())
+            self.assertEqual(f.dst.execute("SELECT count(*) FROM zotero_directory_trash WHERE deleted=0").fetchone()[0], 2)
+
     def test_stale_export_and_unrelated_anonymous_snapshot_preserve_current_edition(self):
         for anonymous in (False, True):
             with self.subTest(anonymous=anonymous), tempfile.TemporaryDirectory() as tmp:

@@ -614,22 +614,30 @@ def imported_collections(dst, collections, owned, report, scope):
     return available, managed, created
 
 
-def restore_trash(src, dst, records, collections, created_collections, inserted, held, aliases, matches, library):
+def restore_trash(src, dst, records, collections, created_collections, inserted, held, aliases, matches, library, scope):
     """Sync only explicit Trash flags, leaving descendants attached to their original parent."""
-    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_trash(
-        kind TEXT NOT NULL,id TEXT NOT NULL,deleted INTEGER NOT NULL,PRIMARY KEY(kind,id))""")
+    # Legacy zotero_directory_trash has no source identity. Leave it intact and
+    # establish each profile's baseline only when its value agrees with the NAS.
+    dst.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_trash_agreements(
+        scope TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,deleted INTEGER NOT NULL,
+        PRIMARY KEY(scope,kind,id))""")
     dst.execute("""CREATE TABLE IF NOT EXISTS web_collection_data(
         key TEXT PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,data TEXT NOT NULL CHECK(json_valid(data)))""")
     deleted_collections = set()
     if pdf_naming.has_table(src, 'deletedCollections'):
         deleted_collections = {key for key, in src.execute("""SELECT c.key FROM collections c
             JOIN deletedCollections USING(collectionID) WHERE c.libraryID=?""", (library,))}
+    preserved = set()
     def apply(kind, key, incoming, local, fresh, write):
-        previous = dst.execute('SELECT deleted FROM zotero_directory_trash WHERE kind=? AND id=?', (kind,key)).fetchone()
-        if incoming != local and (fresh or (previous is not None and bool(previous[0]) == local)):
+        if incoming != local:
+            previous = dst.execute("""SELECT deleted FROM zotero_directory_trash_agreements
+                WHERE scope=? AND kind=? AND id=?""", (scope,kind,key)).fetchone()
+            if not fresh and previous != (int(local),):
+                preserved.add((kind, key))
+                return
             write()
-        dst.execute("""INSERT INTO zotero_directory_trash VALUES(?,?,?) ON CONFLICT(kind,id)
-            DO UPDATE SET deleted=excluded.deleted WHERE deleted!=excluded.deleted""", (kind,key,int(incoming)))
+        dst.execute("""INSERT INTO zotero_directory_trash_agreements VALUES(?,?,?,?) ON CONFLICT(scope,kind,id)
+            DO UPDATE SET deleted=excluded.deleted WHERE deleted!=excluded.deleted""", (scope,kind,key,int(incoming)))
 
     for key, row in records.items():
         if key in held or key in aliases or key in matches and matches[key].get('target') != key:
@@ -646,12 +654,12 @@ def restore_trash(src, dst, records, collections, created_collections, inserted,
                 current.pop('deleted', None)
             dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key,json.dumps(current)))
         apply('item',key,incoming,bool(current.get('deleted')),key in inserted,write_item)
-    for key in collections:
+    for source_key, key in collections.items():
         if not dst.execute('SELECT 1 FROM collections WHERE id=?', (key,)).fetchone():
             continue
         stored = dst.execute('SELECT data FROM web_collection_data WHERE key=?', (key,)).fetchone()
         current = json.loads(stored[0]) if stored else {}
-        incoming = key in deleted_collections
+        incoming = source_key in deleted_collections
         def write_collection():
             if incoming:
                 current['deleted'] = 1
@@ -659,7 +667,8 @@ def restore_trash(src, dst, records, collections, created_collections, inserted,
                 current.pop('deleted', None)
             dst.execute("""INSERT INTO web_collection_data VALUES(?,?) ON CONFLICT(key)
                 DO UPDATE SET data=excluded.data""", (key,json.dumps(current)))
-        apply('collection',key,incoming,bool(current.get('deleted')),key in created_collections,write_collection)
+        apply('collection',key,incoming,bool(current.get('deleted')),source_key in created_collections,write_collection)
+    return preserved
 
 
 def import_native_fields(src, dst, library, records, managed_collections, collection_targets, skipped_collections, owners, redirects, matches, held, aliases, enrich, history, item_keys):
@@ -1594,7 +1603,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         records, collections, attachments, report = plan(src, source_bytes, manifest.get('resolutions', {}), library,
                                                         f'g{group}.' if group else '', contested)
         source_owners = duplicates.desktop_owners(src)
-        scope = collection_scope(group, source_owners, source, manifest)
+        profile = collection_scope(None, source_owners, source, manifest)
+        scope = collection_scope(group, source_owners, source, manifest) if group else profile
         # Profile recognition controls key translation, never replacement authority.
         # Each export has a distinct local key. Anonymous catalogs use their exact hash.
         exported = known_export(dst, source_owners)
@@ -1733,7 +1743,13 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     dst, data, attachments, records, owned, preserved_deletes, created, report, rename_pdfs, matches, held, file_aliases, data_by_key, enrich, redirects, owners,
                     partial(duplicates.stored_note_targets, src, dst, library, owners)
                 )
-                restore_trash(src, dst, records, managed_collections, created_collections, inserted, held, file_aliases, matches, library)
+                # An exported collection can carry a reserved Desktop key for
+                # a custom NAS ID. Matching another folder by name is insufficient.
+                exported_collections = key_reservations(dst, scope, 'collections')[0] if exported else {}
+                trash_collections = {key: target for key, target in available_collections.items()
+                                     if key in managed_collections or exported_collections.get(key) == target}
+                preserved_trash = restore_trash(src, dst, records, trash_collections, created_collections,
+                    inserted, held, file_aliases, matches, library, profile)
                 import_native_fields(src, dst, library, records, managed_collections, available_collections, collections.keys() - available_collections.keys(),
                                      owners, redirects, matches, held, file_aliases, enrich, history, item_keys)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
@@ -1743,6 +1759,15 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                      and (key not in attachments or key in inserted or attachments[key].get('verifiedFile')
                           or key not in paths and key in available)))
                 complete_inventory(report, records, attachments, inserted, held, preserved_deletes, file_aliases)
+                if preserved_trash:
+                    for row in report['records']:
+                        kind = 'collection' if row['kind'] == 'collection' else 'item'
+                        key = row.get('targetKey', row.get('key')) if kind == 'collection' else row.get('key')
+                        if (kind, key) in preserved_trash:
+                            if row['status'] == 'already present':
+                                row['status'] = 'preserved'
+                            row['reason'] = (row.get('reason') or '') + ' Kept the NAS Trash state for this source.'
+                            row['reason'] = row['reason'].strip()
                 for spec in available.values():
                     if spec.get('replaceFile') and any(
                         pdf_bundle.current_stamp(data, path) != stamp for path, stamp in spec['workingStamps'].items()
