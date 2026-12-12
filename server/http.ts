@@ -320,7 +320,10 @@ const server = createServer(async (req, res) => {
         const items = /^\/(?:users\/1|groups\/\d+)\/items\/([^/]+)(?:\/file(?:\/|$)|\/?$)/.exec(normalized.pathname);
         const single = items && !['top','trash'].includes(items[1]) ? items[1] : undefined;
         if (single || /^\/(?:users\/1|groups\/\d+)\/(?:items|collections|deleted)(?:\/|$)/.test(normalized.pathname)) {
-          await library.revisions.refresh(single);
+          const immediate = normalized.searchParams.has('since') || normalized.searchParams.get('format') === 'versions'
+            || normalized.searchParams.has('itemKey') || req.headers['if-modified-since-version'] !== undefined
+            || req.headers['if-none-match'] !== undefined;
+          await library.revisions.refresh(single, immediate);
         }
       }
       if (read && download) {

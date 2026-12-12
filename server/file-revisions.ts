@@ -4,7 +4,7 @@ import { transaction, verifyLibraryMount } from './library.ts';
 import { currentStamp, existingManagedFile } from './managed-files.ts';
 import { bundleFiles, inspectBundle, measureWorkingFile, MissingCompanionError, pdfBundle } from './pdf-bundle.ts';
 import { measureArchivedFile, storedArchive } from './web-upload.ts';
-import { ensureWebVersions, objectVersion, setWebFileHash } from './web-versions.ts';
+import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
 /** Observe edits to the working files independently of the last cloud or Desktop agreement. */
 export function fileRevisions(db: DatabaseSync, root: string) {
@@ -21,6 +21,7 @@ export function fileRevisions(db: DatabaseSync, root: string) {
   const registered = db.prepare('SELECT path FROM attachments WHERE id=?');
   const cancel = new AbortController();
   let sweep: Promise<void> | undefined;
+  let scannedVersion = -1, validUntil = 0;
   async function scan(key?: string) {
     verifyLibraryMount(db, root);
     const rows = key ? one.all(key) : all.all();
@@ -89,9 +90,22 @@ export function fileRevisions(db: DatabaseSync, root: string) {
     }
   }
   return {
-    refresh(key?: string) {
+    async refresh(key?: string, immediate = false) {
       if (key !== undefined) return scan(key);
-      sweep ??= scan().finally(() => { sweep = undefined; });
+      if (sweep) return sweep;
+      // A single library view loads several lists in sequence. Reuse only a
+      // completed sweep of the same catalog revision, never a failed check.
+      const version = webVersion(db);
+      if (!immediate && scannedVersion === version && performance.now() < validUntil) {
+        verifyLibraryMount(db, root);
+        return;
+      }
+      validUntil = 0;
+      sweep = scan().then(() => {
+        // A write during the scan may have introduced files outside its snapshot.
+        scannedVersion = version;
+        validUntil = performance.now() + 1000;
+      }).finally(() => { sweep = undefined; });
       return sweep;
     },
     async close() { cancel.abort(); await sweep?.catch(() => {}); },
