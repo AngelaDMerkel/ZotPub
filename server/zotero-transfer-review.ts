@@ -47,7 +47,12 @@ export function estimateTransfers(
       "SELECT * FROM zotero_sync_files WHERE key=? AND md5=? AND mtime IS ? AND version=?",
     )
     : null;
-  for (const key of [...metadata.keys()].sort()) {
+  // Conflict copies will receive their source's bytes after confirmation.
+  // The reservation keys are provisional, so sign these by source identity.
+  const forks = new Map(db.prepare('SELECT source,sibling FROM zotero_sync_attachment_forks').all().map(row =>
+    [keys.cloud('items', String(row.sibling)), String(row.source)]));
+  const proofKey = (key: string) => forks.has(key) ? 'copy/' + forks.get(key) : key;
+  for (const key of [...metadata.keys()].sort((a,b) => proofKey(a).localeCompare(proofKey(b)))) {
     const item = metadata.get(key)!;
     if (
       item.itemType !== 'attachment' ||
@@ -60,7 +65,8 @@ export function estimateTransfers(
       ancestor = metadata.get(ancestor)?.parentItem;
     }
     if (ancestor) continue;
-    const id = keys.local('items', key), file = index.files.get(id), r = remote.items.get(key)?.data;
+    const id = forks.get(key) ?? keys.local('items', key), file = index.files.get(id), r = remote.items.get(key)?.data;
+    if (!file && !r?.md5) continue;
     let stat;
     if (file) {
       try {
@@ -69,7 +75,7 @@ export function estimateTransfers(
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
           // Transfer preparation will report this file individually. A repaired
           // path changes the signature and requires a fresh first-sync estimate.
-          signature.update(JSON.stringify([key, 'inaccessible', r?.md5, r?.mtime]));
+          signature.update(JSON.stringify([proofKey(key), 'inaccessible', r?.md5, r?.mtime]));
           continue;
         }
       }
@@ -86,7 +92,7 @@ export function estimateTransfers(
         stamp += '/unavailable';
       }
     }
-    signature.update(JSON.stringify([key, stamp, r?.md5, r?.mtime]));
+    signature.update(JSON.stringify([proofKey(key), stamp, r?.md5, r?.mtime]));
     if (!stat) {
       if (r?.md5) downloads++;
       continue;

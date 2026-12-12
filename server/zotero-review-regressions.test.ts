@@ -456,8 +456,56 @@ test('the first comparison distinguishes a matched record, a previous merge, and
   assert.equal(review.previousMerges, 1);
   assert.equal(review.duplicateReferences, 1);
   assert.equal(review.duplicateFiles, 1);
+  assert.equal(review.conflicts, 0);
   assert.equal(review.files, null);
   assert.deepEqual(f.cloud.writes, []);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.writes.length, review.uploads);
+  assert.ok(f.cloud.writes.includes(a) && f.cloud.writes.includes(d));
+});
+
+test('first sync previews the upload that preserves a conflicting NAS edit without committing the copy', async t => {
+  const f = fixture(t);
+  await f.write({ key:a, itemType:'book', title:'NAS edition' });
+  f.cloud.save(a, { ...state(f,a), title:'Online edition' });
+  f.svc.enable(true);
+  await f.svc.settle();
+  const review = f.svc.status.comparison!;
+  assert.equal(review.uploads, 1);
+  assert.equal(review.downloads, 1);
+  assert.equal(review.counterparts, 1);
+  assert.equal(review.conflicts, 0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM items').get()!.n, 1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM zotero_sync_conflict_copies').get()!.n, 0);
+  assert.deepEqual(f.cloud.writes, []);
+  f.svc.run();
+  await f.svc.settle();
+  assert.equal(f.svc.status.comparison!.token, review.token);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.writes.length, review.uploads);
+  assert.equal(f.cloud.items.get(f.cloud.writes[0])!.data.title, 'NAS edition');
+  assert.equal(state(f,a).title, 'Online edition');
+});
+
+test('first-sync attachment copies estimate both outgoing files and confirm despite provisional keys', async t => {
+  const f = fixture(t,true);
+  await f.write({key:a, itemType:'attachment', linkMode:'imported_file', title:'On disk',
+    filename:'doc.pdf', contentType:'application/pdf'});
+  const bytes = Buffer.from('%PDF-library');
+  writeFileSync(join(f.dir,'files/doc.pdf'), bytes);
+  f.db.prepare("INSERT INTO attachments VALUES(?,?,'doc.pdf','application/pdf','files/doc.pdf')").run(a,a);
+  f.cloud.save(a, {...state(f,a), title:'Online'});
+  f.svc.enable(true);
+  await f.svc.settle();
+  const review = f.svc.status.comparison!;
+  assert.equal(review.counterparts, 1);
+  assert.equal(review.uploads, 1);
+  assert.deepEqual(review.files, {uploads:2, downloads:0, bytes:2 * bytes.length});
+  assert.equal(f.db.prepare('SELECT count(*) n FROM zotero_sync_attachment_forks').get()!.n,0);
+  assert.deepEqual(readdirSync(join(f.dir,'files')),['doc.pdf']);
+  assert.equal((await f.run()).phase, 'Up to date');
+  assert.equal(f.cloud.files.size, 2);
+  for (const file of f.cloud.files.values()) assert.deepEqual(file,bytes);
 });
 
 test('a native date identified from an old import remains comparable after an online edit', async (t) => {

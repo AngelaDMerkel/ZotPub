@@ -188,6 +188,10 @@ test('only the paired, approved personal switch starts the registered group work
   const manager=groupLibraries(db,root,{apiKey:'fixture',files:true},async()=>({userID:account,groups:[grant]}),cloud);
   t.after(async()=>{await manager.close();manager.closeDatabases();});
   manager.verified([grant],account);
+  assert.deepEqual(manager.inheritedGroups(),[{id:71,name:'Group 71'}]);
+  db.exec('INSERT INTO zotpub_group_preferences VALUES(71,0,NULL)');
+  assert.deepEqual(manager.inheritedGroups(),[]);
+  db.exec('DELETE FROM zotpub_group_preferences WHERE id=71');
   const runtime=await manager.require(71,'read');
   assert.equal(runtime.zoteroSync?.status.enabled,false);
   db.exec('UPDATE zotero_sync_state SET enabled=1');
@@ -199,6 +203,7 @@ test('only the paired, approved personal switch starts the registered group work
   assert.ok(requests.includes('/groups/71/collections'));
   version++;
   manager.verified([{...grant,permissions:{...grant.permissions,filesWrite:false}}],account);
+  assert.deepEqual(manager.inheritedGroups(),[]);
   assert.equal(runtime.zoteroSync?.status.enabled,false);
   assert.match(manager.status(71)?.detail || '',/read and write/);
   assert.equal((await manager.require(71,'read')).db,runtime.db);
@@ -211,6 +216,7 @@ test('only the paired, approved personal switch starts the registered group work
   assert.equal(runtime.zoteroSync?.status.enabled,false);
   await assert.rejects(manager.require(71,'read'),/lacks access/);
   manager.verified([grant],999);
+  assert.deepEqual(manager.inheritedGroups(),[]);
   assert.equal(runtime.zoteroSync?.status.enabled,false);
 });
 

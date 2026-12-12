@@ -47,6 +47,8 @@ export type JobStatus = {
     previousMerges: number;
     duplicateReferences: number;
     duplicateFiles: number;
+    counterparts: number;
+    inheritedGroups: { id: number; name: string }[];
     files: { downloads: number; uploads: number; bytes: number } | null;
   };
 };
@@ -144,6 +146,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
   fetcher?: typeof fetch;
   confirmGroupOnFirstSync?: boolean | (() => boolean);
   onVerifiedGroups?: (groups: VerifiedGroup[], userID: number) => void | Promise<void>;
+  inheritedGroups?: () => { id: number; name: string }[];
   onGroupAccess?: (permissions: GroupPermissions) => void | Promise<void>;
   interval?: number;
   files?: FileSync;
@@ -292,33 +295,57 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
         if (!config!.groupID) for (const kind of kinds) migrateRelationOwners(db, keys, kind);
         prepareLegacyChildren(db, keys);
         let entries = plan(db, keys, remote, dir, client.filesEnabled);
+        // Sign the original decisions. Simulated copy keys are random and
+        // discarded with the savepoint until the comparison is confirmed.
+        const inputs = !s.approved && entries.map((e) =>
+          [e.kind, e.key, e.conflict, e.next, e.signature, e.counterpart]
+        ).sort(([a, k], [b, j]) => String(a).localeCompare(String(b)) || String(k).localeCompare(String(j)));
+        const created = new Set<string>();
+        if (readOnly) {
+          for (const e of entries) {
+            if (!same(e.local, e.base?.local ?? null) && !same(e.local, e.remote)) {
+              e.conflict = 'Local changes retained in this read-only Zotero group.';
+            } else {
+              e.next = e.remote;
+              e.counterpart = undefined;
+              e.localStorage = e.remoteStorage = undefined;
+            }
+          }
+        } else {
+          // The confirmation and preview use the same plan, including the
+          // independent records and parent changes needed to preserve edits.
+          rememberAnnotationEdits(db, keys, entries);
+          while (preserveCounterparts(db, keys, entries, created)) entries = plan(db, keys, remote, dir, client.filesEnabled);
+        }
         if (!s.approved) {
           const files = client.filesEnabled ? estimateTransfers(db, dir, keys, remote, entries) : null;
           const mergePrefix = keys.itemPrefix(true);
           const mergeHistory = (d: Data) =>
             d && !d.deleted && !d.parentItem && !['attachment', 'annotation', 'note'].includes(d.itemType) &&
             replacements(d, mergePrefix).size > 0;
-          const dedup = {
+          const uploads = entries.filter(e => !e.conflict && !same(e.next && { ...e.next, ...e.remoteStorage }, e.remote));
+          const counts = {
             matched: entries.filter((e) =>
               e.local && e.remote && e.local.itemType === e.remote.itemType
             ).length,
             previousMerges: entries.filter((e) =>
               e.kind === 'items' && (mergeHistory(e.local) || mergeHistory(e.remote))
             ).length,
-            duplicateReferences: entries.filter((e) => e.overlap === 'reference').length,
-            duplicateFiles: entries.filter((e) =>
-              e.overlap === 'attachment'
-            ).length,
+            duplicateReferences: uploads.filter(e => e.overlap === 'reference' && !created.has(label(e.kind, e.id))).length,
+            duplicateFiles: uploads.filter(e => e.overlap === 'attachment' && !created.has(label(e.kind, e.id))).length,
+            counterparts: created.size,
+            uploads: uploads.length,
+            downloads: entries.filter(e => !e.conflict && !same(e.next && { ...e.next, ...e.localStorage }, e.local)).length,
+            conflicts: entries.filter(e => e.conflict).length,
+            inheritedGroups: config!.groupID ? [] : options.inheritedGroups?.() ?? [],
           };
           const signature = fingerprint(
             client.userID,
             initialVersion,
             version,
             files,
-            dedup,
-            entries.map((e) => [e.kind, e.key, e.conflict, e.next, e.signature]).sort(([a, k], [b, j]) =>
-              String(a).localeCompare(String(b)) || String(k).localeCompare(String(j))
-            ),
+            counts,
+            inputs,
           );
           const inherited = options.confirmGroupOnFirstSync;
           const confirmedGroup = !!config!.groupID && (typeof inherited === 'function' ? inherited() : inherited === true);
@@ -329,16 +356,7 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
             const comparison = {
               token: preview.token,
               username: client.username,
-              ...dedup,
-              uploads: entries.filter((e) =>
-                !e.conflict && !same(e.next && { ...e.next, ...e.remoteStorage }, e.remote)
-              ).length,
-              downloads: entries.filter((e) =>
-                !e.conflict && !same(e.next && { ...e.next, ...e.localStorage }, e.local)
-              ).length,
-              conflicts: entries.filter((e) =>
-                e.conflict
-              ).length,
+              ...counts,
               files: files && { downloads: files.downloads, uploads: files.uploads, bytes: files.bytes },
             };
             status = {
@@ -358,23 +376,6 @@ export function createZoteroSync(db: DatabaseSync, dir: string, config: SyncConf
           delete status.comparison;
         }
         checkOwner();
-        if (readOnly) {
-          for (const e of entries) {
-            if (!same(e.local, e.base?.local ?? null) && !same(e.local, e.remote)) {
-              e.conflict = 'Local changes retained in this read-only Zotero group.';
-            } else {
-              e.next = e.remote;
-              e.counterpart = undefined;
-              e.localStorage = e.remoteStorage = undefined;
-            }
-          }
-        } else {
-          rememberAnnotationEdits(db, keys, entries);
-          // First-sync preview is read-only. Persist both values and their key
-          // reservation before issuing any version-conditional cloud write.
-          const created = new Set<string>();
-          while (preserveCounterparts(db, keys, entries, created)) entries = plan(db, keys, remote, dir, client.filesEnabled);
-        }
         recordConflicts(db, entries);
         return { keys, entries, version: webVersion(db), database: databaseVersion() };
       });

@@ -190,6 +190,13 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
       return {account:verified.userID,groups:verified.groups.map(g => ({id:g.id,name:g.name,...g.permissions,importRestriction:g.importRestriction}))};
     },
     verified(groups: VerifiedGroup[],userID: number) { accept({groups,userID}); },
+    inheritedGroups() {
+      return registered().flatMap(row => {
+        const group = access(row);
+        return row.enabled && row.independentAccount === null && group && fullAccess(group)
+          ? [{id: row.id, name: group.name}] : [];
+      });
+    },
     updateOpened,
     async list() {
       const rows = registered();

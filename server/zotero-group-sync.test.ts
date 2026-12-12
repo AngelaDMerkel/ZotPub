@@ -53,6 +53,30 @@ test('group discovery intersects explicit and all-group grants with current role
   }
 });
 
+test('a change to the groups inheriting personal sync requires a new confirmation', async t => {
+  const root = mkdtempSync(join(tmpdir(),'personal-sync-')), db = openLibrary(root), cloud = mockZotero();
+  let groups = [{id:19, name:'Research group'}];
+  const sync = createZoteroSync(db,root,{apiKey:'fixture',files:false},
+    {fetcher:cloud.fetcher, inheritedGroups:() => groups})!;
+  t.after(async () => { await sync.close(); db.close(); rmSync(root,{recursive:true,force:true}); });
+  cloud.save('AAAA2222', {itemType:'book',title:'Online'});
+  sync.enable(true);
+  await sync.settle();
+  const before = sync.status.comparison!;
+  assert.deepEqual(before.inheritedGroups,groups);
+  groups = [{id:20,name:'Different group'}];
+  sync.run(before.token);
+  await sync.settle();
+  const after = sync.status.comparison!;
+  assert.deepEqual(after.inheritedGroups,groups);
+  assert.notEqual(after.token,before.token);
+  assert.equal(webEntity(db,'items','AAAA2222'), null);
+  sync.run(after.token);
+  await sync.settle();
+  assert.equal(sync.status.phase,'Up to date',sync.status.detail);
+  assert.equal(webEntity(db,'items','AAAA2222')!.data.title,'Online');
+});
+
 test('group sync isolates metadata, file URLs, relations, key mappings, read-only members and revoked access', async t => {
   const root = mkdtempSync(join(tmpdir(), 'group-sync-')), db = openLibrary(root), f = fixture();
   const config = { apiKey: 'fixture', groupID: 19, files: true };
