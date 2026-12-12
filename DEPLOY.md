@@ -113,6 +113,8 @@ docker compose stop library
 docker compose run --rm --no-deps library python3 scripts/migrate_library_data.py --check-backup /data
 ```
 
+The check lists missing registered primary files and companions by attachment key and path, including group libraries. Restore them before migration or a complete backup. If you need to preserve the surviving files immediately, run the same check with `--check-backup --allow-missing` and label the resulting backup as incomplete. That option still checks for unfinished operations and cannot authorize a migration.
+
 A pending rename, cleanup or staged transfer can still depend on the original filesystem identity. If the check reports one, resolve it on the original mount and rerun the check after stopping the service. After it passes, copy the **entire** data directory, including group directories and SQLite sidecar files, and keep the matching Compose file. Restart the service after the copy finishes. To test a restore, start a separate Compose project on the restored directory with cloud credentials omitted, then open a reference, its children and an attachment.
 
 ## Moving an existing named volume to a bind mount
@@ -180,7 +182,7 @@ The library container connects to Zotero over outbound HTTPS. To sync My Library
 
 Mount the key read-only at `/run/secrets/zotero-api-key` inside the library container, or set `ZOTERO_API_KEY` in `.env`. A nonempty `ZOTERO_API_KEY` takes precedence. If you mount the secret elsewhere, set `ZOTERO_API_KEY_FILE` to that path inside the container. Only the availability flag is sent to the browser. With no key configured, Settings, the toolbar, and the narrow menu omit sync.
 
-Enable **Sync with zotero.org** in the Web Library and confirm the account and comparison in the existing first-sync dialog. The NAS then syncs in the background. The sync action also starts an immediate check. The existing status displays progress and account, quota, or permission issues.
+Enable **Sync with zotero.org** in the Web Library and review the account and transfer counts. Uploads include new records that preserve conflicting edits and potential duplicates that will sync separately. Records held for review remain pending. When confirming My Library will start sync for eligible imported groups, the dialog names them separately. The displayed transfer counts cover the selected library only. The NAS then syncs in the background. The sync action also starts an immediate check.
 
 Stored attachments transfer automatically when the key grants file access. A previously configured `ZOTERO_SYNC_ATTACHMENT_FILES=false` retains that installation’s metadata-only policy. A key with metadata access alone can sync personal records. Each file transfer supports up to 1 GiB. [Zotero Storage protocol](https://www.zotero.org/support/dev/web_api/v3/file_upload)
 
@@ -248,7 +250,7 @@ Only the NAS-managed copy is organized. Reader links and annotations keep their 
 
 To merge sources, select two or more top-level source records and click the **Merge Source Records** icon in the toolbar. On touch devices, it appears in the bottom toolbar in selection mode. The top selected record is the default keeper. For mixed item types, the record you keep determines the merged item’s key and type. ZotPub maps equivalent Zotero fields and preserves fields and creator roles the chosen type cannot represent in Extra. Choose the values to keep, then select **Merge records**.
 
-When you merge source records, the NAS compares the attached files by content. Identical managed files become one attachment, preferring the copy on the record you keep. Its notes, tags, and annotations include those from the other copies. Different files are kept even when their names match. With **Rename Source Files** on, the merge organizes the surviving files under the merged year. Source documents use the merged citation and, when several are of the same type, their original stems or attachment keys. A filename collision receives an attachment-key suffix. Files referenced only by a URL or an external path stay as separate attachment records.
+When you merge source records, the NAS compares the attached files by content and metadata. Identical managed files with compatible metadata become one attachment, preferring the copy on the record you keep. Its notes, tags, and annotations include those from the other copies. Conflicting rights, source URLs or descriptive titles keep copies separate in both the main list and Duplicates. Different files are kept even when their names match. With **Rename Source Files** on, the merge organizes the surviving files under the merged year. Source documents use the merged citation and, when several are of the same type, their original stems or attachment keys. A filename collision receives an attachment-key suffix. Files referenced only by a URL or an external path stay as separate attachment records.
 
 ### Strict duplicate merging
 
@@ -264,6 +266,8 @@ A merge keeps the oldest eligible source and combines its collections, tags, and
 The server rechecks record versions, identifier ownership, attachment metadata and the setting before committing each automatic merge. The oldest eligible record by date added survives. A stable key breaks a tie. Desktop imports are coordinated with file publication. A pending PDF replacement delays consolidation of that file. The automatic worker retries temporary transfer and file errors with backoff. Switching the setting off stops further automatic merges. Restoring a retired source from Trash cannot undo attachment consolidation or citation-link updates.
 
 ## Import from the Web Library
+
+Each group uses its own naming and deduplication preferences from the import review. If another personal library reuses a known item key, or the incoming attachment changes file format, the report flags the conflict for review. The existing file and its annotations stay in place. For older imports with uncertain ownership, compare the source and the NAS copy before trying to replace a file.
 
 In Zotero Desktop, open **Settings → Advanced → Show Data Directory** to identify the source folder. Quit Zotero before selecting it. In the native Web Library, the **Import entire Zotero library…** button is the building-and-arrow icon beside Settings. On narrow screens, open the navigation menu and select **Import Library…**.
 
@@ -281,6 +285,8 @@ The review shows counts for My Library and each eligible group. A skipped group 
 The service stages jobs in `directory-imports/` under the library data directory, with space also needed for preparing and storing the imported documents. Completed jobs release their staged source files. On restart, ZotPub cleans temporary files it can identify as belonging to an interrupted job. After a failed import, published files that were edited independently remain in place. Older scratch directories or published paths whose ownership cannot be verified are retained for inspection. The default inventory limit per job is 32 GiB and 100,000 file entries. Change `DIRECTORY_IMPORT_MAX_GIB` or `DIRECTORY_IMPORT_MAX_ENTRIES` in `.env` and recreate the service to raise these limits. The database limit is 8 GiB, and an individual attachment or replacement archive can be up to 1 GiB. Linked URLs are preserved as metadata. Multi-file webpage snapshots retain the HTML, stylesheets and images as working files.
 
 ## Export to Zotero Desktop
+
+New exports record the Desktop profile identity in the originating NAS catalog. When that local profile returns, the importer can map reserved Desktop keys back to the original NAS items and children. Earlier exports without this record and profiles signed into a different account cannot rely on automatic restoration of custom keys.
 
 In the Web Library, click **Export for Zotero Desktop…** beside the import icon and Settings. On mobile, open the navigation menu. Select **Download ZIP** and extract **Zotero Desktop.zip**. The extracted `Zotero/` directory contains a native `zotero.sqlite` and stored documents under `storage/<attachment-key>/`.
 
@@ -325,7 +331,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/test-desktop-compat.py
 ```
 
-The release gate exercises native Web API reads and writes, a bundled PDF folder import, its primary and individual companion files on a host bind mount, and export after local edits to both. To run the same Web API cases against a disposable local upstream Data Server, set `WEB_API_LIBRARY_URL` to its personal-library URL and supply its test `ZOTERO_API_KEY` to `node .github/scripts/verify-web-api.mjs`. The script creates and deletes fixture records. The opt-in packaged Connector browser check is documented in `.github/scripts/verify-connector-browser.cjs`.
+The release gate exercises native Web API reads and writes, a bundled PDF folder import, its primary and individual companion files on a host bind mount, and export after local edits to both. The AMD64 job also verifies the packaged Connector in Chrome using `.github/scripts/verify-connector-browser.cjs`. To run the Web API cases against a disposable local upstream Data Server, set `WEB_API_LIBRARY_URL` to its personal-library URL and supply its test `ZOTERO_API_KEY` to `node .github/scripts/verify-web-api.mjs`. The script creates and deletes fixture records. ZotPub requires the current library version for nonempty batch deletes, including reader annotation deletes.
 
 To exercise merges at scale, run `node .github/scripts/verify-bulk-merge.mjs 1000`. An optional second argument selects a closed copy of a NAS library database as the starting point. The check creates a disposable working copy and verifies merge decisions, retry behavior, child keys and file hashes after restart.
 
