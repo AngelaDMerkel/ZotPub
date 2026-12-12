@@ -68,6 +68,36 @@ test('prepared corrections exclude equivalent DOI and byline formats and never i
   assert.equal(await prepareFieldReview(f.catalog,key,signal,lookup),undefined);
 });
 
+test('only an unchanged Desktop date receipt hides the native sorting prefix in a prepared comparison',async t=>{
+  const f = library(t);
+  const dateDecided = '2024-03-15 March 15, 2024';
+  const source = {itemType:'case',caseName:'Lee v. Chen',DOI};
+  await f.write({...source,key,dateDecided});
+  const proposal = (date:string) => prepareFieldReview(f.catalog,key,signal,async ()=>({...source,date}));
+  assert.ok((await proposal('March 15, 2024'))?.options.dateDecided);
+  const db = f.catalog.db;
+  db.exec('CREATE TABLE zotero_source_dates(id TEXT PRIMARY KEY,fields TEXT)');
+  db.prepare('INSERT INTO zotero_source_dates VALUES(?,?)').run(key,JSON.stringify({dateDecided}));
+  const before = f.changes();
+  assert.equal(await proposal('March 15, 2024'),undefined);
+  const changed = await proposal('March 16, 2024');
+  assert.equal(changed?.options.dateDecided[0].value,'March 16, 2024');
+  assert.equal(f.item(key).dateDecided,dateDecided);
+  assert.equal(f.changes(),before);
+  await f.write({key,dateDecided:'2025-02-01 literal text'});
+  assert.ok((await proposal('literal text'))?.options.dateDecided);
+});
+
+test('recorded dates suppress redundant corrections without hiding other suggestions',async t=>{
+  const f = library(t), date = '2008-00-00 2008';
+  await f.write({...article,key,date});
+  f.catalog.db.exec('CREATE TABLE zotero_source_dates(id TEXT PRIMARY KEY,fields TEXT)');
+  f.catalog.db.prepare('INSERT INTO zotero_source_dates VALUES(?,?)').run(key,JSON.stringify({date}));
+  const proposal = await prepareFieldReview(f.catalog,key,signal,async ()=>({...article,date:'2008',volume:'4'}));
+  assert.ok(proposal);
+  assert.deepEqual(openFieldReview(f.catalog,proposal).fields,{volume:'4'});
+});
+
 test('preparing references never sends titles or publisher URLs and checks changes during lookup',async t=>{
   const f = library(t);
   const calls:unknown[] = [];

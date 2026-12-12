@@ -300,6 +300,19 @@ function fieldValue(data:Data, field:string) {
     (field === (spec.titleField || 'title') ? sourceTitle(data) : '') || '';
 }
 
+function comparisonValue(db:DatabaseSync, key:string, data:Data, field:string) {
+  const value = fieldValue(data,field);
+  // Desktop stores a sortable prefix alongside the literal date. Only the
+  // exact imported value can still use that field's original provenance.
+  if ((field === 'date' || schema.itemTypes[data.itemType].nativeDates?.includes(field)) &&
+      typeof value === 'string' && /^\d{4}-\d\d-\d\d ./.test(value) && value === data[field] &&
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_source_dates'").get() &&
+      db.prepare('SELECT 1 FROM zotero_source_dates WHERE id=? AND fields ->> ? = ?').get(key,field,value)) {
+    return value.slice(11);
+  }
+  return value;
+}
+
 function equivalentField(field:string, saved:unknown, proposed:unknown) {
   if (field === 'DOI' && citationDOI(saved)) return citationDOI(saved) === citationDOI(proposed);
   if (field !== 'creators') return citationText(String(saved)) === citationText(proposed);
@@ -323,7 +336,7 @@ export async function prepareFieldReview(library:Catalog, key:string, signal:Abo
   if (review.stamp && hasPendingFileWrites(library.db,[key])) changed();
   const options: Review['options'] = {};
   for (const [field, values] of Object.entries(review.options)) {
-    const saved = fieldValue(data,field);
+    const saved = comparisonValue(library.db,review.parent,data,field);
     const distinct = values.filter(option => !equivalentField(field,saved,option.value));
     if (distinct.length) options[field] = distinct;
   }
