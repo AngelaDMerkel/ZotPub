@@ -157,6 +157,99 @@ test('group discovery, settings, files, range reads and upload capabilities stay
   assert.equal((await fetch(signedGroupFile)).status,403);
 });
 
+test('group publication bypasses unrelated discovery and late grants cannot override revocation', {timeout:10000}, async t => {
+  const root=mkdtempSync(join(tmpdir(),'zotpub-group-verify-'));
+  seed(root);
+  for (const id of [71,72]) seed(join(root,'groups',String(id)),id);
+  const db=openLibrary(root);
+  const slow = Promise.withResolvers<void>(), blocked = Promise.withResolvers<void>();
+  const stale = Promise.withResolvers<void>(), inFlight = Promise.withResolvers<void>();
+  let hold71 = false, files71 = true;
+  const requests:string[] = [];
+  const cloud:typeof fetch = async value=>{
+    const path=new URL(String(value)).pathname;
+    requests.push(path);
+    if (path==='/keys/current') return Response.json({userID:account,access:{groups:{all:{library:true,write:true}}}});
+    if (path==='/users/47/groups') return Response.json({71:1,72:2});
+    const id=Number(path.split('/').at(-1));
+    assert.ok([71,72].includes(id));
+    const data = {id,name:'Group '+id,members:[account],libraryReading:'members',libraryEditing:'members',
+      fileEditing:id===71 && !files71 ? 'admins' : 'members'};
+    if (id===72) { blocked.resolve(); await slow.promise; }
+    if (id===71 && hold71) { inFlight.resolve(); await stale.promise; }
+    return Response.json({id,version:1,data});
+  };
+  const manager=groupLibraries(db,root,{apiKey:'fixture',files:true},undefined,cloud);
+  t.after(async()=>{
+    slow.resolve(); stale.resolve();
+    await manager.close(); manager.closeDatabases(); db.close();
+    rmSync(root,{recursive:true,force:true});
+  });
+  const discovery=manager.verifiedImport();
+  await blocked.promise;
+  const count=requests.length;
+  const runtime=await manager.require(71,'filesWrite');
+  assert.equal(runtime.dataDir,join(root,'groups','71'));
+  const check=await manager.verifiedImport({id:71,account});
+  assert.deepEqual(check?.groups.map(g=>g.id),[71]);
+  assert.deepEqual(requests.slice(count),['/keys/current','/groups/71','/keys/current','/groups/71']);
+  files71=false;
+  await assert.rejects(manager.require(71,'write'),{status:403});
+  slow.resolve();
+  assert.equal((await discovery)?.groups.find(g=>g.id===71)?.filesWrite,false);
+  assert.equal((await manager.list()).find(e=>e.group.id===71)?.writable,false);
+  assert.equal((await manager.require(72,'write')).dataDir,join(root,'groups','72'));
+
+  files71=true;
+  hold71=true;
+  const pending=manager.require(71,'write');
+  await inFlight.promise;
+  const remaining={id:72,name:'Group 72',version:1,permissions:{read:true,write:true,filesRead:true,filesWrite:true}};
+  manager.verified([remaining],account);
+  stale.resolve();
+  await assert.rejects(pending,{status:403});
+  await assert.rejects(manager.require(71,'read'),{status:403});
+  assert.deepEqual((await manager.list()).map(e=>e.group.id),[72]);
+});
+
+test('a background metadata lookup cannot publish after the exact group loses file permission', async t => {
+  const root=mkdtempSync(join(tmpdir(),'zotpub-group-review-')), dir=join(root,'groups','71');
+  seed(root);
+  seed(dir,71);
+  const db=openLibrary(root), groupDB=openLibrary(dir);
+  const record={itemType:'journalArticle',title:'Freshwater ecosystem changes and research methods',DOI:'10.1234/water'};
+  groupDB.exec('DELETE FROM attachments; DELETE FROM items');
+  groupDB.prepare('INSERT INTO items(id,data,updated) VALUES(?,?,?)').run(item,JSON.stringify(record),'2026-01-01');
+  groupDB.close();
+  const paths:string[]=[];
+  let editable=true;
+  const cloud:typeof fetch=async input=>{
+    const path=new URL(String(input)).pathname;
+    paths.push(path);
+    if (path==='/keys/current') return Response.json({userID:account,access:{groups:{71:{library:true,write:true}}}});
+    assert.equal(path,'/groups/71');
+    return Response.json({id:71,version:1,data:{id:71,name:'Current',members:[account],libraryEditing:'members',
+      fileEditing:editable?'members':'admins'}});
+  };
+  const manager=groupLibraries(db,root,{apiKey:'fixture',files:true},undefined,cloud);
+  t.after(async()=>{
+    await manager.close(); manager.closeDatabases(); db.close();
+    rmSync(root,{recursive:true,force:true});
+  });
+  t.mock.method(globalThis,'fetch',async (_url:unknown,init:RequestInit)=>{
+    assert.equal(init.body,record.DOI);
+    editable=false;
+    return Response.json([{...record,date:'2025'}]);
+  });
+  const runtime=await manager.require(71,'read');
+  await runtime.metadataReview.run();
+  assert.equal(editable,false);
+  assert.deepEqual(paths,['/keys/current','/groups/71','/keys/current','/groups/71']);
+  assert.equal(runtime.db.prepare('SELECT item FROM nas_metadata_reviews').get(),undefined);
+  assert.equal(runtime.metadataReview.ready().size,0);
+  await assert.rejects(manager.require(71,'filesWrite'),{status:403});
+});
+
 test('only the paired, approved personal switch starts the registered group worker and revocation stops it', async t => {
   const root=mkdtempSync(join(tmpdir(),'zotpub-group-workers-')), dir=join(root,'groups','71');
   t.after(() => rmSync(root,{recursive:true,force:true}));

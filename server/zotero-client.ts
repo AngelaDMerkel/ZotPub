@@ -10,6 +10,7 @@ export type Progress = (phase: string, done: number, total: number) => void;
 export type SyncConfig = { apiKey: string; files: boolean; groupID?: number; groupMode?: 'read-only' | 'two-way' };
 export type GroupPermissions = { read: boolean; write: boolean; filesRead: boolean; filesWrite: boolean };
 export type VerifiedGroup = { id: number; name: string; version: number; permissions: GroupPermissions; importRestriction?: string };
+export type GroupTarget = { id: number; account: number };
 export const noGroupAccess = (): GroupPermissions => ({ read: false, write: false, filesRead: false, filesWrite: false });
 
 /** Group key grants and the user's live group role independently restrict access. */
@@ -191,7 +192,7 @@ export class ZoteroClient {
       }
       this.filesEnabled = this.config.files && this.groupPermissions.filesRead;
       this.filesWritable = this.config.files && this.groupPermissions.filesWrite;
-      return;
+      return { ...group, permissions:this.groupPermissions };
     }
     const personal = this.access?.user;
     if (personal?.library !== true || personal.write !== true || personal.notes !== true) {
@@ -360,8 +361,18 @@ export class ZoteroClient {
   }
 }
 
-export async function verifyGroupAccess(config: SyncConfig, signal: AbortSignal, fetcher = fetch) {
-  const client = new ZoteroClient({ apiKey: config.apiKey, files: config.files }, signal, fetcher);
+export async function verifyGroupAccess(config: SyncConfig, signal: AbortSignal, fetcher = fetch, target?: GroupTarget):
+  Promise<{ userID:number; groups:VerifiedGroup[] }> {
+  if (target && (!Number.isSafeInteger(target.account) || target.account < 1 ||
+      !Number.isSafeInteger(target.id) || target.id < 1)) throw new CloudError(403, 'Invalid group or account.');
+  const client = new ZoteroClient({ apiKey:config.apiKey, files:config.files, groupID:target?.id }, signal, fetcher);
   await client.identifyAccount();
+  if (target) {
+    // Never enumerate other memberships on a publication path. A changed
+    // account invalidates the prior grants even if it belongs to this group.
+    if (client.userID !== target.account) return { userID:client.userID, groups:[] };
+    const group = await client.verifyLibrary();
+    return { userID:client.userID, groups:group ? [group] : [] };
+  }
   return { userID: client.userID, groups: await client.verifiedGroups() };
 }

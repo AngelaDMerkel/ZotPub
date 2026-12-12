@@ -6,7 +6,7 @@ import { openBoundLibrary } from './bind-library.ts';
 import { bindGroup, libraryPage } from './library-scope.ts';
 import { RequestError } from './library.ts';
 import { libraryRuntime, type LibraryRuntime } from './library-runtime.ts';
-import { verifyGroupAccess, type GroupPermissions, type SyncConfig, type VerifiedGroup } from './zotero-client.ts';
+import { verifyGroupAccess, type GroupPermissions, type GroupTarget, type SyncConfig, type VerifiedGroup } from './zotero-client.ts';
 
 type Access = {userID:number; groups:VerifiedGroup[]};
 type Requirement = keyof GroupPermissions;
@@ -33,18 +33,61 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
   const registered = () => registry.all() as Entry[];
   const opened = new Map<number,LibraryRuntime>(), opening = new Map<number,Promise<LibraryRuntime>>();
   const openedAccounts = new Map<number,number>();
-  const streams = new Map<ServerResponse,{id:number;need:Requirement}>();
-  let current: Access = {userID:0,groups:[]}, expires = 0, closed = false, epoch = 0;
+  const streams = new Map<ServerResponse,GroupTarget & {need:Requirement}>();
+  let current: Access = {userID:0,groups:[]}, expires = 0, closed = false, epoch = 0, inventoryRevision = 0;
+  const checks = new Map<number,{account:number; group?:VerifiedGroup; expires:number; revision:number}>();
+  const renewing = new Map<number,Promise<void>>();
   let refreshing: Promise<Access> | undefined;
   const pendingPDFGroups = new Set<number>();
   let nextPDFProbe = 0;
   const controller = new AbortController();
   const paired = () => db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_state'").get() &&
     db.prepare('SELECT account,approved,enabled FROM zotero_sync_state WHERE id=1').get();
+  function cachedGrant(id:number) {
+    return checks.get(id) ?? { account:current.userID, group:current.groups.find(g=>g.id===id),
+      expires, revision:inventoryRevision };
+  }
   function access(row: Entry | undefined) {
+    if (!row || closed) return;
     const personal = paired();
-    if (!row || expires <= Date.now() || row.account !== current.userID || personal?.account && personal.account !== row.account) return;
-    return current.groups.find(group => group.id === row.id && group.permissions.read);
+    const grant = cachedGrant(row.id);
+    if (grant.expires <= Date.now() || row.account !== grant.account || personal?.account && personal.account !== row.account) return;
+    return grant.group?.permissions.read ? grant.group : undefined;
+  }
+  async function verifyOne({id,account}:GroupTarget) {
+    if (closed || !config || !Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(account) || account < 1) return;
+    const pairedAccount = paired()?.account;
+    if (pairedAccount && pairedAccount !== account) return;
+    const started = epoch;
+    const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(15_000)]);
+    const result = await verify(config,signal,fetcher,{id,account}).catch(()=>undefined);
+    if (closed) return;
+    if (result && result.userID !== account) {
+      // A catalog left behind by an older account cannot invalidate other
+      // groups that already belong to the freshly identified account.
+      if (current.userID !== result.userID) {
+        current = {userID:result.userID,groups:[]};
+        expires = 0;
+        inventoryRevision = ++epoch;
+      }
+      for (const [key,check] of checks) {
+        if (check.account !== result.userID) checks.delete(key);
+      }
+      updateOpened();
+      return;
+    }
+    const owner = paired()?.account;
+    const row = registered().find(r=>r.id===id);
+    if (owner && owner !== account || row && row.account !== account) return;
+    const group = !signal.aborted && result?.groups.length === 1 && result.groups[0].id === id
+      ? result.groups[0] : undefined;
+    // An older success must not reinstate a permission revoked during the request.
+    const latest = cachedGrant(id);
+    if (latest.revision > started && group && (latest.account !== account ||
+        !latest.group || !fullAccess(latest.group))) return;
+    checks.set(id,{account,group,expires:Date.now()+lifetime,revision:++epoch});
+    updateOpened(id);
+    return group;
   }
   function personalApproval(row: Entry) {
     const personal = paired();
@@ -52,13 +95,15 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
   }
   const canSync = (row: Entry, group?: VerifiedGroup) => !!(row.enabled && fullAccess(group) &&
     (row.independentAccount === row.account || personalApproval(row)));
-  function updateOpened() {
+  function updateOpened(only?:number) {
     if (closed) return;
     const rows = new Map(registered().map(row => [row.id,row]));
-    for (const [res,{id,need}] of streams) {
-      if (!permitted(access(rows.get(id)),need)) res.destroy();
+    for (const [res,{id,account,need}] of streams) {
+      if (only !== undefined && id !== only) continue;
+      if (rows.get(id)?.account !== account || !permitted(access(rows.get(id)),need)) res.destroy();
     }
     for (const [id,runtime] of opened) {
+      if (only !== undefined && id !== only) continue;
       const row = rows.get(id), enabled = !!row && row.account === openedAccounts.get(id) && canSync(row,access(row));
       if (runtime.zoteroSync && runtime.zoteroSync.status.enabled !== enabled) runtime.zoteroSync.enable(enabled);
     }
@@ -94,23 +139,25 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
         if (groupDB.prepare("SELECT 1 FROM sqlite_schema WHERE name='zotero_sync_state'").get()) {
           groupDB.prepare('UPDATE zotero_sync_state SET enabled=0 WHERE id=1').run();
         }
+        const canPublish = () => {
+          const latest = registered().find(r=>r.id===row.id);
+          return latest?.account === row.account && fullAccess(access(latest));
+        };
         const runtime = await libraryRuntime(groupDB,dir,{...config!,groupID:row.id},{
           fetcher,confirmGroupOnFirstSync:() => {
             const saved = registered().find(group => group.id === row.id);
             return !!saved && saved.independentAccount === null && personalApproval(saved);
           },
           onGroupAccess(permissions) {
-            const known = current.groups.find(group => group.id === row.id);
-            if (known && current.userID === row.account) {
-              epoch++;
-              known.permissions = permissions;
-              updateOpened();
+            const known = cachedGrant(row.id);
+            if (known.group && known.account === row.account && !fullAccess({...known.group,permissions})) {
+              checks.set(row.id,{...known,group:{...known.group,permissions},revision:++epoch});
+              updateOpened(row.id);
             }
           },
-        },() => fullAccess(access(registered().find(r => r.id === row.id))), async () => {
-          await refresh(true);
-          const latest = registered().find(r => r.id === row.id);
-          return latest?.account === row.account && fullAccess(access(latest));
+        },canPublish, async () => {
+          const group = await verifyOne(row);
+          return fullAccess(group) && canPublish();
         });
         const owner = groupDB.prepare('SELECT account FROM zotero_sync_state WHERE id=1').get();
         if (owner?.account && owner.account !== row.account) {
@@ -127,11 +174,14 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     opening.set(row.id,task);
     try { return await task; } finally { opening.delete(row.id); }
   }
-  function accept(snapshot: Access) {
-    if (closed) return;
+  function accept(snapshot: Access, started = epoch) {
+    if (closed || started < inventoryRevision) return;
     current = snapshot;
     expires = Date.now() + lifetime;
-    epoch++;
+    inventoryRevision = ++epoch;
+    for (const [id, check] of checks) {
+      if (check.revision <= started || check.account !== snapshot.userID) checks.delete(id);
+    }
     updateOpened();
     for (const row of registered()) {
       const group = access(row);
@@ -147,8 +197,8 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     if (!refreshing) {
       const serial = epoch;
       refreshing = verify(config,AbortSignal.any([controller.signal,AbortSignal.timeout(15_000)]),fetcher)
+        .then(snapshot => { accept(snapshot,serial); return snapshot; })
         .catch(() => ({userID:0,groups:[]}))
-        .then(snapshot => { if (serial === epoch) accept(snapshot); return snapshot; })
         .finally(() => { refreshing = undefined; });
     }
     return refreshing;
@@ -166,13 +216,26 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
           if (opened.has(row.id)) continue;
           try {
             const {value} = inspect(row, probe => probe.prepare(`SELECT 1 FROM web_settings WHERE data='true' AND key IN
-              ('nasDownloadLinkedPDFs','nasRetrieveMetadata','nasTrashDuplicateFiles','nasAutomaticallyMergeDuplicates')`).get());
+              ('nasDownloadLinkedPDFs','nasTrashDuplicateFiles','nasAutomaticallyMergeDuplicates')`).get());
             if (value) pendingPDFGroups.add(row.id);
           } catch { /* Unavailable group storage is retried on the next probe. */ }
         }
       }
-      if (rows.length && expires - Date.now() < 10_000 &&
-          (paired()?.enabled || streams.size || pendingPDFGroups.size || rows.some(r => r.enabled && r.independentAccount === r.account))) void refresh(true);
+      // Renew open reviews and opted-in workers independently. A stalled
+      // membership lookup cannot expire another group's permission.
+      for (const row of rows) {
+        if (!config || renewing.has(row.id) || cachedGrant(row.id).expires - Date.now() >= 10_000 ||
+            !(opened.has(row.id) || pendingPDFGroups.has(row.id) ||
+              row.enabled && (personalApproval(row) || row.independentAccount === row.account))) continue;
+        const renewal = verifyOne(row).then(async group=>{
+          if (!closed && !opened.has(row.id) && fullAccess(group) && fullAccess(access(row))) {
+            await open(row);
+            pendingPDFGroups.delete(row.id);
+          }
+        }).catch(error=>console.warn('Group library refresh deferred:',row.id,error.message))
+          .finally(()=>renewing.delete(row.id));
+        renewing.set(row.id,renewal);
+      }
     } catch (error) { console.warn('Group library refresh deferred:', (error as Error).message); }
   },5000);
   timer.unref();
@@ -183,11 +246,22 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
       libraryEditing:fullAccess(group) ? 'members' : 'none',fileEditing:fullAccess(group) ? 'members' : 'none'} };
   }
   return {
-    async verifiedImport() {
-      const verified = await refresh(true);
+    async verifiedImport(target?: GroupTarget) {
+      const group = target && await verifyOne(target);
+      if (target && !group) return;
+      const verified = target && group ? {userID:target.account,groups:[group]} : await refresh(true);
       const personal = paired();
-      if (!verified.userID || personal?.account && personal.account !== verified.userID) return;
-      return {account:verified.userID,groups:verified.groups.map(g => ({id:g.id,name:g.name,...g.permissions,importRestriction:g.importRestriction}))};
+      if (closed || !verified.userID || personal?.account && personal.account !== verified.userID) return;
+      // A discovery started before a publication check can finish after a
+      // revocation. Never advertise the older grant back to the import worker.
+      const groups = verified.groups.flatMap(({id})=>{
+        const latest = cachedGrant(id);
+        if (latest.account !== verified.userID || latest.expires <= Date.now() || !latest.group) return [];
+        const g = latest.group;
+        if (target && g !== group && !(fullAccess(g) && fullAccess(group))) return [];
+        return [{id, name:g.name, ...g.permissions, importRestriction:g.importRestriction}];
+      });
+      return {account:verified.userID,groups};
     },
     verified(groups: VerifiedGroup[],userID: number) { accept({groups,userID}); },
     inheritedGroups() {
@@ -212,14 +286,15 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
     async require(id: number, need: Requirement, res?: ServerResponse) {
       const row = registered().find(row => row.id === id);
       if (!row) throw new RequestError(404,'Group library not found.');
-      const verified = await refresh(need === 'write' || need === 'filesWrite');
-      const grant = verified.userID === row.account && verified.groups.find(group => group.id === id);
-      const allowed = () => !!grant && permitted(grant,need) && permitted(access(row),need);
+      const grant = need === 'write' || need === 'filesWrite' || cachedGrant(id).expires <= Date.now()
+        ? await verifyOne(row) : access(row);
+      const allowed = () => !!grant && registered().some(r=>r.id===id && r.account===row.account) &&
+        permitted(grant,need) && permitted(access(row),need);
       if (!allowed()) throw new RequestError(403,'The Zotero key lacks access to this group operation.');
       const runtime = await open(row);
       if (!allowed()) throw new RequestError(403,'Group access changed.');
       if (res) {
-        streams.set(res,{id,need});
+        streams.set(res,{id,account:row.account,need});
         res.once('close',() => streams.delete(res));
       }
       return runtime;
@@ -250,7 +325,7 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
       controller.abort();
       clearInterval(timer);
       for (const res of streams.keys()) res.destroy();
-      await Promise.allSettled([refreshing,...opening.values()]);
+      await Promise.allSettled([refreshing,...renewing.values(),...opening.values()]);
       await Promise.all([...opened.values()].map(runtime => runtime.close()));
     },
     closeDatabases() {

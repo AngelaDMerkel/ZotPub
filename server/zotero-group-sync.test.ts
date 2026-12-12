@@ -53,6 +53,29 @@ test('group discovery intersects explicit and all-group grants with current role
   }
 });
 
+test('direct publication checks bind the paired account, numeric ID, key grant and file policy', async () => {
+  const f=fixture();
+  const verify=(id:number, account:number)=>verifyGroupAccess({apiKey:'fixture',files:false},
+    new AbortController().signal,f.fetcher,{id,account});
+  await assert.rejects(verify(0,42));
+  await assert.rejects(verify(19,0));
+  assert.deepEqual(f.requests,[]);
+  assert.deepEqual((await verify(19,99)).groups,[]);
+  assert.deepEqual(f.requests.splice(0),['GET /keys/current']);
+  f.group.fileEditing='admins';
+  assert.equal((await verify(19,42)).groups[0].permissions.filesWrite,false);
+  assert.deepEqual(f.requests.splice(0),['GET /keys/current','GET /groups/19']);
+  f.key.access.groups[19]={library:false};
+  await assert.rejects(verify(19,42),{status:403});
+  assert.deepEqual(f.requests.splice(0),['GET /keys/current']);
+  delete f.key.access.groups[19];
+  f.group.id=20;
+  await assert.rejects(verify(19,42),/invalid group metadata/);
+  f.group.id=19;
+  f.group.members=[];
+  await assert.rejects(verify(19,42),{status:403});
+});
+
 test('a change to the groups inheriting personal sync requires a new confirmation', async t => {
   const root = mkdtempSync(join(tmpdir(),'personal-sync-')), db = openLibrary(root), cloud = mockZotero();
   let groups = [{id:19, name:'Research group'}];
