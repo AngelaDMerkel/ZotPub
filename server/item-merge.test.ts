@@ -8,7 +8,7 @@ import { cleanDeletedFiles } from './managed-files.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 import { connector } from './connector.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
-import { consolidateAttachments, mergeItems } from './item-merge.ts';
+import { consolidateAttachments, mergeItems, previewMerge } from './item-merge.ts';
 import { automaticMerges } from './automatic-merge.ts';
 import { listItems, openLibrary, RequestError } from './library.ts';
 import { webEntity, webRead } from './web-read.ts';
@@ -325,7 +325,7 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   const oldPaths = db.prepare('SELECT id,path FROM attachments ORDER BY id').all();
   const input = { items: selection('A', 'B'), fields: { title: 'B', date: 'B' } };
   db.exec(
-    "CREATE TRIGGER stop_dedup BEFORE DELETE ON attachments WHEN old.id='COPY' BEGIN SELECT raise(ABORT,'rollback'); END;",
+    "CREATE TRIGGER stop_dedup BEFORE UPDATE ON items WHEN old.id='COPY' AND new.data->>'$.deleted' BEGIN SELECT raise(ABORT,'rollback'); END;",
   );
   await assert.rejects(mergeItems(db, input, dir), /rollback/);
   assert.deepEqual(db.prepare('SELECT id,path FROM attachments ORDER BY id').all(), oldPaths);
@@ -337,7 +337,8 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   cleanDeletedFiles(db, dir);
   await naming.flush();
   assert.equal(item('B').deleted, 1);
-  assert.equal(webEntity(db, 'items', 'COPY'), null);
+  assert.equal(item('COPY').deleted,1);
+  assert.equal(item('COPY').parentItem,'A');
   assert.equal(item('KEEP').title, 'Main PDF');
   assert.deepEqual(item('KEEP').tags.map((t: { tag: string }) => t.tag).sort(), ['from A', 'from B']);
   assert.equal(item('KEEP').note, '<p>Main note</p>\n<p>Other note</p>');
@@ -348,20 +349,20 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   assert.match(item('NOTE').note, /items\/KEEP\?page=2/);
   assert.ok(item('NOTE').note.includes(encodeURIComponent(uri('KEEP'))));
   const files = db.prepare('SELECT id,path,name FROM attachments ORDER BY id').all();
-  assert.equal(files.length, 4);
+  assert.equal(files.length, 5);
   const storage = Object.fromEntries(files.map((row) => [String(row.id), String(row.path)]));
   assert.equal(storage.KEEP, 'files/2024/Chen - 2024 - Field guide [mine].pdf');
   assert.equal(storage.EPUB, 'files/2024/Chen - 2024 - Field guide.epub');
   assert.equal(storage.SUP1, 'files/2024/Chen - 2024 - Field guide [SUP1].pdf');
   assert.equal(storage.SUP2, 'files/2024/Chen - 2024 - Field guide [SUP2].pdf');
-  for (const [key, bytes] of Object.entries({ KEEP: 'same', SUP1: 'aaaa', SUP2: 'bbbb', EPUB: 'epub' })) {
+  for (const [key, bytes] of Object.entries({ KEEP: 'same', COPY: 'same', SUP1: 'aaaa', SUP2: 'bbbb', EPUB: 'epub' })) {
     assert.equal(readFileSync(join(dir, storage[key]), 'utf8'), bytes);
     assert.equal(item(key).filename, storage[key].split('/').pop());
   }
   const disk = readdirSync(join(dir, 'files'), { recursive: true, withFileTypes: true }).filter((entry) =>
     entry.isFile()
   );
-  assert.equal(disk.length, 4);
+  assert.equal(disk.length, 5);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 });
 
@@ -385,7 +386,9 @@ test('with naming disabled, identical copies still combine and missing files are
   await naming.flush();
   assert.equal(db.prepare("SELECT path FROM attachments WHERE id='KEEP'").get()?.path, 'files/Undated/KEEP.epub');
   assert.equal(item('MISSING').parentItem, 'A');
-  assert.equal(webEntity(db, 'items', 'COPY'), null);
+  assert.equal(item('COPY').deleted,1);
+  const copyPath = db.prepare("SELECT path FROM attachments WHERE id='COPY'").get()!.path;
+  assert.equal(readFileSync(join(dir,String(copyPath)),'utf8'),'identical');
   assert.equal(readFileSync(join(dir, 'files', 'Undated', 'KEEP.epub'), 'utf8'), 'identical');
 });
 
@@ -913,6 +916,23 @@ test('duplicate review selects direct matches beyond a page and advances within 
   assert.equal((await set('anchor=missing&position=999')).anchor, 'A');
 });
 
+test('an automatic record merge trashes verified duplicate files with independent cleanup off', async t => {
+  const {db,dir,add,item,selection}=fixture(t);
+  db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1),('nasTrashDuplicateFiles','false',1)");
+  for (const key of ['A','B']) {
+    add(key,article);
+    writeFileSync(join(dir,'files',key),'same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'same.pdf','application/pdf',?)").run(key+'F',key,'files/'+key);
+  }
+  add('MARK',{itemType:'annotation',parentItem:'BF',annotationText:'Keep'});
+  await mergeItems(db,{items:selection('A','B')},dir,'automatic');
+  assert.equal(item('BF').deleted,1);
+  assert.equal(item('BF').parentItem,'A');
+  assert.equal(item('MARK').parentItem,'AF');
+  assert.equal(readFileSync(join(dir,'files','B'),'utf8'),'same');
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()!.n,0);
+});
+
 test('automatic merging can be switched off while identical files are being checked', async t => {
   const { db, dir, add, item, selection } = fixture(t);
   db.exec("INSERT INTO web_settings VALUES('nasAutomaticallyMergeDuplicates','true',1)");
@@ -1412,8 +1432,9 @@ for (const mode of ['strict', 'manual'] as const) {
     assert.equal(item('MARK3').parentItem,'F2');
     assert.equal(item('F2').relations['dc:replaces'],'http://zotero.org/users/1/items/F3');
     cleanDeletedFiles(db,dir);
-    assert.deepEqual(readdirSync(join(dir,'files')).sort(),['F1','F2']);
-    for (const key of ['F1','F2']) assert.equal(readFileSync(join(dir,'files',key),'utf8'),'identical');
+    assert.equal(item('F3').deleted,1);
+    assert.deepEqual(readdirSync(join(dir,'files')).sort(),['F1','F2','F3']);
+    for (const key of ['F1','F2','F3']) assert.equal(readFileSync(join(dir,'files',key),'utf8'),'identical');
   });
 }
 
@@ -1494,12 +1515,40 @@ for (const mode of ['strict', 'manual'] as const) {
     assert.equal(item('REF').parentItem,'LINKA');
     assert.equal(item('REF').note,'zotero://select/library/items/LINKA');
     cleanDeletedFiles(db,dir);
-    assert.deepEqual(readdirSync(join(dir,'files')).sort(), ['Citation [FIRSTA].html','Citation [PDFA].pdf']);
+    assert.deepEqual(readdirSync(join(dir,'files')).sort(), ['Citation [FIRSTA].html','Citation [FIRSTB].html',
+      'Citation [LASTA].html','Citation [LASTB].html','Citation [PDFA].pdf','Citation [PDFB].pdf']);
+    for (const id of ['FIRSTB','LASTA','LASTB','PDFB','LINKB']) assert.equal(item(id).deleted,1);
+    assert.equal(readFileSync(join(dir,'files',item('PDFB').filename),'utf8'),'article.pdf');
     assert.equal(readFileSync(join(dir,'files',item('FIRSTA').filename),'utf8'),'fulltext.html');
     assert.equal(readFileSync(join(dir,'files',item('PDFA').filename),'utf8'),'article.pdf');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   });
 }
+
+test('the merge count is read-only, bound to the keeper and rechecked before moving copies to Trash', async t => {
+  const {db,dir,add,selection,item}=fixture(t);
+  for (const id of ['A','B']) {
+    add(id,article);
+    writeFileSync(join(dir,'files',id),'same');
+    db.prepare("INSERT INTO attachments VALUES(?,?,'article.pdf','application/pdf',?)").run(id+'file',id,'files/'+id);
+  }
+  const items=selection('A','B'), version=webVersion(db), signal=new AbortController().signal;
+  const review=await previewMerge(db,{items},dir,signal);
+  assert.equal(review.count,1);
+  assert.equal(webVersion(db),version);
+  await assert.rejects(mergeItems(db,{items:selection('B','A'),reviewToken:review.token},dir),{status:409});
+  writeFileSync(join(dir,'files','B'),'different');
+  await assert.rejects(mergeItems(db,{items,reviewToken:review.token},dir),{status:409});
+  assert.ok(!item('B').deleted && !item('Bfile').deleted);
+  assert.equal((await previewMerge(db,{items},dir,signal)).count,0);
+  writeFileSync(join(dir,'files','B'),'same');
+  const fresh=await previewMerge(db,{items},dir,signal);
+  await mergeItems(db,{items,reviewToken:fresh.token},dir);
+  assert.equal(item('Bfile').deleted,1);
+  assert.equal(item('Bfile').parentItem,'A');
+  assert.equal(readFileSync(join(dir,'files','B'),'utf8'),'same');
+  assert.equal(db.prepare('SELECT count(*) n FROM web_pending_unlinks').get()!.n,0);
+});
 
 test('matching links retain different destinations, labels, protected editions and file wrappers', async t => {
   const { db, dir, add, selection } = fixture(t);

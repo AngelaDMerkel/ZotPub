@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import deepEqual from 'fast-deep-equal';
 import { mergeFieldRecords } from './merge-fields';
@@ -81,6 +81,7 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
   const [choices, setChoices] = useState({});
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [impact, setImpact] = useState(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -106,7 +107,24 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
     return () => controller.abort();
   }, [keys, queryOrder, attempt, libraryKey]);
 
-  const ordered = [...records.filter(record => record.key === keep), ...records.filter(record => record.key !== keep)];
+  const ordered = useMemo(() => [...records.filter(record => record.key === keep),
+    ...records.filter(record => record.key !== keep)], [records, keep]);
+  const items = useMemo(() => ordered.map(({ key, version }) => ({ key, version })), [ordered]);
+  const reviewed = impact?.items === items ? impact : null;
+  useEffect(() => {
+    if (!items.length) return;
+    const controller = new AbortController();
+    request('/api/items/merge/preview', 'POST', controller.signal, {items}, undefined, libraryKey)
+      .then(result => {
+        if (!controller.signal.aborted) setImpact({...result,items});
+      }).catch(err => {
+        if (!controller.signal.aborted) {
+          setError(err.message);
+          setRecords([]);
+        }
+      });
+    return () => controller.abort();
+  }, [items,libraryKey]);
   const type = ordered[0]?.itemType;
   const titleField = mappings?.[type]?.title || 'title';
   const typeFields = itemTypeFields[type] || [];
@@ -140,14 +158,14 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
   }
 
   async function merge() {
+    if (!reviewed) return;
     const path = window.location.pathname;
     const review = store.getState().modal;
     setSaving(true);
     setError('');
     try {
       const result = await request('/api/items/merge', 'POST', undefined, {
-        items: ordered.map(({ key, version }) => ({ key, version })), fields: choices,
-        ...(inDuplicates && { preserveAttachmentMetadata: true }),
+        items, fields: choices, reviewToken:reviewed.token,
       }, undefined, libraryKey);
       dispatch(remoteLibraryUpdate(libraryKey, result.version));
       if (store.getState().modal !== review) return;
@@ -200,12 +218,15 @@ function MergeReview({ libraryKey, keys, queryOrder, inDuplicates, duplicateSet,
           </> : <Comparison records={columns} recordLabel={recordLabel} rows={rows} titleField={titleField} keep={keep} changeKeeper={changeKeeper}
             choices={choices} choose={choose} saving={saving} />)}
           {!records.length && !error && <p role="status">Loading records…</p>}
+          {reviewed?.count > 0 && <div role="status" style={{margin:'12px 14px 4px',overflowWrap:'anywhere',fontSize:13,lineHeight:1.5}}>
+            {reviewed.count} duplicate {reviewed.includesLinks ? 'attachment' : 'file'}{reviewed.count === 1 ? '' : 's'} will move to Trash.
+          </div>}
           {error && <p role="alert">{error}</p>}
         </div>
         <div className="modal-footer justify-content-end">
           <Button className={compact ? "btn-secondary" : "btn-default"} onClick={cancel} disabled={saving}>Cancel</Button>
           {error ? <Button className="btn-secondary" onClick={() => setAttempt(attempt + 1)}>Review again</Button> :
-            <Button className="btn-secondary" disabled={!records.length || saving} onClick={merge}>
+            <Button className="btn-secondary" disabled={!reviewed || saving} onClick={merge}>
               {saving ? 'Merging…' : 'Merge records'}
             </Button>}
         </div>

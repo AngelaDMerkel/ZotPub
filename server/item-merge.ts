@@ -9,8 +9,6 @@ import { NoteLinks, redirectRelated } from './note-links.ts';
 import { attachmentCopies, compareMergeFiles, type FileDigests } from './merge-files.ts';
 import { captureDate, compatibleAttachmentGroups, linkedAttachmentGroups, assertStrictPair, automaticMergeEnabled, checkMountedImport, checkPendingReplacements, checkSourceUploads, compareStrictFiles } from './strict-duplicates.ts';
 import { refreshIdentifiers } from './duplicate-identifiers.ts';
-import { queueBundleRemoval } from './pdf-bundle.ts';
-import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { mergeFieldRecords } from './merge-fields.js';
 import { itemAccessDate, normalizedTags } from './catalog.ts';
@@ -347,16 +345,13 @@ function mergeAttachmentMetadata(db: DatabaseSync, copies: (Source & { hasItem: 
   return ids;
 }
 
-function mergeAttachmentCopies(
-  db: DatabaseSync, root: string, files: { id: string; path: string; stamp: string; memberStamps?: ReadonlyMap<string, string> }[],
-  now: string, links: NoteLinks, trash = false,
-) {
+function mergeAttachmentCopies(db: DatabaseSync, files: {id:string}[], now: string, links: NoteLinks) {
   const copies = attachmentCopies(db, files, now);
   for (const copy of copies) promoteChildren(db, copy, copies[0].key);
   const ids = mergeAttachmentMetadata(db, copies, now, links);
   const keep = copies[0];
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='zotero_zip_formats'").get()) {
-    // Preserve a known entry page before deleting the donor's format row.
+    // Retain a known entry page on the surviving legacy snapshot.
     db.prepare(`INSERT OR IGNORE INTO zotero_zip_formats(id,primaryPath,contentType)
       SELECT ?,f.primaryPath,f.contentType FROM json_each(?) d JOIN zotero_zip_formats f ON f.id=d.value
       ORDER BY f.primaryPath IS NULL,d.key LIMIT 1`).run(keep.key, ids);
@@ -364,23 +359,13 @@ function mergeAttachmentCopies(
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='connector_uploads'").get()) {
     db.prepare('UPDATE connector_uploads SET attachment_id=? WHERE attachment_id IN (SELECT value FROM json_each(?))').run(keep.key, ids);
   }
-  if (trash) {
-    // Keep the original key and registered bytes (including companions). Only
-    // an explicit permanent deletion should issue an unlink receipt. Children
-    // have already moved to the survivor, including promoted legacy notes.
-    for (const copy of copies.slice(1)) {
-      const data = {...copy.data,deleted:1,dateModified:now};
-      writeItemRecord(db,copy.key,data,now,!copy.hasItem);
-      db.prepare('DELETE FROM web_file_data WHERE key=?').run(copy.key);
-      db.prepare('INSERT OR IGNORE INTO nas_trashed_duplicates VALUES(?)').run(copy.key);
-    }
-    return;
-  }
-  for (const file of files.slice(1)) {
-    queueBundleRemoval(db, root, file.id, file.memberStamps);
-    queueFileRemoval(db, root, file.path, file.stamp);
-    db.prepare('DELETE FROM attachments WHERE id=?').run(file.id);
-    db.prepare('DELETE FROM items WHERE id=?').run(file.id);
+  // Consolidation always preserves the original keys, primaries and
+  // companions until the user explicitly empties Trash.
+  for (const copy of copies.slice(1)) {
+    const data = {...copy.data,deleted:1,dateModified:now};
+    writeItemRecord(db,copy.key,data,now,!copy.hasItem);
+    db.prepare('DELETE FROM web_file_data WHERE key=?').run(copy.key);
+    db.prepare('INSERT OR IGNORE INTO nas_trashed_duplicates VALUES(?)').run(copy.key);
   }
 }
 
@@ -418,13 +403,48 @@ export async function consolidateAttachments(db: DatabaseSync, root: string, own
       writeItemRecord(db,owner,data,now,false);
     }
     for (const copies of groups) {
-      mergeAttachmentCopies(db,root,copies,now,links,true);
+      mergeAttachmentCopies(db,copies,now,links);
       for (const copy of copies.slice(1)) redirects.set(copy.id,copies[0].id);
     }
     redirectLinks(db,redirects,now,links);
     queueMergedFiles(db,owner);
+    files.verifyBytes();
     db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
     return true;
+  });
+}
+
+type Comparison = Awaited<ReturnType<typeof compareMergeFiles>>;
+
+function attachmentPlan(db:DatabaseSync, keys:string[], files:Comparison, manual:boolean) {
+  files.verify();
+  const duplicates = compatibleAttachmentGroups(db,files.duplicates,!manual);
+  const linked = linkedAttachmentGroups(db,keys);
+  if (manual) checkPendingReplacements(db,[...duplicates,...linked]);
+  else checkSourceUploads(db,keys);
+  // Changing the keeper, a duplicate, or a companion after opening the
+  // dialog must not silently change which copies the user agrees to trash.
+  const groups = [...duplicates,...linked].map(group=>group.map(copy=>({
+    key:copy.id,version:objectVersion(db,'items',copy.id),
+    ...('pinned' in copy && {stamp:copy.stamp, members:copy.pinned.map(member=>member.stamp)}),
+  })));
+  const token = createHash('sha256').update(JSON.stringify([apiPrefix(localLibrary(db)),keys,groups])).digest('hex');
+  const count = groups.reduce((total,group)=>total+group.length-1,0);
+  return {duplicates,linked,review:{token,count,includesLinks:linked.length>0}};
+}
+
+export async function previewMerge(db:DatabaseSync, input:Record<string,unknown>, root:string, signal:AbortSignal) {
+  ensureWebVersions(db);
+  verifyLibraryMount(db,root);
+  checkMountedImport(root);
+  const keys = readSources(db,input.items).map(s=>s.key);
+  const files = await compareMergeFiles(db,root,keys,signal);
+  signal.throwIfAborted();
+  return transaction(db,()=>{
+    verifyLibraryMount(db,root);
+    checkMountedImport(root);
+    readSources(db,input.items);
+    return attachmentPlan(db,keys,files,true).review;
   });
 }
 
@@ -447,20 +467,14 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
   const files = await compare(db, dataDir, sources.map(source => source.key), undefined, cache);
   if (authorize && !await authorize()) throw new RequestError(403,'The library is no longer writable.');
   return transaction(db, () => {
-    if (mode === 'automatic') verifyLibraryMount(db,dataDir);
+    verifyLibraryMount(db,dataDir);
     const current = readSources(db, input.items);
-    files.verify();
     checkMountedImport(dataDir);
     if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
     if (mode !== 'manual') assertStrictPair(db, current);
-    const trash = trashDuplicateFilesEnabled(db);
-    // Identical bytes alone cannot establish that the attachments' metadata
-    // can be combined, regardless of which view opened the merge dialog.
-    const duplicates = mode === 'automatic' && !trash ? []
-      : compatibleAttachmentGroups(db, files.duplicates, mode !== 'manual');
-    const linked = linkedAttachmentGroups(db, sources.map(source => source.key));
-    if (mode === 'manual') checkPendingReplacements(db, [...duplicates, ...linked]);
-    else checkSourceUploads(db, sources.map(s => s.key));
+    const {duplicates,linked,review} = attachmentPlan(db,sources.map(s=>s.key),files,mode==='manual');
+    if (input.reviewToken !== undefined && input.reviewToken !== review.token)
+      throw new RequestError(409,'The duplicate attachments changed. Review the merge again.');
     const now = new Date().toISOString();
     const retired = others.map(source => source.key);
     const ids = JSON.stringify(retired);
@@ -493,17 +507,20 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
       for (const copy of copies) promoteChildren(db, copy, keys[0]);
       mergeConnectorItems(db, keys, keys[0]);
       mergeMemberships(db, keys.slice(1), keys[0]);
-      const retiredLinks = mergeAttachmentMetadata(db, copies, now, links);
-      db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?))').run(retiredLinks);
+      mergeAttachmentMetadata(db, copies, now, links);
+      for (const copy of copies.slice(1)) {
+        writeItemRecord(db,copy.key,{...copy.data,deleted:1,dateModified:now},now,false);
+      }
       for (const copy of copies.slice(1)) redirects.set(copy.key, copies[0].key);
     }
     reparentChildren(db, ids, keep.key, now);
     for (const copies of duplicates) {
-      mergeAttachmentCopies(db, dataDir, copies, now, links,trash);
+      mergeAttachmentCopies(db,copies,now,links);
       for (const file of copies.slice(1)) redirects.set(file.id, copies[0].id);
     }
     redirectLinks(db, redirects, now, links);
     queueMergedFiles(db, keep.key);
+    if (duplicates.length) files.verifyBytes();
     db.exec('UPDATE web_clock SET batch=NULL WHERE id=1');
     return { key: keep.key, version: webVersion(db) };
   });

@@ -175,6 +175,11 @@ export async function compareMergeFiles(db: DatabaseSync, root: string, keys: st
     duplicates,
     verify() {
       if (!isDeepStrictEqual(filesFor(db, keys, root), rows)) changed();
+      this.verifyBytes();
+    },
+    // The merge changes ownership and Trash state, so only the pinned
+    // physical files can be compared again just before committing.
+    verifyBytes() {
       for (const group of sizes.values()) {
         for (const file of group) {
           try {

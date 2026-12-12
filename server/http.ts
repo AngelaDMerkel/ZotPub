@@ -35,7 +35,7 @@ import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
 import { syncConfig } from './zotero-client.ts';
 import { previewDuplicates } from './strict-duplicates.ts';
-import { mergeItems } from './item-merge.ts';
+import { mergeItems, previewMerge } from './item-merge.ts';
 import { uploadContentPath, webUpload, webUploadContent } from './web-upload.ts';
 
 const personalDir = resolve(process.env.APP_DATA || './data');
@@ -384,9 +384,16 @@ const server = createServer(async (req, res) => {
       res.setTimeout(0);
       return json(res, 200, await previewDuplicates(db, dataDir, client.signal));
     }
+    if (method === 'POST' && path === '/api/items/merge/preview') {
+      const client = new AbortController();
+      res.once('close',()=>client.abort());
+      const input = await readJsonObject(req,65536);
+      return json(res,200,await previewMerge(db,input,dataDir,client.signal));
+    }
     if (method === 'POST' && (path === '/api/items/merge' || path === '/api/duplicates/apply')) {
       const mode = path === '/api/duplicates/apply' ? 'strict' : 'manual';
-      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir, mode);
+      const authorize = groupID ? async () => (await groups.require(groupID,'write')).db === db : undefined;
+      const merged = await mergeItems(db, await readJsonObject(req, 65536), dataDir, mode,undefined,authorize);
       retryFileCleanup(db, dataDir);
       await naming.flush();
       return json(res, 200, { ...merged, version: webVersion(db) });
