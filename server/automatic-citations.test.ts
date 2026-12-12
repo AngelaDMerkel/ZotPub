@@ -48,12 +48,12 @@ async function library(t:TestContext) {
     return worker;
   }
   t.after(async()=>{for(const w of workers) await w.close();db.close();rmSync(root,{recursive:true,force:true});});
-  return {root,db,index,item,request,add,setting,standalone,start};
+  return {root,db,index,item,request,add,setting,standalone,start,naming};
 }
 
 test('manuscript review reads column bylines and requires independent support for automatic creation',needsParser,async t=>{
-  const {db,root,setting,start,standalone,item,index}=await library(t);
-  const catalog = {db,dataDir:root} as LibraryRuntime;
+  const {db,root,setting,start,standalone,item,index,naming}=await library(t);
+  const catalog = {db,dataDir:root,naming} as LibraryRuntime;
   const manuscript = (contact:string) => execFileSync('python3',['-c',`import fitz,sys
 doc=fitz.open()
 page=doc.new_page()
@@ -89,9 +89,9 @@ sys.stdout.buffer.write(doc.tobytes())`,contact]);
   await standalone('REPEAT23',bytes);
   await worker.run();
   assert.ok(!item('REPEAT23').data.parentItem);
-  // Automatic filing flushed the naming queue, invalidating the old review.
-  const latest=await previewParentCitation(catalog,['REVIEW23'],new AbortController().signal);
-  const {key}=createParentCitation(catalog,{token:latest.token,itemType:latest.itemType,choices:{}});
+  // Another filing should not invalidate the original review by flushing a
+  // pending upload rename after the review captured its file stamp.
+  const {key}=createParentCitation(catalog,{token:review.token,itemType:review.itemType,choices:{}});
   assert.equal(item('REVIEW23').data.parentItem,key);
   assert.deepEqual(item(key).data.creators,parent.creators);
 });

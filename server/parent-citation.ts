@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { transferConnectorFiling } from './connector.ts';
@@ -129,6 +130,14 @@ export function groupCitationWorks(results: Awaited<ReturnType<typeof sourceMeta
 export async function previewParentCitation(library: LibraryRuntime, keys: unknown, signal: AbortSignal) {
   if (!Array.isArray(keys) || !keys.length || !keys.every(k=>typeof k === 'string' && /^[\w-]{1,128}$/.test(k)) ||
       new Set(keys).size !== keys.length) throw new RequestError(400,'Select distinct attachment keys.');
+  // The Web Library can select an upload as soon as its metadata exists.
+  // Wait for registration and placement before taking the review snapshot.
+  for (let attempt=0; hasPendingFileWrites(library.db,keys); attempt++) {
+    if (attempt >= 30) throw new RequestError(409,'An attachment upload is in progress. Review the selection after it finishes.');
+    await delay(100,undefined,{signal});
+  }
+  await library.naming?.flush();
+  signal.throwIfAborted();
   const index = currentIndex(library.db);
   const members: Member[] = keys.map(key=>({key,version:standalone(index,key).version}));
   const results: Awaited<ReturnType<typeof sourceMetadata>>[] = [];
