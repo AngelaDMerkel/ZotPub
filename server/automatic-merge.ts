@@ -10,7 +10,11 @@ import { webVersion } from './web-versions.ts';
 export function automaticMerges(db: DatabaseSync, dir: string, finish: () => Promise<void>, interval = 3000,
   canWrite = () => true, authorize = async () => true) {
   const controller = new AbortController();
-  const permitted = async () => !stopped && await authorize() && !stopped && canWrite();
+  async function permitted() {
+    if (stopped || !await authorize() || stopped || !canWrite())
+      throw new RetryMergeError('Waiting for library write permission.');
+    return true;
+  }
   let observed = -1, scanned = -1, stopped = false, running: Promise<void> | undefined;
   let retryAt = 0, backoff = interval;
   let previous: FileDigests['previous'] = new Map();
@@ -19,9 +23,10 @@ export function automaticMerges(db: DatabaseSync, dir: string, finish: () => Pro
     checkMountedImport(dir);
     const digests: FileDigests = { previous, current: new Map() };
     let retry = false;
-    if (!canWrite() && !await permitted()) { defer(); return; }
+    if (!canWrite()) await permitted();
     for (const pair of automaticMergeEnabled(db) ? strictCandidates(db).eligible : []) {
-      if (stopped || !canWrite() || !automaticMergeEnabled(db)) break;
+      if (stopped || !automaticMergeEnabled(db)) break;
+      if (!canWrite()) { retry = true; break; }
       try {
         await mergeItems(db, { items: pair.items }, dir, 'automatic', digests, permitted);
         await finish();
