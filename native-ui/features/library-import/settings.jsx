@@ -7,6 +7,7 @@ import { SyncSetting } from '../nas-cloud-sync';
 
 function LibrarySwitch({ setting, label, defaultValue }) {
   const id = useId();
+  const compact = useSelector(state => state.device.isTouchOrSmall);
   const dispatch = useDispatch();
   const library = useSelector(state => state.current.libraryKey || state.config.defaultLibraryKey);
   const entry = useSelector(state => state.libraries[library]?.settings?.entries?.[setting]);
@@ -37,7 +38,9 @@ function LibrarySwitch({ setting, label, defaultValue }) {
 
   return <>
     <div className="form-group">
-      <label className="col-form-label" htmlFor={id}>{label}</label>
+      <label className="col-form-label" style={compact ? {
+        display:'flex', alignItems:'center', flexShrink:1, minWidth:0, minHeight:42, lineHeight:1.3, whiteSpace:'normal',
+      } : undefined} htmlFor={id}>{label}</label>
       <div className="switcher-container">
         {entry && !entry.isFetching
           ? <Switcher id={id} checked={entry.value ?? defaultValue} disabled={saving} onToggle={save} />
@@ -49,10 +52,16 @@ function LibrarySwitch({ setting, label, defaultValue }) {
 }
 
 export default function ImportSettings() {
+  const compact = useSelector(state => state.device.isTouchOrSmall);
   return <>
-    <LibrarySwitch setting="nasDownloadLinkedPDFs" label="Download Linked PDFs" defaultValue={false} />
+    <LibrarySwitch setting="nasDownloadLinkedPDFs" label="Automatically Download PDFs" defaultValue={false} />
+    <LibrarySwitch setting="nasRetrieveMetadata" label="Automatically Retrieve Citation Metadata" defaultValue={false} />
     <LibrarySwitch setting="nasDeduplicateImports" label="Deduplicate Imports" defaultValue={true} />
-    <LibrarySwitch setting="nasAutomaticallyMergeDuplicates" label="Automatically Merge Duplicates" defaultValue={false} />
+    <LibrarySwitch setting="nasAutomaticallyMergeDuplicates" label="Automatically Merge Duplicate Records" defaultValue={false} />
+    <LibrarySwitch setting="nasTrashDuplicateFiles" label="Automatically Trash Duplicate Files" defaultValue={false} />
+    <p style={{fontSize:12,lineHeight:1.4,margin:'8px 0 12px',opacity:0.8,paddingInline:compact ? 8 : 0}}>
+      Automation applies to existing and new items in this library. You can restore duplicate files until you empty Trash. Notes and annotations stay with the kept file.
+    </p>
     <SyncSetting />
   </>;
 }

@@ -237,6 +237,10 @@ def credited_authors(lines, heading):
             continue
         marker = re.fullmatch(r'(?:by\b|authors?(?:\(s\))?:)\s*(.*)', line, re.I)
         if not marker:
+            # A single byline between a distinct heading and the abstract.
+            # A longer list of lines may include institutions or affiliations.
+            if index + 1 < len(lines) and lines[index + 1][3].strip(':').lower() == 'abstract' and lines[index][2] < size:
+                return author_names(line.strip(' *†‡∗'))
             marker = re.fullmatch(r'(?:Dr|Prof)\.?\s+([^,]+),\s*(?:[A-Za-z.]+,\s*)*(?:PhD|MD|LLD|Attorney at Law)', line)
             if not marker:
                 continue
@@ -556,6 +560,8 @@ if __name__ == '__main__':
             result = extract_snapshot(snapshot)
     else:
         import fitz
-        with fitz.open('/dev/fd/3') as document:
+        # Check an in-flight open-access download before it becomes a library file.
+        source = {'stream': sys.stdin.buffer.read(), 'filetype': 'pdf'} if sys.argv[2:] == ['download'] else {'filename': '/dev/fd/3'}
+        with fitz.open(**source) as document:
             result = extract(document, sys.argv[1])
     print(json.dumps(result, ensure_ascii=False))

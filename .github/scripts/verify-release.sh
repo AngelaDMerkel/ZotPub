@@ -7,7 +7,7 @@ translator=
 library=
 data=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zotpub-release-data.XXXXXXXX")
 cleanup() {
-  if [[ -n "$library" ]]; then docker rm -f "$library" >/dev/null; fi
+  if [[ -n "$library" ]]; then docker rm -fv "$library" >/dev/null; fi
   if [[ -n "$translator" ]]; then docker rm -f "$translator" >/dev/null; fi
   rm -rf -- "$data"
 }
@@ -20,8 +20,31 @@ export TRANSLATION_SERVER_URL=http://127.0.0.1:1969
 export LIBRARY_TOKEN
 LIBRARY_TOKEN=$(openssl rand -hex 32)
 touch "$data/.zotpub-new-library"
-library=$(docker run -d --network "container:$translator" -e LIBRARY_TOKEN -e TRANSLATION_SERVER_URL \
-  --user "$(id -u):$(id -g)" --mount "type=bind,source=$data,target=/data" "$LIBRARY_IMAGE" node server/http.ts --require-library-directory)
+mount=(--user "$(id -u):$(id -g)" --mount "type=bind,source=$data,target=/data")
+run=(docker run -d --network "container:$translator" -e LIBRARY_TOKEN -e TRANSLATION_SERVER_URL)
+volume=false
+result=0
+docker run --rm --network none "${mount[@]}" "$LIBRARY_IMAGE" node server/sqlite-storage.ts || result=$?
+if (( result != 0 )); then
+  # Only a demonstrated locking failure on a local Mac permits the volume
+  # test. Linux release runners must always pass on the actual bind mount.
+  [[ "$result" == 78 && "$(uname -s)" == Darwin ]] || exit "$result"
+  volume=true
+fi
+if "$volume"; then
+  echo 'Testing Docker-managed storage after checking rejection of the unsafe Mac mount.'
+  docker run --rm --network none "${mount[@]}" "$LIBRARY_IMAGE" node --input-type=module -e '
+    import assert from "node:assert/strict";
+    import { openBoundLibrary } from "./server/bind-library.ts";
+    import { UnsafeStorage } from "./server/sqlite-storage.ts";
+    assert.throws(()=>openBoundLibrary("/data"), UnsafeStorage);
+  '
+  test -f "$data/.zotpub-new-library"
+  test ! -e "$data/library.sqlite"
+  library=$("${run[@]}" -v /data "$LIBRARY_IMAGE" sh -ec 'touch /data/.zotpub-new-library; exec node server/http.ts --require-library-directory')
+else
+  library=$("${run[@]}" "${mount[@]}" "$LIBRARY_IMAGE" node server/http.ts --require-library-directory)
+fi
 docker exec -i "$library" node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -151,7 +174,11 @@ JS
 
 docker exec -i "$library" node --input-type=module < .github/scripts/verify-web-api.mjs
 docker exec -i "$library" python3 -B - < .github/scripts/verify-managed-library.py
-test -s "$data/files/2024/Chen - 2024 - Release bundle.pdf"
+if "$volume"; then
+  docker exec "$library" test -s "/data/files/2024/Chen - 2024 - Release bundle.pdf"
+else
+  test -s "$data/files/2024/Chen - 2024 - Release bundle.pdf"
+fi
 docker exec -i "$library" python3 -B - < .github/scripts/verify-stored-formats.py
 
 docker run --rm --network "container:$translator" -e TRANSLATION_SERVER_URL \

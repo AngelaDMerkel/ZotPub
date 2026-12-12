@@ -34,11 +34,17 @@ export function articleURL(...candidates: unknown[]) {
   }
 }
 
-async function parseCitationFile(fd: number, title: string, signal: AbortSignal, snapshot: boolean): Promise<Evidence> {
-  const worker = spawn('python3', ['-B',script,title.replaceAll('\0','').slice(0,1000), ...(snapshot ? ['snapshot'] : [])], {
-    stdio:['ignore','pipe','ignore',fd], signal, timeout:20000,
+export async function parseCitationFile(fd: number | Buffer, title: string, signal: AbortSignal, snapshot = false): Promise<Evidence> {
+  const flags = Buffer.isBuffer(fd) ? ['download'] : snapshot ? ['snapshot'] : [];
+  const worker = spawn('python3', ['-B',script,title.replaceAll('\0','').slice(0,1000), ...flags], {
+    stdio:typeof fd === 'number' ? ['ignore','pipe','ignore',fd] : ['pipe','pipe','ignore'], signal, timeout:20000,
     env:{PATH:process.env.PATH, LANG:'C.UTF-8'},
   });
+  if (Buffer.isBuffer(fd)) {
+    // A rejected or timed-out parser can close its input early. The exit
+    // status below determines whether any evidence can be used.
+    worker.stdin!.on('error',()=>{}).end(fd);
+  }
   let output = '';
   worker.stdout!.setEncoding('utf8').on('data', (part: string) => {
     if (output.length > 512_000) worker.kill('SIGKILL');
@@ -60,7 +66,7 @@ function state(library: LibraryRuntime, key: string, referenceReview: boolean) {
   return {child,parent};
 }
 
-function openCitationFile(library: LibraryRuntime, key: string) {
+function openCitationFile(library: Pick<LibraryRuntime,'db'|'dataDir'>, key: string) {
   try { return openPrimary(library,key); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -91,7 +97,7 @@ export async function translatedRecord(value: string | undefined, operation: 'se
   }
 }
 
-export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal, corrections = false) {
+export async function readCitationDocument(library: Pick<LibraryRuntime,'db'|'dataDir'>, key: string, source: Data, signal: AbortSignal) {
   const title = String(sourceTitle(source) || '');
   const {fd,stored,path,item} = openCitationFile(library,key);
   const snapshot = isStoredSnapshot(item.data) && !isStoredPDF(item.data);
@@ -115,6 +121,11 @@ export async function pdfEvidence(library: LibraryRuntime, key: string, source: 
   if (evidence.fields.url && (evidence.itemType === 'bookSection' || articleIdentifier(evidence.fields.url)?.startsWith('10.2139/ssrn.'))) {
     pages.push(evidence.fields.url);
   }
+  return { evidence, pages, stamp, readError, path, item };
+}
+
+export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal, corrections = false) {
+  const {evidence,pages,stamp,readError,path,item} = await readCitationDocument(library,key,source,signal);
   const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title,corrections);
   if (currentStamp(path) !== stamp) changed();
   return {evidence, ...records, stamp, readError};
@@ -136,7 +147,7 @@ function matchesArxiv(lookup: string, record: Data) {
 }
 
 export async function lookupCitationRecords(source:Data, evidence:Evidence, pages:string[], signal:AbortSignal,
-  attachmentTitle?:string, corrections = false, referenceOnly = false) {
+  attachmentTitle?:string, corrections = false, referenceOnly = false, translate = translatedRecord) {
   const urls = [...new Set(pages)];
   const doi = normalizedDOI(evidence.fields.DOI);
   const pmid = String(source.PMID || ''), pmcid = String(source.PMCID || '').toUpperCase();
@@ -151,7 +162,7 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
   const until = AbortSignal.timeout(30000);
   const bounded = AbortSignal.any([signal,until]);
   async function retrieve(id: string | undefined, op: 'web' | 'search') {
-    try { return await translatedRecord(id,op,bounded); }
+    try { return await translate(id,op,bounded); }
     catch (error) { signal.throwIfAborted(); if (!until.aborted) throw error; }
   }
   const parent = source.itemType ? source : undefined;

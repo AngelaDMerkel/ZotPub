@@ -173,6 +173,6 @@ jobs:
           bash .github/scripts/publish-service-images.sh "$prefix" "$REVISION" "$RUNNER_TEMP/compose.yaml"
           docker tag "$connector" "$prefix-connector:latest"
           docker push "$prefix-connector:latest"
-          gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/service-images/service-images-amd64/zotero-connector.zip" \
+          gh release create "weekly-$REVISION" "$RUNNER_TEMP/compose.yaml" compose.volume.yaml "$RUNNER_TEMP/service-images/service-images-amd64/zotero-connector.zip" \
             --target "$REVISION" --title "latest" --latest \
             --notes "Download compose.yaml and follow the [Docker Compose instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/README.md#docker-compose). For Chrome, download zotero-connector.zip and follow the [Connector guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION/connector/README.md)."

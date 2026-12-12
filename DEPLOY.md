@@ -75,6 +75,30 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Set the size in GiB and file count allowed per Desktop import. |
 
+## Check SQLite locking before deployment
+
+The server tests the intended directory using a temporary database before opening a catalog or consuming the new-library marker. A Python worker must see committed rows, respect the Node writer lock, and leave the open journal intact. Both processes must see each other’s writes after commit and reopen. You can test a directory independently with `docker compose run --rm --no-deps library node server/sqlite-storage.ts`. The check never opens the catalog. Exit 78 means the filesystem failed the locking or readback check.
+
+If the check fails, keep writes stopped. Back up the whole library, including any SQLite sidecars. Verify the backup before moving it. Do not discard journal files to make the check pass. On a NAS, choose a local Linux path that passes. A host share on Docker Desktop may fail even when the underlying host disk works normally.
+
+### Docker Desktop volume option
+
+The optional `compose.volume.yaml` override keeps the complete library together inside a Docker-managed Linux volume. The normal NAS configuration still uses a bind mount. With the override, the original host directory is a rollback copy. New files are accessible through the Web Library, export and the Docker volume. They no longer appear in the original host directory.
+
+For an existing **stopped** library, set `LIBRARY_DATA` to its absolute path and `ZOTPUB_RELEASE_IMAGE` to the matching library image in your shell. Choose a new volume name, keep the original intact, and use the same numeric UID and GID for migration and service startup. This example uses the image default of 1000:1000.
+
+```sh
+docker volume create zotpub-verified
+docker run --rm --network none --user 1000:1000 \
+  --mount type=bind,source="$LIBRARY_DATA",target=/previous,readonly \
+  --mount type=volume,source=zotpub-verified,target=/data \
+  "$ZOTPUB_RELEASE_IMAGE" python3 scripts/migrate_library_data.py /previous /data/library
+```
+
+The migration verifies inventory, file hashes, catalog integrity and counts before publishing the copy. For a new empty installation only, initialize a fresh volume instead with `docker run --rm -v zotpub-verified:/data "$ZOTPUB_RELEASE_IMAGE" sh -ec 'mkdir /data/library && touch /data/library/.zotpub-new-library'`.
+
+Place both Compose files together. Keep `LIBRARY_DATA` set for base configuration parsing. Set `LIBRARY_VOLUME=zotpub-verified` and `LIBRARY_USER=1000:1000` in `.env`. Set `COMPOSE_FILE=compose.yaml:compose.volume.yaml` in the same file on macOS. Use a Compose version supporting `!override`. Check `docker compose config --volumes` and run `docker compose run --rm --no-deps library node server/sqlite-storage.ts` before starting. Verify attachments, notes and groups on the copy. Back up the volume’s entire `library/` directory from now on. Keep the override in place on upgrade.
+
 ## Back up a bind-mounted library
 
 Stop the library and pause edits through the NAS file manager before copying. With a Compose file and library image from this release, run the read-only preflight against the same data directory.
@@ -187,9 +211,21 @@ A Zotero attachment has an item key, filename, media type, and file contents. St
 
 The Web Library opens PDFs, EPUBs and saved HTML snapshots in Zotero’s reader. Other formats download with their filenames for use in their associated applications. The original filename and extension are retained when the library’s citation-renaming policy does not apply. A Desktop folder import supports files up to 1 GiB each. The direct attachment upload limit is 128 MiB for both transferred bytes and the total expanded contents of a transport package. Zotero citation translators handle bibliographic import formats such as RIS and BibTeX through **Import from a File**. [Zotero’s attachment model](https://www.zotero.org/support/attaching_files)
 
-## Attachment filenames on disk
+## Automatic library maintenance
 
-**Settings → Download Linked PDFs** applies to existing and newly added PDF links in the selected library. It starts off. When enabled, ZotPub downloads publicly accessible files in the background. For a publisher that requires sign-in or a browser check, open the publisher in Chrome with the paired Connector. For a shared group, also select the linked attachment in that group’s Web Library. After verifying the PDF on disk, ZotPub creates a stored attachment under the original citation and moves the old link to Trash. Unavailable or incomplete downloads keep their links and can be retried.
+Open **Settings** in the desktop or mobile Web Library. Each library has its own switches. The NAS processes existing items and subsequent changes in the background, even after you close the browser. You can still use **Metadata Review** and **Duplicates** for ambiguous cases.
+
+**Automatically Download PDFs** extends the earlier **Download Linked PDFs** preference. It starts off and retains its previous value on upgrade. When enabled, the NAS tries saved PDF links first. For references missing a stored PDF, it can send DOIs to Zotero’s open-access resolver and request public publisher pages, DOI landing pages and PDF links from saved snapshots. It verifies a discovered PDF against the citation before storing it. A missing registered PDF remains a recovery case. Failed requests retry with increasing delays up to a day. A snapshot without a usable link or another source is checked again after a relevant edit.
+
+For a saved link that requires sign-in, open the publisher in Chrome with the paired Connector. The Connector can also find a PDF when the exact saved article page is open and identifies one same-origin download. For a group, select the linked attachment or the source reference in the paired Web Library. Publisher cookies stay in Chrome. A verified direct PDF download replaces the original link, which moves to Trash. A discovered article PDF becomes a new stored child without replacing the reference or snapshot.
+
+**Automatically Retrieve Citation Metadata** starts off. ZotPub reads PDFs locally and uses the private translator for public identifier searches. Without a reliable identifier, an exact substantial title and matching authors need independent support such as a publication year or stable publisher article ID. The destination must be unique. A clearly identified chapter cover, numbered report or complete journal imprint can support creating a new parent. Title-only and ambiguous matches remain in **Metadata Review**.
+
+Only empty fields are filled. When an attachment disagrees with its parent, the reference can still be checked independently using its own identifier. Detaching an automatically filed PDF or clearing an automatically filled field prevents the same automatic change from being reapplied. These matching rules do not relax duplicate record merging.
+
+**Automatically Trash Duplicate Files** starts off. It works independently of record merging. Under a single reference, the NAS compares the current file contents, companion paths and bytes, and attachment metadata. Compatible copies consolidate under one attachment. Distinct versions, deliberately related files and preserved sync conflicts stay separate. Notes and annotations follow the kept copy. The redundant file and its key remain in Trash until permanent deletion. Restoring that file keeps it out of future automatic cleanup. Restoration leaves transferred annotations on the kept file.
+
+## Attachment filenames on disk
 
 **Settings → Rename Source Files** controls physical placement in the NAS data directory. With a host bind mount configured through `LIBRARY_DATA`, the primary PDF is an ordinary file such as `files/2024/Chen - 2024 - Mapping the urban forest.pdf`. The same naming worker handles EPUB, HTML, and recognized document and bibliographic formats. Images, media and archives keep readable original filenames where supplied. New libraries start with renaming on. A library upgraded with existing PDFs starts with renaming off until you enable it.
 
@@ -211,12 +247,12 @@ When you merge source records, the NAS compares the attached files by content. I
 
 Select **Duplicates** in My Library to review possible matches. A shared DOI can flag different item types, such as a journal article and a webpage about it. The same title and full web URL also flag captures for review. Within one item type, the filter checks whole-book ISBNs, matching titles and creators even when both dates are absent, and titles with a shared author and publication years at most one year apart. Anonymous records without URLs can match on title when their dates and publication titles agree, including when both are blank. The review also recognizes matching full author names split differently across captures, publisher article IDs, and PDF or site labels added to captured titles. A one-word omission in a long title needs matching authors, year, and publication. Conflicting identifiers, book editions, and volumes exclude a pair. A book ISBN can belong to several chapters. When a numbered chapter title is corroborated by its chapter URL or by a containing book title and page range, other numbered chapters of the book stay separate. Select the matching rows to use **Merge Source Records**.
 
-**Settings → Automatically Merge Duplicates** starts off. When enabled, it checks the active library after a quiet interval and considers two kinds of pairs.
+**Settings → Automatically Merge Duplicate Records** starts off. When enabled, it checks the active library after a quiet interval and considers two kinds of pairs.
 
 - **Exact captures.** Two sources of the same type share a nonempty HTTP(S) URL, title, date, ordered creators with their roles, and the remaining citation fields. URL queries and fragments count. Both captures can omit creators when they also share a valid DOI. A third plausible same-type citation requires review, even at another URL. A different work that shares a landing page can be distinguished by its citation fields and identifiers. Exact article copies and exact webpage copies can merge within each type even when the different types share a DOI.
 - **Identifier matches.** Two sources share an item-level DOI or a checksum-valid whole-book ISBN, with compatible citation fields. An identical nonempty date on DOI copies can be retained verbatim, including imported values such as `1998/ed`. Contradictory native dates, conflicting populated fields, or ambiguous ownership require review. An ISBN on a chapter or conference paper cannot identify the entire cited work.
 
-A merge keeps the oldest eligible source and combines its collections, tags, and children. Managed attachments with matching bytes, companion files, and compatible metadata can consolidate. Different files and attachments with different metadata stay under the surviving source. Missing registered files and pending transfers defer an automatic merge.
+A merge keeps the oldest eligible source and combines its collections, tags, and children. Automatic record merging leaves files separate unless **Automatically Trash Duplicate Files** is enabled. When enabled, duplicate stored files go to Trash during both automatic and manual record merges. A manual merge with that switch off retains the earlier behavior of permanently consolidating identical attachments. Different files and attachments with different metadata stay under the surviving source. Missing registered files and pending transfers defer an automatic merge.
 
 The server rechecks record versions, identifier ownership, attachment metadata and the setting before committing each automatic merge. The oldest eligible record by date added survives. A stable key breaks a tie. Desktop imports are coordinated with file publication. A pending PDF replacement delays consolidation of that file. The automatic worker retries temporary transfer and file errors with backoff. Switching the setting off stops further automatic merges. Restoring a retired source from Trash cannot undo attachment consolidation or citation-link updates.
 

@@ -29,6 +29,22 @@ class PublicPDFTests(unittest.TestCase):
         self.assertTrue(public_address('1.1.1.1'))
         self.assertTrue(public_address('2606:4700:4700::1111'))
 
+    def test_embedded_article_ignores_body_metadata_and_ambiguous_viewers(self):
+        page = PDFLocation()
+        page.feed('<body><meta name="citation_pdf_url" content="other.pdf"><iframe src="/article.pdf"></iframe>')
+        self.assertEqual(page.target('https://publisher.example/article'), 'https://publisher.example/article.pdf')
+        page.feed('<object type="application/pdf" data="/supplement"></object>')
+        with self.assertRaises(ValueError):
+            page.target('https://publisher.example/article')
+
+    def test_download_labels_require_one_article_and_skip_supplement_labels(self):
+        page = PDFLocation()
+        page.feed('<a href="notes.pdf">Supplementary PDF</a><a href="paper"><span>Download</span> PDF</a>')
+        self.assertEqual(page.target('https://publisher.example/article'), 'https://publisher.example/paper')
+        page.feed('<a href="appendix" aria-label="View PDF"></a>')
+        with self.assertRaises(ValueError):
+            page.target('https://publisher.example/article')
+
     @patch('fetch_linked_pdf.http.client.HTTPSConnection')
     @patch('fetch_linked_pdf.socket.getaddrinfo')
     def test_redirect_requires_new_public_address(self, resolve, connect):

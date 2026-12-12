@@ -5,6 +5,21 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { connector } from './connector.ts';
 import { openBoundLibrary } from './bind-library.ts';
+import { verifySQLiteStorage } from './sqlite-storage.ts';
+
+test('the two-process WAL check is independent of the catalog and cleans up on failure', t => {
+  const root = mkdtempSync(join(tmpdir(),'zotpub-probe-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  writeFileSync(join(root,'.zotpub-new-library'),'');
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = root; // Simulate an unavailable import worker.
+    assert.throws(()=>openBoundLibrary(root),{code:'ENOENT'});
+    assert.deepEqual(readdirSync(root),['.zotpub-new-library']);
+  } finally { process.env.PATH = path; }
+  verifySQLiteStorage(root);
+  assert.deepEqual(readdirSync(root),['.zotpub-new-library']);
+});
 
 test('a fresh bind directory requires explicit initialization, then reopens as the same library', t => {
   const root = mkdtempSync(join(tmpdir(), 'zotpub-mount-'));

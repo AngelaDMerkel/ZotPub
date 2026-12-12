@@ -26,7 +26,8 @@ export async function downloadPublicPDF(url: string, signal: AbortSignal, landin
   return {bytes:stdout.subarray(newline + 1), filename:metadata.filename ?? undefined, url:String(metadata.url)};
 }
 
-export async function findOpenAccessPDF(doi: string, signal: AbortSignal, download = downloadPublicPDF) {
+export async function findOpenAccessPDF(doi: string, signal: AbortSignal, download = downloadPublicPDF,
+  accept?: (bytes: Buffer) => Promise<boolean>) {
   // Desktop's open-access resolver returns ordered direct-file and repository landing-page URLs.
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
   const response = await fetch('https://services.zotero.org/oa/search', {
@@ -44,7 +45,7 @@ export async function findOpenAccessPDF(doi: string, signal: AbortSignal, downlo
       tried.add(url);
       try {
         const file = await download(url, AbortSignal.any([deadline, AbortSignal.timeout(12000)]), true);
-        if (validPDF(file.bytes)) return file;
+        if (validPDF(file.bytes) && (!accept || await accept(file.bytes))) return file;
       } catch { /* A repository may offer only metadata or redirect to a login page. */ }
     }
   }

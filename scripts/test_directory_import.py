@@ -489,12 +489,13 @@ class DirectoryImport(DesktopLibraryFixture):
         self.manifest['allowMissing'] = True
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.executescript("""
-                INSERT INTO fields VALUES(17,'url');
-                INSERT INTO itemDataValues VALUES(80,'https://example.org/entry');
+                INSERT INTO fields(fieldID,fieldName) VALUES(17,'url');
+                INSERT INTO itemDataValues(valueID,value) VALUES(80,'https://example.org/entry');
                 INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
-                    VALUES(51,2,1,'LINK0001','2024','2024'),(52,2,1,'LINK0002','2024','2024');
+                    VALUES(51,2,1,'LINK0001','2024-01-01 00:00:00','2024-01-01 00:00:00'),
+                          (52,2,1,'LINK0002','2024-01-01 00:00:00','2024-01-01 00:00:00');
                 INSERT INTO itemAttachments(itemID,parentItemID,linkMode,contentType) VALUES(51,1,3,'text/html'),(52,1,3,'text/html');
-                INSERT INTO itemData VALUES(51,17,80),(52,17,80);
+                INSERT INTO itemData(itemID,fieldID,valueID) VALUES(51,17,80),(52,17,80);
             """)
         self.replay_updated_catalog()
         with self.dst:
@@ -503,8 +504,9 @@ class DirectoryImport(DesktopLibraryFixture):
                              (json.dumps({'dc:replaces':'http://zotero.org/users/1/items/LINK0002'}),))
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.executescript("""
-                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(53,3,1,'NEWNOTE2','2025','2025');
-                INSERT INTO itemNotes VALUES(53,52,'Later child','Later child'),(52,NULL,'Later attachment note','');
+                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+                    VALUES(53,3,1,'NEWNOTE2','2025-01-01 00:00:00','2025-01-01 00:00:00');
+                INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(53,52,'Later child','Later child'),(52,NULL,'Later attachment note','');
             """)
 
     def test_merged_link_replay_keeps_new_notes_with_the_matching_destination(self):
@@ -515,10 +517,11 @@ class DirectoryImport(DesktopLibraryFixture):
             self.assertEqual(self.dst.execute("SELECT data->>'$.note' FROM items WHERE id='LINK0001'").fetchone(), ('Later attachment note',))
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.executescript("""
-                INSERT INTO itemDataValues VALUES(81,'https://example.org/other');
+                INSERT INTO itemDataValues(valueID,value) VALUES(81,'https://example.org/other');
                 UPDATE itemData SET valueID=81 WHERE itemID=52 AND fieldID=17;
-                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) VALUES(54,3,1,'NEWNOTE3','2025','2025');
-                INSERT INTO itemNotes VALUES(54,52,'Different link','Different link');
+                INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+                    VALUES(54,3,1,'NEWNOTE3','2025-01-01 00:00:00','2025-01-01 00:00:00');
+                INSERT INTO itemNotes(itemID,parentItemID,note,title) VALUES(54,52,'Different link','Different link');
             """)
         report = self.replay_updated_catalog()
         self.assertFalse(self.dst.execute("SELECT id FROM items WHERE id='NEWNOTE3'").fetchone())

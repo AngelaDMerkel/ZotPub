@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openLibrary } from './library.ts';
+import { verifySQLiteStorage } from './sqlite-storage.ts';
 
 const newLibraryMarker = '.zotpub-new-library';
 
@@ -12,6 +13,7 @@ export function openBoundLibrary(root: string, expectedGroupID?: number) {
   const existing = lstatSync(catalog, { throwIfNoEntry: false });
   if (existing) {
     if (!existing.isFile()) throw new Error('LIBRARY_DATA must contain a regular ZotPub library.sqlite file.');
+    verifySQLiteStorage(root);
     const probe = new DatabaseSync(catalog, { readOnly: true });
     let hasAttachments = false;
     try {
@@ -43,6 +45,7 @@ export function openBoundLibrary(root: string, expectedGroupID?: number) {
   }
   // Consume the one-time initialization request before creating anything. If
   // creation never starts, an operator can explicitly initialize the directory again.
+  verifySQLiteStorage(root);
   unlinkSync(marker);
   return openLibrary(root);
 }

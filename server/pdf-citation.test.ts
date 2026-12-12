@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { articleURL } from './pdf-citation.ts';
-import { availableCitationFields, citationSources, evidenceOptions, sameCitationWork } from './citation-evidence.ts';
+import { availableCitationFields, citationSources, corroboratedCitation, evidenceOptions, sameCitationWork } from './citation-evidence.ts';
 import type { Evidence } from './citation-evidence.ts';
 
 const title = 'Migration strategies for coastal infrastructure';
+
+test('filing by title requires full author evidence and independent publication agreement',()=>{
+  const paper = {title,itemType:'report',date:'2023',creators:[{creatorType:'author',firstName:'Ada',lastName:'Lee'}]};
+  const file = {title,date:'2023-03-07',creators:[{creatorType:'author',name:'Ada Lee'}]};
+  assert.ok(corroboratedCitation(paper,file));
+  for (const change of [{date:'2021'},{date:''},{creators:[]},{creators:[{creatorType:'author',name:'Bea Lee'}]},
+    {title:title+': a review'},{itemType:'book'}]) assert.equal(corroboratedCitation(paper,{...file,...change}),false);
+  const url='https://ssrn.com/abstract=45678';
+  const credit={...file,url,date:'',creators:[{creatorType:'author',name:'Dr Ada Lee'}]};
+  assert.ok(corroboratedCitation({...paper,url},credit));
+  assert.ok(!corroboratedCitation({...paper,url,DOI:'10.5555/different'},credit));
+  assert.ok(!corroboratedCitation({...paper,url},{...credit,url:url+'9'}));
+});
 const parent = {itemType:'journalArticle', title, pages:'18'};
 const evidence = {fields:{title:title + ': a field study', pages:'100–117', date:'2014', DOI:'10.1234/example'},
   text:title.toLowerCase(), structuredDOI:false, identifiers:{}};

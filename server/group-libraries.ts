@@ -165,8 +165,9 @@ export function groupLibraries(db: DatabaseSync, root: string, config?: SyncConf
         for (const row of rows) {
           if (opened.has(row.id)) continue;
           try {
-            const {value} = inspect(row, probe => probe.prepare("SELECT data FROM web_settings WHERE key='nasDownloadLinkedPDFs'").get()?.data);
-            if (value === 'true') pendingPDFGroups.add(row.id);
+            const {value} = inspect(row, probe => probe.prepare(`SELECT 1 FROM web_settings WHERE data='true' AND key IN
+              ('nasDownloadLinkedPDFs','nasRetrieveMetadata','nasTrashDuplicateFiles','nasAutomaticallyMergeDuplicates')`).get());
+            if (value) pendingPDFGroups.add(row.id);
           } catch { /* Unavailable group storage is retried on the next probe. */ }
         }
       }

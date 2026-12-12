@@ -111,9 +111,10 @@ async function main() {
   let container, context;
   try {
     mkdirSync(data);
-    container = docker('run', '-d', '-p', '127.0.0.1::8080',
-      '-e', 'LIBRARY_TOKEN', '--user', `${process.getuid()}:${process.getgid()}`,
-      '--mount', `type=bind,source=${data},target=/data`, LIBRARY_IMAGE);
+    const volume = process.platform === 'darwin';
+    const storage = volume ? ['-v','/data'] : ['--user', `${process.getuid()}:${process.getgid()}`,
+      '--mount', `type=bind,source=${data},target=/data`];
+    container = docker('run', '-d', '-p', '127.0.0.1::8080', '-e', 'LIBRARY_TOKEN', ...storage, LIBRARY_IMAGE);
     const origin = 'http://' + docker('port', container, '8080/tcp');
     await poll(async () => (await fetch(origin + '/health').catch(() => undefined))?.ok, 'ZotPub did not start');
     async function request(path, method = 'GET', body) {
@@ -202,7 +203,9 @@ async function main() {
     }
     const expectedName = 'Chen - 2024 - ' + title + '.pdf';
     assert.equal(attachment.data.filename, expectedName);
-    assert.deepEqual(readFileSync(join(data, 'files', '2024', expectedName)), pdf);
+    const onDisk = volume ? execFileSync('docker',['exec',container,'cat',join('/data/files/2024',expectedName)]) :
+      readFileSync(join(data,'files','2024',expectedName));
+    assert.deepEqual(onDisk, pdf);
     assert.deepEqual(Buffer.from(await (await request('/files/' + attachment.key)).arrayBuffer()), pdf);
     assert.deepEqual((await rows('/items/top')).map(row => row.key), [capture.key]);
 
@@ -322,7 +325,7 @@ async function main() {
     await index.goto(new URL('/publisher', articleURL).href);
     await library.locator('.settings-toggle').filter({visible:true}).first().click();
     const settings = library.getByRole('dialog',{name:'Settings'});
-    await settings.getByText('Download Linked PDFs',{exact:true}).click();
+    await settings.getByText('Automatically Download PDFs',{exact:true}).click();
     await poll(async () => (await rows('/settings')).nasDownloadLinkedPDFs?.value === true,'PDF setting did not persist');
     if (process.env.LINKED_PDF_SCREENSHOT) await settings.screenshot({path:process.env.LINKED_PDF_SCREENSHOT,animations:'disabled'});
     const alarm = await worker.evaluate(() => chrome.alarms.get('nas-linked-pdfs'));
@@ -335,6 +338,39 @@ async function main() {
     assert.equal(stored.data.parentItem,capture.key);
     assert.equal(stored.data.filename,'publisher-original.pdf');
     assert.deepEqual(Buffer.from(await (await request('/files/'+stored.key)).arrayBuffer()),pdf);
+    // No saved PDF link. Discover the file in a matching publisher tab, then
+    // check that the NAS independently recognizes the title and byline.
+    const articlePage = 'https://publisher.example/study';
+    const articleName = 'Seasonal changes in coastal forests';
+    const articleBytes = execFileSync('docker',['exec',container,'python3','-c',
+      'import fitz,sys; d=fitz.open(); p=d.new_page(); p.insert_text((42,72),sys.argv[1],fontsize=20); '+
+      'p.insert_text((42,110),"By Ada Lee"); sys.stdout.buffer.write(d.tobytes())',articleName]);
+    const publisher = await context.newPage();
+    await publisher.route('https://publisher.example/**',async route=>{
+      if (route.request().url()===articlePage) return route.fulfill({contentType:'text/html',
+        body:`<title>${articleName}</title><meta name="citation_title" content="${articleName}">
+          <meta name="citation_journal_title" content="Forest studies"><meta name="citation_pdf_url" content="/paper.pdf">`});
+      assert.ok(!route.request().headers().authorization);
+      if (route.request().url()===new URL('/paper.pdf',articlePage).href)
+        return route.fulfill({contentType:'application/pdf',body:articleBytes});
+      return route.fulfill({status:404});
+    });
+    const candidate = await (await request(api+'/items','POST',[{itemType:'journalArticle',url:articlePage,
+      title:articleName,creators:[{creatorType:'author',firstName:'Ada',lastName:'Lee'}]}])).json();
+    assert.deepEqual(candidate.failed,{});
+    await publisher.goto(articlePage);
+    await poll(()=>worker.evaluate(async url=>{
+      const tab=(await chrome.tabs.query({})).find(t=>t.url===url);
+      if (!tab) return false;
+      const [state]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>!!globalThis.Zotero?.PagePDF});
+      return state?.result;
+    },articlePage),'Page PDF detector did not load');
+    await worker.evaluate(()=>chrome.alarms.create('nas-linked-pdfs',{when:Date.now()+100}));
+    const discovered = await poll(async()=> (await rows('/items/'+candidate.success[0]+'/children'))
+      .find(row=>row.data.contentType==='application/pdf'),'Article PDF was not discovered in the matching publisher tab');
+    assert.equal(discovered.data.parentItem,candidate.success[0]);
+    assert.deepEqual(Buffer.from(await (await request('/files/'+discovered.key)).arrayBuffer()),articleBytes);
+    await publisher.close();
     if (headed) {
       // Keep a library and publisher selected in separate Chrome windows.
       const nextPage = context.waitForEvent('page');
@@ -384,7 +420,7 @@ async function main() {
     } finally {
       site.close();
       try {
-        if (container) docker('rm', '-f', container);
+        if (container) docker('rm', '-fv', container);
       } finally {
         rmSync(run, { recursive: true, force: true });
       }
