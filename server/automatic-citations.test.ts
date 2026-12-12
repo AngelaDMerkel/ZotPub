@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { citationPDF, needsParser } from './test-support/citation-pdf.ts';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,18 +13,10 @@ import { createPdfNaming } from './pdf-naming.ts';
 
 const title = 'Coastal migration and transport policy', DOI = '10.5555/coast';
 const source = {itemType:'journalArticle',title,DOI};
-const needsParser = {skip:spawnSync('python3',['-c','import fitz']).status===0 ? false : 'Requires python3-fitz from the ZotPub image'};
 const record = {...source, date:'2015', language:'en', publicationTitle:'Transport Review',
   creators:[{creatorType:'author',firstName:'Ada',lastName:'Lee'}]};
 function pdf(doi=DOI,heading=title) {
-  return execFileSync('python3',['-c',`import fitz,sys
-doc=fitz.open()
-page=doc.new_page()
-page.insert_text((42,72),sys.argv[1],fontsize=20)
-page.insert_text((42,112),'Ada Lee',fontsize=13)
-page.insert_text((42,148),'DOI: '+sys.argv[2])
-page.insert_text((42,190),'Abstract')
-sys.stdout.buffer.write(doc.tobytes())`,heading,doi]);
+  return citationPDF(doi, heading);
 }
 async function library(t:TestContext) {
   const root = mkdtempSync(join(tmpdir(),'auto-citations-')), db = openLibrary(root);

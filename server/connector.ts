@@ -1,6 +1,7 @@
 import { itemWrite, writeItemRecord, WriteError } from './library-writer.ts';
 import { isSource, normalizedDOI } from './duplicate-matching.ts';
 import { findOpenAccessPDF, validPDF } from './public-pdf.ts';
+import { matchesPDF } from './publisher-pdf.ts';
 import { NoteLinks } from './note-links.ts';
 import { ensureWebVersions, setWebFileHash } from './web-versions.ts';
 import { CitationTranslationError, translateCitationText } from './citation-translation.ts';
@@ -792,8 +793,8 @@ function captureParent(db: DatabaseSync, session: string, source: string) {
     WHERE c.session_id=? AND c.source=?`).get(session, source) as CaptureParent | undefined;
 }
 
-function verifiedCaptureDOI(parent: CaptureParent) {
-  const doi = captureDOI(JSON.parse(parent.data));
+function verifiedCaptureDOI(parent: CaptureParent, data = JSON.parse(parent.data)) {
+  const doi = captureDOI(data);
   // Older sessions have no original DOI. Keep their existing resolver and upload behavior.
   if (parent.captured_doi && doi !== parent.captured_doi) throw new BadRequest('RESOLVER_ITEM_CHANGED', 409);
   return doi;
@@ -876,8 +877,9 @@ async function attachmentResolver(request: Request, db: DatabaseSync, dir: strin
   const readTarget = () => {
     const row = captureParent(db, session, parent);
     if (!row) return;
-    const doi = verifiedCaptureDOI(row);
-    if (doi) return {id:row.item_id, doi};
+    const fields = JSON.parse(row.data);
+    const doi = verifiedCaptureDOI(row, fields);
+    if (doi) return {id:row.item_id, doi, citation:{...fields, DOI:doi}};
   };
   if (!save) return json(!!readTarget());
 
@@ -893,7 +895,16 @@ async function attachmentResolver(request: Request, db: DatabaseSync, dir: strin
   if (!target) throw new BadRequest('NO_ATTACHMENT_RESOLVER', 404);
   let file;
   try {
-    file = await resolvePDF(target.doi, request.signal);
+    // A repository can return a complete PDF for another work. Check each
+    // location before it can claim the browser's primary attachment receipt.
+    let verified: Buffer | undefined;
+    const accept = async (bytes: Buffer) => {
+      if (!await matchesPDF(target.citation, bytes, request.signal)) return false;
+      verified = bytes;
+      return true;
+    };
+    const candidate = await resolvePDF(target.doi, request.signal, undefined, accept);
+    if (candidate && (candidate.bytes === verified || await accept(candidate.bytes))) file = candidate;
   } catch { /* A service failure leaves the browser's page-file fallback available. */ }
   const current = readTarget();
   if (current?.id !== target.id || current?.doi !== target.doi) throw new BadRequest('RESOLVER_ITEM_CHANGED', 409);

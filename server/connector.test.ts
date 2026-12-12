@@ -9,6 +9,8 @@ import { spawnSync } from 'node:child_process';
 import { connector, initializeConnector, recoverConnectorCaptures } from './connector.ts';
 import { webEntity } from './web-read.ts';
 import { project } from './zotero-data.ts';
+import { citationPDF, needsParser } from './test-support/citation-pdf.ts';
+import { findOpenAccessPDF } from './public-pdf.ts';
 import { ensureWebVersions } from './web-versions.ts';
 
 function fixture() {
@@ -499,18 +501,18 @@ test('a Connector session files the new parent while preserving captured tags, b
   assert.deepEqual(webEntity(db,'items','NEWPAPER')!.data.collections,['BBBBBBBB']);
 });
 
-test('open-access resolution binds a verified file to its capture and replays the same child', async t => {
+test('open-access resolution binds a verified file to its capture and replays the same child', needsParser, async t => {
   const {db, dir, post, upload, close} = fixture();
   t.after(close);
-  const doi = '10.1234/example';
+  const doi = '10.1234/example', title = 'Field report on the migration of birds';
   await post('saveItems', {sessionID:'oa', items:[
-    {id:'article', itemType:'journalArticle', DOI:'https://doi.org/' + doi, title:'Field report'},
+    {id:'article', itemType:'journalArticle', DOI:'https://doi.org/' + doi, title},
     {id:'other', itemType:'book', title:'Independent citation'},
   ]});
   const params = {sessionID:'oa', itemID:'article', attachmentID:'publisher-pdf'};
   assert.equal(await (await post('hasAttachmentResolvers', params)).json(), true);
   assert.equal(await (await post('hasAttachmentResolvers', {...params, itemID:'other'})).json(), false);
-  const bytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n29\n%%EOF\n');
+  const bytes = citationPDF(doi, title);
   const url = 'https://archive.example/article.pdf';
   let lookups = 0;
   const resolve = async (id: string) => {
@@ -536,6 +538,31 @@ test('open-access resolution binds a verified file to its capture and replays th
   // A lost success response followed by a browser fallback cannot add a second file.
   assert.equal((await upload('saveAttachment','oa',{id:params.attachmentID,parentItemID:'article'},'%PDF-1.7\nother')).status,409);
   assert.equal(db.prepare('SELECT count(*) AS n FROM attachments').get()!.n, 1);
+});
+
+test('a different paper cannot consume the primary receipt or hide a later matching location', needsParser, async t => {
+  const {db, dir, post, close} = fixture();
+  t.after(close);
+  const title = 'Coastal migration and transport policy', doi = '10.5555/coast';
+  await post('saveItems', {sessionID:'article', items:[{id:'ref', itemType:'journalArticle', title, extra:'DOI: ' + doi}]});
+  const wrong = citationPDF('10.5555/other', title), right = citationPDF(doi, title);
+  const badURL = 'https://archive.example/other.pdf', goodURL = 'https://archive.example/coast.pdf';
+  const locations = [{url:badURL}];
+  t.mock.method(globalThis, 'fetch', async () => Response.json(locations));
+  const resolve: typeof findOpenAccessPDF = (id, signal, _download, accept) => findOpenAccessPDF(id, signal,
+    async url => ({url, bytes:url === badURL ? wrong : right, filename:undefined}), accept);
+  const request = () => connector(new Request('http://nas/connector/saveAttachmentFromResolver', {
+    method:'POST', body:JSON.stringify({sessionID:'article', itemID:'ref', attachmentID:'pdf'}),
+  }), db, dir, resolve);
+  assert.equal((await request()).status, 404);
+  assert.equal(db.prepare('SELECT count(*) n FROM connector_uploads').get()!.n, 0);
+  assert.deepEqual(readdirSync(join(dir, 'files')), []);
+  locations.push({url:goodURL});
+  assert.equal((await request()).status, 201);
+  const file = db.prepare('SELECT id,path FROM attachments').get()!;
+  const child = webEntity(db, 'items', String(file.id))!.data;
+  assert.equal(child.url, goodURL);
+  assert.deepEqual(readFileSync(join(dir, String(file.path))), right);
 });
 
 test('an unsuccessful resolver leaves the same source ID available for a verified browser PDF', async t => {
