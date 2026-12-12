@@ -135,3 +135,38 @@ class MigrationTest(unittest.TestCase):
                 migrate(self.old, self.new)
         self.assertFalse(self.new.exists())
         self.assertFalse(list(self.root.glob('.zotpub-migration-*')))
+
+    def test_preflight_checks_group_upload_and_sync_staging_before_copying(self):
+        self.register_group()
+        group = self.old / 'groups/71'
+        (group/'files').mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(group/'library.sqlite')) as db:
+            db.executescript(TARGET)
+            db.executescript("""CREATE TABLE zotpub_library_scope(groupID INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO zotpub_library_scope VALUES(71,'Example group');
+                CREATE TABLE web_uploads(path TEXT,phase TEXT,previous_bundle TEXT);
+                INSERT INTO web_uploads VALUES('files/pending','pending','old-bundle-stamp');""")
+            for table in ['web_uploads', 'web_upload_parts', 'web_upload_bundle_stages',
+                          'zotero_sync_parts', 'zotero_sync_bundle_stages','web_pending_unlinks']:
+                if table != 'web_uploads':
+                    db.executescript(f"CREATE TABLE {table}(path TEXT); INSERT INTO {table} VALUES('files/pending');")
+                for check in (lambda: check_backup(self.old), lambda: migrate(self.old, self.new)):
+                    with self.assertRaisesRegex(ValueError, table + ': groups/71/files/pending'):
+                        check()
+                self.assertFalse(self.new.exists())
+                db.executescript(f'DROP TABLE {table};')
+        migrate(self.old, self.new)
+        self.assertTrue((self.new/'groups/71/library.sqlite').exists())
+
+    def test_unsettled_filesystem_journals_prevent_publication(self):
+        for relative in ['.connector-staging/key', 'files/.pdf-stage-interrupted/plan',
+                         'groups/.group-import-staged/catalog', 'directory-imports/job/temp/worker/publications/receipt']:
+            path = self.old / relative
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'pending')
+            with self.assertRaisesRegex(ValueError, 'Pending file work prevents migration'):
+                migrate(self.old, self.new)
+            self.assertFalse(self.new.exists())
+            self.assertEqual(path.read_bytes(), b'pending')
+            path.unlink()
+            path.parent.rmdir()

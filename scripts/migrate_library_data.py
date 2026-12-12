@@ -127,20 +127,27 @@ def verify_catalogs(root, files, *, allow_missing=False):
     return counts, missing
 
 
-def check_backup(source, *, allow_missing=False):
-    """Check a stopped library before making a file-copy backup on another filesystem."""
-    root = Path(source).resolve(strict=True)
-    files, directories = inventory(root)
-    catalogs, missing = verify_catalogs(root, files, allow_missing=allow_missing)
+def check_pending_work(root, catalogs, files, directories, *, migration=False):
+    """Allow migration to carry only work that rebase_file_receipts can verify."""
     pending = []
     for scope in catalogs:
         with contextlib.closing(read_catalog(root / scope)) as db:
-            for table, column, condition in (
-                ('pdf_naming_moves', 'source', '1'), ('pdf_naming_cleanup', 'path', '1'),
-                ('web_pending_unlinks', 'path', '1'), ('web_upload_parts', 'path', '1'),
-                ('web_upload_bundle_stages', 'path', '1'), ('web_uploads', 'path', "phase='ready'"),
-                ('zotero_sync_parts', 'path', '1'), ('zotero_sync_bundle_stages', 'path', '1'),
-            ):
+            # A ready body and a pending replacement of a working package
+            # depend on stamps that cannot survive copying onto a new inode.
+            upload = "phase='ready'"
+            if 'previous_bundle' in {r[1] for r in db.execute('PRAGMA table_info(web_uploads)')}:
+                upload += " OR (phase='pending' AND previous_bundle IS NOT NULL)"
+            operations = [
+                ('web_upload_parts', 'path', '1'), ('web_upload_bundle_stages', 'path', '1'),
+                ('web_uploads', 'path', upload), ('zotero_sync_parts', 'path', '1'),
+                ('zotero_sync_bundle_stages', 'path', '1'),
+            ]
+            if not migration:
+                operations.extend([('pdf_naming_moves', 'source', '1'), ('pdf_naming_cleanup', 'path', '1')])
+            unlink = ('NOT EXISTS (SELECT 1 FROM web_unlink_identities u WHERE u.path=web_pending_unlinks.path)'
+                      if migration and has_table(db, 'web_unlink_identities') else '1')
+            operations.append(('web_pending_unlinks', 'path', unlink))
+            for table, column, condition in operations:
                 if has_table(db, table):
                     row = db.execute(f'SELECT {column} FROM {table} WHERE {condition} LIMIT 1').fetchone()
                     if row:
@@ -153,8 +160,17 @@ def check_backup(source, *, allow_missing=False):
         if path.name.startswith(('.pdf-stage-', '.group-import-')):
             pending.append(str(path))
     if pending:
-        raise ValueError('Pending file work prevents a portable backup: ' + ', '.join(pending[:8]) +
+        operation = 'migration' if migration else 'a portable backup'
+        raise ValueError(f'Pending file work prevents {operation}: ' + ', '.join(pending[:8]) +
                          '. Resume or resolve these operations on the original library, stop it, and check again.')
+
+
+def check_backup(source, *, allow_missing=False):
+    """Check a stopped library before making a file-copy backup on another filesystem."""
+    root = Path(source).resolve(strict=True)
+    files, directories = inventory(root)
+    catalogs, missing = verify_catalogs(root, files, allow_missing=allow_missing)
+    check_pending_work(root, catalogs, files, directories)
     return missing
 
 
@@ -169,6 +185,7 @@ def migrate(source, destination):
         raise ValueError('The source must contain a regular ZotPub library.sqlite file.')
     files, directories = inventory(source)
     expected, _ = verify_catalogs(source, files)
+    check_pending_work(source, expected, files, directories, migration=True)
     with tempfile.TemporaryDirectory(prefix='.zotpub-migration-', dir=parent) as temp:
         target = Path(temp) / 'verified'
         target.mkdir(mode=0o700)
