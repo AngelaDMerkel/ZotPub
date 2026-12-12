@@ -172,7 +172,9 @@ Open **Metadata Review** beside **Duplicates** to see completed suggestions. Eac
 
 Select a standalone attachment and choose **Create Parent from Metadata**, or choose **Find Missing Citation Fields** on a reference. Only your confirmation creates a parent or changes citation fields, including after an upgrade from a version with automatic metadata updates enabled. The review opens stored results. If the record or its files change, ZotPub rechecks the suggestions. After saving, the item leaves the list unless more changes are available.
 
-ZotPub reads documents locally and can send identifiers to public providers through the private translator. Results survive restarts. Unchanged inputs are normally checked again after a day. A temporary provider failure schedules another attempt after one minute, with backoff up to an hour. A previous suggestion for the same unchanged source remains available for at most 48 hours from verification, subject to current access. A definitive no-match removes it. The authenticated `GET /api/metadata-review/status` endpoint reports counts and retry timing for the library.
+ZotPub reads documents locally. After the first scan, edits queue checks for the affected items. Moving an attachment rechecks both its previous and current parent. A periodic scan also detects changes made directly on disk. Results survive restarts. When a successful local read produces no suggestions and requires no identifier lookup, ZotPub waits for a change to the file, record or parser before parsing it again. Unreadable files remain eligible for retry.
+
+The private translator can send identifiers to public providers. ZotPub normally refreshes these lookups after a day. If a provider is temporarily unavailable, sources in the same batch share the failed request. ZotPub schedules another attempt after one minute, with backoff up to an hour. A previous suggestion for the same unchanged source remains available for at most 48 hours from verification, subject to current access. A definitive no-match removes it. The authenticated `GET /api/metadata-review/status` endpoint reports counts and retry timing for the library.
 
 For an existing reference, **Find Missing Citation Fields** opens the citation comparison from the items toolbar or touch selection bar. It can use a stored PDF, a saved HTML snapshot, an identifier, a publisher URL, or a substantial scholarly title with authors. Choose a source when several are available. A suggested correction to a populated field starts with the current value selected. Choose the replacement and use **Save selected fields** to apply it.
 
@@ -336,6 +338,10 @@ node --test server/*.test.ts native-ui/tests/*.test.mjs connector/tests/*.test.m
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/test-desktop-compat.py
 ```
+
+The first Python run covers the full suite. The second reruns cases derived from `DesktopSchemaCase` against the pinned Zotero Desktop schema. Use that base for tests that create Desktop input databases indirectly. Tests based on `DesktopLibraryFixture` already inherit it.
+
+Docker caches the pinned Web Library checkout, dependencies, reader modules and citation styles before applying local features and patches. A fresh builder prepares those inputs once. The runtime worker file list lives in `.dockerignore`. Catalog definitions shared by the server and Desktop workers live in `server/schema/`.
 
 The release gate exercises native Web API reads and writes, a bundled PDF folder import, its primary and individual companion files on a host bind mount, and export after local edits to both. The AMD64 job also verifies the packaged Connector in Chrome using `.github/scripts/verify-connector-browser.cjs` and checks metadata approval and group export with `.github/scripts/verify-review-export.cjs`. To run the Web API cases against a disposable local upstream Data Server, set `WEB_API_LIBRARY_URL` to its personal-library URL and supply its test `ZOTERO_API_KEY` to `node .github/scripts/verify-web-api.mjs`. The script creates and deletes fixture records. ZotPub requires the current library version for nonempty batch deletes, including reader annotation deletes.
 
