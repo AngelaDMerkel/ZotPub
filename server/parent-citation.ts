@@ -9,7 +9,9 @@ import type { LibraryRuntime } from './library-runtime.ts';
 import { itemWrite, transferPendingMemberships, WriteError, writeItemRecord } from './library-writer.ts';
 import { currentStamp, existingManagedFile, hasPendingFileWrites } from './managed-files.ts';
 import { parentFieldOptions } from './parent-citation-fields.js';
-import { articleURL, isStoredPDF, pdfEvidence, lookupCitationRecords } from './pdf-citation.ts';
+import { articleURL, immutableProposal, pdfEvidence, lookupCitationRecords, reviewCatalog,
+  type translatedRecord } from './pdf-citation.ts';
+import { isStoredPDF, isStoredSnapshot } from './metadata-review.ts';
 import { citationSources, sameCitationWork, workIdentifiers, type CitationSource, type Evidence } from './citation-evidence.ts';
 import { moveWrappedFile, wrappedFile } from './legacy-parent-files.ts';
 import { currentIndex } from './web-read.ts';
@@ -17,6 +19,7 @@ import { schema } from './web-schema.ts';
 import { webVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
+type Catalog = Pick<LibraryRuntime,'db'|'dataDir'>;
 type Work = {id:string; title:string; identifier:string; itemType:string};
 type Member = {key:string; version:number; backing?:string; file?:{key:string; version:number; stamp:string}};
 type Review = {members:Member[]; sources:CitationSource[]; works:Work[]; published?:{key:string; version:number; work:string; itemType:string; choices:Data}};
@@ -56,19 +59,20 @@ function checkMembers(library: Pick<LibraryRuntime,'db'|'dataDir'>, members: Mem
   return index;
 }
 
-async function sourceMetadata(library: LibraryRuntime, member: Member, signal: AbortSignal) {
+async function sourceMetadata(library: Catalog, member: Member, signal: AbortSignal,
+  options: {manual:true} | {manual:false; translate:typeof translatedRecord} = {manual:true}) {
   const index = currentIndex(library.db), child = standalone(index,member.key);
   member.backing = wrappedFile(index,member.key);
   const key = member.backing || member.key;
   const file = index.items.get(key)!;
   const url = articleURL(child.data.url, file.data.url);
-  const document = index.files.has(key) && isStoredPDF(file.data)
-    ? await pdfEvidence(library,key,{url},signal) : undefined;
+  const document = index.files.has(key) && (isStoredPDF(file.data) || !options.manual && isStoredSnapshot(file.data))
+    ? await pdfEvidence(library,key,{url},signal,false,options) : undefined;
   if (document) member.file = {key,version:file.version,stamp:document.stamp};
   const evidence = document?.evidence || emptyEvidence;
   const {verifiedIdentifier, pageRecord, lookup, lookupURL, pageURL} = document ||
     await lookupCitationRecords({},evidence,url ? [url] : [],signal,child.data.title,false,false,
-      {manual:true, attachment:child.data});
+      {...options, attachment:child.data});
   const {sources,itemType,identity} = citationSources(undefined,evidence,verifiedIdentifier,pageRecord,key,pageURL,lookup,child.data.title,lookupURL);
   const attachmentTitle = String(child.data.title || '').trim();
   const filename = String(child.data.filename || '');
@@ -77,9 +81,48 @@ async function sourceMetadata(library: LibraryRuntime, member: Member, signal: A
   return {sources,itemType,identity,key:member.key,fallback:{key:member.key,label:useFilename ? 'Filename' : 'Attachment',itemType:'document',fields:{title:fallback}}};
 }
 
+type SourceMetadata = Awaited<ReturnType<typeof sourceMetadata>>;
+export type PreparedParentReview = Readonly<Member & SourceMetadata & {catalog:string}>;
+
+export async function prepareParentReview(library:Catalog, key:string, signal:AbortSignal,
+  translate:typeof translatedRecord):Promise<PreparedParentReview | undefined> {
+  signal.throwIfAborted();
+  const index = currentIndex(library.db), child = standalone(index,key);
+  const backing = wrappedFile(index,key), file = index.items.get(backing || key)!;
+  if (!index.files.has(file.key) || !isStoredPDF(file.data) && !isStoredSnapshot(file.data)) return;
+  if (hasPendingFileWrites(library.db,[key,file.key])) throw new RequestError(409,'An attachment upload is in progress.');
+  const member:Member = {key,version:child.version};
+  const result = await sourceMetadata(library,member,signal,{manual:false,translate});
+  signal.throwIfAborted();
+  checkMembers(library,[member]);
+  if (hasPendingFileWrites(library.db,[key,file.key])) throw new RequestError(409,'An attachment upload is in progress.');
+  // A manual selection can use the filename as a last resort. The review
+  // list requires a real title and at least one other usable citation field.
+  const fields = parentFieldOptions(result.sources,result.itemType,schema);
+  const titleField = schema.itemTypes[result.itemType].titleField || 'title';
+  if (!fields[titleField]?.length || !Object.keys(fields).some(field => field !== titleField && field !== 'shortTitle')) return;
+  // Grouping reads just the work identity. Discard the translator's other
+  // fields, including any nested attachments, notes and extracted document text.
+  const work = result.identity;
+  const identity = {itemType:work.itemType, title:sourceTitle(work), creators:work.creators, edition:work.edition,
+    ...workIdentifiers(work)};
+  return immutableProposal({...member,...result,identity,catalog:reviewCatalog(library.db)});
+}
+
+export function openParentReview(library:Catalog, prepared:readonly PreparedParentReview[]) {
+  const catalog = reviewCatalog(library.db);
+  if (!prepared.length || new Set(prepared.map(p=>p.key)).size !== prepared.length ||
+      prepared.some(p=>p.catalog !== catalog)) throw new RequestError(409,'Review distinct attachments in this library.');
+  const results = prepared.map(p=>immutableProposal(p));
+  const members = results.map(({key,version,backing,file})=>({key,version,backing,file}));
+  if (hasPendingFileWrites(library.db,members.flatMap(m=>m.backing ? [m.key,m.backing] : [m.key])))
+    throw new RequestError(409,'An attachment upload is in progress.');
+  return issueParentReview(library,members,results);
+}
+
 // Establish works with identifiers first. An unidentified attachment joins
 // an identified work only when exactly one group fits every known identifier.
-export function groupCitationWorks(results: Awaited<ReturnType<typeof sourceMetadata>>[]) {
+export function groupCitationWorks(results: SourceMetadata[]) {
   let contributors = results.filter(r=>r.sources.length);
   if (!contributors.length) contributors = results.filter(r=>r.fallback.fields.title).map(r=>({
     ...r, sources:[r.fallback], identity:{itemType:'document',title:r.fallback.fields.title},
@@ -141,12 +184,16 @@ export async function previewParentCitation(library: LibraryRuntime, keys: unkno
   signal.throwIfAborted();
   const index = currentIndex(library.db);
   const members: Member[] = keys.map(key=>({key,version:standalone(index,key).version}));
-  const results: Awaited<ReturnType<typeof sourceMetadata>>[] = [];
+  const results: SourceMetadata[] = [];
   // Bound the number of simultaneous PDF workers even for a large selection.
   for (let start=0; start<members.length; start+=3) {
     signal.throwIfAborted();
     results.push(...await Promise.all(members.slice(start,start+3).map(member=>sourceMetadata(library,member,signal))));
   }
+  return issueParentReview(library,members,results);
+}
+
+function issueParentReview(library:Catalog, members:Member[], results:SourceMetadata[]) {
   checkMembers(library,members);
   const {sources,works} = groupCitationWorks(results);
   if (!works.length) throw new RequestError(422,'No citation metadata or attachment title was available.');

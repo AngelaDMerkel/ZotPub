@@ -11,8 +11,9 @@ export { isStoredPDF } from './metadata-review.ts';
 import { articleIdentifier } from './article-identifier.ts';
 import { crossrefTitleCandidates, translateCitationText, CitationTranslationError } from './citation-translation.ts';
 import { citationTitleQuery } from './citation-title.js';
-import { bookISBN, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
+import { bookISBN, citationText, isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
 import { libraryTransaction, RequestError } from './library.ts';
+import { apiPrefix, localLibrary } from './library-scope.ts';
 import { itemWrite, WriteError } from './library-writer.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
 import { currentStamp, fileStamp, hasPendingFileWrites } from './managed-files.ts';
@@ -23,9 +24,24 @@ import { objectVersion } from './web-versions.ts';
 type Data = Record<string, any>;
 import { citationDOI, citationSources, documentFields, evidenceOptions, matchesBibliography, matchesTitle,
   workIdentifiers, type Evidence, type CitationOption } from './citation-evidence.ts';
+type Catalog = Pick<LibraryRuntime,'db'|'dataDir'>;
 type Review = { key: string; parent: string; parentVersion: number; childVersion: number; stamp?: string; options: Record<string,CitationOption[]> };
+export type PreparedFieldReview = Readonly<Review & {catalog:string}>;
 const reviews = new WeakMap<DatabaseSync, Map<string, Review>>();
 const script = fileURLToPath(new URL('../scripts/pdf_citation.py', import.meta.url));
+
+export function reviewCatalog(db: DatabaseSync) {
+  const identity = db.prepare('SELECT localUserKey FROM zotpub_catalog_identity WHERE id=1').get()!;
+  return apiPrefix(localLibrary(db)) + '/' + identity.localUserKey;
+}
+
+// Detach nested creators and options from the live index and translator cache.
+// A persisted proposal has the same shape after a JSON round trip.
+export function immutableProposal<T extends object>(value:T): Readonly<T> {
+  return JSON.parse(JSON.stringify(value), (_, part) =>
+    part && typeof part === 'object' ? Object.freeze(part) : part);
+}
+
 // Zotero's web endpoint handles site detection and translation for recorded landing pages.
 export function articleURL(...candidates: unknown[]) {
   for (const value of candidates) {
@@ -58,7 +74,7 @@ export async function parseCitationFile(fd: number | Buffer, title: string, sign
   return JSON.parse(output);
 }
 
-function state(library: LibraryRuntime, key: string, referenceReview: boolean) {
+function state(library: Catalog, key: string, referenceReview: boolean) {
   const index = currentIndex(library.db), child = index.items.get(key);
   if (referenceReview && child && isSource(child.data)) return {child,parent:child};
   const parent = child && index.items.get(child.data.parentItem);
@@ -126,10 +142,11 @@ export async function readCitationDocument(library: Pick<LibraryRuntime,'db'|'da
   return { evidence, pages, stamp, readError, path, item };
 }
 
-export async function pdfEvidence(library: LibraryRuntime, key: string, source: Data, signal: AbortSignal, corrections = false) {
+export async function pdfEvidence(library: Catalog, key: string, source: Data, signal: AbortSignal, corrections = false,
+  options: LookupOptions = {manual:true}) {
   const {evidence,pages,stamp,readError,path,item} = await readCitationDocument(library,key,source,signal);
   const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title,corrections,false,
-    {manual:true, attachment:item.data});
+    {...options, attachment:item.data});
   if (currentStamp(path) !== stamp) changed();
   return {evidence, ...records, stamp, readError};
 }
@@ -258,30 +275,90 @@ export async function lookupCitationRecords(source:Data, evidence:Evidence, page
     pageRecord:page?.pageRecord, pageURL:page?.pageURL || urls[0]};
 }
 
-export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal, corrections = false) {
-  const {child,parent} = state(library,key,corrections), title = String(sourceTitle(parent.data) || '');
+async function fieldProposal(library: Catalog, key: string, signal: AbortSignal, corrections: boolean, lookupOptions: LookupOptions) {
+  signal.throwIfAborted();
+  const {child,parent} = state(library,key,corrections);
   const referenceOnly = parent.key === child.key;
   const empty: Evidence = {fields:{},identifiers:{},structuredDOI:false,text:''};
   const url = articleURL(parent.data.url);
-  const document = referenceOnly ? undefined : await pdfEvidence(library,key,parent.data,signal,corrections);
+  const document = referenceOnly ? undefined : await pdfEvidence(library,key,parent.data,signal,corrections,lookupOptions);
   const {verifiedIdentifier,pageRecord,pageURL,lookup,lookupURL} = document ||
-    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal,undefined,corrections,referenceOnly,{manual:true});
+    await lookupCitationRecords(parent.data,empty,url ? [url] : [],signal,undefined,corrections,referenceOnly,lookupOptions);
   const live = state(library,key,corrections);
   if (live.child.version !== child.version || live.parent.key !== parent.key || live.parent.version !== parent.version) changed();
   const {sources} = citationSources(parent.data,document?.evidence || empty,verifiedIdentifier,pageRecord,key,pageURL,lookup,undefined,lookupURL,corrections,referenceOnly);
   const stamp = document?.stamp, readError = document?.readError;
   const options = evidenceOptions(sources);
+  if (lookupOptions.manual && readError && !Object.keys(options).length) throw readError;
+  const review: Review = {key,parent:parent.key,stamp,childVersion:child.version,parentVersion:parent.version,options};
+  return {review, data:parent.data};
+}
+
+function fieldValue(data:Data, field:string) {
+  const spec = schema.itemTypes[data.itemType];
+  return data[field] || data[spec.baseFields?.[field] || field] ||
+    (field === (spec.titleField || 'title') ? sourceTitle(data) : '') || '';
+}
+
+function equivalentField(field:string, saved:unknown, proposed:unknown) {
+  if (field === 'DOI' && citationDOI(saved)) return citationDOI(saved) === citationDOI(proposed);
+  if (field !== 'creators') return citationText(String(saved)) === citationText(proposed);
+  if (!Array.isArray(saved) || !Array.isArray(proposed) || saved.length !== proposed.length) return false;
+  // A printed byline often uses one field, inverted names or dotted initials.
+  // Preserve author order, roles and actual spelling differences.
+  const name = (creator:Data) => {
+    const full = citationText(creator.name).replace(/^([^,]+),\s*([^,]+)$/, '$2 $1');
+    return citationText(full || [creator.firstName,creator.lastName].filter(Boolean).join(' '))
+      .toLowerCase().replace(/\b([a-z])\.(?=\s|$)/g,'$1');
+  };
+  return saved.every((person,i) => person && person.creatorType === proposed[i].creatorType && name(person) === name(proposed[i]));
+}
+
+export async function prepareFieldReview(library:Catalog, key:string, signal:AbortSignal,
+  translate:typeof translatedRecord): Promise<PreparedFieldReview | undefined> {
+  signal.throwIfAborted();
+  if (hasPendingFileWrites(library.db,[key])) changed();
+  const {review, data} = await fieldProposal(library,key,signal,true,{manual:false,translate});
+  signal.throwIfAborted();
+  if (review.stamp && hasPendingFileWrites(library.db,[key])) changed();
+  const options: Review['options'] = {};
+  for (const [field, values] of Object.entries(review.options)) {
+    const saved = fieldValue(data,field);
+    const distinct = values.filter(option => !equivalentField(field,saved,option.value));
+    if (distinct.length) options[field] = distinct;
+  }
+  if (!Object.keys(options).length) return;
+  return immutableProposal({...review,options,catalog:reviewCatalog(library.db)});
+}
+
+export function openFieldReview(library:Catalog, prepared:PreparedFieldReview) {
+  if (prepared.catalog !== reviewCatalog(library.db)) changed();
+  const {parent,child} = state(library,prepared.key,true);
+  if (parent.key !== prepared.parent || parent.version !== prepared.parentVersion || child.version !== prepared.childVersion) changed();
+  if (prepared.stamp) {
+    if (hasPendingFileWrites(library.db,[child.key])) changed();
+    const {fd} = openCitationFile(library,child.key);
+    try { if (fileStamp(fstatSync(fd,{bigint:true})) !== prepared.stamp) changed(); }
+    finally { closeSync(fd); }
+  }
+  return issueFieldReview(library,immutableProposal(prepared),parent.data);
+}
+
+export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal, corrections = false) {
+  const {review,data} = await fieldProposal(library,key,signal,corrections,{manual:true});
+  return issueFieldReview(library,review,data);
+}
+
+function issueFieldReview(library:Catalog, review:Review, data:Data) {
+  const {key,parent,options} = review, title = String(sourceTitle(data) || '');
   const fields = Object.fromEntries(Object.entries(options).filter(([,values])=>values.length===1).map(([field,values])=>[field,values[0].value]));
-  if (readError && !Object.keys(options).length) throw readError;
   const token = randomUUID(), cache = reviews.get(library.db) || new Map<string,Review>();
   if (cache.size >= 96) cache.delete(cache.keys().next().value!);
-  cache.set(token,{key,parent:parent.key,stamp,childVersion:child.version,parentVersion:parent.version,options});
+  cache.set(token,review);
   reviews.set(library.db,cache);
-  const titleField = schema.itemTypes[parent.data.itemType].titleField || 'title';
-  const spec = schema.itemTypes[parent.data.itemType];
-  const current = Object.fromEntries(Object.keys(options).map(field => [field,
-    parent.data[field] || parent.data[spec.baseFields?.[field] || field] || (field === titleField ? title : '')]));
-  return {token,parent:parent.key,key,title,titleField,fields,options,current,labels:Object.fromEntries(Object.keys(options).map(field=>[field,schema.labels.fields[field] || field]))};
+  const titleField = schema.itemTypes[data.itemType].titleField || 'title';
+  const current = Object.fromEntries(Object.keys(options).map(field => [field,fieldValue(data,field)]));
+  return {token,parent,key,title,titleField,fields,options,current,labels:Object.fromEntries(Object.keys(options).map(field=>[field,schema.labels.fields[field] || field]))};
 }
 
 export function applyPDFCitation(library: LibraryRuntime, key: string, token: unknown, selected: unknown, choices: unknown = {}, corrections = false) {
