@@ -142,6 +142,7 @@ jobs:
           export CHROME_EXECUTABLE
           CHROME_EXECUTABLE=$(node -p 'require(process.env.PLAYWRIGHT_MODULE).chromium.executablePath()')
           node .github/scripts/verify-connector-browser.cjs
+          node .github/scripts/verify-review-export.cjs
       - name: Save the tested images
         if: needs.check.outputs.publish == 'true'
         run: |
