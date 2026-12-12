@@ -40,7 +40,17 @@ CREATE TABLE attachments(id TEXT PRIMARY KEY,item_id TEXT NOT NULL REFERENCES it
 '''
 
 
-class DesktopLibraryFixture(unittest.TestCase):
+class DesktopSchemaCase(unittest.TestCase):
+    """Cases that exercise the input schema run again against pinned Zotero Desktop."""
+
+    def desktop_fixture(self, fixture_type):
+        fixture = fixture_type()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        return fixture
+
+
+class DesktopLibraryFixture(DesktopSchemaCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

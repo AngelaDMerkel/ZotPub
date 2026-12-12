@@ -6,19 +6,17 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import unittest
 from uuid import uuid4
 
 import test_directory_import_groups
 import directory_import
 import directory_import_groups
+from desktop_test_fixture import DesktopSchemaCase
 
 
-class InterruptedImport(unittest.TestCase):
+class InterruptedImport(DesktopSchemaCase):
     def check_restart(self, group, separate, replace=False, before_commit=False, edit=None):
-        fixture = test_directory_import_groups.GroupImport()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = self.desktop_fixture(test_directory_import_groups.GroupImport)
         data, source = fixture.data.resolve(), fixture.source.resolve()
         scripts = Path(directory_import.__file__).resolve().parent
         service = (scripts.parent / 'server/directory-import.ts').as_uri()

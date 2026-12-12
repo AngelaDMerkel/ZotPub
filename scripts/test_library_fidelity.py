@@ -4,16 +4,15 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
-import unittest
 
 import test_directory_import as fixtures
-from desktop_test_fixture import TARGET
+from desktop_test_fixture import DesktopSchemaCase, TARGET
 from directory_import import execute
 from test_export_zotero import seed
 from export_zotero import export_library
 
 
-class LibraryFidelityTest(unittest.TestCase):
+class LibraryFidelityTest(DesktopSchemaCase):
     def test_stale_desktop_export_cannot_reverse_item_or_collection_trash(self):
         for initial in (0, 1):
             with self.subTest(initial=initial), tempfile.TemporaryDirectory() as tmp:
@@ -66,9 +65,7 @@ class LibraryFidelityTest(unittest.TestCase):
                                      {'collection','reference'})
 
     def test_unscoped_trash_receipt_cannot_authorize_the_first_replay(self):
-        f = fixtures.DirectoryImport()
-        f.setUp()
-        self.addCleanup(f.doCleanups)
+        f = self.desktop_fixture(fixtures.DirectoryImport)
         f.use_local_profile()
         f.manifest['allowMissing'] = True
         f.run_job('import')
@@ -223,9 +220,7 @@ class LibraryFidelityTest(unittest.TestCase):
                     self.assertEqual((key, parent, (nas/path).read_bytes()), ('custom-file', 'custom-book', b'%PDF-edition'))
 
     def test_personal_trash_retains_files_parentage_and_local_restore_across_reimport(self):
-        f = fixtures.DirectoryImport()
-        f.setUp()
-        self.addCleanup(f.doCleanups)
+        f = self.desktop_fixture(fixtures.DirectoryImport)
         with contextlib.closing(sqlite3.connect(f.input)) as src, src:
             src.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)"
                         " VALUES(12,2,1,'HIDDEN01','2025-01-01','2025-01-01')")
@@ -278,9 +273,7 @@ class LibraryFidelityTest(unittest.TestCase):
                     self.assertNotIn(mapped[parent if trashed in (5, 9) else key], deleted)
 
     def test_related_items_keep_foreign_targets_and_respect_a_removed_link_on_replay(self):
-        f = fixtures.DirectoryImport()
-        f.setUp()
-        self.addCleanup(f.doCleanups)
+        f = self.desktop_fixture(fixtures.DirectoryImport)
         with contextlib.closing(sqlite3.connect(f.input)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value TEXT);

@@ -4,11 +4,11 @@ import contextlib
 import io
 from pathlib import Path
 import sqlite3
-import unittest
 import wave
 import zipfile
 
 import test_directory_import as fixtures
+from desktop_test_fixture import DesktopSchemaCase
 from export_zotero import export_library
 
 
@@ -32,11 +32,9 @@ def document(text):
     })
 
 
-class DesktopAttachmentFormats(unittest.TestCase):
+class DesktopAttachmentFormats(DesktopSchemaCase):
     def test_stored_attachments_reimport_and_export_by_content(self):
-        f = fixtures.DirectoryImport()
-        f.setUp()
-        self.addCleanup(f.doCleanups)
+        f = self.desktop_fixture(fixtures.DirectoryImport)
         pixel = base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')
         audio = io.BytesIO()
         with wave.open(audio, 'wb') as wav:
