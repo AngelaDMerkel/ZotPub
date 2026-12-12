@@ -6,11 +6,92 @@ import tempfile
 import unittest
 
 import test_directory_import as fixtures
+from desktop_test_fixture import TARGET
+from directory_import import execute
 from test_export_zotero import seed
 from export_zotero import export_library
 
 
 class LibraryFidelityTest(unittest.TestCase):
+    def test_signed_in_copy_cannot_claim_an_export_receipt_from_its_local_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas, desktop = root / 'nas', root / 'desktop'
+            (nas / 'files').mkdir(parents=True)
+            (nas / 'files/edition.pdf').write_bytes(b'%PDF-original')
+            with contextlib.closing(sqlite3.connect(nas / 'library.sqlite')) as db, db:
+                db.executescript(TARGET)
+                db.execute("""INSERT INTO items(id,data,updated) VALUES('FILEABC2',
+                    '{"itemType":"attachment","linkMode":"imported_file","filename":"edition.pdf","contentType":"application/pdf"}',
+                    '2026-01-01T00:00:00Z')""")
+                db.execute("INSERT INTO attachments VALUES('FILEABC2','FILEABC2','edition.pdf','application/pdf','files/edition.pdf')")
+            export_library(nas, desktop)
+            def run():
+                manifest = {'files': [dict(path=f.relative_to(desktop).as_posix(), size=f.stat().st_size)
+                                      for f in desktop.rglob('*') if f.is_file()]}
+                return execute('import', desktop, nas, manifest)
+            self.assertEqual(run()['verified']['files'], 1)
+            with contextlib.closing(sqlite3.connect(desktop / 'zotero.sqlite')) as db, db:
+                db.execute("INSERT INTO settings VALUES('account','userID','222')")
+            (desktop / 'storage/FILEABC2/edition.pdf').write_bytes(b'%PDF-other')
+            report = run()
+            self.assertIn('another Desktop library', next(r['reason'] for r in report['records'] if r['key']=='FILEABC2'))
+            self.assertEqual((nas / 'files/edition.pdf').read_bytes(), b'%PDF-original')
+
+    def test_reimport_exported_custom_keys_standalone_notes_and_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas, desktop = root / 'nas', root / 'desktop'
+            (nas / 'files').mkdir(parents=True)
+            (nas / 'files/edition.pdf').write_bytes(b'%PDF-edition')
+            records = {
+                'custom-book': dict(itemType='book', title='Book Title'),
+                'custom-note': dict(itemType='note', parentItem='custom-book', note='<p>Book note</p>'),
+                'custom-file': dict(itemType='attachment', parentItem='custom-book', linkMode='imported_file',
+                                    filename='edition.pdf', contentType='application/pdf'),
+                'custom-highlight': dict(itemType='annotation', parentItem='custom-file', annotationType='highlight',
+                                         annotationText='Edition', annotationColor='#ffd400', annotationPosition='{}',
+                                         annotationSortIndex='00000|000001|00000'),
+                'NTEABCD2': dict(itemType='note', note='<p>Independent</p>'),
+                'URLABCD2': dict(itemType='attachment', linkMode='linked_url', url='https://example.org'),
+            }
+            with contextlib.closing(sqlite3.connect(nas / 'library.sqlite')) as db, db:
+                db.executescript(TARGET)
+                db.executemany("INSERT INTO items(id,data,updated) VALUES(?,?,'2026-01-01T00:00:00Z')",
+                               ((key, json.dumps(data)) for key, data in records.items()))
+                db.execute("INSERT INTO attachments VALUES('custom-file','custom-book','edition.pdf','application/pdf','files/edition.pdf')")
+            export_library(nas, desktop)
+            with contextlib.closing(sqlite3.connect(nas / 'library.sqlite')) as db, db:
+                keys = dict(db.execute("SELECT source,desktop FROM zotero_desktop_keys WHERE kind='items'"))
+                db.execute("UPDATE items SET data=json_set(data,'$.note','Kept my edit') WHERE id='NTEABCD2'")
+            with contextlib.closing(sqlite3.connect(desktop / 'zotero.sqlite')) as db, db:
+                note = db.execute("""INSERT INTO items(itemTypeID,libraryID,key)
+                    SELECT itemTypeID,1,'NEWKEY22' FROM itemTypesCombined WHERE typeName='note'""").lastrowid
+                content = (f'<a href="zotero://open-pdf/library/items/{keys["custom-file"]}'
+                           f'?annotation={keys["custom-highlight"]}">New note</a>')
+                db.execute("""INSERT INTO itemNotes(itemID,parentItemID,note,title)
+                    SELECT ?,itemID,?,'New note' FROM items WHERE key=?""", (note, content, keys['custom-book']))
+            manifest = {'files': [dict(path=f.relative_to(desktop).as_posix(), size=f.stat().st_size)
+                                  for f in desktop.rglob('*') if f.is_file()]}
+            for _ in range(2):
+                scan = execute('scan', desktop, nas, manifest)
+                manifest['duplicateReview'] = {d['key']: dict(target=d['target'], fields=list(d['fields']))
+                                               for d in scan['duplicates']}
+                self.assertEqual(manifest['duplicateReview'][keys['custom-book']]['target'], 'custom-book')
+                report = execute('import', desktop, nas, manifest)
+                self.assertEqual(report['verified']['files'], 1)
+                with contextlib.closing(sqlite3.connect(nas / 'library.sqlite')) as db:
+                    saved = {k: json.loads(data) for k, data in db.execute('SELECT id,data FROM items')}
+                    self.assertEqual(saved.keys(), records.keys() | {'NEWKEY22'})
+                    self.assertEqual(saved['NTEABCD2']['note'], 'Kept my edit')
+                    self.assertEqual(saved['URLABCD2']['url'], 'https://example.org')
+                    self.assertEqual(saved['NEWKEY22']['parentItem'], 'custom-book')
+                    self.assertIn('/items/custom-file?annotation=custom-highlight', saved['NEWKEY22']['note'])
+                    self.assertEqual(saved['custom-note']['parentItem'], 'custom-book')
+                    self.assertEqual(saved['custom-highlight']['parentItem'], 'custom-file')
+                    key, parent, path = db.execute('SELECT id,item_id,path FROM attachments').fetchone()
+                    self.assertEqual((key, parent, (nas/path).read_bytes()), ('custom-file', 'custom-book', b'%PDF-edition'))
+
     def test_personal_trash_retains_files_parentage_and_local_restore_across_reimport(self):
         f = fixtures.DirectoryImport()
         f.setUp()

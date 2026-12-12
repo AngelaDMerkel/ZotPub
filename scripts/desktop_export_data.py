@@ -327,9 +327,13 @@ class DesktopLibrary:
         return uri
 
     def note_links(self, note, key):
+        return self.map_note_links(note, key, self.item_keys, self.group and self.group[0], self.uri,
+                                   self.note_accounts.get(key))
+
+    @staticmethod
+    def map_note_links(note, key, item_keys, group_id, uri, scope=None):
         # Align parsed attributes with the original note's link occurrences, including
         # citations repeated in visible text or in unrelated markup.
-        scope = self.note_accounts.get(key)
         spans = deque(zip(qualified_links(note), ownership_flags(note, *scope))) if scope else deque()
 
         def remap(value, occurrence_flags, field=''):
@@ -344,13 +348,13 @@ class DesktopLibrary:
                     if queue:
                         local = queue.popleft()
                         if local is None and field in ('uris', 'uri', 'attachmentURI', 'id'):
-                            if self.uri(value, local=True) != value:
+                            if uri(value, local=True) != value:
                                 raise ValueError(f'{key}: cannot identify edited citation to {m["key"]}.')
                             return value
                 if field in ('uris', 'uri', 'attachmentURI', 'id'):
-                    return self.uri(value, local)
+                    return uri(value, local)
                 if field in ('annotationKey', 'attachmentKey'):
-                    return self.item_keys.get(value, value)
+                    return item_keys.get(value, value)
             return value
 
         def attribute(name, raw, start, end):
@@ -360,11 +364,11 @@ class DesktopLibrary:
                 if m.start() >= start:
                     occurrence_flags[link_id(m)].append(flag)
             if name == 'href':
-                local_path = f'groups/{self.group[0]}' if self.group else 'library'
+                local_path = f'groups/{group_id}' if group_id else 'library'
                 link = re.fullmatch(r'(zotero://(?:select|open-pdf)/' + local_path + r'/items/)([\w.-]+)([?#].*)?', raw)
-                if self.group and not link:
+                if group_id and not link:
                     path, separator, suffix = raw.partition('#')
-                    return self.uri(path) + separator + suffix
+                    return uri(path) + separator + suffix
                 if not link:
                     item = next(qualified_links(raw), None)
                     if not item or item.start() or (raw[item.end():] and raw[item.end()] not in '?#'):
@@ -372,10 +376,10 @@ class DesktopLibrary:
                     mapped = remap(item[0], occurrence_flags, 'uri')
                     return mapped + raw[item.end():]
                 suffix = re.sub(r'([?&]annotation=)([\w.-]+)',
-                                lambda m: m[1] + self.item_keys.get(m[2], m[2]), link[3] or '')
-                new = link[1] + self.item_keys.get(link[2], link[2]) + suffix
+                                lambda m: m[1] + item_keys.get(m[2], m[2]), link[3] or '')
+                new = link[1] + item_keys.get(link[2], link[2]) + suffix
             elif name == 'data-attachment-key':
-                new = self.item_keys.get(raw, raw)
+                new = item_keys.get(raw, raw)
             elif name in ('data-annotation', 'data-citation', 'data-citation-items'):
                 try:
                     original = json.loads(unquote(raw))

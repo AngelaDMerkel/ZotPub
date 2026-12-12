@@ -403,7 +403,8 @@ def prepare_files(root, attachments, records, needed, temp):
         if not path.is_file() or path.stat().st_size != part['size']:
             raise Problem('unresolved', 'Transfer incomplete: ' + part['path'])
     for key, spec in attachments.items():
-        path = temp / key
+        # Staging and its recovery journal always use the original eight-character key.
+        path = temp / spec['key']
         name, mime, original = write_payload(root, spec, path)
         # A Zotero sync hash, when available for a recovered individual file, authenticates the choice.
         expected = records[key]['storageHash']
@@ -457,12 +458,44 @@ def ensure_tracking(db):
         id TEXT PRIMARY KEY, scope TEXT NOT NULL)""")
 
 
-def item_namespace(db, scope):
-    if (scope.startswith('users/local/') and pdf_naming.has_table(db, 'zotero_desktop_exports')
+def item_namespace(db, scope, owners):
+    owner = next(iter(owners)) if len(owners) == 1 else ''
+    if (owner.startswith('local/')
+            and pdf_naming.has_table(db, 'zotero_desktop_exports')
             and db.execute('SELECT 1 FROM zotero_desktop_exports WHERE localUserKey=?',
-                           (scope.removeprefix('users/local/'),)).fetchone()):
+                           (owner.removeprefix('local/'),)).fetchone()):
         return 'export'
     return 'anonymous' if scope.startswith('snapshot/') else scope
+
+
+def restore_export_keys(db, scope, records, attachments, reviewed):
+    """Resolve the source graph once, retaining Desktop keys at browser and storage boundaries."""
+    reserved, _ = key_reservations(db, scope, 'items')
+    for desktop, row in records.items():
+        if desktop in reserved:
+            row['exportedKey'] = desktop
+            row['key'] = reserved[desktop]
+        row['parent'] = reserved.get(row['parent'], row['parent'])
+    mapped = {row['key']: row for row in records.values()}
+    if len(mapped) != len(records):
+        raise Problem('verification', 'Two Desktop items refer to the same NAS key.')
+    files = {reserved.get(key, key): spec for key, spec in attachments.items()}
+    if reviewed is not None:
+        reviewed = {reserved.get(key, key): match for key, match in reviewed.items()}
+    return mapped, files, reviewed, reserved
+
+
+def restore_export_notes(items, item_keys, owners, group):
+    from desktop_export_data import DesktopLibrary
+    scope = f'groups/{group}' if group else 'users/' + next(iter(owners))
+    def uri(value, local=None):
+        head, _, key = value.rpartition('/')
+        if head in (f'http://zotero.org/{scope}/items', f'https://zotero.org/{scope}/items'):
+            return head + '/' + item_keys.get(key, key)
+        return value
+    for key, item in items.items():
+        if item.get('note'):
+            item['note'] = DesktopLibrary.map_note_links(item['note'], key, item_keys, group, uri)
 
 
 def source_conflicts(db, records, scope):
@@ -627,7 +660,7 @@ def restore_trash(src, dst, records, collections, created_collections, inserted,
         apply('collection',key,incoming,bool(current.get('deleted')),key in created_collections,write_collection)
 
 
-def import_native_fields(src, dst, library, records, managed_collections, collection_targets, skipped_collections, owners, redirects, matches, held, aliases, enrich, history):
+def import_native_fields(src, dst, library, records, managed_collections, collection_targets, skipped_collections, owners, redirects, matches, held, aliases, enrich, history, item_keys):
     """Preserve Desktop-only table values in the corresponding Web API fields."""
     incoming = defaultdict(list)
     scope = duplicates.uri_scope()
@@ -640,11 +673,15 @@ def import_native_fields(src, dst, library, records, managed_collections, collec
         for key, predicate, uri in src.execute(f"""SELECT o.key,p.predicate,r.object
             FROM {relation} r JOIN {table} o USING({column})
             JOIN relationPredicates p USING(predicateID) WHERE o.libraryID=?""", (library,)):
+            if kind == 'items':
+                key = item_keys.get(key, key)
             target = re.fullmatch(r'https?://zotero\.org/(groups/\d+|users/(?:local/[\w-]+|\d+))/(items|collections)/([\w-]+)', uri)
             if target:
                 owner, resource, remote_key = target.groups()
                 own = owner == scope if scope.startswith('groups/') else owner.startswith('users/') and owner[6:] in owners
                 if own:
+                    if resource == 'items':
+                        remote_key = item_keys.get(remote_key, remote_key)
                     if resource == 'collections' and remote_key in skipped_collections:
                         continue
                     if kind == 'items' and predicate == 'dc:replaces':
@@ -660,11 +697,11 @@ def import_native_fields(src, dst, library, records, managed_collections, collec
             incoming[kind, key].append(('relations', [predicate, uri]))
     if scope == 'users/1' and pdf_naming.has_table(src, 'publicationsItems'):
         for key, in src.execute("""SELECT key FROM publicationsItems JOIN items USING(itemID) WHERE libraryID=?""", (library,)):
-            incoming['items', key].append(('inPublications', 1))
+            incoming['items', item_keys.get(key, key)].append(('inPublications', 1))
     if pdf_naming.has_table(src, 'charsets') and 'charsetID' in {r[1] for r in src.execute('PRAGMA table_info(itemAttachments)')}:
         for key, charset in src.execute("""SELECT key,charset FROM itemAttachments JOIN items USING(itemID)
                 JOIN charsets USING(charsetID) WHERE libraryID=?""", (library,)):
-            incoming['items', key].append(('charset', charset))
+            incoming['items', item_keys.get(key, key)].append(('charset', charset))
     for (kind, key), fields in incoming.items():
         if kind == 'items':
             if key in held or key not in records:
@@ -907,11 +944,19 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
                 dst.execute('INSERT INTO library_item_write VALUES(?,?,NULL,0,NULL)', (key, json.dumps(existing, ensure_ascii=False)))
             same_child = (parent and existing.get('parentItem') == parent and existing.get('itemType') == original['itemType'])
             if ('item', key) not in owned:
-                exact_root = (not parent and same_account and reserved.get(key, key) == key
-                              and (key not in allocated or key in reserved))
+                exported = records[key].get('exportedKey')
+                exact_root = (not parent and same_account and (bool(exported) or (
+                    reserved.get(key, key) == key and (key not in allocated or key in reserved))))
                 if exact_root and same_standalone_storage(dst, key, existing, original, attachments.get(key),
                                                           known_files.get(key), records[key]['trashed']):
                     adopted.add(key)
+                    matched_parents.add(key)
+                elif (exact_root and exported and not existing.get('parentItem')
+                      and existing.get('itemType') == original['itemType']
+                      and (original['itemType'] == 'note' or
+                           original.get('linkMode') == existing.get('linkMode') == 'linked_url')):
+                    # An exported standalone note or URL has neither a matched
+                    # parent nor file bytes. Preserve its current NAS content.
                     matched_parents.add(key)
                 elif (exact_root and records[key]['trashed'] and existing.get('deleted') and not existing.get('parentItem')
                       and existing.get('itemType') == original['itemType']
@@ -993,6 +1038,8 @@ def materialize(src, dst, records, collections, scope, owned, data_by_key, repor
     remaining = set()
     for source_collection, item in src.execute("""SELECT c.key,i.key FROM collectionItems x JOIN collections c USING(collectionID)
         JOIN items i USING(itemID) WHERE i.libraryID=c.libraryID AND c.libraryID=?""", (library,)):
+        if reserved.get(item) in records and records[reserved[item]].get('exportedKey') == item:
+            item = reserved[item]
         # Pending filing belongs to the live NAS item chosen by a confirmed
         # merge. Bibliographic similarity alone cannot transfer that intent.
         match = matches.get(item, {})
@@ -1119,7 +1166,7 @@ def managed_digest(dst, root, key, relative, *, missing_ok=False):
 
 
 def publish_verified(dst, root, key, spec, created):
-    relative = shared.publish_import_file(root, spec['temp'], key, spec['sha256'], created)
+    relative = shared.publish_import_file(root, spec['temp'], spec['key'], spec['sha256'], created)
     actual = managed_digest(dst, root, key, relative)
     if actual != spec['sha256']:
         raise Problem('verification', 'File checksum verification failed for ' + key + '.')
@@ -1384,7 +1431,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     for key in sorted(files, key=lambda k: k in file_aliases):
         spec = files[key]
         file_hold = held.get(key) or spec.get('fileHold')
-        if file_hold and key not in missing:
+        if file_hold and spec['key'] not in missing:
             comparison = spec.get('fileComparison', {})
             tracked = ('item', key) in owned or ('attachment', key) in owned
             status = 'preserved' if (tracked or spec.get('fileHold')) and comparison.get('destinationSHA256') else 'skipped'
@@ -1403,7 +1450,7 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
                     raise Problem('verification', 'Attachment changed during import: ' + target)
                 actual = verified[2]
             else:
-                actual = managed_digest(dst, root, target, relative, missing_ok=key in missing)
+                actual = managed_digest(dst, root, target, relative, missing_ok=spec['key'] in missing)
         original_parent = records[key]['parent']
         source_parent = matches.get(original_parent, {}).get('target', original_parent)
         if 'source' not in spec:
@@ -1543,7 +1590,10 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         scope = collection_scope(group, source_owners, source, manifest)
         # An anonymous profile has no stable account or local user key. Never
         # conflate it with a named profile when consulting Desktop receipts.
-        item_scope = item_namespace(dst, scope)
+        item_scope = item_namespace(dst, scope, source_owners)
+        item_keys = {}
+        if item_scope == 'export':
+            records, attachments, reviewed, item_keys = restore_export_keys(dst, scope, records, attachments, reviewed)
         conflicts = source_conflicts(dst, records, item_scope)
         owners = set() if group else source_owners or {'1'}
         report['previouslyImported'] = not conflicts and previously_imported(dst, records, collections, attachments, scope)
@@ -1552,19 +1602,27 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
                 if k not in conflicts and not row['parent'] and not row['inTrash'] and row['itemType'] not in duplicates.CHILD_TYPES}
         history = duplicates.desktop_replacements(src, library, owners, group=group)
+        if item_keys:
+            history = {item_keys.get(k, k): {item_keys.get(old, old) for old in retired}
+                       for k, retired in history.items()}
         for key, retired in history.items():
             if key in refs:
                 duplicates.include_history(refs[key], {old for old in retired if old not in records or records[old]['inTrash']})
-        related = duplicates.desktop_related_items(src, library, owners, refs.keys() | attachments.keys())
+        related = duplicates.desktop_related_items(src, library, owners,
+            {records[k].get('exportedKey', k) for k in refs.keys() | attachments.keys()})
+        if item_keys:
+            related = {item_keys.get(k, k): {item_keys.get(other, other) for other in links}
+                       for k, links in related.items()}
         matches = duplicates.MatchIndex(dst, enabled, related).plan(refs, history=history)
         held = held_records(records, conflicts | {key: match['holdReason'] for key, match in matches.items() if not match['target']})
         if held:
             needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
             report['needed'] = [f for f in report['needed'] if f['path'] in needed]
-            report['missing'] = [f for f in report['missing'] if f['key'] not in held]
+            report['missing'] = [f for f in report['missing'] if item_keys.get(f['key'], f['key']) not in held]
         dst.commit()
         if command == 'scan':
-            report['duplicates'] = list(matches.values())
+            report['duplicates'] = [{**match, 'key': records[k].get('exportedKey', k)}
+                                    for k, match in matches.items()]
             return report
         check_review(matches, reviewed)
         if report['missing'] and manifest.get('allowMissing') is not True:
@@ -1581,6 +1639,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
             prepare_files(source, available, records, report['needed'], Path(temp))
             data_by_key = dict(refs)
             data_by_key.update({k: item_metadata(src, row, attachments.get(k)) for k, row in records.items() if k not in refs})
+            if item_keys:
+                restore_export_notes(data_by_key, item_keys, source_owners, group)
             pdf_naming.initialize(dst)
             aliases = duplicates.attachment_redirects(dst)
             upgrade_warnings = []
@@ -1604,6 +1664,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 ensure_tracking(dst)
                 if source_conflicts(dst, records, item_scope) != conflicts:
                     raise Problem('duplicates_changed', 'Desktop library ownership changed. Review the library import again.')
+                if item_scope == 'export' and key_reservations(dst, scope, 'items')[0] != item_keys:
+                    raise Problem('duplicates_changed', 'Desktop key reservations changed. Review the library import again.')
                 file_aliases = duplicates.attachment_redirects(dst)
                 pending_uploads = pdf_naming.pending_file_writes(dst)
                 affected = attachments.keys() - held.keys()
@@ -1665,7 +1727,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 )
                 restore_trash(src, dst, records, managed_collections, created_collections, inserted, held, file_aliases, matches, library)
                 import_native_fields(src, dst, library, records, managed_collections, available_collections, collections.keys() - available_collections.keys(),
-                                     owners, redirects, matches, held, file_aliases, enrich, history)
+                                     owners, redirects, matches, held, file_aliases, enrich, history, item_keys)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
                 if not group:
                     dst.executemany("INSERT OR IGNORE INTO zotero_directory_sources VALUES(?,?)",
