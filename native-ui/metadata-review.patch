@@ -128,14 +128,18 @@
  
 --- a/src/js/reducers/query.js
 +++ b/src/js/reducers/query.js
-@@ -35,14 +35,14 @@
+@@ -35,14 +35,17 @@
  
  const query = (state = defaultState, action, entireState) => {
  	// A change to either source can also remove its untouched partner from the filtered list.
 -	if (state.current.duplicates && [RECEIVE_CREATE_ITEM, RECEIVE_CREATE_ITEMS, RECEIVE_UPDATE_ITEM,
-+	if (state.current.searchKey && [RECEIVE_CREATE_ITEM, RECEIVE_CREATE_ITEMS, RECEIVE_UPDATE_ITEM,
++	const refreshReview = action.type === 'NAS_REFRESH_METADATA_REVIEW' &&
++		state.current.searchKey === 'nas-metadata-review' && entireState?.current?.isMetadataReview &&
++		action.libraryKey === entireState.current.libraryKey;
++	if (refreshReview || (state.current.searchKey && [RECEIVE_CREATE_ITEM, RECEIVE_CREATE_ITEMS, RECEIVE_UPDATE_ITEM,
  		RECEIVE_UPDATE_MULTIPLE_ITEMS, RECEIVE_DELETE_ITEM, RECEIVE_DELETE_ITEMS, RECEIVE_MOVE_ITEMS_TRASH,
- 		RECEIVE_RECOVER_ITEMS_TRASH, COMPLETE_CATCHUP, 'NAS_REFRESH_DUPLICATES'].includes(action.type)) {
+-		RECEIVE_RECOVER_ITEMS_TRASH, COMPLETE_CATCHUP, 'NAS_REFRESH_DUPLICATES'].includes(action.type)) {
++		RECEIVE_RECOVER_ITEMS_TRASH, COMPLETE_CATCHUP, 'NAS_REFRESH_DUPLICATES'].includes(action.type))) {
 -		return { ...defaultState, current: state.current, duplicateRevision: (state.duplicateRevision || 0) + 1 };
 +		return { ...defaultState, current: state.current, sourceRevision: (state.sourceRevision || 0) + 1 };
  	}
@@ -147,7 +151,7 @@
  		return state;
  	}
  	const isTrash = entireState?.current?.isTrash;
-@@ -53,11 +53,11 @@
+@@ -53,11 +56,11 @@
  			var params = getParamsFromPath(action.payload.location.pathname);
  			var query = getQueryFromParams(params);
  			var isChanged = !deepEqual(query, state.current);

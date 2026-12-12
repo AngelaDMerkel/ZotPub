@@ -49,7 +49,7 @@
  	const externalLibraries = useSelector(state => state.config.libraries).filter(l => l.isExternal);
  	const ws = useRef(null);
  	const isTearDown = useRef(false);
-@@ -112,6 +114,19 @@
+@@ -112,6 +114,23 @@
  			}
  		}
  	}, []);
@@ -58,6 +58,10 @@
 +		const url = new URL(selectedLibraryKey[0] === 'g' ? '/groups/' + selectedLibraryKey.slice(1) + nasChangesUrl : nasChangesUrl, window.location.origin);
 +		if (url.origin !== window.location.origin) return;
 +		const changes = new EventSource(url);
++		// The server also sends this event on every reconnect.
++		changes.addEventListener('metadata-review', () => {
++			dispatch({ type: 'NAS_REFRESH_METADATA_REVIEW', libraryKey: selectedLibraryKey });
++		});
 +		changes.onmessage = event => {
 +			const version = Number(event.data);
 +			if (Number.isSafeInteger(version) && version > 0) {

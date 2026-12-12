@@ -11,6 +11,7 @@ import { request } from '../nas-http.js';
 import { citationTitleQuery } from './citation-title';
 
 export const PDF_CITATION = 'NAS_PDF_CITATION';
+const citationURL = key => '/api/items/' + encodeURIComponent(key) + '/citation';
 
 function storedSource(item) {
   return item?.itemType === 'attachment' && !item.deleted && item[Symbol.for('links')]?.enclosure &&
@@ -28,6 +29,7 @@ export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
   const dispatch = useDispatch();
   const store = useStore();
   const libraryKey = useSelector(state => state.current.libraryKey);
+  const prepared = useSelector(state => state.current.isMetadataReview);
   const items = useSelector(state => state.libraries[libraryKey]?.dataObjects);
   const selectedPDF = useSelector(state => state.current.attachmentKey || state.current.itemKey);
   const parent = useSelector(state => {
@@ -43,7 +45,7 @@ export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
   const hasChildren = Boolean(parent?.[Symbol.for('meta')]?.numChildren || parent?.[Symbol.for('links')]?.attachment);
   const { keys, pointer, isFetched } = useItemsState(['libraries', libraryKey, 'itemsByParent', parentKey]);
   useEffect(() => {
-    if (!parentKey || !hasChildren || isFetched) return;
+    if (prepared || !parentKey || !hasChildren || isFetched) return;
     let active = true;
     const start = pointer || 0;
     async function loadPage() {
@@ -57,27 +59,33 @@ export function CitationButton({ size = 16, onKeyDown, tabIndex }) {
     }
     let timer = setTimeout(loadPage, 0);
     return () => { active = false; clearTimeout(timer); };
-  }, [dispatch, store, libraryKey, parentKey, parent?.version, hasChildren, pointer, isFetched]);
+  }, [dispatch, store, libraryKey, parentKey, parent?.version, hasChildren, pointer, isFetched, prepared]);
 
-  const files = parentKey && isFetched ? (keys || []).map(key => items?.[key]).filter(item =>
+  const files = !prepared && parentKey && isFetched ? (keys || []).map(key => items?.[key]).filter(item =>
     storedSource(item) && item.parentItem === parentKey) : [];
-  const sources = canLookUp(parent) ? [...files, {key:parent.key, title:'Reference lookup'}] : files;
+  const sources = !prepared && canLookUp(parent) ? [...files, {key:parent.key, title:'Reference lookup'}] : files;
   function open(event) {
+    setModalFocusRestore(event.currentTarget);
+    if (prepared) {
+      dispatch(toggleModal(PDF_CITATION, true, { libraryKey, parentKey, prepared:true }));
+      return;
+    }
     const best = parent[Symbol.for('links')]?.attachment?.href;
     // API reads supply a self link; an upstream reparent may temporarily store the bare key.
     const initial = files.find(s => s.key === selectedPDF) ||
       sources.find(s => s.key === best || (best && s[Symbol.for('links')]?.self?.href === best)) || sources[0];
-    setModalFocusRestore(event.currentTarget);
     dispatch(toggleModal(PDF_CITATION, true, { libraryKey, parentKey, initialKey: initial.key,
       sources: sources.map(s => ({key:s.key, name:s.filename || s.title || s.key})) }));
   }
-  return <Button icon disabled={!sources.length || (hasChildren && !isFetched)} title="Find Missing Citation Fields" aria-label="Find Missing Citation Fields"
+  const disabled = prepared ? !parentKey : !sources.length || (hasChildren && !isFetched);
+  return <Button icon disabled={disabled} title="Find Missing Citation Fields" aria-label="Find Missing Citation Fields"
     aria-haspopup="dialog" onKeyDown={onKeyDown} tabIndex={tabIndex} onClick={open}>
     <Icon type="16/retrieve-metadata" width={size} height={size} />
   </Button>;
 }
 
-function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
+function CitationReview({ libraryKey, parentKey, initialKey, sources:initialSources = [], prepared }) {
+  const [sources, setSources] = useState(initialSources);
   const [attachmentKey, setAttachmentKey] = useState(initialKey);
   const dispatch = useDispatch();
   const store = useStore();
@@ -86,7 +94,8 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const url = '/api/items/' + encodeURIComponent(attachmentKey) + '/citation';
+  const url = prepared ? citationURL(parentKey) + '?prepared=1' +
+    (attachmentKey ? '&source=' + encodeURIComponent(attachmentKey) : '') : citationURL(attachmentKey);
   const close = () => dispatch(toggleModal(PDF_CITATION, false));
 
   useEffect(() => {
@@ -95,9 +104,11 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
     setError('');
     request(url, 'GET', controller.signal, undefined, undefined, libraryKey).then(result => {
       if (controller.signal.aborted) return;
-      if (result.parent !== parentKey || result.key !== attachmentKey) {
+      if (result.parent !== parentKey || (attachmentKey && result.key !== attachmentKey) ||
+          (prepared && !result.sources?.some(source => source.key === result.key))) {
         throw new Error('This PDF has moved. Reopen the review for the selected reference.');
       }
+      if (prepared) setSources(result.sources);
       setReview(result);
       const defaults = {};
       for (const [field, values] of Object.entries(result.options)) {
@@ -108,7 +119,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
       setChoices(defaults);
     }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
-  }, [url, libraryKey, parentKey, attachmentKey, attempt]);
+  }, [url, libraryKey, parentKey, attachmentKey, prepared, attempt]);
 
   const pick = (field, index) => setChoices(previous => ({...previous,[field]:index}));
   const selected = Object.keys(choices).filter(field=>choices[field] >= 0);
@@ -116,7 +127,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
     const activeModal = store.getState().modal;
     setSaving(true);
     try {
-      const { version } = await request(url, 'POST', undefined, {token:review.token, fields:selected, choices}, undefined, libraryKey);
+      const { version } = await request(citationURL(review.key), 'POST', undefined, {token:review.token, fields:selected, choices}, undefined, libraryKey);
       dispatch(remoteLibraryUpdate(libraryKey, version));
       if (store.getState().modal === activeModal) close();
     } catch (err) {
@@ -159,7 +170,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
         {sources.length > 1 && <table className="merge-table" style={{'--merge-columns':2}}>
           <colgroup><col className="merge-field-column" /><col /></colgroup>
           <tbody><tr><th scope="row"><label htmlFor="citation-source-pdf">Citation source</label></th><td>
-            <select id="citation-source-pdf" style={{maxWidth:'100%'}} value={attachmentKey} disabled={saving}
+            <select id="citation-source-pdf" style={{maxWidth:'100%'}} value={review?.key || attachmentKey} disabled={saving}
               onChange={event => { setReview(null); setError(''); setChoices({}); setAttachmentKey(event.target.value); }}>
               {sources.map(source => <option key={source.key} value={source.key}>
                 {sources.some(other => other.key !== source.key && other.name === source.name)
@@ -198,5 +209,5 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
 export default function CitationDialog() {
   const modal = useSelector(state => state.modal);
   return modal.id === PDF_CITATION && <CitationReview key={modal.libraryKey + '/' + modal.parentKey}
-    libraryKey={modal.libraryKey} parentKey={modal.parentKey} initialKey={modal.initialKey} sources={modal.sources} />;
+    libraryKey={modal.libraryKey} parentKey={modal.parentKey} initialKey={modal.initialKey} sources={modal.sources} prepared={modal.prepared} />;
 }

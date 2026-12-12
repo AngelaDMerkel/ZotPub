@@ -30,9 +30,9 @@ export function useCanCreateMetadataParent() {
 function useOpenMetadataParent() {
   const dispatch = useDispatch(), store = useStore();
   return element => {
-    const { libraryKey, itemKeys } = store.getState().current;
+    const { libraryKey, itemKeys, isMetadataReview } = store.getState().current;
     setModalFocusRestore(element);
-    dispatch(toggleModal(PARENT_CITATION, true, { libraryKey, keys:[...itemKeys] }));
+    dispatch(toggleModal(PARENT_CITATION, true, { libraryKey, keys:[...itemKeys], prepared:isMetadataReview }));
   };
 }
 
@@ -44,7 +44,7 @@ export function ParentCitationButton({size = 16, onKeyDown, tabIndex}) {
   </Button>;
 }
 
-function ParentReview({libraryKey, keys}) {
+function ParentReview({libraryKey, keys, prepared}) {
   const dispatch = useDispatch(), store = useStore();
   const [work,setWork] = useState('');
   const [review,setReview] = useState(null), [itemType,setItemType] = useState('document');
@@ -56,7 +56,7 @@ function ParentReview({libraryKey, keys}) {
     const client = new AbortController();
     setError('');
     setReview(null);
-    request(url + '/preview', 'POST', client.signal, {keys}, undefined, libraryKey).then(result => {
+    request(url + '/preview', 'POST', client.signal, prepared ? {keys, prepared:true} : {keys}, undefined, libraryKey).then(result => {
       if (client.signal.aborted) return;
       setWork(result.works.length === 1 ? result.works[0].id : '');
       setItemType(result.itemType);
@@ -64,7 +64,7 @@ function ParentReview({libraryKey, keys}) {
       setReview(result);
     }).catch(err => { if (!client.signal.aborted) setError(err.message); });
     return () => client.abort();
-  }, [libraryKey,keys,attempt]);
+  }, [libraryKey,keys,prepared,attempt]);
 
   async function create() {
     const active = store.getState().modal;
@@ -151,5 +151,5 @@ function ParentReview({libraryKey, keys}) {
 
 export default function ParentCitationDialog() {
   const modal = useSelector(state=>state.modal);
-  return modal.id === PARENT_CITATION && <ParentReview libraryKey={modal.libraryKey} keys={modal.keys} />;
+  return modal.id === PARENT_CITATION && <ParentReview libraryKey={modal.libraryKey} keys={modal.keys} prepared={modal.prepared} />;
 }
