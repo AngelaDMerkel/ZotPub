@@ -1,6 +1,9 @@
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -8,6 +11,40 @@ import unittest
 CHECK = Path(__file__).resolve().parents[1] / '.github/scripts/check-weekly-release.sh'
 DAY = 86400
 FIRST_RUN = 1_800_000_000
+
+
+class RevisionAssets(unittest.TestCase):
+    def test_interrupted_and_mismatched_release_inventory_is_incomplete_until_repaired(self):
+        revision = 'a' * 40
+        with tempfile.TemporaryDirectory() as folder:
+            release = dict(tag_name='weekly-' + revision, draft=False, assets=[])
+
+            def check(expected):
+                result = subprocess.run([sys.executable, str(CHECK.with_name('verify-revision-assets.py')), revision, folder],
+                                        input=json.dumps(release), text=True, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+            # A reserved tag without any uploaded assets is insufficient.
+            for name in ('compose.yaml', 'compose.volume.yaml', 'zotero-connector.zip'):
+                check(1)
+                payload = ('fixture ' + name).encode()
+                (Path(folder) / name).write_bytes(payload)
+                release['assets'].append(dict(name=name, state='uploaded', size=len(payload),
+                                              digest='sha256:' + hashlib.sha256(payload).hexdigest()))
+            check(0)
+            release['draft'] = True
+            check(1)
+            release['draft'] = False
+            connector = release['assets'].pop()
+            check(1)
+            for change in (dict(state='starter'), dict(digest='sha256:' + '0' * 64), dict(size=0)):
+                release['assets'].append(connector | change)
+                check(1)
+                release['assets'].pop()
+            release['assets'].append(connector)
+            check(0)
+            release['tag_name'] = 'weekly-' + 'b' * 40
+            check(1)
 
 
 class WeeklyRelease(unittest.TestCase):
