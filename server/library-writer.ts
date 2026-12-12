@@ -1,9 +1,25 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { ensureAttachmentOwner, storedItemData } from './library.ts';
+import { currentIndex, storedItemData, syncMappedTitle } from './catalog.ts';
 import { NoteLinks } from './note-links.ts';
-import { syncMappedTitle, webEntity } from './web-read.ts';
 
 type Data = Record<string, unknown>;
+
+// SQLite needs a real item row when a managed image moves under a legacy embedded note.
+export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
+  if (db.prepare('SELECT 1 FROM items WHERE id=?').get(key)) return true;
+  const notes = db.prepare(`SELECT i.id,i.updated,n.key AS position,n.value AS data
+    FROM items i,json_each(i.data,'$.notes') n
+    WHERE CASE WHEN n.type='object' THEN json_extract(n.value,'$.key') END=? LIMIT 2`).all(key);
+  if (notes.length !== 1) return false;
+  const row = notes[0];
+  const note = JSON.parse(String(row.data));
+  note.itemType = 'note';
+  note.parentItem ||= row.id;
+  writeItemRecord(db, key, note, String(note.dateModified || row.updated), true);
+  db.prepare("UPDATE items SET data=json_remove(data,?),version=version+1 WHERE id=?")
+    .run('$.notes[' + row.position + ']', row.id);
+  return true;
+}
 
 export function writeItemRecord(db: DatabaseSync, key: string, data: Data, updated: string | null,
   creating: boolean, collections?: string[]) {
@@ -148,7 +164,7 @@ export function itemWrite(
   if (parent) {
     const parentKey = keyString(parent);
     const storedParent = storedItemData(db, parentKey);
-    const obj = storedParent ? { data: storedParent } : webEntity(db, 'items', parentKey);
+    const obj = storedParent ? { data: storedParent } : currentIndex(db).items.get(parentKey);
     if (!obj || parentKey === key) reject(400, 'Invalid parent item');
     if (!fromSync && obj.data.deleted && (!previous || original.parentItem !== parentKey)) {
       reject(409, 'The parent item is in Trash. Reopen the surviving source before saving.');

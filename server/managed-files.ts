@@ -1,7 +1,7 @@
 import { closeSync, constants, fsyncSync, openSync, readFileSync, lstatSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { RequestError, RetryMergeError, transaction } from './library.ts';
+import { RequestError, RetryMergeError, transaction } from './catalog-storage.ts';
 
 const activeUploads = readFileSync(new URL('./active-file-uploads.sql', import.meta.url), 'utf8');
 

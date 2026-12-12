@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { localLibrary, type LocalLibrary } from './library-scope.ts';
 import { createHash } from 'node:crypto';
-import { RequestError } from './library.ts';
+import { RequestError } from './catalog-storage.ts';
 import type { DatabaseSync } from 'node:sqlite';
 
 // Notes can contain plain Zotero links and percent-encoded annotation provenance.

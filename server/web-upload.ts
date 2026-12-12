@@ -10,9 +10,9 @@ import type { IncomingMessage } from 'node:http';
 import { open } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { isManagedFileReferenced, currentStamp, existingManagedFile, fileStamp, queueFileRemoval, retryFileCleanup, syncDirectory } from './managed-files.ts';
-import { ensureAttachmentOwner, RequestError, transaction, verifyLibraryMount } from './library.ts';
-import { writeItemRecord } from './library-writer.ts';
-import { currentIndex } from './web-read.ts';
+import { RequestError, transaction, verifyLibraryMount } from './catalog-storage.ts';
+import { ensureAttachmentOwner, writeItemRecord } from './library-writer.ts';
+import { currentIndex } from './catalog.ts';
 import { ensureWebVersions, objectVersion, setWebFileHash, webVersion } from './web-versions.ts';
 
 const maxBytes = 128 * 1024 * 1024;

@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { currentStamp, existingManagedFile, fileStamp, queueFileRemoval } from './managed-files.ts';
-import { RequestError, RetryMergeError } from './library.ts';
+import { RequestError, RetryMergeError } from './catalog-storage.ts';
 
 const run = promisify(execFile);
 const worker = fileURLToPath(new URL('../scripts/pdf_bundle.py', import.meta.url));

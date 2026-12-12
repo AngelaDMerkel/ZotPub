@@ -1,108 +1,12 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { randomZoteroKey } from './zotero-client.ts';
-import { lstatSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { currentIndex, withLibrarySnapshot } from './web-read.ts';
-import { collectionWrite, itemWrite, WriteError, writeItemRecord } from './library-writer.ts';
+import { currentIndex, withLibrarySnapshot } from './catalog.ts';
+import { RequestError, transaction } from './catalog-storage.ts';
+export { libraryMount, verifyLibraryMount, openLibrary, RequestError, RetryMergeError, transaction } from './catalog-storage.ts';
+export { storedItemData } from './catalog.ts';
+export { ensureAttachmentOwner } from './library-writer.ts';
+import { collectionWrite, itemWrite, WriteError } from './library-writer.ts';
 import { ensureWebVersions } from './web-versions.ts';
-
-export class RequestError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-
-// File/transfer conditions can clear without changing the library clock.
-export class RetryMergeError extends RequestError {
-  constructor(message: string) { super(409, message); }
-}
-
-// SQLite needs a real item row when a managed image moves under a legacy embedded note.
-export function ensureAttachmentOwner(db: DatabaseSync, key: string) {
-  if (db.prepare('SELECT 1 FROM items WHERE id=?').get(key)) return true;
-  const notes = db.prepare(`SELECT i.id,i.updated,n.key AS position,n.value AS data
-    FROM items i,json_each(i.data,'$.notes') n
-    WHERE CASE WHEN n.type='object' THEN json_extract(n.value,'$.key') END=? LIMIT 2`).all(key);
-  if (notes.length !== 1) return false;
-  const row = notes[0];
-  const note = JSON.parse(String(row.data));
-  note.itemType = 'note';
-  note.parentItem ||= row.id;
-  writeItemRecord(db, key, note, String(note.dateModified || row.updated), true);
-  db.prepare("UPDATE items SET data=json_remove(data,?),version=version+1 WHERE id=?")
-    .run('$.notes[' + row.position + ']', row.id);
-  return true;
-}
-
-// Browser uploads and metadata edits must start with the same effective parent
-// and field precedence as the Web Library's attachment view.
-export function storedItemData(db: DatabaseSync, key: string) {
-  const row = db.prepare(`SELECT i.data,a.item_id,a.name,a.mime,f.data AS overlay FROM items i
-    LEFT JOIN attachments a ON a.id=i.id LEFT JOIN web_file_data f ON f.key=a.id WHERE i.id=?`).get(key);
-  if (!row) return;
-  const base = JSON.parse(String(row.data));
-  if (!row.item_id) return base;
-  return {
-    title: row.name, filename: row.name, contentType: row.mime, linkMode: 'imported_file',
-    ...(row.item_id === key ? {} : { parentItem: row.item_id }),
-    ...base, ...JSON.parse(String(row.overlay || '{}')),
-  };
-}
-
-// A long-lived SQLite connection can still read the old inode after a NAS remount.
-const mounts = new WeakMap<DatabaseSync, string[]>();
-export function libraryMount(db: DatabaseSync) {
-  const mount = mounts.get(db);
-  if (!mount) throw new Error('Cannot verify the open library mount.');
-  return mount;
-}
-function mountIdentity(path: string, directory: boolean) {
-  const s = lstatSync(path, { bigint: true });
-  if (directory ? !s.isDirectory() : !s.isFile()) throw new Error('Invalid managed library mount.');
-  return [s.dev, s.ino].join(':');
-}
-
-export function verifyLibraryMount(db: DatabaseSync, root: string) {
-  const expected = libraryMount(db);
-  try {
-    if (mountIdentity(root, true) === expected[0] && mountIdentity(join(root, 'files'), true) === expected[1]
-        && mountIdentity(join(root, 'library.sqlite'), false) === expected[2]) return;
-  } catch { /* Detached and replaced directories both require the original mount. */ }
-  throw new RequestError(503, 'The library storage is unavailable. Restore the configured mount and retry.');
-}
-
-export function openLibrary(root: string) {
-  mkdirSync(join(root, 'files'), { recursive: true });
-  const mount = [mountIdentity(root, true), mountIdentity(join(root, 'files'), true)];
-  const db = new DatabaseSync(join(root, 'library.sqlite'));
-  mounts.set(db, [...mount, mountIdentity(join(root, 'library.sqlite'), false)]);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS collections (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT REFERENCES collections(id)
-    );
-    CREATE TABLE IF NOT EXISTS items (
-      id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK(json_valid(data)), updated TEXT NOT NULL,
-      version INTEGER NOT NULL DEFAULT 1
-    );
-    CREATE TABLE IF NOT EXISTS memberships (
-      item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-      collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-      PRIMARY KEY(item_id,collection_id)
-    );
-    CREATE INDEX IF NOT EXISTS by_collection ON memberships(collection_id,item_id);
-    CREATE TABLE IF NOT EXISTS attachments (
-      id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-      name TEXT NOT NULL, mime TEXT NOT NULL, path TEXT NOT NULL UNIQUE
-    );
-    CREATE INDEX IF NOT EXISTS by_parent ON attachments(item_id);
-  `);
-  return db;
-}
 
 type JsonObject = Record<string, unknown>;
 export function object(value: unknown): JsonObject {
@@ -143,18 +47,6 @@ function collectionIDs(db: DatabaseSync, value: unknown): string[] {
     })),
   ];
 }
-export function transaction<T>(db: DatabaseSync, action: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = action();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
 // Zotero readers observe one library version for every committed group of objects.
 export function libraryTransaction<T>(db: DatabaseSync, action: () => T): T {
   ensureWebVersions(db);
