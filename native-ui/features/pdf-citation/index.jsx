@@ -180,7 +180,7 @@ function CitationReview({ libraryKey, parentKey, initialKey, sources }) {
               <td>{candidates(field)}</td>
             </tr>)}</tbody>
           </table>
-          {!rows.length && <p>No additional or differing citation fields found.</p>}
+          {!rows.length && !review.options[review.titleField]?.length && <p>No additional or differing citation fields found.</p>}
         </div>}
         {!review && !error && <p role="status">Reading citation metadata…</p>}
         {error && <p role="alert">{error}</p>}
