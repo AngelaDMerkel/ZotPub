@@ -32,6 +32,7 @@ Zotero’s Web Library supplies the editor, collections, reader, identifier look
 
 - **Move a Desktop library.** Import a Zotero data folder or export a library that Desktop can reopen with its notes, highlights and stored files.
 - **Work with attachments on disk.** Edit source files and their companions on the NAS. Optional citation-based filenames follow changes to the reference.
+- **Find PDFs and citations automatically.** In [Settings](DEPLOY.md#automatic-library-maintenance), enable open-access downloads, citation lookup or moving verified duplicate files to Trash. Desktop and mobile share the same settings for each library.
 - **Merge duplicate references.** Manually merge references across item types, choose the record and fields to keep, and retain annotations from identical attachments. Optional automatic merging matches records of the same type by DOI or whole books by edition ISBN.
 - **Sync personal and group libraries.** Sync with zotero.org using a dedicated key. Each imported group has its own catalog and files and requires read/write access to both records and files.
 
