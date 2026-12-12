@@ -1,0 +1,305 @@
+diff --git a/src/js/component/item/actions.jsx b/src/js/component/item/actions.jsx
+index 7872af0..4031724 100644
+--- a/src/js/component/item/actions.jsx
++++ b/src/js/component/item/actions.jsx
+@@ -10,7 +10,10 @@ import UploadAction from './actions/upload';
+ import columnProperties from '../../constants/column-properties';
+ import AddByIdentifier from './actions/add-by-identifier';
+ import { useCanRecognize, useCanReparent, useItemActionHandlers } from '../../hooks';
+-import { currentGoToSubscribeUrl, toggleSelectMode } from '../../actions';
++import { toggleSelectMode } from '../../actions';
++import { MergeButton } from '../nas-item-merge';
++import { ParentCitationButton } from '../nas-parent-citation';
++import { CitationButton } from '../nas-pdf-citation';
+ import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
+ 
+ const ItemActionsTouch = memo(() => {
+@@ -48,10 +51,6 @@ const ItemActionsTouch = memo(() => {
+ 		dispatch(toggleSelectMode());
+ 	}, [dispatch]);
+ 
+-	const handleSubscribeClick = useCallback(() => {
+-		dispatch(currentGoToSubscribeUrl());
+-	}, [dispatch]);
+-
+ 	return (
+ 		<Fragment>
+ 			<Dropdown
+@@ -89,27 +88,19 @@ const ItemActionsTouch = memo(() => {
+ 					{isNewItemAllowed && (
+ 						<Fragment>
+ 							<DropdownItem divider />
+-							<DropdownItem onClick={handleNewItemModalOpen} >
++							<DropdownItem aria-keyshortcuts="N" onClick={handleNewItemModalOpen} >
+ 								New Item
+ 							</DropdownItem>
+ 							<DropdownItem onClick={handleNewStandaloneNote} >
+ 								New Standalone Note
+ 							</DropdownItem>
+ 							{isFileUploadAllowed && <UploadAction />}
+-							<DropdownItem onClick={handleAddByIdentifierModalOpen} >
++							<DropdownItem aria-keyshortcuts="I" onClick={handleAddByIdentifierModalOpen} >
+ 								Add By Identifier
+ 							</DropdownItem>
+ 							<ImportAction />
+ 						</Fragment>
+ 					)}
+-					{!isEmbedded && (
+-						<Fragment>
+-							<DropdownItem divider />
+-							<DropdownItem onClick={handleSubscribeClick}>
+-								Subscribe To Feed
+-							</DropdownItem>
+-						</Fragment>
+-					)}
+ 				</DropdownMenu>
+ 			</Dropdown>
+ 			{!isSingleColumn && (
+@@ -258,6 +249,9 @@ const ItemActionsDesktop = memo(props => {
+ 								)}
+ 							</Fragment>
+ 						)}
++						<ParentCitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
++						<CitationButton onKeyDown={handleKeyDown} tabIndex={-2} />
++						{!isTrash && <MergeButton onKeyDown={handleKeyDown} tabIndex={-2} />}
+ 						{!isTrash && (
+ 							<Button
+ 								disabled={selectedCount === 0}
+diff --git a/src/js/component/item/actions/more-actions.jsx b/src/js/component/item/actions/more-actions.jsx
+index 4ff9a49..4b7b6cd 100644
+--- a/src/js/component/item/actions/more-actions.jsx
++++ b/src/js/component/item/actions/more-actions.jsx
+@@ -2,13 +2,15 @@ import { Fragment, memo, useCallback, useRef, useState } from 'react';
+ import { Dropdown, DropdownToggle, DropdownMenu, DropdownItem, Icon } from 'web-common/components';
+ import { useDispatch, useSelector } from 'react-redux';
+ 
++import { useCanCreateMetadataParent } from '../../nas-parent-citation';
+ import { getDOIURL } from '../../../utils';
+-import { currentGoToSubscribeUrl, pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
++import { pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
+ import { useItemActionHandlers, useItemsActions } from '../../../hooks';
+ import { READER_CONTENT_TYPES, READER_CONTENT_TYPES_HUMAN_READABLE } from '../../../constants/reader';
+ import { setModalFocusRestore } from '../../../common/modal-focus-restore';
+ 
+ const useMoreActionsGroups = toggleRef => {
++	const canCreateMetadataParent = useCanCreateMetadataParent();
+ 	const dispatch = useDispatch();
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+ 	const isRecognizerAvailable = useSelector(state => state.config.isRecognizerAvailable);
+@@ -60,14 +62,14 @@ const useMoreActionsGroups = toggleRef => {
+ 		],
+ 		[
+ 			isTouchOrSmall && isRecognizerAvailable && canRecognize && { key: 'retrieve-metadata', label: 'Retrieve Metadata', onClick: handleRetrieveMetadata },
+-			canCreateParent && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
++			canCreateParent && !(canCreateMetadataParent && selectedCount > 1) && { key: 'create-parent', label: selectedCount === 1 ? 'Create Parent Item' : 'Create Parent Items', onClick: handleCreateParentItemDropdownClick },
+ 			canReparent && { key: 'change-parent', label: 'Change Parent Item', onClick: handleChangeParentItemDropdownClick },
+ 			canUnregonize && { key: 'unrecognize', label: 'Undo Retrieve Metadata', onClick: handleUnrecognize },
+ 		],
+ 	].map(group => group.filter(Boolean)).filter(group => group.length > 0);
+ };
+ 
+-const MoreActionsItems = ({ divider = false, leadingDivider = false, toggleRef }) => {
++const MoreActionsItems = ({ leadingDivider = false, toggleRef }) => {
+ 	const groups = useMoreActionsGroups(toggleRef);
+ 
+ 	if (groups.length === 0) {
+@@ -87,15 +89,14 @@ const MoreActionsItems = ({ divider = false, leadingDivider = false, toggleRef }
+ 					))}
+ 				</Fragment>
+ 			))}
+-			{divider && <DropdownItem divider />}
+ 		</Fragment>
+ 	);
+ }
+ 
+ const MoreActionsDropdownDesktop = memo(props => {
+ 	const { tabIndex, onFocusNext, onFocusPrev } = props;
+-	const dispatch = useDispatch();
+ 	const toggleRef = useRef(null);
++	const hasAnyAction = useMoreActionsGroups(toggleRef).length > 0;
+ 	const [isOpen, setIsOpen] = useState(false);
+ 
+ 	const handleToggleDropdown = useCallback(() => {
+@@ -114,10 +115,6 @@ const MoreActionsDropdownDesktop = memo(props => {
+ 		}
+ 	}, [onFocusNext, onFocusPrev]);
+ 
+-	const handleSubscribeClick = useCallback(() => {
+-		dispatch(currentGoToSubscribeUrl());
+-	}, [dispatch]);
+-
+ 	return (
+ 		<Dropdown
+ 			isOpen={isOpen}
+@@ -126,6 +123,7 @@ const MoreActionsDropdownDesktop = memo(props => {
+ 		>
+ 			<DropdownToggle
+ 				ref={toggleRef}
++				disabled={!hasAnyAction}
+ 				className="btn-icon dropdown-toggle"
+ 				onKeyDown={handleKeyDown}
+ 				tabIndex={tabIndex}
+@@ -137,12 +135,9 @@ const MoreActionsDropdownDesktop = memo(props => {
+ 				// For performance reasons MoreActionsMenu is only mounted when "more actions" is
+ 				// open otherwise it would re-render every time item selection is changed adding
+ 				// unnecesary overhead
+-				isOpen && (
++				isOpen && hasAnyAction && (
+ 					<DropdownMenu>
+-						<MoreActionsItems divider toggleRef={toggleRef} />
+-						<DropdownItem onClick={handleSubscribeClick}>
+-							Subscribe To Feed
+-						</DropdownItem>
++						<MoreActionsItems toggleRef={toggleRef} />
+ 					</DropdownMenu>
+ 				)
+ 			}
+diff --git a/src/js/component/touch-footer.jsx b/src/js/component/touch-footer.jsx
+index c1287c8..ae9728d 100644
+--- a/src/js/component/touch-footer.jsx
++++ b/src/js/component/touch-footer.jsx
+@@ -3,6 +3,9 @@ import { useSelector } from 'react-redux';
+ import { Button, Icon } from 'web-common/components';
+ 
+ import { Toolbar, ToolGroup } from './ui/toolbars';
++import { MergeButton } from './nas-item-merge';
++import { ParentCitationButton } from './nas-parent-citation';
++import { CitationButton } from './nas-pdf-citation';
+ import { MoreActionsDropdownTouch } from './item/actions/more-actions';
+ import { useItemActionHandlers } from '../hooks';
+ 
+@@ -35,6 +38,9 @@ const TouchFooter = () => {
+ 											<Icon type={'32/remove-from-collection'} width="32" height="32" />
+ 										</Button>
+ 									)}
++								<ParentCitationButton size={24} />
++								<CitationButton size={24} />
++								{!isTrash && <MergeButton size={24} />}
+ 								{
+ 									!isTrash && (
+ 										<Button icon onClick={handleTrash} disabled={selectedItemsCount === 0} >
+diff --git a/src/js/component/modal-manager.jsx b/src/js/component/modal-manager.jsx
+index 6f057c2..eb965a4 100644
+--- a/src/js/component/modal-manager.jsx
++++ b/src/js/component/modal-manager.jsx
+@@ -19,6 +19,9 @@ import MoveCollectionsModal from './modal/move-collections';
+ import NewCollectionModal from './modal/new-collection';
+ import NewItemModal from './modal/new-item';
+ import RenameCollectionModal from './modal/rename-collection';
++import MergeDialog, { MERGE_ITEMS } from './nas-item-merge';
++import CitationDialog, { PDF_CITATION } from './nas-pdf-citation';
++import ParentCitationDialog, { PARENT_CITATION } from './nas-parent-citation';
+ import SettingsModal from './modal/settings';
+ import StyleInstallerModal from './modal/style-installer';
+ 
+@@ -29,8 +32,11 @@ import {
+ } from '../constants/modals';
+ 
+ const lookup = {
++	[MERGE_ITEMS]: MergeDialog,
+ 	[ADD_BY_IDENTIFIER]: AddByIdentifierModal,
+ 	[ADD_LINKED_URL_TOUCH]: AddLinkedUrlTouchModal,
++	[PDF_CITATION]: CitationDialog,
++	[PARENT_CITATION]: ParentCitationDialog,
+ 	[ADD_RELATED]: AddRelatedModal,
+ 	[BIBLIOGRAPHY]: BibliographyModal,
+ 	[CHANGE_PARENT_ITEM]: ChangeParentItem,
+diff --git a/src/scss/zotero-web-library.scss b/src/scss/zotero-web-library.scss
+index 6d02142..fa8923a 100644
+--- a/src/scss/zotero-web-library.scss
++++ b/src/scss/zotero-web-library.scss
+@@ -98,3 +98,5 @@
+ @use "components/reader";
+ 
+ 
++@use "../js/component/nas-item-merge/comparison";
++@use "../js/component/nas-cloud-sync/style";
+diff --git a/src/js/component/ui/navbar.jsx b/src/js/component/ui/navbar.jsx
+index d4651c2..86b71a3 100644
+--- a/src/js/component/ui/navbar.jsx
++++ b/src/js/component/ui/navbar.jsx
+@@ -4,15 +4,21 @@ import { Button, Icon, MenuEntry } from 'web-common/components';
+ import { useFocusManager } from 'web-common/hooks';
+ import { isTriggerEvent } from 'web-common/utils';
+ import MainSearch from './../../component/main-search';
++import DirectoryImport from '../nas-library-import';
++import { SyncAction } from '../nas-cloud-sync';
++import DesktopExport, { TransferLauncher } from '../nas-library-import/desktop-export';
+ import { SETTINGS } from '../../constants/modals';
+ import { currentTriggerSearchMode, toggleModal,
+ 	toggleNavbar, toggleTouchTagSelector } from '../../actions';
+ 
+ const Navbar = memo(({ entries = [] }) => {
+ 	const ref = useRef(null);
++	const importEntry = entries.find(entry => entry.href === '#nas-import');
++	const exportEntry = entries.find(entry => entry.href === '#nas-export');
+ 	const dispatch = useDispatch();
+ 
+ 	const { receiveFocus, receiveBlur, focusNext, focusPrev, registerAutoFocus } = useFocusManager(ref);
++	const isSearchMode = useSelector(state => state.current.isSearchMode);
+ 	const isLibrariesView = useSelector(state => state.current.view === 'libraries');
+ 	const isSingleColumn = useSelector(state => state.device.isSingleColumn);
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+@@ -51,6 +57,7 @@ const Navbar = memo(({ entries = [] }) => {
+ 	}, [dispatch]);
+ 
+ 	return (
++		<>
+ 		<header
+ 			className="navbar"
+ 			onBlur={ receiveBlur }
+@@ -77,7 +84,7 @@ const Navbar = memo(({ entries = [] }) => {
+ 			<h2 id="site-navigation" className="offscreen">Site navigation</h2>
+ 			<nav aria-labelledby="site-navigation">
+ 				<ul className="main-nav nav">
+-					{ entries.filter(e => e.position === 'left' || !e.position).map( entry => (
++					{ entries.filter(e => e !== importEntry && e !== exportEntry && (e.position === 'left' || !e.position)).map( entry => (
+ 						<MenuEntry
+ 							key={ entry.href || entry.label }
+ 							onKeyDown={handleKeyDown}
+@@ -99,6 +106,7 @@ const Navbar = memo(({ entries = [] }) => {
+ 						onClick={ handleSearchButtonClick }
+ 						icon
+ 						className="search-toggle hidden-sm-up"
++						aria-keyshortcuts={ isSearchMode ? undefined : "/" }
+ 						aria-label="Toggle search"
+ 					>
+ 						<Icon type={ '24/search' } width="24" height="24" />
+@@ -113,6 +121,9 @@ const Navbar = memo(({ entries = [] }) => {
+ 					</Button>
+ 				</Fragment>
+ 			) }
++				{importEntry && <TransferLauncher action="import" onKeyDown={handleKeyDown} />}
++				{exportEntry && <TransferLauncher action="export" onKeyDown={handleKeyDown} />}
++				<SyncAction onKeyDown={handleKeyDown} />
+ 				<Button
+ 					aria-label="Open Settings"
+ 					className="settings-toggle"
+@@ -149,6 +160,9 @@ const Navbar = memo(({ entries = [] }) => {
+ 				/>
+ 			)) }
+ 		</header>
++		{importEntry && <DirectoryImport />}
++		{exportEntry && <DesktopExport />}
++		</>
+     );
+ });
+ 
+--- a/src/js/component/ui/mobile-nav.jsx
++++ b/src/js/component/ui/mobile-nav.jsx
+@@ -1,6 +1,7 @@
+ import { memo, useCallback, useRef } from 'react';
+ import { useDispatch, useSelector } from 'react-redux';
+ import { MobileMenuEntry } from 'web-common/components';
++import { SyncAction } from '../nas-cloud-sync';
+ import { useFocusManager } from 'web-common/hooks';
+ import { toggleNavbar } from '../../actions';
+ 
+@@ -44,6 +45,7 @@
+ 							{ ...entry }
+ 						/>
+ 					))}
++					<SyncAction mobile onKeyDown={handleKeyDown} />
+ 				</ul>
+ 			</nav>
+ 		</header>

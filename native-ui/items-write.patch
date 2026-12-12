@@ -1,0 +1,47 @@
+diff --git a/src/js/actions/items-write.js b/src/js/actions/items-write.js
+index adc21e5..d7025d9 100644
+--- a/src/js/actions/items-write.js
++++ b/src/js/actions/items-write.js
+@@ -9,7 +9,7 @@ import { get, getItemCanonicalUrl, getUniqueId, mapItemKeysToRelations, mergeIte
+ import { getFilesData } from '../common/event';
+ import { getToggledTags, TOGGLE_TOGGLE } from '../common/tags';
+ import { parseDescriptiveString } from '../common/format';
+-import { sniffForMIMEType } from '../common/mime';
++import { attachmentMIMEType } from '../common/mime';
+ import { READER_CONTENT_TYPES } from '../constants/reader';
+ 
+ import {
+@@ -345,6 +345,7 @@ const queueDeleteItems = (itemKeys, libraryKey, id, resolve, reject) => {
+ 			try {
+ 				const response = await api(config.apiKey, config.apiConfig)
+ 					.library(libraryKey)
++					.version(state.libraries[libraryKey].sync.version)
+ 					.items()
+ 					.delete(itemKeys);
+ 
+@@ -1792,7 +1793,7 @@ const createAttachments = (filesData, { linkMode = 'imported_file', collection =
+ 			const attachmentItems = filesData.map(fd => ({
+ 				...attachmentTemplate,
+ 				collections: collection ? [collection] : [],
+-				contentType: sniffForMIMEType(fd.file) || fd.contentType,
++				contentType: attachmentMIMEType(fd),
+ 				filename: fd.fileName,
+ 				parentItem: parentItem || false,
+ 				title: fd.fileName,
+@@ -1869,7 +1870,7 @@ const createLinkedUrlAttachments = (linkedUrlItems, { collection = null, parentI
+ const updateAttachment = (attachmentKey, fd, libraryKey) => {
+ 	return async (dispatch) => {
+ 		const patch = {
+-			contentType: sniffForMIMEType(fd.file) || fd.contentType,
++			contentType: attachmentMIMEType(fd),
+ 			filename: fd.fileName,
+ 			title: fd.fileName,
+ 		};
+--- a/src/js/actions/collections.js
++++ b/src/js/actions/collections.js
+@@ -418,4 +418,5 @@
+ 				let response = await api(config.apiKey, config.apiConfig)
+ 					.library(libraryKey)
++					.version(getState().libraries[libraryKey].sync.version)
+ 					.collections()
+ 					.delete(collectionKeys);

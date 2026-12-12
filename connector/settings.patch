@@ -11,25 +11,8 @@ index 8af4320..3b63d07 100644
  		/*BACKGROUND SCRIPTS*/,
  		"keep-mv3-alive.js",
  		"background.js"
-diff --git a/src/browserExt/background.js b/src/browserExt/background.js
-index d07afb6..a1e4a6c 100644
---- a/src/browserExt/background.js
-+++ b/src/browserExt/background.js
-@@ -305,10 +305,10 @@ Zotero.Connector_Browser = new function() {
- 	 * @param [String|Boolean] version - either `false` or version string from X-Zotero-Version header
- 	 */
- 	this.onStateChange = function(version) {
--		if (version) {
-+		if (NasConnection.isZotPub(version) || parseInt(version) >= 5) {
- 			Zotero.Prefs.set('firstSaveToServer', true);
- 			// TODO: Enable once 5.0 is out, so that ContentTypeHandlers show an upgradeClient message instead
--			parseInt(version) >= 5 && Zotero.ContentTypeHandler.enable();
-+			Zotero.ContentTypeHandler.enable();
- 		} else {
- 			Zotero.ContentTypeHandler.disable();
- 		}
 diff --git a/src/browserExt/contentTypeHandler.js b/src/browserExt/contentTypeHandler.js
-index ccb7710..552f4df 100644
+index ccb7710..b08bcf1 100644
 --- a/src/browserExt/contentTypeHandler.js
 +++ b/src/browserExt/contentTypeHandler.js
 @@ -62,11 +62,11 @@ Zotero.ContentTypeHandler = {
@@ -60,7 +43,37 @@ index ccb7710..552f4df 100644
  		}
  		else {
  			await Zotero.ContentTypeHandler._redirectToOriginal(tabId, url);
-@@ -342,11 +337,11 @@ Zotero.ContentTypeHandler = {
+@@ -239,23 +234,13 @@ Zotero.ContentTypeHandler = {
+ 	_getFilenameFromContentDisposition: function(contentDisposition) {
+ 		if (!contentDisposition) return null;
+ 		
+-		// Try to extract filename from "filename=" parameter
+-		const filenameMatch = contentDisposition.match(/filename\s*=\s*(['"]?)([^'";\s]+)\1/i);
+-		if (filenameMatch && filenameMatch[2]) {
+-			return filenameMatch[2];
++		// Prefer the UTF-8 filename over its ASCII fallback.
++		const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]*)/i.exec(contentDisposition);
++		if (encoded) {
++			try { return decodeURIComponent(encoded[1].trim()); } catch {}
+ 		}
+-		
+-		// Try to extract filename from "filename*=" parameter (RFC 5987)
+-		const filenameStarMatch = contentDisposition.match(/filename\*\s*=\s*([^']+)'[^']*'([^;]+)/i);
+-		if (filenameStarMatch && filenameStarMatch[2]) {
+-			try {
+-				return decodeURIComponent(filenameStarMatch[2]);
+-			} catch (e) {
+-				return filenameStarMatch[2];
+-			}
+-		}
+-		
+-		return null;
++		const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]+))/i.exec(contentDisposition);
++		return plain ? (plain[1]?.replace(/\\(.)/g, '$1') ?? plain[2].trim()) : null;
+ 	},
+ 	
+ 	// Return this for a blocked webNavigation when showing a confirmation dialog
+@@ -342,11 +327,11 @@ Zotero.ContentTypeHandler = {
  	 * Send an XHR request to retrieve and import the file into Standalone
  	 */
  	importFile: async function(url, tabId, type) {
@@ -74,7 +87,7 @@ index ccb7710..552f4df 100644
  	
  		let cookies = [];
  		try {
-@@ -394,6 +389,7 @@ Zotero.ContentTypeHandler = {
+@@ -394,6 +379,7 @@ Zotero.ContentTypeHandler = {
  		// RIS/BibTeX import
  		else {
  			options.method = 'import';
@@ -82,7 +95,7 @@ index ccb7710..552f4df 100644
  			options.queryString = `session=${sessionID}`;
  			try {
  				let result = await Zotero.Connector.callMethod(options, responseText);
-@@ -426,9 +422,11 @@ Zotero.ContentTypeHandler = {
+@@ -426,9 +412,11 @@ Zotero.ContentTypeHandler = {
  	async _addDNRInterceptRules() {
  		if (Zotero.isFirefox) return;
  
@@ -95,7 +108,7 @@ index ccb7710..552f4df 100644
  		});
  		
  		// responseHeaders are available on Chromium 128+, but there's no way to feature-guard
-@@ -495,9 +493,9 @@ Zotero.ContentTypeHandler = {
+@@ -495,9 +483,9 @@ Zotero.ContentTypeHandler = {
  		};
  		
  		// Dynamic rules for content type handling
@@ -120,42 +133,6 @@ index 33945a6..563e8a2 100644
  	};
  	if (pdf) {
  		data.title = tab.title || new URL(url).pathname.split('/').pop();
-diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
-index 5264d7a..3b9e2e9 100644
---- a/src/common/inject/pageSaving.js
-+++ b/src/common/inject/pageSaving.js
-@@ -119,11 +119,11 @@ let PageSaving = {
- 		}
- 	},
- 
--	_initSession(translatorID, saveOptions) {
-+	async _initSession(translatorID, saveOptions) {
-+		const sessionID = await Zotero.Connector.newSession();
- 		if (!saveOptions.resave && this.sessionDetails.id) {
- 			return this.sessionDetails.id;
- 		}
--		const sessionID = Zotero.Utilities.randomString();
- 		this.sessionDetails = {
- 			id: sessionID,
- 			url: document.location.href,
-@@ -557,7 +557,7 @@ let PageSaving = {
- 			options.resave = true;
- 		}
- 
--		const sessionID = this._initSession(translatorID, options);
-+		const sessionID = await this._initSession(translatorID, options);
- 
- 		// If we're likely to show the Select Items window, delay the opening of the
- 		// popup until we've had a chance to hide it (which happens in the 'select'
-@@ -641,7 +641,7 @@ let PageSaving = {
- 			return Zotero.Messaging.sendMessage("progressWindow.show", [this.sessionDetails.id]);
- 		}
- 		
--		var sessionID = this._initSession(translatorID, options);
-+		var sessionID = await this._initSession(translatorID, options);
- 		return await this.saveAsWebpage({sessionID, title, snapshot: options.snapshot, resave: options.resave});
- 	},
- 
 diff --git a/src/common/inject/progressWindow_inject.js b/src/common/inject/progressWindow_inject.js
 index 6f35fe1..b3fd4c4 100644
 --- a/src/common/inject/progressWindow_inject.js
@@ -275,18 +252,6 @@ index 6f35fe1..b3fd4c4 100644
  			// Handled in contentTypeHandler
  			return;
  		}
-diff --git a/src/common/messages.js b/src/common/messages.js
-index 85c0a6e..cbb2553 100644
---- a/src/common/messages.js
-+++ b/src/common/messages.js
-@@ -138,6 +138,7 @@ var MESSAGES = {
- 		setStore: false
- 	},
- 	Connector: {
-+		newSession: true,
- 		checkIsOnline: {
- 			background: {minArgs: 1}
- 		},
 diff --git a/src/common/preferences/preferences.html b/src/common/preferences/preferences.html
 index 1bbdb9d..93fe6e8 100644
 --- a/src/common/preferences/preferences.html

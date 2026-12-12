@@ -1,3 +1,65 @@
+diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
+index 5264d7a..b99b174 100644
+--- a/src/common/inject/pageSaving.js
++++ b/src/common/inject/pageSaving.js
+@@ -92,7 +92,7 @@ let PageSaving = {
+ 	 * @returns {Promise<void|*>}
+ 	 */
+ 	async onPageLoad(force) {
+-		if (document.location == "about:blank") return;
++		if (Zotero.Inject.libraryCaptureDisabled || document.location == "about:blank") return;
+ 
+ 		// Reset session on every init so a new save is triggered after JS-based changes
+ 		// (monitorDOMChanges/ZoteroItemUpdated)
+@@ -119,11 +119,11 @@ let PageSaving = {
+ 		}
+ 	},
+ 
+-	_initSession(translatorID, saveOptions) {
++	async _initSession(translatorID, saveOptions) {
++		const sessionID = await Zotero.Connector.newSession();
+ 		if (!saveOptions.resave && this.sessionDetails.id) {
+ 			return this.sessionDetails.id;
+ 		}
+-		const sessionID = Zotero.Utilities.randomString();
+ 		this.sessionDetails = {
+ 			id: sessionID,
+ 			url: document.location.href,
+@@ -357,6 +357,16 @@ let PageSaving = {
+ 				await this._saveSingleFile(items[0], data);
+ 			}
+ 
++			if (this.sessionDetails.saveOptions?.fallbackOnFailure && document.location.href === data.url
++					&& await Zotero.Connector.getPref('downloadAssociatedFiles')) {
++				const urls = await Zotero.PagePDF.pageURLs(document, data.url);
++				if (urls.length && (await Zotero.Connector.callMethod('getSelectedCollection', { sessionID })).filesEditable) {
++					// saveSnapshot uses the page URL as the parent ID. The progress window uses 1.
++					await Zotero.PagePDF.save(urls, { id: data.url, attachments: [], pagePDFID: 'page-pdf' }, sessionID,
++						(file, progress) => this._onAttachmentProgress({ ...file, parentItem: 1 }, progress), data.url);
++				}
++			}
++
+ 			Zotero.Messaging.sendMessage("progressWindow.done", [true]);
+ 			Object.assign(this.sessionDetails, {
+ 				id: sessionID,
+@@ -557,7 +567,7 @@ let PageSaving = {
+ 			options.resave = true;
+ 		}
+ 
+-		const sessionID = this._initSession(translatorID, options);
++		const sessionID = await this._initSession(translatorID, options);
+ 
+ 		// If we're likely to show the Select Items window, delay the opening of the
+ 		// popup until we've had a chance to hide it (which happens in the 'select'
+@@ -641,7 +651,7 @@ let PageSaving = {
+ 			return Zotero.Messaging.sendMessage("progressWindow.show", [this.sessionDetails.id]);
+ 		}
+ 		
+-		var sessionID = this._initSession(translatorID, options);
++		var sessionID = await this._initSession(translatorID, options);
+ 		return await this.saveAsWebpage({sessionID, title, snapshot: options.snapshot, resave: options.resave});
+ 	},
+ 
 diff --git a/gulpfile.js b/gulpfile.js
 index 5529e08..fa1d53f 100644
 --- a/gulpfile.js
@@ -10,87 +72,6 @@ index 5529e08..fa1d53f 100644
  	'itemSaver.js',
  	'inject/pageSaving.js',
  	'integration/connectorIntegration.js',
-diff --git a/src/browserExt/background.js b/src/browserExt/background.js
-index a1e4a6c..5c2bccf 100644
---- a/src/browserExt/background.js
-+++ b/src/browserExt/background.js
-@@ -1189,7 +1189,7 @@ Zotero.Connector_Browser = new function() {
- 			} else {
- 				let withSnapshot = Zotero.Connector.isOnline ? Zotero.Connector.prefs.automaticSnapshots :
- 					Zotero.Prefs.get('automaticSnapshots');
--				Zotero.Connector_Browser.saveAsWebpage(tab, 0, { snapshot: withSnapshot });
-+				Zotero.Connector_Browser.saveAsWebpage(tab, 0, { snapshot: withSnapshot, fallbackOnFailure: true });
- 			}
- 		}
- 	}
-diff --git a/src/common/inject/pageSaving.js b/src/common/inject/pageSaving.js
-index 3b9e2e9..b641f2b 100644
---- a/src/common/inject/pageSaving.js
-+++ b/src/common/inject/pageSaving.js
-@@ -357,6 +357,16 @@ let PageSaving = {
- 				await this._saveSingleFile(items[0], data);
- 			}
- 
-+			if (this.sessionDetails.saveOptions?.fallbackOnFailure && document.location.href === data.url
-+					&& await Zotero.Connector.getPref('downloadAssociatedFiles')) {
-+				const urls = Zotero.PagePDF.findURLs(document);
-+				if (urls.length && (await Zotero.Connector.callMethod('getSelectedCollection', { sessionID })).filesEditable) {
-+					// saveSnapshot uses the page URL as the parent ID. The progress window uses 1.
-+					await Zotero.PagePDF.save(urls, { id: data.url, attachments: [], pagePDFID: 'page-pdf' }, sessionID,
-+						(file, progress) => this._onAttachmentProgress({ ...file, parentItem: 1 }, progress));
-+				}
-+			}
-+
- 			Zotero.Messaging.sendMessage("progressWindow.done", [true]);
- 			Object.assign(this.sessionDetails, {
- 				id: sessionID,
-diff --git a/src/common/itemSaver.js b/src/common/itemSaver.js
-index b0dca1f..b4c0c10 100644
---- a/src/common/itemSaver.js
-+++ b/src/common/itemSaver.js
-@@ -267,6 +267,11 @@ ItemSaver.prototype = {
- 			}
- 			if (!item.hasPrimaryAttachment) {
- 				if (!shouldAttemptToDownloadOAAttachments) continue;
-+				if (this._items.length === 1 && this._itemType !== 'multiple'
-+						&& this._baseURI === document.location.href
-+						&& await Zotero.PagePDF.save(Zotero.PagePDF.findURLs(document), item, this._sessionID, attachmentCallback)) {
-+					continue;
-+				}
- 				await this.saveAttachmentFromResolver(item, attachmentCallback);
- 			}
- 		}
-diff --git a/src/common/itemSaver_background.js b/src/common/itemSaver_background.js
-index f558dfb..f7d975c 100644
---- a/src/common/itemSaver_background.js
-+++ b/src/common/itemSaver_background.js
-@@ -82,2 +82,2 @@
--Zotero.ItemSaver.saveAttachmentToZotero = async function(attachment, sessionID, tab) {
-+Zotero.ItemSaver.saveAttachmentToZotero = async function(attachment, sessionID, tab, frameId) {
- 	let arrayBuffer;
-@@ -88,3 +88,9 @@
- 	if (!arrayBuffer) {
--		arrayBuffer = await this._fetchAttachment(attachment, tab);
-+		if (attachment.pagePDFSource) {
-+			const pdf = await readPublisherPDF(tab.id, attachment.url, attachment.pagePDFSource, frameId);
-+			arrayBuffer = await pdf.blob.arrayBuffer();
-+			attachment.filename = pdf.filename;
-+		} else {
-+			arrayBuffer = await this._fetchAttachment(attachment, tab);
-+		}
- 	}
-@@ -278,6 +284,11 @@ Zotero.ItemSaver._fetchAttachment = async function(attachment, tab, attemptBotPr
- };
- 
- Zotero.ItemSaver._validateResponse = function(attachment, xhr, contentType) {
-+	// A publisher download control may return a login page even with a PDF or binary MIME type.
-+	if (attachment.mimeType?.toLowerCase() === 'application/pdf') {
-+		const header = new TextDecoder().decode(new Uint8Array(xhr.response).subarray(0, 64)).trimStart();
-+		return header.startsWith('%PDF-') ? null : "download did not return a PDF";
-+	}
- 	let contentLength = xhr.getResponseHeader("Content-Length");
- 	if (contentLength !== null && parseInt(contentLength) === 0) {
- 		return "empty response";
 diff --git a/src/common/translateWeb.js b/src/common/translateWeb.js
 index 48f1e8d..abdf76a 100644
 --- a/src/common/translateWeb.js

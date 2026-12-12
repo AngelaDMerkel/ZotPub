@@ -1,46 +1,35 @@
---- a/src/js/actions/navigate.js
-+++ b/src/js/actions/navigate.js
-@@ -1,3 +1,4 @@
-+import { navigateItemSelection } from '../component/nas-duplicate-selection';
- import { makePath } from '../common/navigation';
- import { getItemKeysPath } from '../common/state';
- import { LOCATION_CHANGE } from '../constants/actions';
-@@ -101,7 +102,7 @@
- 		}
+diff --git a/src/js/component/item/current-items.jsx b/src/js/component/item/current-items.jsx
+index 215bb0c..648c063 100644
+--- a/src/js/component/item/current-items.jsx
++++ b/src/js/component/item/current-items.jsx
+@@ -6,11 +6,15 @@ import ItemsTable from './items/table';
+ import ItemsList from './items/list';
+ import TouchHeaderWrap from '../../component/touch-header-wrap';
+ import TouchFooter from '../../component/touch-footer';
+-import { useSourceSignature } from '../../hooks';
++import { useItemActionHandlers, useSourceSignature } from '../../hooks';
++import { useDuplicateListFocus } from '../nas-duplicate-selection';
++import { handleItemListShortcut } from '../nas-item-list-shortcuts';
  
- 		const nextKeys = selectItemsMouse(targetItemKey, isShiftModifer, isCtrlModifer, { keys, selectedItemKeys });
--		dispatch(navigate({ items: nextKeys, noteKey: null, attachmentKey: null }));
-+		dispatch(navigateItemSelection({ items: nextKeys, noteKey: null, attachmentKey: null }, !isShiftModifer && !isCtrlModifer));
- 	}
- }
+ const CurrentItems = props => {
+ 	const { isSearchModeTransitioning } = props;
+ 	const sourceSignature = useSourceSignature();
++	const listRoot = useDuplicateListFocus();
++	const { handleNewItemModalOpen, handleAddByIdentifierModalOpen } = useItemActionHandlers();
+ 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
+ 	const isLarge = useSelector(state => state.device.lg);
+ 	const isEmbedded = useSelector(state => state.config.isEmbedded);
+@@ -34,7 +38,9 @@ const CurrentItems = props => {
+ 	};
  
-@@ -118,7 +119,7 @@
- 			return { cursorIndex };
- 		}
- 
--		dispatch(navigate({ items: nextKeys, noteKey: null, attachmentKey: null }));
-+		dispatch(navigateItemSelection({ items: nextKeys, noteKey: null, attachmentKey: null }, !isMultiSelect));
- 		return { nextKeys, cursorIndex };
- 	}
- }
-@@ -135,7 +136,7 @@
- 
- 		const keys = get(state, path, []);
- 		if(keys.length > 0 && keys[0]) {
--			dispatch(navigate({ items: [keys[0]], noteKey: null, attachmentKey: null, view: 'item-list' }));
-+			dispatch(navigateItemSelection({ items: [keys[0]], noteKey: null, attachmentKey: null, view: 'item-list' }));
- 			return 0;
- 		}
- 		return null;
-@@ -150,7 +151,7 @@
- 
- 		const keys = get(state, path, []);
- 		if(keys.length > 0 && keys[keys.length - 1]) {
--			dispatch(navigate({ items: [keys[keys.length - 1]], noteKey: null, attachmentKey: null }));
-+			dispatch(navigateItemSelection({ items: [keys[keys.length - 1]], noteKey: null, attachmentKey: null }));
- 			return keys.length - 1;
- 		}
- 		return null;
+ 	return (
+-		<div className="items-container">
++		<div className="items-container" ref={listRoot} tabIndex={-1} onKeyDown={isEmbedded ? undefined : ev =>
++			handleItemListShortcut(ev, handleNewItemModalOpen, handleAddByIdentifierModalOpen)
++		}>
+ 			{isTouchOrSmall ? (
+ 				<Fragment>
+ 					{(isLarge && !isEmbedded) && <TouchHeaderWrap
 --- a/src/js/component/item/items/table.jsx
 +++ b/src/js/component/item/items/table.jsx
 @@ -7,6 +7,7 @@
@@ -128,58 +117,3 @@
  
  	const handleTouchStart = useCallback(ev => {
  		if(!isSelectMode && !triggerSelectTimeout.current) {
---- a/src/js/component/item/current-items.jsx
-+++ b/src/js/component/item/current-items.jsx
-@@ -7,11 +7,13 @@
- import TouchHeaderWrap from '../../component/touch-header-wrap';
- import TouchFooter from '../../component/touch-footer';
- import { useItemActionHandlers, useSourceSignature } from '../../hooks';
-+import { useDuplicateListFocus } from '../nas-duplicate-selection';
- import { handleItemListShortcut } from '../nas-item-list-shortcuts';
- 
- const CurrentItems = props => {
- 	const { isSearchModeTransitioning } = props;
- 	const sourceSignature = useSourceSignature();
-+	const listRoot = useDuplicateListFocus();
- 	const { handleNewItemModalOpen, handleAddByIdentifierModalOpen } = useItemActionHandlers();
- 	const isTouchOrSmall = useSelector(state => state.device.isTouchOrSmall);
- 	const isLarge = useSelector(state => state.device.lg);
-@@ -36,7 +38,7 @@
- 	};
- 
- 	return (
--		<div className="items-container" onKeyDown={isEmbedded ? undefined : ev =>
-+		<div className="items-container" ref={listRoot} tabIndex={-1} onKeyDown={isEmbedded ? undefined : ev =>
- 			handleItemListShortcut(ev, handleNewItemModalOpen, handleAddByIdentifierModalOpen)
- 		}>
- 			{isTouchOrSmall ? (
---- a/src/js/actions/items-read.js
-+++ b/src/js/actions/items-read.js
-@@ -362,7 +362,7 @@
- const findRowIndexInSource = () => {
- 	return async (dispatch, getState) => {
- 		const state = getState();
--		const itemKey = state.current.itemKeys?.[0];
-+		const itemKey = state.current.isDuplicates ? state.current.itemKeys?.at(-1) : state.current.itemKeys?.[0];
- 
- 		if(itemKey === null || typeof itemKey === 'undefined') {
- 			return 0;
---- a/src/js/reducers/current.js
-+++ b/src/js/reducers/current.js
-@@ -71,6 +71,8 @@
- 
- const current = (state = stateDefault, action, { config = {}, device = {}, preferences = {} } = {}) => {
- 	switch(action.type) {
-+		case 'NAS_DUPLICATE_SELECTION':
-+			return { ...state, duplicateSet: action.selection, duplicateFocus: action.focus ? action.selection : null };
- 		case CONFIGURE:
- 			return {
- 				...state,
-@@ -139,6 +141,7 @@
- 				isSearchMode: (itemsSource === 'query' && search.length > 0) || state.isSearchMode,
- 				isSelectMode,
- 				isDuplicates,
-+				duplicateSet: null, duplicateFocus: null,
- 				isTrash,
- 				itemKey,
- 				itemKeys: shallowEqual(itemKeys, state.itemKeys) ? state.itemKeys : itemKeys,

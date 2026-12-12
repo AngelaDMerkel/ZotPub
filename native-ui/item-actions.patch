@@ -1,111 +1,3 @@
---- a/src/js/component/item/actions.jsx
-+++ b/src/js/component/item/actions.jsx
-@@ -10,7 +10,7 @@
- import columnProperties from '../../constants/column-properties';
- import AddByIdentifier from './actions/add-by-identifier';
- import { useCanRecognize, useCanReparent, useItemActionHandlers } from '../../hooks';
--import { currentGoToSubscribeUrl, toggleSelectMode } from '../../actions';
-+import { toggleSelectMode } from '../../actions';
- import { MergeButton } from '../nas-item-merge';
- import { MoreActionsDropdownDesktop } from './actions/more-actions.jsx';
- 
-@@ -47,10 +47,6 @@
- 
- 	const handleSelectModeToggle = useCallback(() => {
- 		dispatch(toggleSelectMode());
--	}, [dispatch]);
--
--	const handleSubscribeClick = useCallback(() => {
--		dispatch(currentGoToSubscribeUrl());
- 	}, [dispatch]);
- 
- 	return (
-@@ -103,14 +99,6 @@
- 							<ImportAction />
- 						</Fragment>
- 					)}
--					{!isEmbedded && (
--						<Fragment>
--							<DropdownItem divider />
--							<DropdownItem onClick={handleSubscribeClick}>
--								Subscribe To Feed
--							</DropdownItem>
--						</Fragment>
--					)}
- 				</DropdownMenu>
- 			</Dropdown>
- 			{!isSingleColumn && (
---- a/src/js/component/item/actions/more-actions.jsx
-+++ b/src/js/component/item/actions/more-actions.jsx
-@@ -3,7 +3,7 @@
- import { useDispatch, useSelector } from 'react-redux';
- 
- import { getDOIURL } from '../../../utils';
--import { currentGoToSubscribeUrl, pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
-+import { pickBestItemAction, pickBestAttachmentItemAction } from '../../../actions';
- import { useItemActionHandlers, useItemsActions } from '../../../hooks';
- import { READER_CONTENT_TYPES, READER_CONTENT_TYPES_HUMAN_READABLE } from '../../../constants/reader';
- import { setModalFocusRestore } from '../../../common/modal-focus-restore';
-@@ -67,7 +67,7 @@
- 	].map(group => group.filter(Boolean)).filter(group => group.length > 0);
- };
- 
--const MoreActionsItems = ({ divider = false, leadingDivider = false, toggleRef }) => {
-+const MoreActionsItems = ({ leadingDivider = false, toggleRef }) => {
- 	const groups = useMoreActionsGroups(toggleRef);
- 
- 	if (groups.length === 0) {
-@@ -87,15 +87,14 @@
- 					))}
- 				</Fragment>
- 			))}
--			{divider && <DropdownItem divider />}
- 		</Fragment>
- 	);
- }
- 
- const MoreActionsDropdownDesktop = memo(props => {
- 	const { tabIndex, onFocusNext, onFocusPrev } = props;
--	const dispatch = useDispatch();
- 	const toggleRef = useRef(null);
-+	const hasAnyAction = useMoreActionsGroups(toggleRef).length > 0;
- 	const [isOpen, setIsOpen] = useState(false);
- 
- 	const handleToggleDropdown = useCallback(() => {
-@@ -114,10 +113,6 @@
- 		}
- 	}, [onFocusNext, onFocusPrev]);
- 
--	const handleSubscribeClick = useCallback(() => {
--		dispatch(currentGoToSubscribeUrl());
--	}, [dispatch]);
--
- 	return (
- 		<Dropdown
- 			isOpen={isOpen}
-@@ -126,6 +121,7 @@
- 		>
- 			<DropdownToggle
- 				ref={toggleRef}
-+				disabled={!hasAnyAction}
- 				className="btn-icon dropdown-toggle"
- 				onKeyDown={handleKeyDown}
- 				tabIndex={tabIndex}
-@@ -137,12 +133,9 @@
- 				// For performance reasons MoreActionsMenu is only mounted when "more actions" is
- 				// open otherwise it would re-render every time item selection is changed adding
- 				// unnecesary overhead
--				isOpen && (
-+				isOpen && hasAnyAction && (
- 					<DropdownMenu>
--						<MoreActionsItems divider toggleRef={toggleRef} />
--						<DropdownItem onClick={handleSubscribeClick}>
--							Subscribe To Feed
--						</DropdownItem>
-+						<MoreActionsItems toggleRef={toggleRef} />
- 					</DropdownMenu>
- 				)
- 			}
 --- a/src/js/component/item/actions/export.jsx
 +++ b/src/js/component/item/actions/export.jsx
 @@ -12,6 +12,7 @@
@@ -180,9 +72,11 @@
  		dispatch({ type: REQUEST_ADD_BY_IDENTIFIER, identifier, identifierIsUrl, import: shouldImport });
  
  		const outcome = await requestTranslation(`${translateUrl}/${endpoint}`, identifier);
+diff --git a/src/js/component/item/actions/add-by-identifier.jsx b/src/js/component/item/actions/add-by-identifier.jsx
+index 0831ddd..5abd97f 100644
 --- a/src/js/component/item/actions/add-by-identifier.jsx
 +++ b/src/js/component/item/actions/add-by-identifier.jsx
-@@ -82,7 +82,7 @@
+@@ -82,7 +82,7 @@ const AddByIdentifier = props => {
  
  		ev.preventDefault();
  		setIdentifier(pastedData);
@@ -191,7 +85,15 @@
  	}, [dispatch]);
  
  	useEffect(() => {
-@@ -132,7 +132,7 @@
+@@ -124,6 +124,7 @@ const AddByIdentifier = props => {
+ 				icon
+ 				onKeyDown={ onKeyDown }
+ 				tabIndex={ -2 }
++				aria-keyshortcuts="I"
+ 				title="Add By Identifier"
+ 				ref={ ref }
+ 			>
+@@ -132,7 +133,7 @@ const AddByIdentifier = props => {
  			<PopoverDialog aria-label="Add By Identifier">
  				<PopoverHeader>
  					<label htmlFor={ `${id}-input` }>
