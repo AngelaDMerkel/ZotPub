@@ -301,7 +301,7 @@ test('merge deduplicates managed bytes, transfers attachment metadata and rename
   file('COPY', 'B', 'other.pdf', 'same');
   add('COPY', {
     itemType: 'attachment',
-    title: 'Other title',
+    title: 'Main PDF',
     parentItem: 'B',
     tags: [{ tag: 'from B' }],
     relations: { 'dc:relation': uri('RELATED') },
@@ -752,6 +752,37 @@ test('identical files with conflicting metadata stay intact, including concurren
   for (const key of ['AF','BF']) assert.equal(item(key).parentItem, 'A');
   for (const key of ['A','B']) assert.equal(readFileSync(join(dir, 'files', key), 'utf8'), '%PDF same');
 });
+
+for (const preserveAttachmentMetadata of [undefined, true]) {
+  test('manual merge from ' + (preserveAttachmentMetadata ? 'Duplicates' : 'the library') +
+      ' keeps distinct licenses, sources and titles on identical files', async t => {
+    const { db, dir, add, selection, item } = fixture(t);
+    for (const key of ['A', 'B']) {
+      add(key, article);
+      for (const [field, value] of Object.entries({
+        rights: key === 'A' ? 'CC0' : 'CC BY',
+        url: 'https://example.org/' + key,
+        title: 'Edition ' + key,
+      })) {
+        const id = key + field;
+        writeFileSync(join(dir, 'files', id), '%PDF-' + field);
+        db.prepare("INSERT INTO attachments VALUES(?,?,'same.pdf','application/pdf',?)").run(id,key,'files/' + id);
+        db.prepare('INSERT INTO web_file_data VALUES(?,?)').run(id, JSON.stringify({[field]:value}));
+      }
+    }
+    await mergeItems(db, { items:selection('A','B'), ...(preserveAttachmentMetadata && {preserveAttachmentMetadata}) },dir);
+    cleanDeletedFiles(db,dir);
+    for (const key of ['A','B']) {
+      assert.equal(item(key + 'rights').rights, key === 'A' ? 'CC0' : 'CC BY');
+      assert.equal(item(key + 'url').url, 'https://example.org/' + key);
+      assert.equal(item(key + 'title').title, 'Edition ' + key);
+      for (const field of ['rights','url','title']) {
+        assert.equal(item(key + field).parentItem, 'A');
+        assert.equal(readFileSync(join(dir, 'files', key + field), 'utf8'), '%PDF-' + field);
+      }
+    }
+  });
+}
 
 test('different attachment bytes preserve both files despite different rights metadata', async t => {
   const { db, dir, add } = fixture(t);

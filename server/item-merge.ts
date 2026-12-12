@@ -453,8 +453,10 @@ export async function mergeItems(db: DatabaseSync, input: Record<string, unknown
     if (mode === 'automatic' && !automaticMergeEnabled(db)) throw new RequestError(409, 'Automatic merging is off.');
     if (mode !== 'manual') assertStrictPair(db, current);
     const trash = trashDuplicateFilesEnabled(db);
-    const duplicates = mode === 'automatic' && !trash ? [] : mode !== 'manual' || input.preserveAttachmentMetadata === true
-      ? compatibleAttachmentGroups(db, files.duplicates, mode !== 'manual') : files.duplicates;
+    // Identical bytes alone cannot establish that the attachments' metadata
+    // can be combined, regardless of which view opened the merge dialog.
+    const duplicates = mode === 'automatic' && !trash ? []
+      : compatibleAttachmentGroups(db, files.duplicates, mode !== 'manual');
     const linked = linkedAttachmentGroups(db, sources.map(source => source.key));
     if (mode === 'manual') checkPendingReplacements(db, [...duplicates, ...linked]);
     else checkSourceUploads(db, sources.map(s => s.key));

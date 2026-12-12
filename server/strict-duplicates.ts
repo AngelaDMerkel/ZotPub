@@ -236,13 +236,16 @@ export function compatibleAttachmentGroups<T extends { id: string }>(db: Databas
       // The naming worker writes its disk name into filename. Compare the recorded
       // original when the item still agrees with that managed name.
       if (fields.filename === name) fields.filename = original;
-      if (mime === 'application/pdf' && (fields.title === name || fields.title === original)) fields.title = 'PDF';
+      if (fields.title === name || fields.title === original) {
+        if (mime === 'application/pdf') fields.title = 'PDF';
+        else if (!requireEqual) delete fields.title;
+      }
       comparable.push(fields);
-      // A repeated PDF download often has a different basename. Keep custom
-      // titles and descriptive fields significant, even for identical bytes.
-      const repeatedPDF = ignorePDFBasename && mime === 'application/pdf' && fields.filename === original;
-      if (repeatedPDF) delete fields.filename;
-      const format = JSON.stringify([mime, repeatedPDF ? null : original, snapshot?.get(copy.key)]);
+      // Manual merges have always accepted identical files with different
+      // disk names. Keep an explicit title or a pending rename significant.
+      const ignoreName = !requireEqual || ignorePDFBasename && mime === 'application/pdf' && fields.filename === original;
+      if (ignoreName && fields.filename === original) delete fields.filename;
+      const format = JSON.stringify([mime, ignoreName ? null : original, snapshot?.get(copy.key)]);
       formats.add(format);
       const signature = JSON.stringify([format, metadataKey(fields)]);
       const partition = partitions.get(signature);
