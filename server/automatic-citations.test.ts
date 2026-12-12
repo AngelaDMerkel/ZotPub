@@ -143,6 +143,28 @@ test('an identifier lookup is shared across a batch but cannot overwrite an inte
   assert.equal(item('ARTICLE2').data.date,'2015');
 });
 
+test('a printed title, full author and date file one work locally, with ambiguous copies left for review',needsParser,async t=>{
+  const {add,setting,start,standalone,item}=await library(t);
+  const bytes=execFileSync('python3',['-c',`import fitz,sys
+doc=fitz.open()
+p=doc.new_page()
+p.insert_text((42,70),sys.argv[1],fontsize=22)
+p.insert_text((42,106),'By Ada Lee',fontsize=13)
+p.insert_text((42,130),'Published: 2015')
+sys.stdout.buffer.write(doc.tobytes())`,title]);
+  const {DOI:_,...local}=record;
+  await add({key:'ARTICLE1',...local});
+  await standalone('FIRSTPDF',bytes);
+  await setting('nasRetrieveMetadata');
+  const worker=start();
+  await worker.run();
+  assert.equal(item('FIRSTPDF').data.parentItem,'ARTICLE1');
+  await add({key:'ARTICLE2',...local});
+  await standalone('SECONDPF',bytes);
+  await worker.run();
+  assert.ok(!item('SECONDPF').data.parentItem);
+});
+
 test('standalone files reuse a unique local citation and keep the file key, annotations and bytes',needsParser,async t=>{
   const {root,add,setting,start,standalone,index,item}=await library(t);
   const bytes=pdf();

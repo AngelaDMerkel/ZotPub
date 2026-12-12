@@ -1,5 +1,5 @@
 import { articleIdentifier } from './article-identifier.ts';
-import { availableCitationFields, citationSources, conflictingWorkIDs, evidenceOptions, matchesTitle, workIdentifiers,
+import { availableCitationFields, citationSources, conflictingWorkIDs, corroboratedCitation, evidenceOptions, matchesTitle, workIdentifiers,
   type Evidence } from './citation-evidence.ts';
 import { isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
 import { wrappedFile } from './legacy-parent-files.ts';
@@ -28,12 +28,12 @@ function agrees(a:Data,b:Data) {
   return true;
 }
 
-// Match only unique work identifiers. A title collision can veto creating a
-// duplicate but cannot by itself move a user's PDF under a different record.
+// An identifier takes precedence. Without one, all plausible title matches
+// must reduce to one independently corroborated citation.
 function destination(index:Index, work:Data, canCreate:boolean) {
   const matches: string[] = [];
   const identifiers = Object.entries(workIdentifiers(work));
-  let possible = false;
+  const possible: string[] = [];
   for (const {key,data} of index.items.values()) {
     if (!isSource(data)) continue;
     const ids = workIdentifiers(data);
@@ -41,10 +41,12 @@ function destination(index:Index, work:Data, canCreate:boolean) {
     if (sameID) {
       if (!agrees(data,work) || (work.itemType && work.itemType !== data.itemType)) return;
       matches.push(key);
-    } else if (matchesTitle(sourceTitle(work),sourceTitle(data))) possible = true;
+    } else if (matchesTitle(sourceTitle(work),sourceTitle(data))) possible.push(key);
   }
   if (matches.length === 1) return {existing:matches[0]};
-  if (!matches.length && !possible && canCreate) return {existing:undefined};
+  if (!matches.length && possible.length===1 && corroboratedCitation(index.items.get(possible[0])!.data,work))
+    return {existing:possible[0]};
+  if (!matches.length && !possible.length && canCreate) return {existing:undefined};
 }
 
 // Scope the bounded lookup cache to one library. Each caller still validates
@@ -75,9 +77,16 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
   const document = fileKey ? await readCitationDocument(library,fileKey,parent || {},signal) : undefined;
   if (document?.readError) return;
   const evidence = document?.evidence || blank;
-  const local:Data = {...evidence.fields,itemType:evidence.itemType};
+  const parsed = citationSources(undefined,evidence,undefined,undefined,key);
+  const local:Data = {...evidence.fields, creators:parsed.identity.creators, itemType:evidence.itemType};
   const hasTitle = !!sourceTitle(local);
   const trustedCover = evidence.source === 'PDF cover' && evidence.itemType === 'bookSection';
+  // An explicitly numbered report or a full journal imprint can stand on
+  // its own. Unverified DOIs in extracted text never become citation fields.
+  const printed = evidence.titles?.some(t=>t.source==='PDF cover' && t.value===local.title);
+  const imprint = printed && local.creators?.length && /\b(?:18|19|20)\d{2}\b/.test(local.date || '') &&
+    !local.DOI && (local.reportNumber || local.publicationTitle && local.volume && local.pages);
+  if (imprint && !local.itemType) local.itemType = local.reportNumber ? 'report' : 'journalArticle';
   if (parent && (!isSource(parent) || !agrees(parent,local) || local.itemType && local.itemType !== parent.itemType)) return;
   if (document && (document.item.data.deleted || !standalone && document.item.data.parentItem!==key)) return;
   // Unattended lookups use the private translator's identifier search. Never
@@ -118,8 +127,8 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
         hasPendingFileWrites(db,[document.item.key]))) return false;
     if (standalone && document) {
       const work = verified || local;
-      if (!hasTitle && !evidence.structuredDOI || !Object.keys(workIdentifiers(work)).length && !trustedCover) return false;
-      const match = destination(live,work,!!verified || trustedCover);
+      if (!hasTitle && !evidence.structuredDOI) return false;
+      const match = destination(live,work,!!(verified && Object.keys(workIdentifiers(verified)).length || trustedCover || imprint));
       if (!match || match.existing && (hasPendingSourceUploads(db,[match.existing]) ||
           db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?').get(match.existing))) return false;
       const itemType = work.itemType;
@@ -132,7 +141,7 @@ export async function prepareMetadata(library:Catalog, key:string, fileKey:strin
       if (!match.existing) rememberFields(library,filed.key,create);
       return true;
     }
-    if (!parent || !verified && !trustedCover && !(hasTitle && matchesTitle(sourceTitle(parent),sourceTitle(local)) &&
+    if (!parent || !verified && !trustedCover && !corroboratedCitation(parent,local) && !(hasTitle && matchesTitle(sourceTitle(parent),sourceTitle(local)) &&
         (sharedIdentifier(parent,local) || evidence.structuredDOI))) return false;
     const prior = db.prepare('SELECT field FROM nas_filled_fields WHERE item=?').all(key);
     for (const {field} of prior) delete fields[String(field)];

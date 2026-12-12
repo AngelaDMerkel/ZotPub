@@ -11,6 +11,45 @@ export type CitationOption = {value:unknown; sources:{label:string;key:string;or
 const empty = (v: unknown) => v == null || typeof v === 'string' && !v.trim() || Array.isArray(v) && !v.length;
 const fold = (s: string) => s.replace(/<\/?(?:em|strong|i|b|sup|sub)\s*>/gi,'').replace(/&amp;/gi,'&').replace(/&nbsp;/gi,' ').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 
+// Strong local evidence for filing a document, never for merging two records.
+// Require an exact, substantial title, consistent authors and an independent
+// publication detail. A surname or a shared collection URL cannot identify a work.
+export function corroboratedCitation(a:Data,b:Data) {
+  if (conflictingWorkIDs(a,b)) return false;
+  const title = fold(String(sourceTitle(a) || ''));
+  if (title.length < 20 || title.split(' ').length < 4 || title !== fold(String(sourceTitle(b) || ''))) return false;
+  if ([a,b].some(d=>['book','bookSection','webpage','blogPost'].includes(d.itemType))) return false;
+  if (a.itemType && b.itemType && a.itemType!==b.itemType && ![a.itemType,b.itemType].includes('document')) return false;
+  const pageA=articleIdentifier(a.url), pageB=articleIdentifier(b.url);
+  if (pageA && pageB && pageA!==pageB) return false;
+  const sameArticle = !!pageA && pageA===pageB;
+  const byline = (data:Data)=> (data.creators || []).filter((c:Data)=>c.creatorType==='author').map((c:Data)=>{
+    const name = c.name || [c.firstName,c.lastName].filter(Boolean).join(' ');
+    // A printed credit can omit a leading initial or honorific. Only relax
+    // this when the provider's article identifier independently agrees.
+    return fold(sameArticle ? name.replace(/^(?:(?:Dr|Prof|Mr|Ms)\.?|[A-Z]\.)\s+/i,'') : name);
+  });
+  const left:string[] = byline(a), right:string[] = byline(b);
+  if (!left.length || left.length !== right.length) return false;
+  if (!left.every((name,i)=>{
+    const x=name.split(' '),y=right[i].split(' ');
+    // A citation may include middle names absent from the printed byline.
+    return x.length>1 && y.length>1 && x[0].length>1 && x[0]===y[0] && x.at(-1)===y.at(-1) &&
+      (name===right[i] || Math.min(x.length,y.length)===2);
+  })) return false;
+  const year = (d:Data)=>String(d.date || '').match(/\b(?:18|19|20)\d{2}\b/)?.[0];
+  const firstYear=year(a), secondYear=year(b);
+  if (firstYear && secondYear && firstYear!==secondYear) return false;
+  for (const field of ['edition','volume','issue','pages','reportNumber','publicationTitle']) {
+    if (a[field] && b[field] && fold(String(a[field]))!==fold(String(b[field]))) return false;
+  }
+  for (const page of [pageA,pageB]) {
+    if (normalizedDOI(page) && [a,b].some(d=>d.DOI && normalizedDOI(d.DOI)!==page)) return false;
+  }
+  return !!(firstYear && secondYear || sameArticle ||
+    a.reportNumber && b.reportNumber || a.publicationTitle && b.publicationTitle && a.volume && b.volume);
+}
+
 export function matchesTitle(a: unknown, b: unknown) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const x = fold(a), y = fold(b);

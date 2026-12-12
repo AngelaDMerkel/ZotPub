@@ -237,6 +237,10 @@ def credited_authors(lines, heading):
             continue
         marker = re.fullmatch(r'(?:by\b|authors?(?:\(s\))?:)\s*(.*)', line, re.I)
         if not marker:
+            # A single byline between a distinct heading and the abstract.
+            # A longer list of lines may include institutions or affiliations.
+            if index + 1 < len(lines) and lines[index + 1][3].strip(':').lower() == 'abstract' and lines[index][2] < size:
+                return author_names(line.strip(' *†‡∗'))
             marker = re.fullmatch(r'(?:Dr|Prof)\.?\s+([^,]+),\s*(?:[A-Za-z.]+,\s*)*(?:PhD|MD|LLD|Attorney at Law)', line)
             if not marker:
                 continue
