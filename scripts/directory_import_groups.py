@@ -18,8 +18,8 @@ class GroupUnavailable(ValueError):
     pass
 
 
-def request_access():
-    print('verify-groups', flush=True)
+def request_access(group=None, account=None):
+    print('verify-groups' if group is None else f'verify-group {group} {account}', flush=True)
     line = sys.stdin.readline()
     return json.loads(line) if line else {}
 
@@ -44,13 +44,14 @@ def source_libraries(src):
 
 def full_access(access, group, account=None):
     current = access and access.get('account')
-    if type(current) is not int or current <= 0:
+    if type(current) is not int or not 0 < current <= 2**53-1:
         raise GroupUnavailable('ZotPub couldn’t verify this group on zotero.org.')
     if account is not None and current != account:
         raise GroupUnavailable('The connected account changed after this group was reviewed.')
-    member = next((g for g in access.get('groups', []) if g.get('id') == group), None)
-    if not member:
+    matches = [g for g in access.get('groups', []) if type(g.get('id')) is int and g['id'] == group]
+    if len(matches) != 1:
         raise GroupUnavailable('This group ID is not visible to the connected Zotero account and API key.')
+    member = matches[0]
     for permission, detail in [('read', 'read records'), ('write', 'edit records'),
                                ('filesRead', 'read files'), ('filesWrite', 'edit files')]:
         if member.get(permission) is not True:
@@ -156,7 +157,7 @@ def combine(total, result, group, name):
     total['previouslyImported'] = total['previouslyImported'] and result['previouslyImported']
 
 
-def run(command, source, data, manifest, single, group_access, reviewed, scratch=None):
+def run(command, source, data, manifest, single, group_access, reviewed, scratch=None, authorize_group=None):
     from directory_import import manifest_input, open_source
     source, data = source.resolve(strict=True), data.resolve(strict=True)
     expected = import_scratch.service_mount(manifest)
@@ -175,22 +176,29 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
     if not groups:
         return result
     get_access = group_access or (lambda: {})
-    access = get_access()
+    # Scan discovers all memberships once. A reviewed transfer subsequently
+    # checks only its own group, both before staging and immediately at publication.
+    targeted = command == 'import' and reviewed is not None and authorize_group is not None
+    access = None if targeted else get_access()
     result['groupReview'] = []
     for local, group, original_name in groups:
         name = original_name
         try:
             if group is None:
                 raise GroupUnavailable('The Desktop database has no unique Zotero group ID for this library.')
-            account, verified_name = full_access(access, group)
-            name = verified_name or original_name
-            prior = next((x for x in reviewed or [] if x.get('id') == group and x.get('account') == account), None)
-            if reviewed is not None and prior is None:
+            prior = next((x for x in reviewed or [] if type(x.get('id')) is int and x['id'] == group), None)
+            if reviewed is not None and (not prior or type(prior.get('account')) is not int or
+                                         not 0 < prior['account'] <= 2**53-1):
                 raise GroupUnavailable('This group and account were outside the reviewed import scope.')
+            expected_account = prior['account'] if prior else None
+            grant = authorize_group(group, expected_account) if targeted else access
+            account, verified_name = full_access(grant, group, expected_account)
+            name = verified_name or original_name
             target = checked_group(data, group, account)
             def verify():
                 import_scratch.check_mount(data, expected)
-                full_access(get_access(), group, account)
+                current = authorize_group(group, account) if targeted else get_access()
+                full_access(current, group, account)
             with contextlib.ExitStack() as stack:
                 stage = target
                 if not target.exists():

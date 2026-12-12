@@ -24,6 +24,7 @@ import { transaction } from './library.ts';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
+import type { GroupTarget } from './zotero-client.ts';
 
 const BASE = '/api/directory-imports';
 const GiB = 1024 ** 3;
@@ -288,7 +289,7 @@ function missingFrom(raw: unknown): Missing[] {
 
 export function createDirectoryImports(
   dataDir: string,
-  options: { script?: string; python?: string; libraryMount?: string[]; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: () => Promise<GroupAccess | undefined> } = {},
+  options: { script?: string; python?: string; libraryMount?: string[]; getDeduplicateImports?: () => boolean; getRenameSourceFiles?: () => boolean; getVerifiedGroups?: (target?:GroupTarget) => Promise<GroupAccess | undefined> } = {},
 ) {
   const maxGiB = integerSetting('DIRECTORY_IMPORT_MAX_GIB', 32, Math.floor(Number.MAX_SAFE_INTEGER / GiB));
   const maxEntries = integerSetting('DIRECTORY_IMPORT_MAX_ENTRIES', 100000, 1000000);
@@ -1000,9 +1001,22 @@ export function createDirectoryImports(
     const channel = createInterface({input:child.stdout});
     child.stdin.on('error', () => {}); // The worker may exit during an access check.
     channel.on('line', async line => {
-      if (line !== 'verify-groups') return;
+      if (line !== 'verify-groups' && !line.startsWith('verify-group ')) return;
+      const match = /^verify-group ([1-9]\d*) ([1-9]\d*)$/.exec(line);
+      const target = match ? {id:Number(match[1]), account:Number(match[2])} : undefined;
       let granted: GroupAccess | undefined;
-      try { granted = await options.getVerifiedGroups?.(); } catch { /* Unverified groups are skipped. */ }
+      const reviewed:ReviewedGroup[] = JSON.parse(j.reviewed_groups || '[]');
+      if (line === 'verify-groups' || (action === 'import' && target &&
+          Number.isSafeInteger(target.id) && Number.isSafeInteger(target.account) &&
+          reviewed.some(g=>g.id===target.id && g.account===target.account))) {
+        try {
+          granted = await options.getVerifiedGroups?.(target);
+          if (target && granted) {
+            const groups = granted.groups.filter(g=>g.id===target.id);
+            granted = granted.account===target.account && groups.length===1 ? {account:target.account,groups} : undefined;
+          }
+        } catch { /* Unverified groups are skipped. */ }
+      }
       if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(granted ? {account:granted.account,
         groups:granted.groups.map(({id,name,read,write,filesRead,filesWrite,importRestriction}) => ({id,name,read,write,filesRead,filesWrite,importRestriction}))} : {}) + '\n');
     });

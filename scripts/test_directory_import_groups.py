@@ -91,6 +91,32 @@ class GroupImport(DesktopLibraryFixture):
             self.assertEqual(db.execute("SELECT path FROM attachments WHERE id='DATA8888'").fetchone()[0], path)
         self.assertEqual((self.group / path).read_bytes(), b'group bytes')
 
+    def test_reviewed_groups_recheck_their_own_identity_and_permissions_at_publication(self):
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute("INSERT INTO libraries(libraryID,type,editable,filesEditable) VALUES(3,'group',1,1)")
+            db.execute("INSERT INTO groups(groupID,libraryID,name,description,version) VALUES(8002,3,'Project','',1)")
+            db.execute("INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified) "
+                       "VALUES(39,1,3,'BOOK2222','2025-01-01','2025-01-02')")
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
+        second = dict(self.access['groups'][0], id=8002, name='Project')
+        self.access['groups'].append(second)
+        review = importer.execute('scan', self.source, self.data, self.manifest, group_access=lambda:self.access)
+        calls = []
+        def check(group, account):
+            calls.append((group,account))
+            member = next(g for g in self.access['groups'] if g['id']==group)
+            if group==8001 and len(calls)==2:
+                member = dict(member, filesWrite=False)
+            return dict(account=account,groups=[member])
+        report = importer.execute('import', self.source, self.data, self.manifest,
+            group_access=lambda:self.fail('Unexpected discovery'), reviewed_groups=review['groupReview'], authorize_group=check)
+        self.assertEqual(calls, [(8001,7),(8001,7),(8002,7),(8002,7)])
+        self.assertEqual([g['groupID'] for g in report['excludedLibraries']], [8001])
+        self.assertFalse(self.group.exists())
+        with contextlib.closing(sqlite3.connect(self.data/'groups/8002/library.sqlite')) as db:
+            self.assertEqual(db.execute("SELECT id FROM items").fetchall(), [('BOOK2222',)])
+        self.assertEqual(self.dst.execute('SELECT id,account FROM zotpub_groups').fetchall(), [(8002,7)])
+
     def test_group_exports_and_cloud_snapshots_use_their_own_collection_keys(self):
         # Initialize the group through its normal permission and publication path.
         importer.execute('import', self.source, self.data, self.manifest, group_access=lambda:self.access)

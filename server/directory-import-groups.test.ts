@@ -33,7 +33,11 @@ finally:
 
   let granted = true;
   const rights = { id: 8001, name: 'Field team', read: true, write: true, filesRead: true, filesWrite: true };
-  const jobs = createDirectoryImports(root, { getVerifiedGroups: async () => granted ? { account: 7, groups: [rights] } : undefined });
+  const checks: (number[] | 'discovery')[] = [];
+  const jobs = createDirectoryImports(root, { getVerifiedGroups: async target => {
+    checks.push(target ? [target.id,target.account] : 'discovery');
+    return granted ? { account: 7, groups: [rights] } : undefined;
+  } });
   t.after(() => jobs.close());
   const server = createServer(async (req, res) => {
     await jobs.handle(req, res, new URL(req.url!, 'http://localhost').pathname);
@@ -86,6 +90,7 @@ finally:
   const first = await review();
   granted = false;
   const partial = await publish(first);
+  assert.deepEqual(checks.splice(0), ['discovery', [8001,7]]);
   assert.equal(partial.excludedLibraries[0].groupID, 8001);
   const {report: summary} = await request('/' + first);
   assert.equal(summary.skippedLibraries, 1);
@@ -94,6 +99,7 @@ finally:
 
   granted = true;
   const result = await publish(await review());
+  assert.deepEqual(checks.splice(0), ['discovery', [8001,7], [8001,7]]);
   assert.ok(result.records.some((r: { groupID?: number; key: string }) => r.groupID === 8001 && r.key === 'DATA8888'));
   assert.deepEqual(db.prepare('SELECT id FROM zotpub_groups').all().map(r => r.id), [8001]);
 
@@ -121,6 +127,7 @@ finally:
   group.exec(`UPDATE web_settings SET data='true' WHERE key='nasDeduplicateImports';
     UPDATE pdf_naming_settings SET enabled=1 WHERE id=1`);
   await publish(id);
+  assert.deepEqual(checks, ['discovery', [8001,7], [8001,7]]);
   const stored = group.prepare("SELECT item_id,name,path FROM attachments WHERE id='DATA9999'").get()!;
   assert.deepEqual([stored.item_id, stored.name], ['PAPER002','source.pdf']);
   assert.equal(readFileSync(join(root,'groups/8001',String(stored.path)),'utf8'), 'independent group document');

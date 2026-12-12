@@ -1565,9 +1565,10 @@ def assemble_files(dst, root, files, records, owned, preserved_deletes, created,
     duplicates.route_stored_file_links(dst, retired, note_scope)
 
 
-def execute(command, source, data, manifest, *, group_access=None, reviewed_groups=None, scratch=None):
+def execute(command, source, data, manifest, *, group_access=None, reviewed_groups=None, scratch=None, authorize_group=None):
     import directory_import_groups
-    return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups, scratch)
+    return directory_import_groups.run(command, source, data, manifest, execute_single, group_access, reviewed_groups,
+                                       scratch, authorize_group)
 
 
 def execute_single(command, source, data, manifest, library, *, group=None, contested=(), before_commit=None, scratch=None, private_group=False):
@@ -1817,6 +1818,7 @@ def main():
         reviewed = manifest.get('reviewedGroups') if args.group_channel else None
         result = execute(args.command, args.source, args.data, manifest,
                          group_access=request_access if args.group_channel else None, reviewed_groups=reviewed,
+                         authorize_group=request_access if args.group_channel else None,
                          scratch=Path(os.environ['ZOTPUB_IMPORT_SCRATCH']) if 'ZOTPUB_IMPORT_SCRATCH' in os.environ else None)
     except Problem as exc:
         output_json(args.report, dict(error=str(exc), code=exc.code))
