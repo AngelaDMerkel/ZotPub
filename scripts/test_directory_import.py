@@ -1703,7 +1703,16 @@ class DirectoryImport(DesktopLibraryFixture):
         )
         self.assertEqual(self.run_job('import')['preserved']['files'], 2)
 
+    def use_local_profile(self):
+        # These scenarios edit both the catalog and attachments in one profile.
+        # An anonymous catalog's hash would change with each metadata edit.
+        with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            db.execute("INSERT OR REPLACE INTO settings VALUES('account','localUserKey','LOCAL222')")
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
+
     def test_three_way_file_reimport_continues_past_conflicts_and_retains_common_baseline(self):
+        self.use_local_profile()
         self.manifest['allowMissing'] = True
         primary = self.source / 'storage/ATTACH01/paper.pdf'
         image = self.source / 'storage/IMG00001/tree.png'
@@ -1756,6 +1765,7 @@ class DirectoryImport(DesktopLibraryFixture):
 
     def test_desktop_format_change_keeps_primary_annotation_and_export_consistent(self):
         from export_zotero import export_library
+        self.use_local_profile()
         self.manifest.update(allowMissing=True, renameSourceFiles=False)
         self.run_job('import')
         primary = self.source / 'storage/ATTACH01/paper.pdf'
@@ -1833,6 +1843,7 @@ class DirectoryImport(DesktopLibraryFixture):
         from export_zotero import export_library
         from desktop_test_fixture import TARGET
 
+        self.use_local_profile()
         key = 'ATTACHAB'
         with contextlib.closing(sqlite3.connect(self.input)) as db, db:
             db.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID IN (3,6)')

@@ -13,6 +13,64 @@ from export_zotero import export_library
 
 
 class LibraryFidelityTest(unittest.TestCase):
+    def test_stale_export_and_unrelated_anonymous_snapshot_preserve_current_edition(self):
+        for anonymous in (False, True):
+            with self.subTest(anonymous=anonymous), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                nas, first, second = root/'nas', root/'first', root/'second'
+                (nas/'files').mkdir(parents=True)
+                (nas/'files/edition.pdf').write_bytes(b'%PDF-old')
+                with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db, db:
+                    db.executescript(TARGET)
+                    db.execute("""INSERT INTO items(id,data,updated) VALUES('PAPERA23',
+                        '{"itemType":"book","title":"Original edition"}','2026-01-01T00:00:00Z')""")
+                    db.execute("""INSERT INTO items(id,data,updated) VALUES('FILEABC2',
+                        '{"itemType":"attachment","parentItem":"PAPERA23","linkMode":"imported_file",
+                        "filename":"edition.pdf","contentType":"application/pdf"}','2026-01-01T00:00:00Z')""")
+                    db.execute("INSERT INTO attachments VALUES('FILEABC2','PAPERA23','edition.pdf','application/pdf','files/edition.pdf')")
+                for source in (first, second):
+                    export_library(nas, source)
+                    if anonymous:
+                        with contextlib.closing(sqlite3.connect(source/'zotero.sqlite')) as db, db:
+                            db.execute("DELETE FROM settings WHERE setting='account'")
+                            if source == second:
+                                db.execute("UPDATE items SET dateModified='2026-01-02 00:00:00'")
+
+                def replay(source):
+                    manifest = {'renameSourceFiles': False, 'files': [
+                        dict(path=f.relative_to(source).as_posix(), size=f.stat().st_size)
+                        for f in source.rglob('*') if f.is_file()]}
+                    scan = execute('scan', source, nas, manifest)
+                    manifest['duplicateReview'] = {d['key']: dict(target=d['target'], fields=list(d['fields']))
+                                                   for d in scan['duplicates']}
+                    report = execute('import', source, nas, manifest)
+                    return next(r for r in report['records'] if r['kind']=='files')
+
+                def readback():
+                    with contextlib.closing(sqlite3.connect(nas/'library.sqlite')) as db:
+                        path, scope, baseline = db.execute("""SELECT path,scope,contents FROM attachments
+                            JOIN zotero_directory_sources USING(id) JOIN zotero_directory_agreements USING(id)
+                            WHERE id='FILEABC2' AND item_id='PAPERA23'""").fetchone()
+                    return nas/path, scope, baseline
+
+                self.assertEqual(replay(first)['status'], 'verified')
+                (first/'storage/FILEABC2/edition.pdf').write_bytes(b'%PDF-new')
+                self.assertEqual(replay(first)['status'], 'verified')
+                receipt = readback()
+                self.assertTrue(receipt[1].startswith('snapshot/' if anonymous else 'users/local/'))
+                self.assertEqual(receipt[0].read_bytes(), b'%PDF-new')
+                self.assertEqual(replay(second)['status'], 'preserved')
+                self.assertEqual(readback(), receipt)
+                self.assertEqual(receipt[0].read_bytes(), b'%PDF-new')
+                # Verifying another profile's exact copy of a NAS edit must
+                # leave the first profile's baseline and ownership untouched.
+                receipt[0].write_bytes(b'%PDF-local')
+                (second/'storage/FILEABC2/edition.pdf').write_bytes(b'%PDF-local')
+                self.assertEqual(replay(second)['status'], 'verified')
+                self.assertEqual(readback(), receipt)
+                self.assertEqual(replay(first)['status'], 'preserved')
+                self.assertEqual(receipt[0].read_bytes(), b'%PDF-local')
+
     def test_signed_in_copy_cannot_claim_an_export_receipt_from_its_local_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
