@@ -407,6 +407,10 @@ def export_library(data, output_path, *, zipped=False):
             for path, file in inventory.items():
                 if SourceFile.capture(data, path, file.key) != file:
                     raise file.changed()
+        # A new Desktop profile has its own user key. Remember the originating
+        # library so a later folder import can distinguish it from a foreign copy.
+        src.execute('CREATE TABLE IF NOT EXISTS zotero_desktop_exports(localUserKey TEXT PRIMARY KEY)')
+        src.execute('INSERT INTO zotero_desktop_exports VALUES(?)', (native.local,))
         if zipped:
             publish_zip(archive_path, output_path)
         else:

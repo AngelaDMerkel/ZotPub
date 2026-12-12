@@ -453,6 +453,34 @@ def ensure_tracking(db):
     # Keep the Desktop agreement independent of cloud transfers and Web Library replacements.
     db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_agreements(
         id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE, contents TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS zotero_directory_sources(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL)""")
+
+
+def item_namespace(db, scope):
+    if (scope.startswith('users/local/') and pdf_naming.has_table(db, 'zotero_desktop_exports')
+            and db.execute('SELECT 1 FROM zotero_desktop_exports WHERE localUserKey=?',
+                           (scope.removeprefix('users/local/'),)).fetchone()):
+        return 'export'
+    return 'anonymous' if scope.startswith('snapshot/') else scope
+
+
+def source_conflicts(db, records, scope):
+    """Receipt keys are local to a Desktop library, even when two profiles share a copy."""
+    if scope == 'export' or scope.startswith('groups/'):
+        return {}
+    known = (dict(db.execute('SELECT id,scope FROM zotero_directory_sources'))
+             if pdf_naming.has_table(db, 'zotero_directory_sources') else {})
+    foreign = {key for key in records if key in known and known[key] != scope}
+    if (scope.startswith('users/') and scope[6:].isdecimal() and pdf_naming.has_table(db, 'zotero_sync_state')
+            and db.execute("SELECT 1 FROM zotero_sync_state WHERE id=1 AND approved=1 AND 'users/'||account<>?",
+                           (scope,)).fetchone() and pdf_naming.has_table(db, 'zotero_imported')):
+        # Older releases have no per-item scope. Never let a different account
+        # use those receipts as proof of authority over an existing NAS file.
+        foreign.update(key for key, in db.execute("SELECT id FROM zotero_imported WHERE kind IN ('item','attachment')")
+                       if key not in known)
+    return held_records(records, {key: 'Review required: this key belongs to another Desktop library'
+                                  for key in foreign & records.keys()}) if foreign else {}
 
 
 def migrate_embedded(db, data_by_key, owned):
@@ -1168,7 +1196,7 @@ def working_stamps(db, root, key, relative):
     return {path: pdf_bundle.current_stamp(root, path) for path in paths}
 
 
-def compare_import_file(db, root, key, target, relative, spec):
+def compare_import_file(db, root, key, target, relative, spec, scope):
     """Only an established Desktop attachment can authorize a replacement."""
     actual = managed_digest(db, root, target, relative, missing_ok=True)
     if actual is None:
@@ -1223,6 +1251,9 @@ def compare_import_file(db, root, key, target, relative, spec):
         spec['fileHold'] = 'Kept file edited on NAS'
     elif local != base:
         spec['fileHold'] = 'Review required: both NAS and Desktop changed this attachment'
+    elif not scope.startswith('groups/') and not db.execute(
+            'SELECT 1 FROM zotero_directory_sources WHERE id=? AND scope=?', (key, scope)).fetchone():
+        spec['fileHold'] = 'Review required: the earlier attachment has no verified Desktop library match'
     elif expected_members.keys() - incoming_members.keys():
         spec['fileHold'] = 'Review required: incoming file omits existing companions'
     else:
@@ -1502,19 +1533,23 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                                                         f'g{group}.' if group else '', contested)
         source_owners = duplicates.desktop_owners(src)
         scope = collection_scope(group, source_owners, source, manifest)
+        # An anonymous profile has no stable account or local user key. Never
+        # conflate it with a named profile when consulting Desktop receipts.
+        item_scope = item_namespace(dst, scope)
+        conflicts = source_conflicts(dst, records, item_scope)
         owners = set() if group else source_owners or {'1'}
-        report['previouslyImported'] = previously_imported(dst, records, collections, attachments, scope)
+        report['previouslyImported'] = not conflicts and previously_imported(dst, records, collections, attachments, scope)
         duplicate_mode, enabled = duplicates.policy(dst, duplicate_mode, enabled)
         enrich = enabled is True and duplicate_mode == 'fill-missing'
         refs = {k: item_metadata(src, row, None) for k, row in records.items()
-                if not row['parent'] and not row['inTrash'] and row['itemType'] not in duplicates.CHILD_TYPES}
+                if k not in conflicts and not row['parent'] and not row['inTrash'] and row['itemType'] not in duplicates.CHILD_TYPES}
         history = duplicates.desktop_replacements(src, library, owners, group=group)
         for key, retired in history.items():
             if key in refs:
                 duplicates.include_history(refs[key], {old for old in retired if old not in records or records[old]['inTrash']})
         related = duplicates.desktop_related_items(src, library, owners, refs.keys() | attachments.keys())
         matches = duplicates.MatchIndex(dst, enabled, related).plan(refs, history=history)
-        held = held_records(records, {key: match['holdReason'] for key, match in matches.items() if not match['target']})
+        held = held_records(records, conflicts | {key: match['holdReason'] for key, match in matches.items() if not match['target']})
         if held:
             needed = {p for key, spec in attachments.items() if key not in held for p in spec.get('parts', [])}
             report['needed'] = [f for f in report['needed'] if f['path'] in needed]
@@ -1559,6 +1594,8 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 check_review(current, matches)
                 matches = current
                 ensure_tracking(dst)
+                if source_conflicts(dst, records, item_scope) != conflicts:
+                    raise Problem('duplicates_changed', 'Desktop library ownership changed. Review the library import again.')
                 file_aliases = duplicates.attachment_redirects(dst)
                 pending_uploads = pdf_naming.pending_file_writes(dst)
                 affected = attachments.keys() - held.keys()
@@ -1584,7 +1621,7 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                     if path and spec:
                         try:
                             stamps = working_stamps(dst, data, target, path)
-                            reason = compare_import_file(dst, data, key, target, path, spec)
+                            reason = compare_import_file(dst, data, key, target, path, spec, item_scope)
                             if working_stamps(dst, data, target, path) != stamps:
                                 reason = 'Attachment changed during import: ' + target
                             if not reason:
@@ -1622,6 +1659,11 @@ def execute_single(command, source, data, manifest, library, *, group=None, cont
                 import_native_fields(src, dst, library, records, managed_collections, available_collections, collections.keys() - available_collections.keys(),
                                      owners, redirects, matches, held, file_aliases, enrich, history)
                 verify_note_rows(dst, records, data_by_key, inserted, report, held)
+                if not group:
+                    dst.executemany("INSERT OR IGNORE INTO zotero_directory_sources VALUES(?,?)",
+                        ((key, item_scope) for key in records if key not in held and key not in preserved_deletes
+                         and (key not in attachments or key in inserted or attachments[key].get('verifiedFile')
+                              or key not in paths and key in available)))
                 complete_inventory(report, records, attachments, inserted, held, preserved_deletes, file_aliases)
                 for spec in available.values():
                     if spec.get('replaceFile') and any(

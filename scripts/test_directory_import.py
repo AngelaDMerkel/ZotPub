@@ -1369,6 +1369,56 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(row['status'], 'skipped')
         self.assertFalse(self.dst.execute("SELECT 1 FROM memberships WHERE item_id='NEWREF22'").fetchone())
 
+    def imported_account_file(self):
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute('CREATE TABLE IF NOT EXISTS settings(setting TEXT,key TEXT,value)')
+            src.execute("INSERT INTO settings VALUES('account','userID','111')")
+        self.manifest.update(allowMissing=True, renameSourceFiles=False)
+        next(f for f in self.manifest['files'] if f['path']=='zotero.sqlite')['size'] = self.input.stat().st_size
+        self.run_job('import')
+        source = self.source / 'storage/ATTACH01/paper.pdf'
+        source.write_bytes(b'%PDF-other')
+        return self.data / self.dst.execute("SELECT path FROM attachments WHERE id='ATTACH01'").fetchone()[0]
+
+    def test_desktop_file_receipts_do_not_cross_personal_accounts(self):
+        path = self.imported_account_file()
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("UPDATE settings SET value='222' WHERE key='userID'")
+            src.execute("INSERT INTO deletedItems(itemID) VALUES(1)")
+        for paired in (False, True):
+            if paired:
+                with self.dst:
+                    self.dst.execute('CREATE TABLE zotero_sync_state(id INTEGER PRIMARY KEY, account INTEGER, approved INTEGER)')
+                    self.dst.execute('INSERT INTO zotero_sync_state VALUES(1,111,1)')
+            self.review_duplicates()
+            report = self.run_job('import')
+            entry = next(r for r in report['records'] if r['key']=='ATTACH01')
+            self.assertIn('another Desktop library', entry['reason'])
+            self.assertEqual(path.read_bytes(), b'%PDF-local')
+            self.assertIsNone(self.dst.execute("SELECT data->>'$.deleted' FROM items WHERE id='PAPER001'").fetchone()[0])
+            self.assertEqual(self.dst.execute("SELECT scope FROM zotero_directory_sources WHERE id='ATTACH01'").fetchone(), ('users/111',))
+        with contextlib.closing(sqlite3.connect(self.input)) as src, src:
+            src.execute("UPDATE settings SET value='111' WHERE key='userID'")
+            src.execute('DELETE FROM deletedItems WHERE itemID=1')
+        self.review_duplicates()
+        self.run_job('import')
+        self.assertEqual(path.read_bytes(), b'%PDF-other')
+
+    def test_legacy_attachment_requires_matching_bytes_before_claiming_account(self):
+        path = self.imported_account_file()
+        with self.dst:
+            self.dst.execute("DROP TABLE zotero_directory_sources")
+        report = self.run_job('import')
+        entry = next(r for r in report['records'] if r['key']=='ATTACH01')
+        self.assertIn('no verified Desktop library', entry['reason'])
+        self.assertEqual(path.read_bytes(), b'%PDF-local')
+        source = self.source / 'storage/ATTACH01/paper.pdf'
+        source.write_bytes(b'%PDF-local')
+        self.run_job('import')
+        source.write_bytes(b'%PDF-other')
+        self.run_job('import')
+        self.assertEqual(path.read_bytes(), b'%PDF-other')
+
     def test_retry_files_standalone_items_once_when_their_collection_becomes_available(self):
         with contextlib.closing(sqlite3.connect(self.input)) as src, src:
             src.execute('UPDATE itemAttachments SET parentItemID=NULL WHERE itemID=6')
