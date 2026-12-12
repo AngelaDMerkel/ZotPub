@@ -229,6 +229,7 @@ async function verifyMerges() {
   }
   function verifyAfterRestart() {
     const index = currentIndex(db), flags = new NoteLinks(db);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM web_pending_unlinks').get().n, initialPending);
     const row = id => index.items.get(id)?.data;
     for (const { i, a, b, main, copy, note, mark, epub, absent, collection } of exact) {
       assert.equal(row(a).pages, '12–19');
@@ -244,13 +245,16 @@ async function verifyMerges() {
       assert.equal(row(mark).parentItem, main);
       assert.equal(row(mark).annotationText, 'Keep this highlight');
       assert.equal(row(main).parentItem, a);
+      assert.ok(!row(main).deleted);
       assert.equal(row(epub).parentItem, a);
+      assert.ok(!row(epub).deleted);
       assert.equal(row(main).note, scopedDraft(uri(a), 'Primary local') + '\n' + scopedDraft(uri(b), 'Copy foreign'));
       assert.deepEqual(flags.flags(main, row(main).note), [true, false]);
       assert.ok(db.prepare("SELECT 1 FROM zotero_import_values WHERE source=? AND field='attachment-note'").get(copy));
-      assert.equal(index.items.has(copy), false);
-      assert.equal(index.files.has(copy), false);
-      if (!initialPending) assert.equal(existsSync(join(dir, dataPath(copy))), false);
+      assert.equal(row(copy).deleted, 1);
+      assert.equal(row(copy).parentItem, a);
+      assert.equal(index.files.get(copy).path, dataPath(copy));
+      assert.ok(existsSync(join(dir, dataPath(copy))));
       if (absent) {
         assert.equal(row(absent).parentItem, a);
         assert.equal(existsSync(join(dir, dataPath(absent))), false);
@@ -273,8 +277,8 @@ async function verifyMerges() {
   for (const choices of roundTripSelections) {
     await assert.rejects(mergeItems(db, choices, dir, 'strict'), { status: 409 });
   }
-  for (const { i, main, epub } of exact) {
-    for (const [id, contents] of [[main, sameF(i)], [epub, suppF(i)]]) {
+  for (const { i, main, copy, epub } of exact) {
+    for (const [id, contents] of [[main, sameF(i)], [copy, sameF(i)], [epub, suppF(i)]]) {
       const path = db.prepare('SELECT path FROM attachments WHERE id=?').get(id).path;
       const result = await digest(existingManagedFile(dir, path));
       assert.deepEqual(result, [Buffer.byteLength(contents), createHash('sha256').update(contents).digest('hex')]);
@@ -283,6 +287,6 @@ async function verifyMerges() {
   assert.deepEqual(originalCatalog(), initial);
   assert.deepEqual(await originalPayloads(), originalFiles);
   assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok');
-  console.log(`Verified ${exact.length} strict merges, ${rejected.length} rejections, ${roundTripSelections.length} concurrent replay checks, and ${exact.length * 2} surviving payloads.`);
+  console.log(`Verified ${exact.length} strict merges, ${rejected.length} rejections, ${roundTripSelections.length} concurrent replay checks, ${exact.length * 2} active payloads and ${exact.length} retained in Trash.`);
   if (source) console.log(`Baseline preserved in the test copy: ${initial.items.rows} items, ${originalFiles.present} stored payloads.`);
 }

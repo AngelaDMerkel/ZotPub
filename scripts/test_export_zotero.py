@@ -225,8 +225,15 @@ class DesktopExportTest(unittest.TestCase):
         subprocess.run(['node','--input-type=module','-e',js,str(self.nas)], cwd=Path(__file__).resolve().parents[1], check=True)
         out = self.root/'merged-snapshot'
         self.assertFalse(export_library(self.nas,out)[3])
-        self.assertTrue((out/'storage/LEGACYZZ/index.html').is_file())
-        self.assertEqual((out/'storage/LEGACYZZ/assets/fig.png').read_bytes(), b'figure fixture')
+        for key in ('LEGACYZZ', 'ARCHABCD'):
+            self.assertEqual((out/'storage'/key/'index.html').read_bytes(), b'<img src="assets/fig.png">')
+            self.assertEqual((out/'storage'/key/'assets/fig.png').read_bytes(), b'figure fixture')
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            self.assertEqual(db.execute("""SELECT i.key, p.key, d.itemID IS NOT NULL
+                FROM items i JOIN itemAttachments a ON a.itemID=i.itemID JOIN items p ON p.itemID=a.parentItemID
+                LEFT JOIN deletedItems d ON d.itemID=i.itemID
+                WHERE i.key IN ('LEGACYZZ','ARCHABCD') ORDER BY i.key""").fetchall(),
+                [('ARCHABCD','NEWPAPER',1),('LEGACYZZ','NEWPAPER',0)])
 
     def test_marked_zip_and_legacy_annotation(self):
         with contextlib.closing(sqlite3.connect(self.nas/'library.sqlite')) as db, db:

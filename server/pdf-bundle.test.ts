@@ -11,6 +11,7 @@ import { ensureWebVersions, objectVersion } from './web-versions.ts';
 import { bundlePayload, pdfBundle } from './pdf-bundle.ts';
 import { webWrite } from './web-write.ts';
 import { mergeItems } from './item-merge.ts';
+import { currentIndex } from './catalog.ts';
 import { cleanDeletedFiles } from './managed-files.ts';
 import { fixture } from './test-support/zotero.ts';
 
@@ -38,7 +39,7 @@ function workingMember(db: ReturnType<typeof openLibrary>, id: string): string {
   return bundle.members[0].path;
 }
 
-test('merges compare working member names and current bytes; cleanup only removes verified donor files', async t => {
+test('merges preserve a duplicate bundle in Trash until explicit deletion removes only its files', async t => {
   const root = mkdtempSync(join(tmpdir(), 'zotpub-bundle-merge-')), db = openLibrary(root);
   t.after(() => { db.close(); rmSync(root, {recursive: true, force: true}); });
   ensureWebVersions(db);
@@ -55,6 +56,17 @@ test('merges compare working member names and current bytes; cleanup only remove
   const items = ['AAA','BBB','CCC','DDD','EEE'].map(key => ({key, version: objectVersion(db, 'items', key)}));
   await mergeItems(db, {items}, root);
   cleanDeletedFiles(db, root);
+  const index = currentIndex(db);
+  assert.equal(index.items.get(equal)?.data.deleted, 1);
+  assert.equal(index.items.get(equal)?.data.parentItem, 'AAA');
+  assert.equal(workingMember(db, equal), equalPath);
+  assert.equal(readFileSync(join(root, equalPath), 'utf8'), 'first');
+  assert.equal(readFileSync(join(root, index.files.get(equal)!.path), 'utf8'), '%PDF-1.4 recorded primary');
+  for (const id of [keep, different, plain, renamed]) assert.ok(!index.items.get(id)!.data.deleted);
+  const purge = new Request('http://local/users/1/items/' + equal, {method:'DELETE',
+    headers:{'If-Unmodified-Since-Version':String(objectVersion(db, 'items', equal))}});
+  assert.equal((await webWrite(purge, db, root))?.status, 204);
+  assert.equal(existsSync(join(root, index.files.get(equal)!.path)), false);
   assert.deepEqual(db.prepare('SELECT id FROM attachments ORDER BY id').all().map(r => r.id), [keep, different, plain, renamed]);
   assert.equal(existsSync(join(root, equalPath)), false);
   assert.equal(readFileSync(extra, 'utf8'), 'added to the working directory');

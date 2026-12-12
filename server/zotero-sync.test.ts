@@ -549,6 +549,8 @@ test('merging synchronized references deduplicates identical files and preserves
   );
   assert.equal(files.length, 1);
   assert.equal(files[0].data.parentItem, a);
+  assert.equal(files[0].key, fileA);
+  assert.equal(f.cloud.items.get(fileB)!.data.deleted, 1);
   for (const key of ['EEEE2222', 'FFFF2222']) {
     assert.equal(f.cloud.items.get(key)!.data.parentItem, files[0].key);
   }
@@ -557,6 +559,15 @@ test('merging synchronized references deduplicates identical files and preserves
   await f.run();
   assert.equal(f.cloud.writes.length, before);
   assert.equal(f.cloud.storageCalls, 0);
+  assert.equal(webEntity(f.db, 'items', fileB)!.data.deleted, 1);
+  for (const id of [fileA, fileB]) {
+    assert.equal(readFileSync(join(f.dir, 'files', id), 'utf8'), 'identical file contents');
+  }
+  for (const key of ['EEEE2222', 'FFFF2222']) {
+    const annotation = webEntity(f.db, 'items', key)!.data;
+    assert.equal(annotation.parentItem, fileA);
+    assert.equal(annotation.annotationText, key);
+  }
 });
 
 test('an online file edit survives a concurrent permanent NAS deletion with its bytes and cloud annotations intact', async t => {
