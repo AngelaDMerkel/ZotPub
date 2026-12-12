@@ -7,7 +7,11 @@ import { automaticCitations } from './automatic-citations.ts';
 import { needsParser } from './test-support/citation-pdf.ts';
 import { fixture } from './test-support/zotero.ts';
 import { webEntity } from './web-read.ts';
-import { webWrite } from './web-write.ts';
+import { metadataQueue } from './metadata-queue.ts';
+import { createParentCitation } from './parent-citation.ts';
+import { applyPDFCitation } from './pdf-citation.ts';
+import { webVersion } from './web-versions.ts';
+import type { LibraryRuntime } from './library-runtime.ts';
 
 const title = 'Changes in high water along the coast', DOI = '10.5555/coast';
 const creators = [
@@ -43,10 +47,11 @@ async function library(t: TestContext) {
     if (init.body === '123456') return Response.json([{...record, PMID:'123456', DOI:'10.5555/other', title:'A different study'}]);
     return Response.json([]);
   });
-  const setting = await webWrite(new Request('http://library/users/1/settings/nasRetrieveMetadata',{
-    method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({value:true}),
-  }),db,dir);
-  assert.ok(setting?.ok);
+  const version = webVersion(db);
+  db.prepare("INSERT INTO web_settings VALUES('nasRetrieveMetadata','true',?)").run(version);
+  const queue = metadataQueue(db,dir,()=>{},{interval:600000});
+  const catalog = {db,dataDir:dir} as LibraryRuntime;
+  t.after(()=>queue.close());
   const item = (key:string) => webEntity(db,'items',key)!.data;
   async function attach(bytes:Buffer, parentItem?:string) {
     const key = 'FILE2222', filename = parentItem ? 'article.html' : 'article.pdf';
@@ -57,10 +62,21 @@ async function library(t: TestContext) {
     db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(key,parentItem || key,filename,contentType,path);
   }
   async function run() {
+    const version = webVersion(db);
     const worker = automaticCitations(db,dir,async () => {});
-    try { await worker.run(); } finally { await worker.close(); }
+    try { await Promise.all([worker.run(),queue.run()]); } finally { await worker.close(); }
+    assert.equal(webVersion(db),version);
   }
-  return { write, item, attach, run, requests, bytes:() => {
+  function approveParent() {
+    assert.ok(!item('FILE2222').parentItem);
+    const review = queue.openParents(['FILE2222']);
+    assert.ok(queue.ready().has('FILE2222'));
+    const parent = createParentCitation(catalog,{token:review.token,itemType:review.itemType,choices:{}});
+    assert.equal(item('FILE2222').parentItem,parent.key);
+    assert.ok(!queue.ready().has('FILE2222'));
+    return item(parent.key);
+  }
+  return { write, item, attach, run, requests, queue, catalog, approveParent, bytes:() => {
     const path = db.prepare("SELECT path FROM attachments WHERE id='FILE2222'").get()!.path;
     return readFileSync(join(dir,String(path)));
   }};
@@ -72,7 +88,7 @@ test('background metadata keeps a two-author manuscript title local',needsParser
   await f.attach(pdf);
   await f.run();
   assert.deepEqual(f.requests,[]);
-  const parent = f.item(f.item('FILE2222').parentItem);
+  const parent = f.approveParent();
   assert.equal(parent.title,title);
   assert.deepEqual(parent.creators,creators);
   assert.ok(!parent.DOI);
@@ -85,21 +101,26 @@ test('background lookup uses a wrapped cover DOI before a conflicting PMID',need
   await f.attach(pdf);
   await f.run();
   assert.deepEqual(f.requests,[['/search?text=0', DOI]]);
-  const parent = f.item(f.item('FILE2222').parentItem);
+  const parent = f.approveParent();
   assert.equal(parent.DOI,DOI);
   assert.equal(parent.publicationTitle,record.publicationTitle);
   assert.deepEqual(f.bytes(),pdf);
 });
 
-test('a saved snapshot DOI fills missing metadata without a background title query',needsParser,async t => {
+test('a saved snapshot proposes changes without applying them until approval',needsParser,async t => {
   const f = await library(t);
   await f.write({key:'PAPER222', itemType:'journalArticle',title});
   const html = Buffer.from(`<head><meta name="citation_title" content="${title}"><meta name="citation_doi" content="${DOI}"></head>`);
   await f.attach(html, 'PAPER222');
   await f.run();
   assert.deepEqual(f.requests,[['/search?text=0',DOI]]);
+  assert.ok(!f.item('PAPER222').DOI && !f.item('PAPER222').publicationTitle);
+  const proposal = f.queue.openFields('PAPER222');
+  assert.equal(proposal.fields.DOI,DOI);
+  assert.equal(proposal.fields.publicationTitle,record.publicationTitle);
+  applyPDFCitation(f.catalog,proposal.key,proposal.token,['DOI'],{},true);
   assert.equal(f.item('PAPER222').DOI,DOI);
-  assert.equal(f.item('PAPER222').publicationTitle,record.publicationTitle);
+  assert.ok(!f.item('PAPER222').publicationTitle);
   assert.equal(f.item('FILE2222').parentItem,'PAPER222');
   assert.deepEqual(f.bytes(),html);
 });
@@ -110,7 +131,8 @@ test('a DOI in Extra works without a file and leaves the existing text intact',a
   await f.write({key:'PAPER222', itemType:'journalArticle',title,extra});
   await f.run();
   assert.deepEqual(f.requests,[['/search?text=0',DOI]]);
-  assert.equal(f.item('PAPER222').publicationTitle,record.publicationTitle);
+  assert.equal(f.queue.openFields('PAPER222').fields.publicationTitle,record.publicationTitle);
+  assert.ok(!f.item('PAPER222').publicationTitle);
   assert.equal(f.item('PAPER222').extra,extra);
 });
 
@@ -122,6 +144,7 @@ test('unresolved identifiers never trigger a background title search',async t =>
   assert.deepEqual(f.requests,[['/search?text=0',unresolved]]);
   assert.equal(f.item('PAPER222').DOI, unresolved);
   assert.ok(!f.item('PAPER222').publicationTitle);
+  assert.equal(f.queue.ready().size,0);
 });
 
 test('a DOI mentioned in prose cannot file a PDF under another work with the same title',needsParser,async t => {
@@ -131,5 +154,6 @@ test('a DOI mentioned in prose cannot file a PDF under another work with the sam
   await f.attach(paper([], '', 'Our methods build on a different study at doi:' + DOI));
   await f.run();
   assert.ok(!f.item('FILE2222').parentItem);
-  assert.deepEqual(f.requests,[]);
+  assert.deepEqual(f.requests,[['/search?text=0',DOI]]);
+  assert.ok(!f.queue.openParents(['FILE2222']).sources.some(source=>source.fields.DOI));
 });

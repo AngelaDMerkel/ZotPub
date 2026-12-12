@@ -2,17 +2,17 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { articleIdentifier } from './article-identifier.ts';
-import { cachedTranslator } from './automatic-metadata.ts';
+import { metadataEvidence, retryDelay, type MetadataEvidence } from './metadata-evidence.ts';
 import { workIdentifiers } from './citation-evidence.ts';
 import { isSource } from './duplicate-matching.ts';
 import { wrappedFile } from './legacy-parent-files.ts';
-import { RequestError, transaction, verifyLibraryMount } from './library.ts';
+import { RequestError, verifyLibraryMount } from './catalog-storage.ts';
 import { currentStamp, existingManagedFile, hasPendingFileWrites, hasPendingSourceUploads, pendingFileItems } from './managed-files.ts';
-import { isStoredPDF, isStoredSnapshot } from './metadata-review.ts';
+import { citationFiles } from './metadata-review.ts';
 import { openParentReview, prepareParentReview, type PreparedParentReview } from './parent-citation.ts';
 import { openFieldReview, prepareFieldReview, reviewCatalog, type PreparedFieldReview, type translatedRecord } from './pdf-citation.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex, reviewTransaction } from './catalog.ts';
 import { webVersion } from './web-versions.ts';
 
 type Index = ReturnType<typeof currentIndex>;
@@ -20,29 +20,50 @@ type Proposal = {parent:PreparedParentReview} | {fields:PreparedFieldReview[]};
 type Options = {
   interval?:number;
   translate?:typeof translatedRecord;
+  evidence?:MetadataEvidence;
   canReview?:()=>boolean;
   authorize?:()=>Promise<boolean>;
 };
 const hour = 3600000;
+const refreshAfter = 24*hour, maxAge = 48*hour;
 
 // The cache is per catalog. It contains only proposals, never reusable write
 // tokens. Its writes do not change item versions or the synchronization clock.
 export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void, options:Options={}) {
-  const {interval=1500, translate=cachedTranslator(), canReview=()=>true, authorize=async()=>true} = options;
+  const {interval=1500, translate, canReview=()=>true, authorize=async()=>true} = options;
   const library = {db,dataDir}, catalog = reviewCatalog(db);
+  const evidence = options.evidence ?? metadataEvidence(library,{allowed:canReview,
+    lookup:translate && (async (id,signal)=>{
+      const record = await translate(id,'search',signal);
+      return record ? {kind:'match',record} : {kind:'no-match'};
+    }),
+  });
   const controller = new AbortController(), {signal} = controller;
   // Some older standalone attachments exist only in the file overlay.
   // Prune by the effective item graph, not a foreign key to the items table.
   db.exec(`CREATE TABLE IF NOT EXISTS nas_metadata_reviews(
     item TEXT PRIMARY KEY,
-    signature TEXT NOT NULL, retry INTEGER NOT NULL, proposal TEXT CHECK(proposal IS NULL OR json_valid(proposal)))`);
-  const saved = db.prepare('SELECT signature,proposal FROM nas_metadata_reviews WHERE item=?');
-  const visible = db.prepare('SELECT item,signature FROM nas_metadata_reviews WHERE proposal IS NOT NULL');
+    signature TEXT NOT NULL, retry INTEGER NOT NULL, proposal TEXT CHECK(proposal IS NULL OR json_valid(proposal)),
+    expires INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0)`);
+  const columns = db.prepare("SELECT name FROM pragma_table_info('nas_metadata_reviews')");
+  const names = new Set(columns.all().map(r=>r.name));
+  if (!names.has('expires')) {
+    // In the previous schema the next ordinary refresh was one day after
+    // verification. Migration must not give older receipts a fresh lifetime.
+    db.exec('ALTER TABLE nas_metadata_reviews ADD COLUMN expires INTEGER NOT NULL DEFAULT 0');
+    db.prepare('UPDATE nas_metadata_reviews SET expires=retry+? WHERE proposal IS NOT NULL').run(maxAge-refreshAfter);
+  }
+  if (!names.has('failures')) db.exec('ALTER TABLE nas_metadata_reviews ADD COLUMN failures INTEGER NOT NULL DEFAULT 0');
+  const saved = db.prepare('SELECT signature,proposal,expires,failures FROM nas_metadata_reviews WHERE item=?');
+  const visible = db.prepare('SELECT item,signature FROM nas_metadata_reviews WHERE proposal IS NOT NULL AND expires>?');
   const inventory = db.prepare('SELECT item,signature,retry,proposal IS NOT NULL AS visible FROM nas_metadata_reviews');
-  const save = db.prepare('INSERT OR REPLACE INTO nas_metadata_reviews VALUES(?,?,?,?)');
+  const save = db.prepare('INSERT OR REPLACE INTO nas_metadata_reviews(item,signature,retry,proposal,expires,failures) VALUES(?,?,?,?,?,?)');
   const remove = db.prepare('DELETE FROM nas_metadata_reviews WHERE item=?');
+  const retries = db.prepare('SELECT COUNT(*) AS n, MIN(retry) AS due FROM nas_metadata_reviews WHERE failures>0');
+  const expires = db.prepare('SELECT MIN(expires) AS first FROM nas_metadata_reviews WHERE proposal IS NOT NULL AND expires>?');
   let revision = -1, next = 0, running:Promise<void>|undefined;
   let pending:string[] = [];
+  let total = 0, processing = 0, expiry = Number(expires.get(Date.now())?.first ?? Infinity);
   let uploads = '';
 
   function target(index:Index, key:string) {
@@ -62,15 +83,13 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     // snapshot must not hide an otherwise useful DOI or a sibling PDF.
     if (!standalone && (Object.keys(workIdentifiers(item.data)).length || articleIdentifier(item.data.url))) sources.push(key);
     const inputs:unknown[] = [1,catalog,key,item.version];
-    for (const id of files) {
-      const file = index.files.get(id), child = index.items.get(id);
-      if (!file || !child || child.data.deleted || !isStoredPDF(child.data) && !isStoredSnapshot(child.data)) continue;
+    for (const {child,file} of citationFiles(index,files)) {
       let stamp;
       try { stamp = currentStamp(existingManagedFile(dataDir,file.path)); }
       catch { continue; } // Unavailable files remain registered for recovery.
       if (!stamp) continue;
-      inputs.push([id,child.version,file.path,stamp]);
-      sources.push(id);
+      inputs.push([child.key,child.version,file.path,stamp]);
+      sources.push(child.key);
     }
     if (!sources.length) return;
     const signature = createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
@@ -93,7 +112,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       const owner = index.items.get(id)?.data.parentItem;
       if (owner) blocked.add(owner);
     }
-    for (const row of visible.iterate()) {
+    for (const row of visible.iterate(Date.now())) {
       const key = String(row.item);
       if (blocked.has(key)) continue;
       const job = target(index,key);
@@ -107,15 +126,21 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     next = 0;
     throw new RequestError(409,'The metadata suggestions changed. Reopen Metadata Review.');
   }
-  function proposal(key:string):Proposal {
+  function proposal(key:string) {
     if (!active()) throw new RequestError(403,'Metadata review is unavailable for this library.');
     verifyLibraryMount(db,dataDir);
     const job = target(currentIndex(db),key), row = saved.get(key);
-    if (!row?.proposal || !job || row.signature !== job.signature || busy(job)) stale();
-    return JSON.parse(String(row.proposal));
+    if (!row?.proposal || Number(row.expires) <= Date.now() || !job || row.signature !== job.signature || busy(job)) stale();
+    const payload = String(row.proposal);
+    return {entry:JSON.parse(payload) as Proposal, digest:createHash('sha256').update(payload).digest('hex')};
+  }
+  // Even an already-open token is invalidated by expiry or an authoritative
+  // no-match. A failed refresh that retained the proposal keeps it usable.
+  function validate(key:string, digest:string) {
+    if (proposal(key).digest !== digest) stale();
   }
   function openFields(key:string, source:string|null=null) {
-    const entry = proposal(key);
+    const {entry,digest} = proposal(key);
     if (!('fields' in entry)) stale();
     const review = source ? entry.fields.find(field=>field.key === source) : entry.fields[0];
     if (!review || review.parent !== key) stale();
@@ -124,41 +149,39 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       const data = index.items.get(id)!.data;
       return {key:id, name:id === key ? 'Reference lookup' : data.filename || data.title || id};
     });
-    return {...openFieldReview(library,review),sources};
+    return {...openFieldReview(library,review,()=>validate(key,digest)),sources};
   }
   function openParents(keys:unknown) {
     if (!Array.isArray(keys) || !keys.length || keys.some(key=>typeof key !== 'string') || new Set(keys).size !== keys.length)
       throw new RequestError(400,'Select distinct attachment keys.');
-    return openParentReview(library,keys.map(key=>{
-      const entry = proposal(key);
+    const receipts = new Map<string,string>();
+    const parents = keys.map(key=>{
+      const {entry,digest} = proposal(key);
       if (!('parent' in entry) || entry.parent.key !== key) stale();
+      receipts.set(key,digest);
       return entry.parent;
-    }));
+    });
+    return openParentReview(library,parents,()=>{ for (const [key,digest] of receipts) validate(key,digest); });
   }
 
   // Never run a title search or fetch a landing page in the background.
   async function prepare(job:Target) {
     let unavailable = false;
-    const lookup:typeof translatedRecord = async (id,operation,abort)=>{
-      if (!active() || operation !== 'search') throw new RequestError(409,'Metadata lookup paused.');
-      const record = await translate(id,operation,abort);
-      if (!record) unavailable = true;
-      return record;
-    };
+    const lookup = evidence.translator(()=>{ unavailable = true; });
     let result:Proposal|undefined;
     if (job.standalone) {
-      const parent = await prepareParentReview(library,job.key,signal,lookup);
+      const parent = await prepareParentReview(library,job.key,signal,lookup,evidence.readDocument);
       if (parent) result = {parent};
     } else {
       const fields:PreparedFieldReview[] = [];
       for (const key of job.sources) {
         if (!active()) return;
-        const review = await prepareFieldReview(library,key,signal,lookup);
+        const review = await prepareFieldReview(library,key,signal,lookup,evidence.readDocument);
         if (review) fields.push(review);
       }
       if (fields.length) result = {fields};
     }
-    return {job, result, retry:Date.now() + (unavailable ? hour : 24*hour)};
+    return {job, result, unavailable};
   }
 
   async function plan(version:number) {
@@ -166,13 +189,14 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     const prior = new Map(inventory.all().map(row=>[String(row.item),row]));
     const work:string[] = [];
     let due = Date.now()+5*60_000;
-    let count = 0;
+    let count = 0, eligible = 0;
     for (const [key,item] of index.items) {
       if (item.data.parentItem || item.data.deleted) continue;
       if (++count%128 === 0) await yieldToRequests();
       if (!active()) return;
       const job = target(index,key);
       if (!job) continue;
+      eligible++;
       const row = prior.get(key);
       prior.delete(key);
       if (job.signature !== row?.signature || Number(row.retry) <= Date.now()) work.push(key);
@@ -184,7 +208,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       if (!await authorize() || !active()) { revision = -1; return; }
       verifyLibraryMount(db,dataDir);
       checkMountedImport(dataDir);
-      const removed = transaction(db,()=>{
+      const removed = reviewTransaction(db,()=>{
         if (webVersion(db) !== version) return false;
         let notify = false;
         for (const [key,row] of prior) {
@@ -196,12 +220,17 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       if (removed) changed();
     }
     pending = work.reverse();
+    total = eligible;
     next = due;
     revision = version;
   }
 
   async function scan() {
     if (!active()) return;
+    if (Date.now() >= expiry) {
+      expiry = Number(expires.get(Date.now())?.first ?? Infinity);
+      changed();
+    }
     // Upload cancellation or expiry need not move the library clock.
     const currentUploads = pendingFileItems(db).sort().join(',');
     if (uploads !== currentUploads) {
@@ -222,6 +251,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       const job = target(currentIndex(db),pending.pop()!);
       if (!job) continue;
       if (busy(job)) { next = Math.min(next,Date.now()+15000); continue; }
+      processing++;
       try {
         const outcome = await prepare(job);
         if (outcome) batch.push(outcome);
@@ -235,10 +265,10 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     if (!active() || !await authorize() || !active()) { revision = -1; return; }
     verifyLibraryMount(db,dataDir);
     checkMountedImport(dataDir);
-    const notify = transaction(db,()=>{
+    const notify = reviewTransaction(db,()=>{
       const index = currentIndex(db);
       let notify = false;
-      for (const {job,result,retry} of batch) {
+      for (const {job,result,unavailable} of batch) {
         const prior = saved.get(job.key);
         if (job.signature !== target(index,job.key)?.signature || busy(job)) {
           next = 0;
@@ -246,8 +276,15 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
           notify ||= !!prior?.proposal;
           continue;
         }
-        const payload = result ? JSON.stringify(result) : null;
-        save.run(job.key,job.signature,retry,payload);
+        const now = Date.now(), same = prior?.signature === job.signature;
+        const failures = unavailable ? (same ? Number(prior.failures) : 0) + 1 : 0;
+        const retry = now + (unavailable ? retryDelay(failures) : refreshAfter);
+        const retain = same && prior.proposal && Number(prior.expires) > now;
+        const payload = unavailable ? (retain ? String(prior.proposal) : null) : result ? JSON.stringify(result) : null;
+        const until = !payload ? 0 : unavailable ? Number(prior!.expires) : now + maxAge;
+        save.run(job.key,job.signature,retry,payload,until,failures);
+        next = Math.min(next,retry);
+        if (until) expiry = Math.min(expiry,until);
         notify ||= payload !== (prior?.proposal ?? null) || !!payload && job.signature !== prior?.signature;
       }
       return notify;
@@ -257,12 +294,18 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
   const run = () => running ??= scan().catch(error=>{
     revision = -1;
     if (!signal.aborted) throw error;
-  }).finally(()=>{ running=undefined; });
+  }).finally(()=>{ running=undefined; processing=0; });
   const timer = setInterval(()=>{
     if (!running) run().catch(()=>{ next=0; console.warn('Metadata review preparation deferred.'); });
   },interval);
   timer.unref();
-  return {ready,openFields,openParents,run,async close() {
+  function status() {
+    if (!active()) return {running:false,total:0,pending:0,ready:0,retrying:0,nextRetry:null};
+    const failures = retries.get()!;
+    return {running:!!running,total,pending:pending.length+processing,ready:ready().size,
+      retrying:Number(failures.n),nextRetry:failures.due === null ? null : Number(failures.due)};
+  }
+  return {ready,openFields,openParents,status,run,async close() {
     clearInterval(timer);
     controller.abort();
     await running;

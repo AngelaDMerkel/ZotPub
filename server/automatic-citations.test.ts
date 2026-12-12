@@ -9,7 +9,9 @@ import { automaticCitations } from './automatic-citations.ts';
 import { createParentCitation, previewParentCitation } from './parent-citation.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
 import { openLibrary } from './library.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
+import { metadataQueue } from './metadata-queue.ts';
+import { webVersion } from './web-versions.ts';
 import { webWrite } from './web-write.ts';
 import { createPdfNaming } from './pdf-naming.ts';
 
@@ -39,7 +41,13 @@ async function library(t:TestContext) {
     writeFileSync(join(root,'files',key),bytes);
     db.prepare("INSERT INTO attachments VALUES(?,?,?,'application/pdf',?)").run(key,key,key+'.pdf','files/'+key);
   }
-  const workers: ReturnType<typeof automaticCitations>[]=[];
+  const workers: {close:()=>Promise<void>}[]=[];
+  function legacyReview() {
+    db.prepare("INSERT OR REPLACE INTO web_settings VALUES('nasRetrieveMetadata','true',?)").run(webVersion(db));
+    const queue = metadataQueue(db,root,()=>{},{interval:600000});
+    workers.push(queue);
+    return queue;
+  }
   function start(resolve?:typeof import('./public-pdf.ts').findOpenAccessPDF,authorize=async()=>true,pendingLink?:(key:string)=>boolean,
       download?:typeof import('./public-pdf.ts').downloadPublicPDF) {
     const worker=automaticCitations(db,root,()=>naming.flush(),()=>true,authorize,{interval:600000,resolvePDF:resolve,pendingLink,
@@ -48,11 +56,11 @@ async function library(t:TestContext) {
     return worker;
   }
   t.after(async()=>{for(const w of workers) await w.close();db.close();rmSync(root,{recursive:true,force:true});});
-  return {root,db,index,item,request,add,setting,standalone,start,naming};
+  return {root,db,index,item,request,add,setting,standalone,start,naming,legacyReview};
 }
 
-test('manuscript review reads column bylines and requires independent support for automatic creation',needsParser,async t=>{
-  const {db,root,setting,start,standalone,item,index,naming}=await library(t);
+test('a confirmed manuscript byline still needs explicit parent approval on a legacy catalog',needsParser,async t=>{
+  const {db,root,legacyReview,start,standalone,item,index,naming}=await library(t);
   t.mock.method(globalThis,'fetch',async()=>Response.json([]));
   const catalog = {db,dataDir:root,naming} as LibraryRuntime;
   const manuscript = (contact:string) => execFileSync('python3',['-c',`import fitz,sys
@@ -70,7 +78,7 @@ for x,y,size,line in [(90,95,14.35,'Improving the prediction of coastal'),
 sys.stdout.buffer.write(doc.tobytes())`,contact]);
   const unconfirmed = manuscript('info@example.org');
   await standalone('REVIEW23', unconfirmed);
-  await setting('nasRetrieveMetadata');
+  const queue=legacyReview();
   const worker=start();
   await worker.run();
   assert.ok(!item('REVIEW23').data.parentItem);
@@ -80,7 +88,12 @@ sys.stdout.buffer.write(doc.tobytes())`,contact]);
   const bytes=manuscript('{mchen, adiaz}@example.org');
   await standalone('CREDIT23',bytes);
   await worker.run();
-  const parent=item(item('CREDIT23').data.parentItem).data;
+  await queue.run();
+  assert.ok(!item('CREDIT23').data.parentItem);
+  const prepared=queue.openParents(['CREDIT23']);
+  const created=createParentCitation(catalog,{token:prepared.token,itemType:prepared.itemType,choices:{}});
+  assert.equal(item('CREDIT23').data.parentItem,created.key);
+  const parent=item(created.key).data;
   assert.equal(parent.title,review.works[0].title);
   assert.equal(parent.itemType,'document');
   assert.deepEqual(parent.creators.map((c:any)=>[c.firstName,c.lastName]),[['Mei','Chen'],['Amy K.','Diaz']]);
@@ -276,109 +289,76 @@ test('browser-assisted discovery is bound to the article, version, setting and c
   assert.equal(index().files.size,1);
 });
 
-test('an identifier lookup is shared across a batch but cannot overwrite an intervening edit',async t=>{
-  const {add,setting,start,item}=await library(t);
+test('a shared lookup cannot overwrite an intervening edit or apply to the other record',async t=>{
+  const {add,legacyReview,start,item}=await library(t);
   await add({key:'ARTICLE1',...source},{key:'ARTICLE2',...source});
-  await setting('nasRetrieveMetadata');
+  const queue=legacyReview();
   let reads=0;
   t.mock.method(globalThis,'fetch',async()=>{
     reads++;
     await add({key:'ARTICLE1',version:item('ARTICLE1').version,date:'2019'});
     return Response.json([record]);
   });
-  const worker=start();
-  await worker.run();
+  await Promise.all([queue.run(),start().run()]);
   assert.equal(reads,1);
   assert.equal(item('ARTICLE1').data.date,'2019');
   assert.ok(!item('ARTICLE1').data.publicationTitle);
-  assert.equal(item('ARTICLE2').data.date,'2015');
+  assert.ok(!item('ARTICLE2').data.date);
+  assert.equal(queue.openFields('ARTICLE2').fields.date,'2015');
+  assert.ok(!queue.ready().has('ARTICLE1'));
 });
 
-test('a printed title, full author and date file one work locally, with ambiguous copies left for review',needsParser,async t=>{
-  const {add,setting,start,standalone,item}=await library(t);
-  const bytes=execFileSync('python3',['-c',`import fitz,sys
-doc=fitz.open()
-p=doc.new_page()
-p.insert_text((42,70),sys.argv[1],fontsize=22)
-p.insert_text((42,106),'By Ada Lee',fontsize=13)
-p.insert_text((42,130),'Published: 2015')
-sys.stdout.buffer.write(doc.tobytes())`,title]);
-  const {DOI:_,...local}=record;
-  await add({key:'ARTICLE1',...local});
-  await standalone('FIRSTPDF',bytes);
-  await setting('nasRetrieveMetadata');
-  const worker=start();
-  await worker.run();
-  assert.equal(item('FIRSTPDF').data.parentItem,'ARTICLE1');
-  await add({key:'ARTICLE2',...local});
-  await standalone('SECONDPF',bytes);
-  await worker.run();
-  assert.ok(!item('SECONDPF').data.parentItem);
-});
-
-test('an independent verified identifier can fill a gap without borrowing fields from a different PDF',needsParser,async t=>{
-  const {add,setting,start,standalone,item}=await library(t);
-  await add({key:'ARTICLE1',...source});
-  await standalone('WRONGPDF',pdf('10.5555/other','An unrelated transport study'));
-  await add({key:'WRONGPDF',version:item('WRONGPDF').version,parentItem:'ARTICLE1'});
-  const lookups:unknown[]=[];
-  t.mock.method(globalThis,'fetch',async(url:URL,init:RequestInit)=>{
-    lookups.push(init.body);
-    return Response.json([record]);
-  });
-  await setting('nasRetrieveMetadata');
-  await start().run();
-  assert.deepEqual(lookups,[DOI]);
-  assert.equal(item('ARTICLE1').data.publicationTitle,record.publicationTitle);
-  assert.equal(item('ARTICLE1').data.DOI,DOI);
-  assert.equal(item('ARTICLE1').data.title,title);
-  assert.equal(item('WRONGPDF').data.parentItem,'ARTICLE1');
-});
-
-test('standalone files reuse a unique local citation and keep the file key, annotations and bytes',needsParser,async t=>{
-  const {root,add,setting,start,standalone,index,item}=await library(t);
-  t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:503}));
+test('a unique local citation and a verified DOI cannot silently file a PDF or its highlights',needsParser,async t=>{
+  const {db,root,add,legacyReview,start,standalone,index,item}=await library(t);
+  t.mock.method(globalThis,'fetch',async()=>Response.json([record]));
   const bytes=pdf();
   await standalone('ARTICLEP',bytes);
   await add({key:'ARTICLE1',...record},{key:'HIGHLIGH',itemType:'annotation',parentItem:'ARTICLEP',annotationType:'highlight',annotationText:'Keep'});
-  await setting('nasRetrieveMetadata');
-  const worker=start();
-  await worker.run();
-  assert.equal(item('ARTICLEP').data.parentItem,'ARTICLE1');
+  const queue=legacyReview(), worker=start(), before=webVersion(db);
+  await Promise.all([worker.run(),queue.run()]);
+  assert.ok(!item('ARTICLEP').data.parentItem);
   assert.equal(item('HIGHLIGH').data.parentItem,'ARTICLEP');
   assert.deepEqual(readFileSync(join(root,index().files.get('ARTICLEP')!.path)),bytes);
-  await add({key:'ARTICLEP',version:item('ARTICLEP').version,parentItem:false});
-  await start().run();
+  assert.equal(webVersion(db),before);
+  assert.equal(index().items.size,3);
+  assert.deepEqual([...queue.ready()],['ARTICLEP']);
+  await worker.run();
   assert.ok(!item('ARTICLEP').data.parentItem);
 });
 
-test('metadata lookup creates one verified parent, fills blanks and leaves ambiguous or cleared fields alone',needsParser,async t=>{
-  const {add,setting,start,standalone,index,item}=await library(t);
-  t.mock.method(globalThis,'fetch',async (url:URL,init:RequestInit)=>{
-    assert.equal(url.pathname,'/search');
-    return Response.json([{...record,DOI:init.body}]);
+test('an unavailable first PDF leaves the second source and the reference lookup independently reviewable',needsParser,async t=>{
+  const {db,add,legacyReview,item,start,standalone}=await library(t);
+  await add({key:'ARTICLE1',...source});
+  db.exec("INSERT INTO attachments VALUES('MISS2222','ARTICLE1','missing.pdf','application/pdf','files/missing.pdf')");
+  await standalone('VALID222',pdf());
+  await add({key:'VALID222',version:item('VALID222').version,parentItem:'ARTICLE1'});
+  const lookups:unknown[]=[];
+  t.mock.method(globalThis,'fetch',async(url:URL,init:RequestInit)=>{
+    lookups.push([url.pathname+url.search,init.body]);
+    return Response.json([record]);
   });
-  await standalone('DOCUMENT',pdf());
-  await setting('nasRetrieveMetadata');
-  const worker=start();
-  await worker.run();
-  const parent=item('DOCUMENT').data.parentItem;
-  assert.ok(parent);
-  assert.equal(item(parent).data.DOI,DOI);
-  assert.equal(item(parent).data.itemType,'journalArticle');
-  await standalone('SECOND01',pdf());
-  await worker.run();
-  assert.equal(item('SECOND01').data.parentItem,parent);
-  await add({key:'ARTICLE2',...source});
+  const queue=legacyReview(), before=webVersion(db);
+  await Promise.all([queue.run(),start().run()]);
+  assert.deepEqual(lookups,[['/search?text=0',DOI]]);
+  assert.deepEqual(queue.openFields('ARTICLE1').sources.map(s=>s.key),['ARTICLE1','VALID222']);
+  assert.equal(queue.openFields('ARTICLE1','VALID222').fields.publicationTitle,record.publicationTitle);
+  assert.equal(item('ARTICLE1').data.publicationTitle,undefined);
+  assert.equal(webVersion(db),before);
+});
+
+test('background lookup never restores a deliberately cleared field or reattaches a detached PDF',needsParser,async t=>{
+  const {add,legacyReview,start,standalone,index,item}=await library(t);
+  t.mock.method(globalThis,'fetch',async()=>Response.json([record]));
+  await add({key:'ARTICLE3',...record});
   await standalone('THIRD001',pdf());
-  await worker.run();
-  assert.ok(!item('THIRD001').data.parentItem);
-  assert.equal([...index().items.values()].filter(r=>r.data.itemType==='journalArticle').length,2);
-  await add({key:'ARTICLE3',...source,DOI:'10.5555/else',date:'2016'});
-  await worker.run();
-  assert.equal(item('ARTICLE3').data.date,'2016');
-  assert.equal(item('ARTICLE3').data.publicationTitle,record.publicationTitle);
-  await add({key:'ARTICLE3',version:item('ARTICLE3').version,publicationTitle:''});
-  await start().run();
+  await add({key:'THIRD001',version:item('THIRD001').version,parentItem:'ARTICLE3'});
+  const queue=legacyReview(), worker=start();
+  await Promise.all([queue.run(),worker.run()]);
+  await add({key:'ARTICLE3',version:item('ARTICLE3').version,publicationTitle:''},
+    {key:'THIRD001',version:item('THIRD001').version,parentItem:false});
+  await Promise.all([queue.run(),worker.run()]);
   assert.ok(!item('ARTICLE3').data.publicationTitle);
+  assert.ok(!item('THIRD001').data.parentItem);
+  assert.equal(index().items.size,2);
+  assert.equal(queue.openFields('ARTICLE3').fields.publicationTitle,record.publicationTitle);
 });

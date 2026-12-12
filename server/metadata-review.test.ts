@@ -5,24 +5,9 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { openLibrary } from './library.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
-import { needsMetadata } from './metadata-review.ts';
 import { applyPDFCitation, previewPDFCitation } from './pdf-citation.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import { webWrite } from './web-write.ts';
-
-test('review filters standalone PDFs and incomplete native bibliographic fields', () => {
-  const attachment = {itemType:'attachment', linkMode:'imported_file', filename:'Paper.PDF'};
-  assert(needsMetadata(attachment));
-  for (const override of [{parentItem:'PARENT01'}, {deleted:1}, {linkMode:'linked_url'}]) {
-    assert(!needsMetadata({...attachment,...override}));
-  }
-  const chapter = {itemType:'bookSection', title:'Introduction', creators:[{name:'A. Smith'}], date:'2022'};
-  assert(needsMetadata(chapter));
-  assert(!needsMetadata({...chapter, bookTitle:'A history of libraries'}));
-  const legalCase = {itemType:'case',caseName:'Smith v. Jones',dateDecided:'2023',creators:[{name:'Court'}]};
-  assert(!needsMetadata(legalCase));
-  assert(!needsMetadata({itemType:'note',note:'A standalone note'}));
-});
 
 async function reviewLibrary(t: TestContext, item: Record<string, unknown>) {
   const dataDir = mkdtempSync(join(tmpdir(), 'citation-review-'));

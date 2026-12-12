@@ -8,7 +8,8 @@ import { metadataQueue } from './metadata-queue.ts';
 import { needsParser } from './test-support/citation-pdf.ts';
 import { fixture } from './test-support/zotero.ts';
 import { webVersion } from './web-versions.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
+import { applyPDFCitation, translationOutcome } from './pdf-citation.ts';
 import { createParentCitation } from './parent-citation.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
 
@@ -17,6 +18,103 @@ const article = {itemType:'journalArticle',title,DOI:'10.5555/shore'};
 const period = 600000;
 const snapshot = (volume:string) => '<head><meta name="citation_title" content="' + title +
   '"><meta name="citation_volume" content="' + volume + '"></head>';
+
+const day = 86400000;
+test('identifier outcomes distinguish no match and ambiguity from temporary failures',async t=>{
+  const cases = [
+    [Response.json([article]),'match'],
+    [Response.json([]),'no-match'],
+    [Response.json([article,article]),'ambiguous'],
+    [new Response('No identifiers found',{status:501}),'no-match'],
+    [new Response('No items returned for identifier',{status:501}),'transient'],
+    [new Response('Try later',{status:503}),'transient'],
+  ] as const;
+  let i=0;
+  t.mock.method(globalThis,'fetch',async()=>cases[i++][0]);
+  for (const [,kind] of cases) {
+    const result = await translationOutcome(article.DOI,'search',new AbortController().signal);
+    assert.equal(result.kind,kind);
+  }
+});
+
+test('503 retains a verified review without extending its expiry, then an empty response withdraws it',async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({...article,key});
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  let calls=0, mode='match', events=0;
+  t.mock.method(globalThis,'fetch',async()=>{
+    calls++;
+    return mode==='outage' ? new Response('offline',{status:503}) :
+      Response.json(mode==='match' ? [{...article,date:'2024'}] : []);
+  });
+  const queue=metadataQueue(db,dir,()=>events++,{interval:period});
+  t.after(()=>queue.close());
+  const version=webVersion(db);
+  await queue.run();
+  const first=queue.openFields(key);
+  const expiry=()=>db.prepare('SELECT expires FROM nas_metadata_reviews WHERE item=?').get(key)!.expires;
+  const until=expiry();
+  mode='outage';
+  t.mock.timers.setTime(Date.now()+day);
+  await queue.run();
+  assert.deepEqual(queue.status(),{total:1,pending:0,ready:1,running:false,retrying:1,nextRetry:Date.now()+60000});
+  assert.equal(expiry(),until);
+  assert.deepEqual(queue.openFields(key).fields,{date:'2024'});
+  await queue.run();
+  assert.equal(calls,2);
+  t.mock.timers.setTime(Date.now()+60000);
+  await queue.run();
+  assert.equal(queue.status().nextRetry,Date.now()+120000);
+  mode='empty';
+  t.mock.timers.setTime(Date.now()+120000);
+  await queue.run();
+  assert.equal(queue.ready().size,0);
+  assert.equal(queue.status().retrying,0);
+  assert.equal(events,2);
+  assert.throws(()=>applyPDFCitation({db,dataDir:dir} as LibraryRuntime,key,first.token,['date'],{},true),{status:409});
+  assert.equal(webVersion(db),version);
+});
+
+test('an outage never revives an expired or edited proposal, including open tokens',async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({...article,key});
+  const other='OTHER222';
+  await write({...article,key:other});
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  let available=true;
+  t.mock.method(globalThis,'fetch',async()=>available ?
+    Response.json([{...article,date:'2024'}]) : new Response('offline',{status:503}));
+  const queue=metadataQueue(db,dir,()=>{},{interval:period});
+  t.after(()=>queue.close());
+  await queue.run();
+  const review=queue.openFields(key);
+  available=false;
+  t.mock.timers.setTime(Date.now()+day);
+  await write({key:other,date:'2020'});
+  await queue.run();
+  assert.deepEqual([...queue.ready()],[key]);
+  t.mock.timers.setTime(Date.now()+day);
+  assert.equal(queue.ready().size,0);
+  assert.throws(()=>queue.openFields(key),{status:409});
+  assert.throws(()=>applyPDFCitation({db,dataDir:dir} as LibraryRuntime,key,review.token,['date'],{},true),{status:409});
+  await queue.run();
+  assert.equal(queue.ready().size,0);
+  assert.equal(queue.status().retrying,2);
+});
+
+test('old review records retain their original verification window after upgrade',async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({...article,key});
+  const first=metadataQueue(db,dir,()=>{},{interval:period,translate:async()=>({...article,date:'2024'})});
+  await first.run();
+  await first.close();
+  const before = db.prepare('SELECT expires FROM nas_metadata_reviews').get()!.expires;
+  db.exec('ALTER TABLE nas_metadata_reviews DROP COLUMN expires; ALTER TABLE nas_metadata_reviews DROP COLUMN failures');
+  const second=metadataQueue(db,dir,()=>{},{interval:period});
+  t.after(()=>second.close());
+  assert.deepEqual([...second.ready()],[key]);
+  assert.equal(db.prepare('SELECT expires FROM nas_metadata_reviews').get()!.expires,before);
+});
 
 test('ready and empty results survive restart without another lookup or a library version bump', async t=>{
   const dir = mkdtempSync(join(tmpdir(),'ready-reviews-'));

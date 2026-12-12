@@ -10,19 +10,19 @@ import { itemWrite, transferPendingMemberships, WriteError, writeItemRecord } fr
 import { currentStamp, existingManagedFile, hasPendingFileWrites } from './managed-files.ts';
 import { parentFieldOptions } from './parent-citation-fields.js';
 import { articleURL, immutableProposal, pdfEvidence, lookupCitationRecords, reviewCatalog,
-  type translatedRecord } from './pdf-citation.ts';
+  type readCitationDocument, type translatedRecord } from './pdf-citation.ts';
 import { isStoredPDF, isStoredSnapshot } from './metadata-review.ts';
 import { citationSources, sameCitationWork, workIdentifiers, type CitationSource, type Evidence } from './citation-evidence.ts';
 import { moveWrappedFile, wrappedFile } from './legacy-parent-files.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import { schema } from './web-schema.ts';
 import { webVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
-type Catalog = Pick<LibraryRuntime,'db'|'dataDir'>;
+type Catalog = {db:DatabaseSync; dataDir:string};
 type Work = {id:string; title:string; identifier:string; itemType:string};
 type Member = {key:string; version:number; backing?:string; file?:{key:string; version:number; stamp:string}};
-type Review = {members:Member[]; sources:CitationSource[]; works:Work[]; published?:{key:string; version:number; work:string; itemType:string; choices:Data}};
+type Review = {members:Member[]; sources:CitationSource[]; works:Work[]; validate?:()=>void; published?:{key:string; version:number; work:string; itemType:string; choices:Data}};
 
 const reviews = new WeakMap<DatabaseSync, Map<string,Review>>();
 const emptyEvidence: Evidence = {fields:{}, identifiers:{}, text:'', structuredDOI:false};
@@ -37,7 +37,7 @@ function standalone(index: ReturnType<typeof currentIndex>, key: string) {
   return item;
 }
 
-function checkMembers(library: Pick<LibraryRuntime,'db'|'dataDir'>, members: Member[]) {
+function checkMembers(library: Catalog, members: Member[]) {
   const index = currentIndex(library.db);
   for (const member of members) {
     if (standalone(index,member.key).version !== member.version) throw new RequestError(409,'The selection changed. Review it again.');
@@ -60,7 +60,7 @@ function checkMembers(library: Pick<LibraryRuntime,'db'|'dataDir'>, members: Mem
 }
 
 async function sourceMetadata(library: Catalog, member: Member, signal: AbortSignal,
-  options: {manual:true} | {manual:false; translate:typeof translatedRecord} = {manual:true}) {
+  options: {manual:true} | {manual:false; translate:typeof translatedRecord; read?:typeof readCitationDocument} = {manual:true}) {
   const index = currentIndex(library.db), child = standalone(index,member.key);
   member.backing = wrappedFile(index,member.key);
   const key = member.backing || member.key;
@@ -85,20 +85,20 @@ type SourceMetadata = Awaited<ReturnType<typeof sourceMetadata>>;
 export type PreparedParentReview = Readonly<Member & SourceMetadata & {catalog:string}>;
 
 export async function prepareParentReview(library:Catalog, key:string, signal:AbortSignal,
-  translate:typeof translatedRecord):Promise<PreparedParentReview | undefined> {
+  translate:typeof translatedRecord, read?:typeof readCitationDocument):Promise<PreparedParentReview | undefined> {
   signal.throwIfAborted();
   const index = currentIndex(library.db), child = standalone(index,key);
   const backing = wrappedFile(index,key), file = index.items.get(backing || key)!;
   if (!index.files.has(file.key) || !isStoredPDF(file.data) && !isStoredSnapshot(file.data)) return;
   if (hasPendingFileWrites(library.db,[key,file.key])) throw new RequestError(409,'An attachment upload is in progress.');
   const member:Member = {key,version:child.version};
-  const result = await sourceMetadata(library,member,signal,{manual:false,translate});
+  const result = await sourceMetadata(library,member,signal,{manual:false,translate,read});
   signal.throwIfAborted();
   checkMembers(library,[member]);
   if (hasPendingFileWrites(library.db,[key,file.key])) throw new RequestError(409,'An attachment upload is in progress.');
   // A manual selection can use the filename as a last resort. The review
   // list requires a real title and at least one other usable citation field.
-  const fields = parentFieldOptions(result.sources,result.itemType,schema);
+  const fields:Record<string,{value:unknown}[]> = parentFieldOptions(result.sources,result.itemType,schema);
   const titleField = schema.itemTypes[result.itemType].titleField || 'title';
   if (!fields[titleField]?.length || !Object.keys(fields).some(field => field !== titleField && field !== 'shortTitle')) return;
   // Grouping reads just the work identity. Discard the translator's other
@@ -109,7 +109,7 @@ export async function prepareParentReview(library:Catalog, key:string, signal:Ab
   return immutableProposal({...member,...result,identity,catalog:reviewCatalog(library.db)});
 }
 
-export function openParentReview(library:Catalog, prepared:readonly PreparedParentReview[]) {
+export function openParentReview(library:Catalog, prepared:readonly PreparedParentReview[], validate?:()=>void) {
   const catalog = reviewCatalog(library.db);
   if (!prepared.length || new Set(prepared.map(p=>p.key)).size !== prepared.length ||
       prepared.some(p=>p.catalog !== catalog)) throw new RequestError(409,'Review distinct attachments in this library.');
@@ -117,7 +117,7 @@ export function openParentReview(library:Catalog, prepared:readonly PreparedPare
   const members = results.map(({key,version,backing,file})=>({key,version,backing,file}));
   if (hasPendingFileWrites(library.db,members.flatMap(m=>m.backing ? [m.key,m.backing] : [m.key])))
     throw new RequestError(409,'An attachment upload is in progress.');
-  return issueParentReview(library,members,results);
+  return issueParentReview(library,members,results,validate);
 }
 
 // Establish works with identifiers first. An unidentified attachment joins
@@ -193,14 +193,14 @@ export async function previewParentCitation(library: LibraryRuntime, keys: unkno
   return issueParentReview(library,members,results);
 }
 
-function issueParentReview(library:Catalog, members:Member[], results:SourceMetadata[]) {
+function issueParentReview(library:Catalog, members:Member[], results:SourceMetadata[], validate?:()=>void) {
   checkMembers(library,members);
   const {sources,works} = groupCitationWorks(results);
   if (!works.length) throw new RequestError(422,'No citation metadata or attachment title was available.');
   const itemType = works[0].itemType;
   const token = randomUUID(), cache = reviews.get(library.db) || new Map<string,Review>();
   if (cache.size >= 64) cache.delete(cache.keys().next().value!);
-  cache.set(token,{members,sources,works});
+  cache.set(token,{members,sources,works,validate});
   reviews.set(library.db,cache);
   return {token,sources,works,itemType};
 }
@@ -229,24 +229,24 @@ export function createParentCitation(library: LibraryRuntime, input: Data) {
     if (candidates[selected].value !== null) fields[field] = candidates[selected].value;
   }
   if (!sourceTitle(fields)) throw new RequestError(400,'Choose a title for the new parent.');
-  const result = libraryTransaction(db,()=>fileAttachments(library,review.members,fields));
+  const result = libraryTransaction(db,()=>{
+    review.validate?.();
+    return fileAttachments(library,review.members,fields);
+  });
   review.published = {...result,work,itemType,choices};
   return result;
 }
 
-// Called under the same write lock as the manual review or automatic match.
-export function fileAttachments(library: Pick<LibraryRuntime,'db'|'dataDir'>, members: Member[], fields: Data, existing?: string) {
+// Only an explicitly confirmed review can file the selected attachments.
+function fileAttachments(library: Catalog, members: Member[], fields: Data) {
     const {db} = library;
     const index = checkMembers(library,members);
     const ids = members.map(m=>m.key);
     if (hasPendingFileWrites(db,members.flatMap(m=>m.backing ? [m.key,m.backing] : [m.key]))) throw new RequestError(409,'An attachment upload is in progress. Review the selection after it finishes.');
-    const parent = existing || newKey(db);
-    const current = existing ? index.items.get(parent)?.data : undefined;
-    if (existing && (!current || !regularType(current.itemType) || current.deleted || current.parentItem))
-      throw new RequestError(409,'The destination reference changed.');
-    const collections = [...new Set([...(current?.collections || []),...ids.flatMap(id=>index.items.get(id)!.data.collections || [])])];
+    const parent = newKey(db);
+    const collections = [...new Set(ids.flatMap(id=>index.items.get(id)!.data.collections || []))];
     try {
-      if (!current || collections.length !== current.collections.length) itemWrite(db,parent,{...fields,collections},false,current);
+      itemWrite(db,parent,{...fields,collections},false,undefined);
       transferConnectorFiling(db,ids,parent);
       transferPendingMemberships(db,ids,parent);
       for (const {key:id,backing} of members) {

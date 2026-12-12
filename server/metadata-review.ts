@@ -1,5 +1,4 @@
-import { normalizedDOI, isSource, sourceDate, sourceTitle } from './duplicate-matching.ts';
-import { schema } from './web-schema.ts';
+import type { LibraryIndex } from './catalog.ts';
 
 type Data = Record<string, any>;
 export function isStoredPDF(data: Data) {
@@ -12,18 +11,12 @@ export function isStoredSnapshot(data: Data) {
     (/^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(data.contentType) || /\.x?html?$/i.test(data.filename));
 }
 
-// A missing field can trigger automatic enrichment. Only completed proposals
-// from the separate review queue qualify for the Metadata Review list.
-export function needsMetadata(data: Data) {
-  if (data.deleted || data.parentItem) return false;
-  if (data.itemType === 'attachment') return isStoredPDF(data);
-  if (!isSource(data)) return false;
-  if (!String(sourceTitle(data) || '').trim()) return true;
-  const spec = schema.itemTypes[data.itemType];
-  if ((spec.nativeDates?.length || spec.fields.includes('date')) && !sourceDate(data)) return true;
-  if (spec.creators.includes('author') && !data.creators?.length) return true;
-  if (data.itemType === 'journalArticle' && !data.publicationTitle) return true;
-  if (data.itemType === 'bookSection' && !data.bookTitle) return true;
-  if (data.itemType === 'book' && !data.publisher) return true;
-  return Boolean(normalizedDOI(data.DOI) && spec.fields.includes('language') && !data.language);
+// Registration and disk availability are separate. A lost PDF remains
+// registered and continues to block automatic replacement by a download.
+export function citationFiles(index:LibraryIndex, keys:readonly string[]) {
+  return keys.flatMap(key=>{
+    const child = index.items.get(key), file = index.files.get(key);
+    return file && child && !child.data.deleted && (isStoredPDF(child.data) || isStoredSnapshot(child.data))
+      ? [{child,file}] : [];
+  });
 }
