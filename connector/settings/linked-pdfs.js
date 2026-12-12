@@ -77,12 +77,14 @@ async function readPublisherPDF(tabId, url, sourcePage = null, frameId = 0) {
     if (!server) return;
     const headers = {Authorization:'Bearer ' + server.token};
     const options = {headers,credentials:'omit',redirect:'error',cache:'no-store'};
-    const pending = await fetch(server.origin+'/connector/linkedPDFs',{...options,signal:AbortSignal.timeout(15000)});
+    const discover = {...options,headers:{...headers,'X-ZotPub-Article-PDF':'1'}};
+    const pending = await fetch(server.origin+'/connector/linkedPDFs',{...discover,signal:AbortSignal.timeout(15000)});
     if (!pending.ok || !pending.headers.has('X-Zotero-Connector-API-Version')) return;
     // Older servers also send group jobs here. Protected group reads are always selected explicitly.
     const jobs = (await pending.json()).filter(job => job.group === 0);
     const tabs = await chrome.tabs.query({});
     const publishers = new Map();
+    const articles = new Map();
     for (const tab of tabs) {
       if (tab.incognito || tab.discarded || !tab.url || !/^https?:\/\//.test(tab.url)) continue;
       const origin = new URL(tab.url).origin;
@@ -91,7 +93,7 @@ async function readPublisherPDF(tabId, url, sourcePage = null, frameId = 0) {
         if (selected) {
           try {
             const route = '/groups/'+selected.group+'/api/linked-pdfs/'+selected.key;
-            const response = await fetch(server.origin+route,{...options,signal:AbortSignal.timeout(15000)});
+            const response = await fetch(server.origin+route,{...discover,signal:AbortSignal.timeout(15000)});
             if (response.status === 200) {
               const job = await response.json();
               if (job.key === selected.key) jobs.push({...job,group:selected.group,selectedTab:tab.id});
@@ -100,6 +102,7 @@ async function readPublisherPDF(tabId, url, sourcePage = null, frameId = 0) {
         }
         continue;
       }
+      articles.set(tab.url.split('#')[0],tab);
       const previous = publishers.get(origin);
       if (!previous || tab.active || (!previous.active && tab.lastAccessed > previous.lastAccessed)) publishers.set(origin,tab);
     }
@@ -112,7 +115,7 @@ async function readPublisherPDF(tabId, url, sourcePage = null, frameId = 0) {
     for (const job of jobs) {
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(job.key) || !/^[a-f0-9]{64}$/.test(job.token) ||
           !Number.isSafeInteger(job.group) || job.group < 0) continue;
-      const tab = publishers.get(new URL(job.url).origin);
+      const tab = job.article ? articles.get(job.url) : publishers.get(new URL(job.url).origin);
       if (!tab || retry[job.token] > now || transfers >= 4) continue;
       transfers++;
       try {
@@ -122,13 +125,26 @@ async function readPublisherPDF(tabId, url, sourcePage = null, frameId = 0) {
           return selected?.group === job.group && selected.key === job.key;
         };
         if (!await stillSelected()) continue;
-        const pdf = await readPublisherPDF(tab.id,job.url);
+        let url=job.url;
+        if (job.article) {
+          // Use the same page detector as a toolbar save. The NAS only
+          // identifies the open article, never a credentialed fetch target.
+          const [page] = await chrome.scripting.executeScript({target:{tabId:tab.id},args:[tab.url],
+            func: source => {
+              if (location.href!==source || !globalThis.Zotero?.PagePDF) return;
+              const urls=Zotero.PagePDF.findURLs(document);
+              if (urls.length===1 && new URL(urls[0]).origin===location.origin) return urls[0];
+            }});
+          url=page?.result;
+          if (!url || new URL(url).origin!==new URL(tab.url).origin) throw new Error('No unique article PDF');
+        }
+        const pdf = await readPublisherPDF(tab.id,url,job.article ? tab.url : null);
         if (!await stillSelected()) continue;
         const current = await NasConnection.read();
         if (current?.origin !== server.origin || current.token !== server.token) return;
         const scope = job.group ? '/groups/'+job.group : '';
         const saved = await fetch(server.origin+scope+'/api/linked-pdfs/'+job.key,{
-          ...options,method:'POST',headers:{...headers,'If-Match':'"'+job.token+'"','Content-Type':'application/pdf',
+          ...options,method:'POST',headers:{...(job.article ? discover.headers : headers),'If-Match':'"'+job.token+'"','Content-Type':'application/pdf',
             ...(pdf.filename && {'X-ZotPub-Filename':encodeURIComponent(pdf.filename)})},
           body:pdf.blob,signal:AbortSignal.timeout(90000),
         });
