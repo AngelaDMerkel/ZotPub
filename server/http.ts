@@ -60,7 +60,9 @@ const catalog = openServerLibrary();
 initializeConnector(catalog);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const config = syncConfig(), groups = groupLibraries(catalog,personalDir,config);
-const personal = await libraryRuntime(catalog,personalDir,config,{onVerifiedGroups:groups.verified});
+const personal = await libraryRuntime(catalog,personalDir,config,{
+  onVerifiedGroups:groups.verified, inheritedGroups:groups.inheritedGroups,
+});
 const dedupSetting = catalog.prepare("SELECT data FROM web_settings WHERE key='nasDeduplicateImports'");
 const directoryImports = createDirectoryImports(personalDir, {
   getRenameSourceFiles: personal.naming.enabled,

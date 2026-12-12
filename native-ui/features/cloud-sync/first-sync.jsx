@@ -21,7 +21,6 @@ function formatBytes(bytes) {
 }
 
 function counts(plan) {
-  const other = plan.conflicts - plan.duplicateReferences - plan.duplicateFiles;
   return [
     ['Records to download', plan.downloads],
     ['Records to upload', plan.uploads],
@@ -34,9 +33,10 @@ function counts(plan) {
       : [['Attachment file transfers', 'Off']]),
     ['Existing records matched', plan.matched],
     ['Previously merged references', plan.previousMerges],
-    ['Possible duplicate references held', plan.duplicateReferences],
-    ['Possible duplicate files held', plan.duplicateFiles],
-    ...(other > 0 ? [['Other records held for review', other]] : []),
+    ['Possible duplicate references to upload', plan.duplicateReferences],
+    ['Possible duplicate files to upload', plan.duplicateFiles],
+    ...(plan.counterparts ? [['New copies to preserve conflicting edits', plan.counterparts]] : []),
+    ...(plan.conflicts ? [['Records held for review', plan.conflicts]] : []),
   ];
 }
 
@@ -145,6 +145,11 @@ export default function FirstSync({ state, submit }) {
             <Icon type='16/library' width='16' height='16' /> Zotero account · {plan.username}
           </p>
           <ReviewCounts label='Sync counts' values={counts(plan)} />
+          {plan.inheritedGroups?.length > 0 && (
+            <p>
+              Confirming also starts sync for {plan.inheritedGroups.map(group => `${group.name} (${group.id})`).join(', ')}. Group transfers are separate from these counts.
+            </p>
+          )}
           {state.phase === 'Sync paused' && <p role='status'>{state.detail}</p>}
         </div>
         {!small && (
