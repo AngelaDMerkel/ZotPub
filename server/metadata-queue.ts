@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { articleIdentifier } from './article-identifier.ts';
@@ -26,6 +27,16 @@ type Options = {
 };
 const hour = 3600000;
 const refreshAfter = 24*hour, maxAge = 48*hour;
+// Keep this timestamp compatible with older catalogs. Only a successful
+// local-only read without any suggestions can wait indefinitely.
+const waitForChange = Number.MAX_SAFE_INTEGER;
+const parserVersion = createHash('sha256')
+  .update(readFileSync(new URL('../scripts/pdf_citation.py',import.meta.url)))
+  .update(readFileSync(new URL('../scripts/snapshot_citation.py',import.meta.url))).digest('hex');
+
+function receiptSignature(signature:string, retry:number) {
+  return retry === waitForChange ? signature + '/' + parserVersion : signature;
+}
 
 // The cache is per catalog. It contains only proposals, never reusable write
 // tokens. Its writes do not change item versions or the synchronization clock.
@@ -167,21 +178,31 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
   // Never run a title search or fetch a landing page in the background.
   async function prepare(job:Target, unavailable:Set<string>) {
     const failed = new Set<string>();
-    const lookup = (key:string)=>evidence.translator(()=>{ failed.add(key); },unavailable);
+    let parsed = false, needsRefresh = false;
+    const lookup = (key:string):typeof translatedRecord=>{
+      const translate = evidence.translator(()=>{ failed.add(key); },unavailable);
+      return (...args)=>{ needsRefresh = true; return translate(...args); };
+    };
+    const read:MetadataEvidence['readDocument'] = async (...args)=>{
+      const document = await evidence.readDocument(...args);
+      parsed = true;
+      needsRefresh ||= !!document.readError;
+      return document;
+    };
     let result:Proposal|undefined;
     if (job.standalone) {
-      const parent = await prepareParentReview(library,job.key,signal,lookup(job.key),evidence.readDocument);
+      const parent = await prepareParentReview(library,job.key,signal,lookup(job.key),read);
       if (parent && !failed.size) result = {parent};
     } else {
       const fields:PreparedFieldReview[] = [];
       for (const key of job.sources) {
         if (!active()) return;
-        const review = await prepareFieldReview(library,key,signal,lookup(key),evidence.readDocument);
+        const review = await prepareFieldReview(library,key,signal,lookup(key),read);
         if (review && !failed.has(key)) fields.push(review);
       }
       if (fields.length) result = {fields};
     }
-    return {job, result, failed};
+    return {job, result, failed, localEmpty: parsed && !result && !needsRefresh};
   }
 
   async function plan(version:number) {
@@ -199,7 +220,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       eligible++;
       const row = prior.get(key);
       prior.delete(key);
-      if (job.signature !== row?.signature || Number(row.retry) <= Date.now()) work.push(key);
+      if (!row || Number(row.retry) <= Date.now() || receiptSignature(job.signature,Number(row.retry)) !== row.signature) work.push(key);
       else due = Math.min(due,Number(row.retry));
     }
     // The worker yields during large scans. A library change in that time
@@ -269,7 +290,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     const notify = reviewTransaction(db,()=>{
       const index = currentIndex(db);
       let notify = false;
-      for (const {job,result,failed} of batch) {
+      for (const {job,result,failed,localEmpty} of batch) {
         const prior = saved.get(job.key);
         if (job.signature !== target(index,job.key)?.signature || busy(job)) {
           next = 0;
@@ -279,7 +300,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
         }
         const now = Date.now(), same = prior?.signature === job.signature;
         const failures = failed.size ? (same ? Number(prior.failures) : 0) + 1 : 0;
-        const retry = now + (failed.size ? retryDelay(failures) : refreshAfter);
+        const retry = localEmpty ? waitForChange : now + (failed.size ? retryDelay(failures) : refreshAfter);
         let proposal = result, until = now + maxAge;
         if (failed.size && same && prior.proposal && Number(prior.expires) > now) {
           // An outage on one source cannot resurrect another source's
@@ -300,7 +321,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
         }
         const payload = proposal ? JSON.stringify(proposal) : null;
         if (!payload) until = 0;
-        save.run(job.key,job.signature,retry,payload,until,failures);
+        save.run(job.key,receiptSignature(job.signature,retry),retry,payload,until,failures);
         next = Math.min(next,retry);
         if (until) expiry = Math.min(expiry,until);
         notify ||= payload !== (prior?.proposal ?? null) || !!payload && job.signature !== prior?.signature;

@@ -5,11 +5,12 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { openLibrary } from './library.ts';
 import { metadataQueue } from './metadata-queue.ts';
+import { metadataEvidence } from './metadata-evidence.ts';
 import { needsParser } from './test-support/citation-pdf.ts';
 import { fixture } from './test-support/zotero.ts';
 import { webVersion } from './web-versions.ts';
 import { currentIndex } from './catalog.ts';
-import { applyPDFCitation, translationOutcome } from './pdf-citation.ts';
+import { applyPDFCitation, readCitationDocument, translationOutcome } from './pdf-citation.ts';
 import { createParentCitation } from './parent-citation.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
 
@@ -204,6 +205,67 @@ test('only actionable sources can be opened and a changed child invalidates its 
   assert.equal(reviews.openFields(key,'SOURCE24').fields.volume,'19');
   await write({key:'SOURCE24',parentItem:false});
   assert.equal(reviews.ready().size,0);
+});
+
+test('only definitive empty local reads survive days and restarts until an input or parser change',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({key,itemType:'journalArticle',title});
+  const file = 'FIRST222', path = join(dir,'files',file);
+  writeFileSync(path,snapshot(''));
+  db.prepare("INSERT INTO attachments VALUES(?,?,?,'text/html',?)").run(file,key,file+'.html','files/'+file);
+  const blank = 'EMPTY222';
+  await write({...article,key:blank});
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  let parses=0, searches=0;
+  const start = ()=>metadataQueue(db,dir,()=>{},{interval:period,evidence:metadataEvidence({db,dataDir:dir},{
+    read:async (...args)=>{ parses++; return readCitationDocument(...args); },
+    lookup:async ()=>{ searches++; return {kind:'no-match'}; },
+  })});
+  let queue = start();
+  t.after(()=>queue.close());
+  await queue.run();
+  assert.equal(queue.ready().size,0);
+  await queue.close();
+  queue = start();
+  for (let i=0; i<3; i++) {
+    t.mock.timers.setTime(Date.now()+day);
+    await queue.run();
+  }
+  assert.deepEqual({parses,searches},{parses:1,searches:4});
+  const row = db.prepare('SELECT signature FROM nas_metadata_reviews WHERE item=?').get(key)!;
+  assert.match(String(row.signature),/^[a-f0-9]{64}\/[a-f0-9]{64}$/);
+  db.prepare("UPDATE nas_metadata_reviews SET signature=substr(signature,1,65)||'earlier-parser' WHERE item=?").run(key);
+  t.mock.timers.setTime(Date.now()+day);
+  await queue.run();
+  assert.equal(parses,2);
+  await write({key,date:'2020'});
+  await queue.run();
+  assert.equal(parses,3);
+  writeFileSync(path,snapshot('19'));
+  t.mock.timers.setTime(Date.now()+5*60000);
+  await queue.run();
+  assert.equal(parses,4);
+  assert.equal(queue.openFields(key).fields.volume,'19');
+});
+
+test('an unreadable PDF still gets another attempt without a file or record change',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({key,itemType:'journalArticle',title});
+  writeFileSync(join(dir,'files','broken.pdf'),'invalid PDF');
+  db.prepare("INSERT INTO attachments VALUES('BROKEN22',?,'broken.pdf','application/pdf','files/broken.pdf')").run(key);
+  let reads=0;
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const evidence=metadataEvidence({db,dataDir:dir},{read:async (...args)=>{
+    reads++;
+    return readCitationDocument(...args);
+  }});
+  const queue = metadataQueue(db,dir,()=>{},{interval:period,evidence});
+  t.after(()=>queue.close());
+  await queue.run();
+  t.mock.timers.setTime(Date.now()+day);
+  await queue.run();
+  assert.equal(reads,2);
+  assert.equal(queue.ready().size,0);
 });
 
 test('the reference and its snapshots share a failed DOI request only until the next pass',needsParser,async t=>{
