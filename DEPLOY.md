@@ -170,7 +170,11 @@ Select one or more standalone attachments and choose the document-plus icon, **C
 
 Open **Metadata Review** beside **Duplicates** to find parentless stored PDFs and references missing bibliographic fields. Select a standalone PDF and use **Create Parent from Metadata**. JSTOR chapter covers supply book-section fields and SSRN PDF imprints can identify the source paper.
 
-For an existing reference, **Find Missing Citation Fields** opens the citation comparison from the items toolbar or touch selection bar. It can use a stored PDF, a saved HTML snapshot, or the reference’s identifier or publisher URL. Choose a source when several are available. A suggested correction to a populated field starts with the current value selected. Choose the replacement and use **Save selected fields** to apply it.
+For an existing reference, **Find Missing Citation Fields** opens the citation comparison from the items toolbar or touch selection bar. It can use a stored PDF, a saved HTML snapshot, an identifier, a publisher URL, or a substantial scholarly title with authors. Choose a source when several are available. A suggested correction to a populated field starts with the current value selected. Choose the replacement and use **Save selected fields** to apply it.
+
+Both manual reviews try DOIs before other identifiers. ZotPub checks the reference’s DOI field and labelled Extra entry, PDF metadata, article imprints and links on the first five pages, and recognized article URLs. A verified DOI supplies the preferred suggestions. Other supported identifiers and publisher pages remain fallbacks.
+
+**Manual title search.** When no DOI resolves and there is no authoritative saved or embedded DOI, the private translator can send the paper title to Crossref. This applies only to **Create Parent from Metadata** and **Find Missing Citation Fields**. The NAS compares author names, title, and available year and type locally. Only one distinct match qualifies, and ZotPub looks up that DOI again before proposing fields. An inconclusive search leaves the local evidence available. Automatic metadata retrieval never sends titles for discovery. Update both the library and translation images to enable this workflow.
 
 The translator needs outbound DNS and HTTPS for identifier lookup. The supplied Compose file connects it to `lookup-egress`. When upgrading an older installation that only has the internal `import-service` network, apply the current Compose configuration with `docker compose up -d --no-deps translation`.
 

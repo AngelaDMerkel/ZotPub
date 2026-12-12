@@ -8,6 +8,7 @@ import { useItemsState } from '../../hooks/use-items-state';
 import Modal from '../ui/modal';
 import { displayValue } from '../nas-item-merge/comparison';
 import { request } from '../nas-http.js';
+import { citationTitleQuery } from './citation-title';
 
 export const PDF_CITATION = 'NAS_PDF_CITATION';
 
@@ -20,7 +21,7 @@ function storedSource(item) {
 
 function canLookUp(item) {
   return Boolean(item?.DOI || item?.PMID || item?.PMCID || (item?.itemType === 'book' && item.ISBN) ||
-    /^https?:\/\//i.test(item?.url));
+    /^https?:\/\//i.test(item?.url) || /^DOI:\s*\S+/im.test(item?.extra || '') || citationTitleQuery(item));
 }
 
 export function CitationButton({ size = 16, onKeyDown, tabIndex }) {

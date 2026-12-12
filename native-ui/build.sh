@@ -40,6 +40,7 @@ for feature in library-import pdf-naming item-merge cloud-sync pdf-citation pare
     cp -R "$tools_dir/features/$feature" "src/js/component/nas-$feature"
 done
 cp "$tools_dir/../server/parent-citation-fields.js" src/js/component/nas-parent-citation/
+cp "$tools_dir/../server/citation-title.js" src/js/component/nas-pdf-citation/
 cp "$tools_dir/../server/merge-fields.js" "$tools_dir/../server/web-schema.json" src/js/component/nas-item-merge/
 npm ci --include=dev --no-audit --no-fund
 

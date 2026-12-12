@@ -1,7 +1,7 @@
 FROM --platform=$BUILDPLATFORM node:24-bookworm AS native_web_library
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY native-ui/ /opt/native-ui/
-COPY server/parent-citation-fields.js server/merge-fields.js server/web-schema.json /opt/server/
+COPY server/parent-citation-fields.js server/merge-fields.js server/web-schema.json server/citation-title.js /opt/server/
 RUN sh /opt/native-ui/build.sh /build
 
 FROM node:24-bookworm-slim
