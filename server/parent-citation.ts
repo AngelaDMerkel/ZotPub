@@ -33,7 +33,7 @@ function standalone(index: ReturnType<typeof currentIndex>, key: string) {
   return item;
 }
 
-function checkMembers(library: LibraryRuntime, members: Member[]) {
+function checkMembers(library: Pick<LibraryRuntime,'db'|'dataDir'>, members: Member[]) {
   const index = currentIndex(library.db);
   for (const member of members) {
     if (standalone(index,member.key).version !== member.version) throw new RequestError(409,'The selection changed. Review it again.');
@@ -172,17 +172,27 @@ export function createParentCitation(library: LibraryRuntime, input: Data) {
     if (candidates[selected].value !== null) fields[field] = candidates[selected].value;
   }
   if (!sourceTitle(fields)) throw new RequestError(400,'Choose a title for the new parent.');
-  const result = libraryTransaction(db,()=>{
-    const index = checkMembers(library,review.members);
-    const ids = review.members.map(m=>m.key);
-    if (hasPendingFileWrites(db,review.members.flatMap(m=>m.backing ? [m.key,m.backing] : [m.key]))) throw new RequestError(409,'An attachment upload is in progress. Review the selection after it finishes.');
-    const parent = newKey(db);
-    const collections = [...new Set(ids.flatMap(id=>index.items.get(id)!.data.collections || []))];
+  const result = libraryTransaction(db,()=>fileAttachments(library,review.members,fields));
+  review.published = {...result,work,itemType,choices};
+  return result;
+}
+
+// Called under the same write lock as the manual review or automatic match.
+export function fileAttachments(library: Pick<LibraryRuntime,'db'|'dataDir'>, members: Member[], fields: Data, existing?: string) {
+    const {db} = library;
+    const index = checkMembers(library,members);
+    const ids = members.map(m=>m.key);
+    if (hasPendingFileWrites(db,members.flatMap(m=>m.backing ? [m.key,m.backing] : [m.key]))) throw new RequestError(409,'An attachment upload is in progress. Review the selection after it finishes.');
+    const parent = existing || newKey(db);
+    const current = existing ? index.items.get(parent)?.data : undefined;
+    if (existing && (!current || !regularType(current.itemType) || current.deleted || current.parentItem))
+      throw new RequestError(409,'The destination reference changed.');
+    const collections = [...new Set([...(current?.collections || []),...ids.flatMap(id=>index.items.get(id)!.data.collections || [])])];
     try {
-      itemWrite(db,parent,{...fields,collections},false,undefined);
+      if (!current || collections.length !== current.collections.length) itemWrite(db,parent,{...fields,collections},false,current);
       transferConnectorFiling(db,ids,parent);
       transferPendingMemberships(db,ids,parent);
-      for (const {key:id,backing} of review.members) {
+      for (const {key:id,backing} of members) {
         if (backing) { moveWrappedFile(db,index,id,backing,parent,library.dataDir); continue; }
         const item = index.items.get(id)!;
         // Promote a legacy overlay-only attachment so the shared writer can
@@ -197,7 +207,4 @@ export function createParentCitation(library: LibraryRuntime, input: Data) {
       throw error;
     }
     return {key:parent,version:webVersion(db)};
-  });
-  review.published = {...result,work,itemType,choices};
-  return result;
 }

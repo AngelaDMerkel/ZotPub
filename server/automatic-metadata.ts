@@ -1,0 +1,144 @@
+import { articleIdentifier } from './article-identifier.ts';
+import { availableCitationFields, citationSources, conflictingWorkIDs, evidenceOptions, matchesTitle, workIdentifiers,
+  type Evidence } from './citation-evidence.ts';
+import { isSource, normalizedDOI, sourceTitle } from './duplicate-matching.ts';
+import { wrappedFile } from './legacy-parent-files.ts';
+import { itemWrite } from './library-writer.ts';
+import type { LibraryRuntime } from './library-runtime.ts';
+import { currentStamp, hasPendingFileWrites, hasPendingSourceUploads } from './managed-files.ts';
+import { fileAttachments } from './parent-citation.ts';
+import { lookupCitationRecords, readCitationDocument, translatedRecord } from './pdf-citation.ts';
+import { currentIndex } from './web-read.ts';
+import { schema } from './web-schema.ts';
+
+type Catalog = Pick<LibraryRuntime,'db'|'dataDir'>;
+type Data = Record<string,any>;
+type Index = ReturnType<typeof currentIndex>;
+const blank: Evidence = {fields:{},identifiers:{},structuredDOI:false,text:''};
+
+function sharedIdentifier(a:Data,b:Data) {
+  const left = workIdentifiers(a), right = workIdentifiers(b);
+  return !conflictingWorkIDs(a,b) && Object.keys(left).some(field=>left[field] === right[field]);
+}
+
+function agrees(a:Data,b:Data) {
+  if (conflictingWorkIDs(a,b)) return false;
+  if (sourceTitle(a) && sourceTitle(b) && !matchesTitle(sourceTitle(a),sourceTitle(b))) return false;
+  for (const f of ['edition','volume']) if (a[f] && b[f] && String(a[f]).trim() !== String(b[f]).trim()) return false;
+  return true;
+}
+
+// Match only unique work identifiers. A title collision can veto creating a
+// duplicate but cannot by itself move a user's PDF under a different record.
+function destination(index:Index, work:Data, canCreate:boolean) {
+  const matches: string[] = [];
+  const identifiers = Object.entries(workIdentifiers(work));
+  let possible = false;
+  for (const {key,data} of index.items.values()) {
+    if (!isSource(data)) continue;
+    const ids = workIdentifiers(data);
+    const sameID = identifiers.some(([name,value])=>ids[name] === value);
+    if (sameID) {
+      if (!agrees(data,work) || (work.itemType && work.itemType !== data.itemType)) return;
+      matches.push(key);
+    } else if (matchesTitle(sourceTitle(work),sourceTitle(data))) possible = true;
+  }
+  if (matches.length === 1) return {existing:matches[0]};
+  if (!matches.length && !possible && canCreate) return {existing:undefined};
+}
+
+// Scope the bounded lookup cache to one library. Each caller still validates
+// the returned identifier and document evidence independently.
+export function cachedTranslator(): typeof translatedRecord {
+  const cache = new Map<string,{expires:number;record?:Data}>();
+  return async (id,operation,signal)=>{
+    if (!id || operation!=='search') return translatedRecord(id,operation,signal);
+    signal.throwIfAborted();
+    const cached = cache.get(id);
+    if (cached && cached.expires>Date.now()) return structuredClone(cached.record);
+    const record = await translatedRecord(id,operation,signal);
+    if (cache.size >= 128) cache.delete(cache.keys().next().value!);
+    cache.set(id,{expires:Date.now()+(record ? 3600000 : 60000),record:structuredClone(record)});
+    return record;
+  };
+}
+
+function rememberFields(library:Catalog,key:string,fields:Data) {
+  const save = library.db.prepare('INSERT OR IGNORE INTO nas_filled_fields VALUES(?,?)');
+  for (const field of Object.keys(fields)) save.run(key,field);
+}
+
+export async function prepareMetadata(library:Catalog, key:string, fileKey:string | undefined, signal:AbortSignal, translate:typeof translatedRecord) {
+  const {db} = library, index = currentIndex(db), item = index.items.get(key)!;
+  const standalone = item.data.itemType === 'attachment';
+  const parent = standalone ? undefined : item.data;
+  const document = fileKey ? await readCitationDocument(library,fileKey,parent || {},signal) : undefined;
+  if (document?.readError) return;
+  const evidence = document?.evidence || blank;
+  const local:Data = {...evidence.fields,itemType:evidence.itemType};
+  const hasTitle = !!sourceTitle(local);
+  const trustedCover = evidence.source === 'PDF cover' && evidence.itemType === 'bookSection';
+  if (parent && (!isSource(parent) || !agrees(parent,local) || local.itemType && local.itemType !== parent.itemType)) return;
+  if (document && (document.item.data.deleted || !standalone && document.item.data.parentItem!==key)) return;
+  // Unattended lookups use the private translator's identifier search. Never
+  // fetch an arbitrary landing page supplied by an imported item or document.
+  const addressURL = [local.url,item.data.url,document?.item.data.url].find(url=>articleIdentifier(url));
+  const address = articleIdentifier(addressURL);
+  const inferredDOI = normalizedDOI(address);
+  const query = {...parent};
+  if (address?.startsWith('PMID:') && !query.PMID) query.PMID = address.slice(5);
+  if (address?.startsWith('PMCID:') && !query.PMCID) query.PMCID = address.slice(6);
+  if (!query.DOI && !local.DOI && inferredDOI) query.DOI = inferredDOI;
+  const localMatch = standalone && (hasTitle || evidence.structuredDOI) && destination(index,local,false);
+  const lookup = localMatch ? undefined : await lookupCitationRecords(query,evidence,[],signal,undefined,false,!document,translate);
+  const record = lookup?.verifiedIdentifier;
+  if (record && (!agrees(record,local) || parent && !agrees(parent,record) ||
+      local.itemType && local.itemType !== record.itemType)) return;
+  const remote = record && (parent && sharedIdentifier(parent,record) ||
+    hasTitle && matchesTitle(sourceTitle(local),sourceTitle(record)) ||
+    evidence.structuredDOI && sharedIdentifier(local,record) ||
+    parent && matchesTitle(sourceTitle(parent),sourceTitle(record)) && sharedIdentifier(query,record)) ? record : undefined;
+  const verified = remote && isSource(remote) && sourceTitle(remote) ? remote : undefined;
+  const source = citationSources(parent,evidence,verified,undefined,fileKey || key,undefined,lookup?.lookup,
+    undefined,addressURL,false,!document);
+  const options = evidenceOptions(source.sources);
+  const fields:Data = {};
+  for (const [name,values] of Object.entries(options)) {
+    if (values.length !== 1 || name === 'extra') continue;
+    if (parent && name === (schema.itemTypes[parent.itemType].titleField || 'title') && sourceTitle(parent)) continue;
+    fields[name] = values[0].value;
+  }
+
+  // The caller holds the write lock and has rechecked the job generation.
+  return () => {
+    const live = currentIndex(db);
+    if (live.items.get(key)?.version !== item.version) return false;
+    if (document && (currentStamp(document.path) !== document.stamp ||
+        live.items.get(document.item.key)?.version !== document.item.version ||
+        hasPendingFileWrites(db,[document.item.key]))) return false;
+    if (standalone && document) {
+      const work = verified || local;
+      if (!hasTitle && !evidence.structuredDOI || !Object.keys(workIdentifiers(work)).length && !trustedCover) return false;
+      const match = destination(live,work,!!verified || trustedCover);
+      if (!match || match.existing && (hasPendingSourceUploads(db,[match.existing]) ||
+          db.prepare('SELECT 1 FROM zotero_sync_preserved_items WHERE key=?').get(match.existing))) return false;
+      const itemType = work.itemType;
+      const create = match.existing ? {} : {itemType,...fields,...availableCitationFields({itemType},work)};
+      if (!match.existing && !sourceTitle(create)) return false;
+      const backing = wrappedFile(live,key);
+      const filed = fileAttachments(library,[{key,version:item.version,backing,file:{
+        key:document.item.key,version:document.item.version,stamp:document.stamp,
+      }}],create,match.existing);
+      if (!match.existing) rememberFields(library,filed.key,create);
+      return true;
+    }
+    if (!parent || !verified && !trustedCover && !(hasTitle && matchesTitle(sourceTitle(parent),sourceTitle(local)) &&
+        (sharedIdentifier(parent,local) || evidence.structuredDOI))) return false;
+    const prior = db.prepare('SELECT field FROM nas_filled_fields WHERE item=?').all(key);
+    for (const {field} of prior) delete fields[String(field)];
+    if (!Object.keys(fields).length) return false;
+    itemWrite(db,key,fields,false,parent);
+    rememberFields(library,key,fields);
+    return true;
+  };
+}

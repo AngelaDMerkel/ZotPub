@@ -556,6 +556,8 @@ if __name__ == '__main__':
             result = extract_snapshot(snapshot)
     else:
         import fitz
-        with fitz.open('/dev/fd/3') as document:
+        # Check an in-flight open-access download before it becomes a library file.
+        source = {'stream': sys.stdin.buffer.read(), 'filetype': 'pdf'} if sys.argv[2:] == ['download'] else {'filename': '/dev/fd/3'}
+        with fitz.open(**source) as document:
             result = extract(document, sys.argv[1])
     print(json.dumps(result, ensure_ascii=False))
