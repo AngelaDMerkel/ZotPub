@@ -398,7 +398,7 @@ export async function consolidateAttachments(db: DatabaseSync, root: string, own
     signal?.throwIfAborted();
     verifyLibraryMount(db,root);
     checkMountedImport(root);
-    const parent = db.prepare(`SELECT data FROM items WHERE id=? AND NOT EXISTS
+    const parent = db.prepare(`SELECT data,updated FROM items WHERE id=? AND NOT EXISTS
       (SELECT 1 FROM zotero_sync_preserved_items WHERE key=items.id)`).get(owner);
     if (!trashDuplicateFilesEnabled(db) || !parent || !isSource(JSON.parse(String(parent.data))) ||
         version !== objectVersion(db,'items',owner)) return false;
@@ -409,6 +409,13 @@ export async function consolidateAttachments(db: DatabaseSync, root: string, own
     db.exec('UPDATE web_clock SET batch=version+1 WHERE id=1');
     const links = new NoteLinks(db), redirects = new Map<string,string>();
     const now = new Date().toISOString();
+    const data = JSON.parse(String(parent.data));
+    // Older captures can host highlights in the citation JSON even when
+    // parentItem points to an attachment. Promote them before moving children.
+    if (data.annotations || data.notes) {
+      promoteChildren(db,{key:owner,data,updated:String(parent.updated)},owner);
+      writeItemRecord(db,owner,data,now,false);
+    }
     for (const copies of groups) {
       mergeAttachmentCopies(db,root,copies,now,links,true);
       for (const copy of copies.slice(1)) redirects.set(copy.id,copies[0].id);

@@ -29,7 +29,8 @@ function fixture(t: test.TestContext) {
 
 test('file-only automation verifies bytes, preserves child keys and keeps unrelated editions separate', async t => {
   const {db,dir,add,item} = fixture(t);
-  for (const id of ['A','B']) add(id,{itemType:'journalArticle',title:'A paper'});
+  for (const id of ['A','B']) add(id,{itemType:'journalArticle',title:'A paper',
+    ...(id==='A' && {annotations:[{key:'EMBEDDED',parentItem:'F2',annotationText:'Legacy'}]})});
   for (const [id,parent,contents] of [['F1','A','abc'],['F2','A','abc'],['F3','A','def'],['F4','B','abc'],['F5','A','abc']]) {
     writeFileSync(join(dir,'files',id),contents);
     db.prepare("INSERT INTO attachments VALUES(?,?,?,'application/pdf',?)").run(id,parent,id+'.pdf','files/'+id);
@@ -42,6 +43,7 @@ test('file-only automation verifies bytes, preserves child keys and keeps unrela
     for (let i=0;i<100 && !item('F2').deleted;i++) await new Promise(r=>setTimeout(r,10));
     assert.equal(item('F2').deleted,1);
     assert.equal(item('MARK').parentItem,'F1');
+    assert.equal(item('EMBEDDED').parentItem,'F1');
     assert.equal(item('F1').note,'a note');
     assert.match(JSON.stringify(item('F1').relations),/F2/);
     assert.deepEqual(readdirSync(join(dir,'files')).sort(),['F1','F2','F3','F4','F5']);
