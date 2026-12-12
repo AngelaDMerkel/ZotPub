@@ -170,3 +170,11 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b'pending')
             path.unlink()
             path.parent.rmdir()
+
+    def test_snapshot_paths_resembling_staging_directories_are_ordinary_files(self):
+        relative = Path('files/companions/entry/.connector-staging/.pdf-stage-example/notes.txt')
+        (self.old / relative).parent.mkdir(parents=True)
+        (self.old / relative).write_bytes(b'companion')
+        self.assertEqual(check_backup(self.old), [])
+        migrate(self.old, self.new)
+        self.assertEqual((self.new / relative).read_bytes(), b'companion')

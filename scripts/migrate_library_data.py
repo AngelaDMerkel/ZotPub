@@ -149,12 +149,21 @@ def check_pending_work(root, catalogs, files, directories, *, migration=False):
                     row = db.execute(f'SELECT {column} FROM {table} WHERE {condition} LIMIT 1').fetchone()
                     if row:
                         pending.append(f'{table}: {scope / row[0]}')
+    # Match worker-owned locations, since a snapshot can contain an arbitrary
+    # directory tree including names resembling a temporary transfer folder.
+    def in_library(path):
+        parts = path.parts
+        return parts[2:] if len(parts) > 2 and parts[0] == 'groups' and parts[1].isdigit() else parts
+
     for path in files:
-        if '.connector-staging' in path.parts or ('worker' in path.parts and 'directory-imports' in path.parts
-                and ('publications' in path.parts or 'external' in path.parts)):
+        parts = in_library(path)
+        if parts[0] == '.connector-staging' or (len(parts) >= 6 and parts[0] == 'directory-imports'
+                and parts[2:4] == ('temp','worker') and parts[4] in ('publications','external')):
             pending.append(str(path))
     for path in directories:
-        if path.name.startswith(('.pdf-stage-', '.group-import-')):
+        parts = in_library(path)
+        if len(parts) == 2 and ((parts[0] == 'files' and parts[1].startswith('.pdf-stage-'))
+                                or (parts[0] == 'groups' and parts[1].startswith('.group-import-'))):
             pending.append(str(path))
     if pending:
         operation = 'migration' if migration else 'a portable backup'
