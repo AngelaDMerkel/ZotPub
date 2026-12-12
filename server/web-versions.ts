@@ -5,6 +5,10 @@ import { randomZoteroKey } from './zotero-client.ts';
 import { initializeFileManifest } from './managed-file-manifest.ts';
 
 export type WebKind = 'items' | 'collections';
+// Both placeholders are the last observed library version. Include deletions
+// so a missing source can invalidate its previous owner's derived data.
+export const changedItemKeys = `SELECT key FROM web_versions WHERE kind='items' AND version>?
+  UNION SELECT key FROM web_deleted WHERE kind='items' AND version>?`;
 const initialized = new WeakSet<DatabaseSync>();
 
 // Read exact tag names from current tag objects and older string tags. Embedded

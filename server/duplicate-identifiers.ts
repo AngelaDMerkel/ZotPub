@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { normalizedDOI, bookISBN, numberedChapter, captureIdentity, isSource, titleReviewBuckets, reviewConstraints } from './duplicate-matching.ts';
-import { ensureWebVersions, webVersion } from './web-versions.ts';
+import { changedItemKeys, ensureWebVersions, webVersion } from './web-versions.ts';
 
 // Each connection owns its normalized index. The watermark and index updates participate
 // in the same SQLite snapshot/transaction, including rollback. Other writers need no UDF.
@@ -20,9 +20,7 @@ export function refreshIdentifiers(db: DatabaseSync) {
     const previous = db.prepare('SELECT version FROM temp.duplicate_watermark WHERE id=1').get();
     if (previous?.version !== revision) {
       const rows = previous
-        ? db.prepare(`SELECT k.key AS id,i.data FROM
-            (SELECT key FROM web_versions WHERE kind='items' AND version>?
-             UNION SELECT key FROM web_deleted WHERE kind='items' AND version>?) k
+        ? db.prepare(`SELECT k.key AS id,i.data FROM (${changedItemKeys}) k
             LEFT JOIN items i ON i.id=k.key`).iterate(previous.version, previous.version)
         : db.prepare('SELECT id,data FROM items').iterate();
       const remove = db.prepare('DELETE FROM temp.duplicate_ids WHERE item=?');

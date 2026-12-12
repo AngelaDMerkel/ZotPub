@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -205,6 +206,70 @@ test('only actionable sources can be opened and a changed child invalidates its 
   assert.equal(reviews.openFields(key,'SOURCE24').fields.volume,'19');
   await write({key:'SOURCE24',parentItem:false});
   assert.equal(reviews.ready().size,0);
+});
+
+test('collection edits skip file checks and an external attachment move refreshes both owners',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  const next = 'OTHER222', untouched = 'THIRD222';
+  for (const id of [key,next,untouched]) await write({key:id,itemType:'journalArticle',title});
+  for (const [owner,id] of [[key,'MOVE2222'],[untouched,'KEEP2222']]) {
+    writeFileSync(join(dir,'files',id),snapshot('12'));
+    db.prepare("INSERT INTO attachments VALUES(?,?,?,'text/html',?)").run(id,owner,id+'.html','files/'+id);
+  }
+  db.exec("INSERT INTO collections VALUES('LIST2222','Original',null)");
+  const queue = metadataQueue(db,dir,()=>{},{interval:period,translate:async()=>undefined});
+  t.after(()=>queue.close());
+  await queue.run();
+  assert.deepEqual([...queue.ready()].sort(),[key,untouched]);
+  const paths = t.mock.method(fs,'realpathSync');
+  syncBuiltinESMExports();
+  t.after(()=>{ paths.mock.restore(); syncBuiltinESMExports(); });
+  const checked = ()=>new Set(paths.mock.calls.map(call=>String(call.arguments[0]).split('/').pop())
+    .filter(name=>name?.endsWith('2222')));
+  db.exec("UPDATE collections SET name='Renamed'");
+  await queue.run();
+  assert.equal(checked().size,0);
+  const peer = openLibrary(dir);
+  try {
+    peer.prepare("INSERT INTO web_file_data VALUES('MOVE2222',?)").run(JSON.stringify({parentItem:next}));
+    await queue.run();
+    assert.deepEqual([...checked()],['MOVE2222']);
+    assert.deepEqual([...queue.ready()].sort(),[next,untouched]);
+    assert.equal(queue.status().total,2);
+    assert.equal(db.prepare('SELECT 1 FROM nas_metadata_reviews WHERE item=?').get(key),undefined);
+    peer.exec("DELETE FROM attachments WHERE id='MOVE2222'");
+    await queue.run();
+    assert.deepEqual([...queue.ready()],[untouched]);
+    assert.equal(queue.status().total,1);
+    assert.equal(db.prepare('SELECT 1 FROM nas_metadata_reviews WHERE item=?').get(next),undefined);
+  } finally { peer.close(); }
+});
+
+test('pending work survives unrelated edits and a cancelled upload wakes its parent without a clock tick',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  const calls:string[]=[];
+  for (let i=0;i<10;i++) await write({key:'PAPER22'+i,...article,DOI:article.DOI+i});
+  const parent = 'SOURCE22', child = 'FILE2222';
+  await write({key:parent,itemType:'journalArticle',title});
+  writeFileSync(join(dir,'files',child),snapshot('8'));
+  db.prepare("INSERT INTO attachments VALUES(?,?,?,'text/html',?)").run(child,parent,child+'.html','files/'+child);
+  db.exec("CREATE TABLE web_uploads(item TEXT,phase TEXT,expires INTEGER)");
+  db.prepare("INSERT INTO web_uploads VALUES(?,'ready',unixepoch()+600)").run(child);
+  const queue=metadataQueue(db,dir,()=>{},{interval:period,translate:async id=>{calls.push(id!); return undefined;}});
+  t.after(()=>queue.close());
+  await queue.run();
+  assert.ok(queue.status().pending>0);
+  db.exec("INSERT INTO collections VALUES('LIST2222','Set',null)");
+  await queue.run();
+  assert.equal(queue.status().pending,0);
+  assert.equal(queue.ready().size,0);
+  const version = webVersion(db);
+  db.exec('DELETE FROM web_uploads');
+  await queue.run();
+  assert.equal(webVersion(db),version);
+  assert.equal(queue.openFields(parent).fields.volume,'8');
+  assert.equal(calls.length,10);
+  assert.equal(new Set(calls).size,10);
 });
 
 test('only definitive empty local reads survive days and restarts until an input or parser change',needsParser,async t=>{

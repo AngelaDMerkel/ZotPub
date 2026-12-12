@@ -14,7 +14,7 @@ import { openParentReview, prepareParentReview, type PreparedParentReview } from
 import { openFieldReview, prepareFieldReview, reviewCatalog, type PreparedFieldReview, type translatedRecord } from './pdf-citation.ts';
 import { checkMountedImport } from './strict-duplicates.ts';
 import { currentIndex, reviewTransaction } from './catalog.ts';
-import { webVersion } from './web-versions.ts';
+import { changedItemKeys, webVersion } from './web-versions.ts';
 
 type Index = ReturnType<typeof currentIndex>;
 type Proposal = {parent:PreparedParentReview} | {fields:PreparedFieldReview[]};
@@ -67,15 +67,21 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
   if (!names.has('failures')) db.exec('ALTER TABLE nas_metadata_reviews ADD COLUMN failures INTEGER NOT NULL DEFAULT 0');
   const saved = db.prepare('SELECT signature,proposal,expires,failures FROM nas_metadata_reviews WHERE item=?');
   const visible = db.prepare('SELECT item,signature FROM nas_metadata_reviews WHERE proposal IS NOT NULL AND expires>?');
-  const inventory = db.prepare('SELECT item,signature,retry,proposal IS NOT NULL AS visible FROM nas_metadata_reviews');
+  db.exec('CREATE INDEX IF NOT EXISTS nas_metadata_due ON nas_metadata_reviews(retry)');
+  const due = db.prepare('SELECT item FROM nas_metadata_reviews WHERE retry<=?');
+  const edits = db.prepare(changedItemKeys);
+  const inventory = 'SELECT item,signature,retry,proposal IS NOT NULL AS visible FROM nas_metadata_reviews';
+  const allReviews = db.prepare(inventory);
+  const someReviews = db.prepare(inventory+' WHERE item IN (SELECT value FROM json_each(?))');
   const save = db.prepare('INSERT OR REPLACE INTO nas_metadata_reviews(item,signature,retry,proposal,expires,failures) VALUES(?,?,?,?,?,?)');
   const remove = db.prepare('DELETE FROM nas_metadata_reviews WHERE item=?');
   const retries = db.prepare('SELECT COUNT(*) AS n, MIN(retry) AS due FROM nas_metadata_reviews WHERE failures>0');
   const expires = db.prepare('SELECT MIN(expires) AS first FROM nas_metadata_reviews WHERE proposal IS NOT NULL AND expires>?');
-  let revision = -1, next = 0, running:Promise<void>|undefined;
-  let pending:string[] = [];
-  let total = 0, processing = 0, expiry = Number(expires.get(Date.now())?.first ?? Infinity);
-  let uploads = '';
+  let revision = -1, sweepAt = 0, running:Promise<void>|undefined;
+  const pending = new Set<string>(), eligible = new Set<string>();
+  const owners = new Map<string,string>(), deferred = new Map<string,number>();
+  let processing = 0, expiry = Number(expires.get(Date.now())?.first ?? Infinity);
+  let uploads = new Set<string>();
 
   function target(index:Index, key:string) {
     const item = index.items.get(key);
@@ -128,33 +134,33 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       if (blocked.has(key)) continue;
       const job = target(index,key);
       if (job && job.signature === row.signature) result.add(key);
-      else next = 0;
+      else deferred.set(key,0);
     }
     return result;
   }
 
-  function stale():never {
-    next = 0;
+  function stale(key:string):never {
+    deferred.set(key,0);
     throw new RequestError(409,'The metadata suggestions changed. Reopen Metadata Review.');
   }
   function proposal(key:string) {
     if (!active()) throw new RequestError(403,'Metadata review is unavailable for this library.');
     verifyLibraryMount(db,dataDir);
     const job = target(currentIndex(db),key), row = saved.get(key);
-    if (!row?.proposal || Number(row.expires) <= Date.now() || !job || row.signature !== job.signature || busy(job)) stale();
+    if (!row?.proposal || Number(row.expires) <= Date.now() || !job || row.signature !== job.signature || busy(job)) stale(key);
     const payload = String(row.proposal);
     return {entry:JSON.parse(payload) as Proposal, digest:createHash('sha256').update(payload).digest('hex')};
   }
   // Even an already-open token is invalidated by expiry or an authoritative
   // no-match. A failed refresh that retained the proposal keeps it usable.
   function validate(key:string, digest:string) {
-    if (proposal(key).digest !== digest) stale();
+    if (proposal(key).digest !== digest) stale(key);
   }
   function openFields(key:string, source:string|null=null) {
     const {entry,digest} = proposal(key);
-    if (!('fields' in entry)) stale();
+    if (!('fields' in entry)) stale(key);
     const review = source ? entry.fields.find(field=>field.key === source) : entry.fields[0];
-    if (!review || review.parent !== key) stale();
+    if (!review || review.parent !== key) stale(key);
     const index = currentIndex(db);
     const sources = entry.fields.map(({key:id})=>{
       const data = index.items.get(id)!.data;
@@ -168,7 +174,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     const receipts = new Map<string,string>();
     const parents = keys.map(key=>{
       const {entry,digest} = proposal(key);
-      if (!('parent' in entry) || entry.parent.key !== key) stale();
+      if (!('parent' in entry) || entry.parent.key !== key) stale(key);
       receipts.set(key,digest);
       return entry.parent;
     });
@@ -205,23 +211,69 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     return {job, result, failed, localEmpty: parsed && !result && !needsRefresh};
   }
 
-  async function plan(version:number) {
+  // A move can change two references without changing either parent's version.
+  // Retain only attachment ownership between scans, never an old catalog.
+  function updateOwners(index:Index, keys?:Set<string>) {
+    if (!keys) owners.clear();
+    for (const key of keys ?? index.items.keys()) {
+      const before = owners.get(key), data = index.items.get(key)?.data;
+      const after = data?.itemType === 'attachment' && data.parentItem;
+      if (before) keys?.add(before);
+      if (after) {
+        keys?.add(after);
+        owners.set(key,after);
+      } else owners.delete(key);
+    }
+  }
+
+  function changes(version:number) {
+    const now = Date.now();
+    const keys = new Set<string>();
+    // A cancelled or expired upload need not move the library clock.
+    const current = new Set(pendingFileItems(db));
+    for (const key of current) if (!uploads.has(key)) keys.add(key);
+    for (const key of uploads) if (!current.has(key)) keys.add(key);
+    if (keys.size) changed();
+    uploads = current;
+    // Periodically reconcile direct edits, losses and restorations on disk.
+    if (revision < 0 || version < revision || now >= sweepAt) return;
+    if (revision !== version) {
+      for (const row of edits.iterate(revision,revision)) keys.add(String(row.key));
+    }
+    for (const [key,at] of deferred) if (at <= now) keys.add(key);
+    if (!pending.size) {
+      for (const row of due.iterate(now)) if (!deferred.has(String(row.item))) keys.add(String(row.item));
+    }
+    return keys;
+  }
+
+  async function plan(version:number, keys?:Set<string>) {
     const index = currentIndex(db);
-    const prior = new Map(inventory.all().map(row=>[String(row.item),row]));
-    const work:string[] = [];
-    let due = Date.now()+5*60_000;
-    let count = 0, eligible = 0;
-    for (const [key,item] of index.items) {
-      if (item.data.parentItem || item.data.deleted) continue;
+    updateOwners(index,keys);
+    const rows = keys ? someReviews.all(JSON.stringify([...keys])) : allReviews.all();
+    const prior = new Map(rows.map(row=>[String(row.item),row]));
+    if (!keys) {
+      pending.clear();
+      eligible.clear();
+      deferred.clear();
+    }
+    let count = 0;
+    for (const key of keys ?? index.items.keys()) {
       if (++count%128 === 0) await yieldToRequests();
-      if (!active()) return;
+      if (!active()) { revision = -1; return; }
+      deferred.delete(key);
       const job = target(index,key);
-      if (!job) continue;
-      eligible++;
+      if (!job) {
+        eligible.delete(key);
+        pending.delete(key);
+        continue;
+      }
+      eligible.add(key);
       const row = prior.get(key);
       prior.delete(key);
-      if (!row || Number(row.retry) <= Date.now() || receiptSignature(job.signature,Number(row.retry)) !== row.signature) work.push(key);
-      else due = Math.min(due,Number(row.retry));
+      if (!row || Number(row.retry) <= Date.now() || receiptSignature(job.signature,Number(row.retry)) !== row.signature) {
+        pending.add(key);
+      } else pending.delete(key);
     }
     // The worker yields during large scans. A library change in that time
     // requires a fresh plan before pruning records or issuing lookups.
@@ -230,7 +282,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       verifyLibraryMount(db,dataDir);
       checkMountedImport(dataDir);
       const removed = reviewTransaction(db,()=>{
-        if (webVersion(db) !== version) return false;
+        if (webVersion(db) !== version) return;
         let notify = false;
         for (const [key,row] of prior) {
           remove.run(key);
@@ -238,11 +290,10 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
         }
         return notify;
       });
+      if (removed === undefined) { revision = -1; return; }
       if (removed) changed();
     }
-    pending = work.reverse();
-    total = eligible;
-    next = due;
+    if (!keys) sweepAt = Date.now()+5*60_000;
     revision = version;
   }
 
@@ -252,34 +303,33 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       expiry = Number(expires.get(Date.now())?.first ?? Infinity);
       changed();
     }
-    // Upload cancellation or expiry need not move the library clock.
-    const currentUploads = pendingFileItems(db).sort().join(',');
-    if (uploads !== currentUploads) {
-      uploads = currentUploads;
-      next = 0;
-      changed();
+    const version = webVersion(db), keys = changes(version);
+    if (keys?.size === 0) {
+      revision = version;
+      if (!pending.size) return;
     }
-    const version = webVersion(db);
-    if (!pending.length && revision === version && Date.now() < next) return;
     verifyLibraryMount(db,dataDir);
     checkMountedImport(dataDir);
-    if (!pending.length || revision !== version) await plan(version);
+    if (!keys || keys.size) await plan(version,keys);
     if (!active() || revision !== webVersion(db)) return;
     const batch:NonNullable<Awaited<ReturnType<typeof prepare>>>[] = [];
     const unavailable = new Set<string>();
     const start = Date.now();
     // Do not hold a SQLite transaction across parsing or provider requests.
-    for (let i=0; i<8 && pending.length && active(); i++) {
-      const job = target(currentIndex(db),pending.pop()!);
-      if (!job) continue;
-      if (busy(job)) { next = Math.min(next,Date.now()+15000); continue; }
+    let attempted = 0;
+    for (const key of pending) {
+      if (attempted++ >= 8 || !active()) break;
+      pending.delete(key);
+      const job = target(currentIndex(db),key);
+      if (!job) { deferred.set(key,0); continue; }
+      if (busy(job)) { deferred.set(key,Date.now()+15000); continue; }
       processing++;
       try {
         const outcome = await prepare(job,unavailable);
         if (outcome) batch.push(outcome);
       } catch (error) {
         if (!active()) { revision = -1; return; }
-        next = Math.min(next,Date.now() + (error instanceof RequestError && error.status === 409 ? 15000 : 60000));
+        deferred.set(key,Date.now() + (error instanceof RequestError && error.status === 409 ? 15000 : 60000));
       }
       if (Date.now()-start >= 1000) break;
     }
@@ -293,7 +343,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
       for (const {job,result,failed,localEmpty} of batch) {
         const prior = saved.get(job.key);
         if (job.signature !== target(index,job.key)?.signature || busy(job)) {
-          next = 0;
+          deferred.set(job.key,0);
           if (prior) remove.run(job.key);
           notify ||= !!prior?.proposal;
           continue;
@@ -322,7 +372,6 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
         const payload = proposal ? JSON.stringify(proposal) : null;
         if (!payload) until = 0;
         save.run(job.key,receiptSignature(job.signature,retry),retry,payload,until,failures);
-        next = Math.min(next,retry);
         if (until) expiry = Math.min(expiry,until);
         notify ||= payload !== (prior?.proposal ?? null) || !!payload && job.signature !== prior?.signature;
       }
@@ -335,13 +384,13 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     if (!signal.aborted) throw error;
   }).finally(()=>{ running=undefined; processing=0; });
   const timer = setInterval(()=>{
-    if (!running) run().catch(()=>{ next=0; console.warn('Metadata review preparation deferred.'); });
+    if (!running) run().catch(()=>{ console.warn('Metadata review preparation deferred.'); });
   },interval);
   timer.unref();
   function status() {
     if (!active()) return {running:false,total:0,pending:0,ready:0,retrying:0,nextRetry:null};
     const failures = retries.get()!;
-    return {running:!!running,total,pending:pending.length+processing,ready:ready().size,
+    return {running:!!running,total:eligible.size,pending:pending.size+processing,ready:ready().size,
       retrying:Number(failures.n),nextRetry:failures.due === null ? null : Number(failures.due)};
   }
   return {ready,openFields,openParents,status,run,async close() {
