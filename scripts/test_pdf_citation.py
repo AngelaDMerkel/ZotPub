@@ -44,6 +44,47 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(result['fields']['publisher'], 'Scholarly Press')
         self.assertNotEqual(read(lines[:-1]).get('itemType'), 'bookSection')
 
+    def test_jstor_cover_keeps_compatible_embedded_chapter_fields(self):
+        def read(stable, doi, title='The History of Libraries'):
+            lines = ['Chapter Title: The History of Libraries', 'Book Title: Library Networks',
+                     'Published by: Scholarly Press. (2021)', 'Stable URL: https://www.jstor.org/stable/' + stable]
+            doc = Document([Page([(20, 20+i*18, 12, line) for i, line in enumerate(lines)])])
+            doc.get_xml_metadata = lambda: f"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:p="http://prismstandard.org/namespaces/basic/2.0/">
+                <rdf:Description><dc:title>{title}</dc:title><p:doi>{doi}</p:doi>
+                <p:startingPage>10</p:startingPage><p:endingPage>20</p:endingPage>
+                <p:publicationDate>2020-12-01</p:publicationDate></rdf:Description></rdf:RDF>"""
+            return extract(doc)
+
+        doi = '10.5555/j.ctvabc.5'
+        result = read('j.ctvabc.5', doi)
+        self.assertTrue(result['structuredDOI'])
+        self.assertEqual(result['fields']['DOI'], doi)
+        self.assertEqual(result['fields']['pages'], '10-20')
+        self.assertEqual(result['fields']['date'], '2021')
+        self.assertEqual(read(doi, doi)['fields']['pages'], '10-20')
+        stale = read(doi, '10.5555/j.ctvabc.6')
+        self.assertEqual(stale['fields']['DOI'], doi)
+        self.assertNotIn('pages', stale['fields'])
+        unrelated = read('j.ctvabc.5', '10.5555/j.ctvabc.6', 'Different chapter')
+        self.assertFalse(unrelated['structuredDOI'])
+        self.assertNotIn('pages', unrelated['fields'])
+
+    def test_jstor_separates_full_names_and_preserves_inverted_credits(self):
+        def authors(credit):
+            lines = ['Chapter Title: A History', 'Book Title: Libraries', 'Chapter Author(s): ' + credit,
+                     'Book Editor(s): Diaz, Maria J.', 'Stable URL: https://www.jstor.org/stable/j.ctvabc.5']
+            doc = Document([Page([(20, 20+i*18, 12, line) for i, line in enumerate(lines)])])
+            creators = extract(doc)['fields']['creators']
+            self.assertEqual(creators[-1], {'creatorType':'editor','firstName':'Maria J.','lastName':'Diaz'})
+            return [(c['firstName'], c['lastName']) for c in creators if c['creatorType'] == 'author']
+
+        pair = [('Ana', 'Ruiz'), ('David', 'Lee')]
+        self.assertEqual(authors('Ana Ruiz, David Lee'), pair)
+        self.assertEqual(authors('Ana Ruiz and David Lee'), pair)
+        self.assertEqual(authors('Ruiz, Ana; Lee, David'), pair)
+        self.assertEqual(authors('Ana Ruiz, David Lee, and Erin van Dijk'), pair + [('Erin', 'van Dijk')])
+
     def test_snapshot_reads_bibliographic_head_only_and_rejects_ambiguous_identity(self):
         head = b'<meta name="dc.title" content="Shared collections"><meta name="dc.date" content="2002-08-01Z">'
         doi = b'<meta name="dc.identifier" content="10.5555/example">'

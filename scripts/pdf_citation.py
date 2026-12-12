@@ -246,7 +246,48 @@ def credited_authors(lines, heading):
     return []
 
 
-def jstor_chapter(lines):
+def chapter_creators(credit, role):
+    """Parse a labelled list, keeping inverted names and organizations together."""
+    for group in re.split(r'\s*;\s*', credit):
+        if not group:
+            continue
+        # Only split a comma list if each component is itself a full personal name.
+        pieces = re.split(r',\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+', group)
+        parts = [author_names(piece.strip()) for piece in pieces]
+        if len(parts) > 1 and all(len(part) == 1 and ', ' in part[0] for part in parts):
+            names = [part[0] for part in parts]
+        else:
+            names = author_names(group)
+        if not names:
+            yield {'creatorType': role, 'name': group}
+        for name in names:
+            if ', ' in name and name.count(',') == 1:
+                last, first = name.split(', ', 1)
+                yield {'creatorType': role, 'lastName': last, 'firstName': first}
+            else:
+                yield {'creatorType': role, 'name': name}
+
+
+def chapter_xmp(fields, stable_id, embedded):
+    """Keep chapter-level fields when the embedded record agrees with the cover."""
+    doi = embedded.get('DOI', '').lower()
+    suffix = doi.partition('/')[2]
+    if doi and fields.get('DOI') and doi != fields['DOI'].lower():
+        return {}
+    if suffix.startswith('j.') and suffix != stable_id.lower():
+        return {}
+    title_matches = words(embedded.get('title')) == words(fields['title'])
+    id_matches = suffix == stable_id.lower()
+    if not id_matches and (doi or embedded.get('title')) and not title_matches:
+        return {}
+    additions = {key: embedded[key] for key in ('DOI', 'pages', 'date', 'publisher', 'volume', 'ISSN')
+                 if key not in fields and embedded.get(key)}
+    if 'date' in additions:
+        additions['date'] = additions['date'].split('T')[0]
+    return additions
+
+
+def jstor_chapter(lines, embedded):
     """Use the labelled citation before the JSTOR stable URL, including wrapped titles."""
     values = {}
     current = None
@@ -284,15 +325,13 @@ def jstor_chapter(lines):
         credit = values.get(label, '')
         if not credit:
             continue
-        for name in author_names(credit) or [credit]:
-            if ', ' in name and name.count(',') == 1:
-                last, first = name.split(', ', 1)
-                creators.append({'creatorType': role, 'lastName': last, 'firstName': first})
-            else:
-                creators.append({'creatorType': role, 'name': name})
+        creators.extend(chapter_creators(credit, role))
     if creators:
         fields['creators'] = creators
-    return {'fields': fields, 'itemType': 'bookSection', 'structuredDOI': bool(fields.get('DOI')),
+    additions = chapter_xmp(fields, stable[2], embedded)
+    fields.update(additions)
+    return {'fields': fields, 'embeddedFields': list(additions),
+            'itemType': 'bookSection', 'structuredDOI': bool(fields.get('DOI')),
             'source': 'PDF cover', 'text': '', 'identifiers': {}}
 
 
@@ -306,7 +345,7 @@ def extract(doc, hint=''):
     page = doc[0]
     display_titles = []
     lines = read_page(page, display_titles)
-    chapter = jstor_chapter(lines)
+    chapter = jstor_chapter(lines, fields)
     if chapter:
         return chapter
     text = '\n'.join(row[3] for row in lines)

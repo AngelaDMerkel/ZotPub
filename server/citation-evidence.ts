@@ -4,7 +4,7 @@ import { articleIdentifier } from './article-identifier.ts';
 import { schema } from './web-schema.ts';
 
 type Data = Record<string, any>;
-export type Evidence = {itemType?:string; source?:string; headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
+export type Evidence = {itemType?:string; source?:string; embeddedFields?:string[]; headings?:string[]; titles?: {source:string; value:string}[]; fields:Data; text:string;
   structuredDOI:boolean; identifiers:Record<string,string>};
 export type CitationSource = {key:string; label:string; origin?:string; itemType:string; fields:Data; work?:string};
 export type CitationOption = {value:unknown; sources:{label:string;key:string;origin?:string}[]};
@@ -148,7 +148,13 @@ export function citationSources(parent: Data | undefined, evidence: Evidence, id
     for (const title of evidence.titles || []) add(title.source,itemType,{title:title.value});
     const fields = {...local};
     if (evidence.titles?.some(t=>t.value === fields.title)) delete fields.title;
+    const embedded: Data = {};
+    for (const field of evidence.embeddedFields || []) {
+      embedded[field] = fields[field];
+      delete fields[field];
+    }
     add(evidence.source || 'PDF',itemType,fields);
+    if (evidence.embeddedFields?.length) add('Embedded metadata',itemType,embedded);
   }
   for (const {record,label,origin} of records) add(label,record.itemType,record,origin);
   return {sources,itemType,identity:records[0]?.record || own};

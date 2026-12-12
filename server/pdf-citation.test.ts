@@ -50,6 +50,20 @@ test('records each distinct choice with its attachment and source, and preserves
     assert.equal(options(parent,evidence,record,wrong).volume,undefined);
 });
 
+test('chapter DOI and pagination recovered from XMP keep their source in parent review', () => {
+  const chapter = {
+    itemType:'bookSection', source:'PDF cover', text:'', identifiers:{}, structuredDOI:true,
+    fields:{title, bookTitle:'Coastal Studies', DOI:'10.5555/j.ctvabc.5', pages:'10-20'},
+    embeddedFields:['DOI','pages'],
+  };
+  const review = citationSources(undefined,chapter,undefined,undefined,'CHAPTER1');
+  const choices = evidenceOptions(review.sources);
+  assert.equal(review.identity.DOI, chapter.fields.DOI);
+  assert.equal(choices.title[0].sources[0].label, 'PDF cover');
+  assert.equal(choices.DOI[0].sources[0].label, 'Embedded metadata');
+  assert.equal(choices.pages[0].sources[0].label, 'Embedded metadata');
+});
+
 test('keeps native citation fields and projects generic PDF values onto the target schema', () => {
   const native={caseName:'Legal ruling',court:'Tribunal',dateDecided:'2016-06-07',docketNumber:'R-10'};
   assert.deepEqual(availableCitationFields({itemType:'case'},native),native);
