@@ -49,12 +49,32 @@ jobs:
             bash .github/scripts/check-weekly-release.sh
           fi
 
-  verify:
+  preflight:
     needs: check
     if: >-
       always() && !cancelled() &&
       ((needs.check.result == 'skipped' && github.event_name != 'schedule') ||
        (needs.check.result == 'success' && needs.check.outputs.publish == 'true'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.revision || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check server types
+        run: bash .github/scripts/check-types.sh
+      - name: Verify pinned client patches and schema
+        run: bash .github/scripts/check-clients.sh
+
+  verify:
+    needs: [check, preflight]
+    if: always() && !cancelled() && needs.preflight.result == 'success'
     strategy:
       fail-fast: false
       matrix:
