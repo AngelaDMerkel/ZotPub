@@ -1257,7 +1257,15 @@ def compare_import_file(db, root, key, target, relative, spec, scope):
     elif expected_members.keys() - incoming_members.keys():
         spec['fileHold'] = 'Review required: incoming file omits existing companions'
     else:
-        spec['replaceFile'] = True
+        # A content-only replacement keeps the NAS filename, media type and
+        # reader annotations. It cannot safely change the document format.
+        name, mime = db.execute('SELECT name,mime FROM attachments WHERE id=?', (target,)).fetchone()
+        def file_format(name, mime):
+            return PurePosixPath(name).suffix.lower(), mime.partition(';')[0].strip().lower()
+        if file_format(name, mime) != file_format(spec['name'], spec['mime']):
+            spec['fileHold'] = 'Review required: Desktop changed the attachment format'
+        else:
+            spec['replaceFile'] = True
     return None
 
 

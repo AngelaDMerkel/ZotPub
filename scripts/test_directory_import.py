@@ -1754,6 +1754,38 @@ class DirectoryImport(DesktopLibraryFixture):
         self.assertEqual(self.dst.execute("SELECT json_extract(data,'$.parentItem') FROM items WHERE id='ANNOT001'").fetchone(), ('ATTACH01',))
         self.assert_working_files_only()
 
+    def test_desktop_format_change_keeps_primary_annotation_and_export_consistent(self):
+        from export_zotero import export_library
+        self.manifest.update(allowMissing=True, renameSourceFiles=False)
+        self.run_job('import')
+        primary = self.source / 'storage/ATTACH01/paper.pdf'
+        with zipfile.ZipFile(primary, 'w') as archive:
+            archive.writestr('mimetype', 'application/epub+zip')
+        for filename, mime in [('paper.pdf', 'application/epub+zip'), ('paper.epub', 'application/pdf'),
+                               ('paper.epub', 'application/epub+zip')]:
+            with self.subTest(filename=filename, mime=mime):
+                primary = primary.rename(primary.with_name(filename))
+                with contextlib.closing(sqlite3.connect(self.input)) as db, db:
+                    db.execute("UPDATE itemAttachments SET path=?,contentType=? WHERE itemID=2", ('storage:'+filename, mime))
+                self.manifest['files'] = [dict(path=p.relative_to(self.source).as_posix(), size=p.stat().st_size)
+                                          for p in self.source.rglob('*') if p.is_file()]
+                self.review_duplicates()
+                report = self.run_job('import')
+                row = next(r for r in report['records'] if r['key']=='ATTACH01')
+                self.assertEqual(row['status'], 'preserved')
+                self.assertIn('attachment format', row['reason'])
+                self.assertEqual(self.dst.execute("SELECT data->>'$.parentItem' FROM items WHERE id='ANNOT001'").fetchone(),
+                                 ('ATTACH01',))
+                name, media, path = self.dst.execute("SELECT name,mime,path FROM attachments WHERE id='ATTACH01'").fetchone()
+                self.assertEqual((name, media, (self.data/path).read_bytes()), ('paper.pdf', 'application/pdf', b'%PDF-local'))
+        out = self.data.parent/'Desktop'
+        export_library(self.data, out)
+        with contextlib.closing(sqlite3.connect(out/'zotero.sqlite')) as db:
+            key, path, mime = db.execute("""SELECT i.key,a.path,a.contentType FROM items i JOIN itemAttachments a USING(itemID)
+                JOIN itemAnnotations n ON n.parentItemID=a.itemID""").fetchone()
+            self.assertEqual((path, mime), ('storage:paper.pdf', 'application/pdf'))
+            self.assertEqual((out/'storage'/key/'paper.pdf').read_bytes(), b'%PDF-local')
+
     def test_bundle_reimport_compares_companion_contents_and_verifies_published_bytes(self):
         folder = self.source / 'storage/ATTACH01'
         companion = folder / 'data.csv'
