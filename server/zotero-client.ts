@@ -268,7 +268,7 @@ export class ZoteroClient {
           throw new Error('Invalid Zotero object version.');
         }
         const old = cached[kind].get(key);
-        if (old?.version === v) remote[kind].set(key, old);
+        if (old && old.version === v) remote[kind].set(key, old);
         else needed.push(key);
       }
       for (let start = 0; start < needed.length; start += 50) {

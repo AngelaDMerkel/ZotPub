@@ -13,7 +13,8 @@ import { queueBundleRemoval } from './pdf-bundle.ts';
 import { queueFileRemoval } from './managed-files.ts';
 import { queueMergedFiles } from './pdf-naming.ts';
 import { mergeFieldRecords } from './merge-fields.js';
-import { itemAccessDate, normalizedTags, schema } from './web-read.ts';
+import { itemAccessDate, normalizedTags } from './catalog.ts';
+import { schema } from './web-schema.ts';
 import { ensureWebVersions, objectVersion, webVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
@@ -48,7 +49,7 @@ function readSources(db: DatabaseSync, input: unknown): Source[] {
 function combineMetadata(db: DatabaseSync, sources: Source[], choices: Record<string, unknown>) {
   const [keep] = sources;
   const type = keep.data.itemType;
-  const projected = mergeFieldRecords(sources.map(({ data, key, updated }) => ({
+  const projected: Data[] = mergeFieldRecords(sources.map(({ data, key, updated }) => ({
     ...data, key, accessDate: itemAccessDate(data, updated),
   })), type, schema);
   const titleField = schema.itemTypes[type].titleField ?? 'title';

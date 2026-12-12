@@ -4,7 +4,7 @@ import { key as newKey } from './library.ts';
 import { itemWrite } from './library-writer.ts';
 import type { Fields } from './zotero-client.ts';
 import type { SyncKeys } from './zotero-data.ts';
-import { currentIndex, webEntity } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 
 export function initializeFileCopies(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS zotero_sync_file_copies(
@@ -33,7 +33,7 @@ export function planFileCopy(db: DatabaseSync, keys: SyncKeys, source: string, s
   const saved = requested || (receipt && String(receipt.sibling));
   const sibling = saved || newKey(db, new Set([...currentIndex(db).items.keys(), ...keys.remote.items.keys(),
     ...keys.reverse.items.keys(), ...keys.maps.items.keys()]));
-  const data = requested ? webEntity(db,'items',sibling)?.data : current;
+  const data = requested ? currentIndex(db).items.get(sibling)?.data : current;
   if (!data) throw new Error('The NAS attachment copy is missing its metadata.');
   const name = copyName(String(requested ? data.filename || filename : filename), sibling);
   const parent = String(data.parentItem || sibling);
@@ -43,7 +43,7 @@ export function planFileCopy(db: DatabaseSync, keys: SyncKeys, source: string, s
   return {
     sibling, name, parent, data, savedSHA: receipt?.sibling === sibling ? String(receipt.savedSHA) : undefined,
     create() {
-      const existing = webEntity(db,'items',sibling);
+      const existing = currentIndex(db).items.get(sibling);
       if (requested ? !existing : !!existing) throw new Error('The reserved attachment copy changed.');
       const fields: Fields = { ...data, filename:name, title:String(data.title || filename) + ' (NAS version ' + sibling + ')' };
       for (const field of ['key','version','md5','mtime','notes','annotations']) delete fields[field];
@@ -72,7 +72,7 @@ export function planFileCopy(db: DatabaseSync, keys: SyncKeys, source: string, s
       db.prepare('INSERT OR IGNORE INTO zotero_sync_preserved_items VALUES(?),(?)').run(source,sibling);
       db.prepare('DELETE FROM zotero_sync_attachment_forks WHERE source=? AND sibling=?').run(source,sibling);
       for (const row of db.prepare('SELECT annotation FROM zotero_sync_local_annotations WHERE source=?').all(source)) {
-        const id = String(row.annotation), annotation = webEntity(db,'items',id);
+        const id = String(row.annotation), annotation = currentIndex(db).items.get(id);
         if (annotation?.data.itemType === 'annotation' && annotation.data.parentItem === source) {
           itemWrite(db,id,{parentItem:sibling},false,annotation.data,true);
         }

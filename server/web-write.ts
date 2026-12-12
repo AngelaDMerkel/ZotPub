@@ -4,7 +4,8 @@ import { ensureAttachmentOwner, key as newItemKey, storedItemData } from './libr
 import { collectionWrite, itemWrite, keyString, record, reject, writeItemRecord, WriteError } from './library-writer.ts';
 import { retryFileCleanup, queueFileRemoval } from './managed-files.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { currentIndex, webEntity } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
+import { webEntity } from './web-read.ts';
 import { ensureWebVersions, objectVersion, storedTagNames, type WebKind, webVersion } from './web-versions.ts';
 
 type Data = Record<string, unknown>;

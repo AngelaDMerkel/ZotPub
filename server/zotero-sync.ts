@@ -13,7 +13,7 @@ import { collectionWrite, itemWrite, transferPendingMemberships } from './librar
 import { removeObject } from './web-write.ts';
 import { type WebKind, webVersion } from './web-versions.ts';
 import { hasPendingFileWrites, existingManagedFile, retryFileCleanup } from './managed-files.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { changes, type Data, fingerprint, kinds, libraryItemPrefix, LocalSyncChange, project, same, SyncKeys } from './zotero-data.ts';
 import {

@@ -3,7 +3,7 @@ import { existingManagedFile, hasPendingFileWrites } from './managed-files.ts';
 import { isSource } from './duplicate-matching.ts';
 import { libraryTransaction, RequestError } from './library.ts';
 import { itemWrite, WriteError, writeItemRecord } from './library-writer.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import { retireLegacyWrapper } from './item-merge.ts';
 
 type Index = ReturnType<typeof currentIndex>;

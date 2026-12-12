@@ -4,7 +4,8 @@ import { replacements, sourceMergeTargets, type KeeperCheck } from './zotero-mer
 import { planMergeAttachments } from './zotero-merge-attachments.ts';
 import { redirectNote, redirectRelated } from './note-links.ts';
 import { nearDuplicateKeys } from './duplicate-matching.ts';
-import { currentIndex, schema } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
+import { schema } from './web-schema.ts';
 import type { WebKind } from './web-versions.ts';
 import { type Baseline, type Data, fingerprint, kinds, project, reconcile, same, SyncKeys } from './zotero-data.ts';
 import type { Fields, RemoteLibrary, RemoteObject } from './zotero-client.ts';
@@ -141,7 +142,7 @@ export function plan(db: DatabaseSync, keys: SyncKeys, remote: RemoteLibrary, di
               ...raw.relations,
               'dc:relation': [
                 ...new Set(
-                  [].concat(
+                  ([] as string[]).concat(
                     raw.relations?.['dc:relation'] || [],
                     keys.itemPrefix(false) + wrappers.get(raw.parentItem),
                   ),

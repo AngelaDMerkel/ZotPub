@@ -4,7 +4,7 @@ import { lstatSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, fileStamp } from './managed-files.ts';
 import { hasVerifiedFileReceipts } from './zotero-files.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import type { Data, SyncKeys } from './zotero-data.ts';
 import type { RemoteLibrary } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';

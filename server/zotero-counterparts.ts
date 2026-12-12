@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { key as newKey } from './library.ts';
 import { collectionWrite, itemWrite } from './library-writer.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import { changes, fingerprint, project, same, type Data, type SyncKeys } from './zotero-data.ts';
 import { replacements } from './zotero-merge-history.ts';
 import type { Entry } from './zotero-plan.ts';
@@ -125,7 +125,7 @@ export function preserveCounterparts(db: DatabaseSync, keys: SyncKeys, entries: 
     const seen = new Set<string>();
     while (id && !seen.has(id)) {
       seen.add(id);
-      const parent = index[e.kind].get(id)?.data;
+      const parent: Data | undefined = index[e.kind].get(id)?.data;
       id = parent?.parentItem || parent?.parentCollection;
       d++;
     }

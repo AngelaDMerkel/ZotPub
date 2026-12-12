@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { effectiveSyncKeysSQL } from './library-scope.ts';
-import { currentIndex, schema } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
+import { schema } from './web-schema.ts';
 import { mapNoteMarkup, NoteLinks } from './note-links.ts';
 import { type Fields, type RemoteLibrary, validKey } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';
@@ -136,7 +137,7 @@ export function reconcile(local: Data, remote: Data, base?: Baseline, prefer?: '
     else if (key === 'dateAdded') value = [l, r].filter(Boolean).sort()[0];
     else if (['tags', 'collections'].includes(key)) {
       const stringify = (v: unknown) => JSON.stringify(v);
-      const ls = new Set((l || []).map(stringify)), rs = new Set((r || []).map(stringify));
+      const ls = new Set<string>((l || []).map(stringify)), rs = new Set<string>((r || []).map(stringify));
       const prior = new Set([...(a || []), ...(b || [])].map(stringify));
       value = [...new Set([...ls, ...rs])].filter((v) => !prior.has(v) || ls.has(v) && rs.has(v)).sort().map(
         (v) => JSON.parse(String(v)),

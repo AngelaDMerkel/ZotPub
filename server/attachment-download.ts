@@ -10,7 +10,7 @@ import type { LibraryRuntime } from './library-runtime.ts';
 import { filePrefix, localLibrary } from './library-scope.ts';
 import { currentStamp, existingManagedFile, fileStamp } from './managed-files.ts';
 import { bundlePayload, pdfBundle } from './pdf-bundle.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 
 const snapshotResources: Record<string, string> = {
   '.css': 'text/css', '.png': 'image/png', '.gif': 'image/gif', '.jpg': 'image/jpeg',

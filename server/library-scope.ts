@@ -46,7 +46,7 @@ export function citationIdentity(db: DatabaseSync) {
   const mapping = bindings && reservations ? effectiveSyncKeysSQL
     : bindings ? 'SELECT kind,local,remote FROM zotero_sync_bindings'
     : reservations ? 'SELECT kind,source AS local,desktop AS remote FROM zotero_desktop_keys' : undefined;
-  const lookup = mapping && db.prepare(`SELECT remote FROM (${mapping}) WHERE kind=? AND local=?`);
+  const lookup = mapping ? db.prepare(`SELECT remote FROM (${mapping}) WHERE kind=? AND local=?`) : undefined;
   const boundOwner = bindings ? db.prepare('SELECT 1 FROM zotero_sync_bindings WHERE kind=? AND remote=?') : undefined;
   const reserved = reservations ? db.prepare('SELECT 1 FROM zotero_desktop_keys WHERE kind=? AND (source=? OR desktop=?)') : undefined;
   const resolve = (kind: WebKind, local: string) => {
