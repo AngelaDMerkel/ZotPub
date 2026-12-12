@@ -32,8 +32,8 @@ Zotero’s Web Library supplies the editor, collections, reader, identifier look
 
 - **Move a Desktop library.** Import a Zotero data folder or export a library that Desktop can reopen with its notes, highlights and stored files.
 - **Work with attachments on disk.** Edit source files and their companions on the NAS. Optional citation-based filenames follow changes to the reference.
-- **Find PDFs and citations automatically.** In [Settings](DEPLOY.md#automatic-library-maintenance), enable open-access downloads, citation lookup or moving verified duplicate files to Trash. Desktop and mobile share the same settings for each library.
-- **Merge duplicate references.** Manually merge references across item types, choose the record and fields to keep, and retain annotations from identical attachments. Optional automatic merging matches records of the same type by DOI or whole books by edition ISBN.
+- **Review citation suggestions.** ZotPub checks files and identifiers in the background. Metadata Review lists only actionable results. You choose which changes to save and when to create a parent. Optional [automatic maintenance](DEPLOY.md#automatic-library-maintenance) handles PDF downloads and duplicate cleanup.
+- **Merge duplicate references.** Manually merge references across item types, choose the record and fields to keep, and retain annotations on the surviving attachment. Verified duplicate copies go to Trash. Optional automatic merging matches records of the same type by DOI or whole books by edition ISBN.
 - **Sync personal and group libraries.** Sync with zotero.org using a dedicated key. Each imported group has its own catalog and files and requires read/write access to both records and files.
 
 With the Web Library item list focused, press `/` to search, `N` for New Item, or `I` for Add by Identifier. Select two or more eligible records and press `M` to review a merge. In Duplicates, selecting one record selects its possible matches. Confirming a merge selects the next set for review.
