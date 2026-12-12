@@ -10,6 +10,7 @@ DOI = re.compile(r'\b10\.\d{4,9}/[-\w.;()/:+%]+', re.I)
 YEAR = r'(?:18|19|20)\d{2}'
 RANGE = r'[A-Za-z]?\d+\s*[-–—]\s*[A-Za-z]?\d+'
 NUMBER = r'(?:no\.?|n\s*\.\s*[o°º]|n\s*[°º]|issue|number|núm\.?)'
+NAME_PARTICLES = ('de', 'del', 'der', 'di', 'du', 'la', 'van', 'von')
 DC = 'http://purl.org/dc/elements/1.1/'
 RDF = '{http://www.w3.org/1999/02/22-rdf-syntax-ns#}'
 
@@ -206,7 +207,7 @@ def author_names(value):
         tokens = raw.replace(',', ' ').split()
         if not 2 <= len(tokens) <= 7 or any(
                 not re.fullmatch(r"[^\W\d_][^\W\d_.'’–-]*\.?(?:['’–-][^\W\d_]+)*", t)
-                or not (t[0].isupper() or t.lower() in ('de','del','der','di','du','la','van','von'))
+                or not (t[0].isupper() or t.lower() in NAME_PARTICLES)
                 for t in tokens):
             return []
         # A comma between two full names is ambiguous with an inverted
@@ -254,7 +255,10 @@ def chapter_creators(credit, role):
         # Only split a comma list if each component is itself a full personal name.
         pieces = re.split(r',\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+', group)
         parts = [author_names(piece.strip()) for piece in pieces]
-        if len(parts) > 1 and all(len(part) == 1 and ', ' in part[0] for part in parts):
+        if len(pieces) == 2 and ',' in group and pieces[0].partition(' ')[0].lower() in NAME_PARTICLES:
+            # An inverted family name such as "van Dijk, Ada Marie" can look like two full names.
+            names = [', '.join(pieces)]
+        elif len(parts) > 1 and all(len(part) == 1 and ', ' in part[0] for part in parts):
             names = [part[0] for part in parts]
         else:
             names = author_names(group)

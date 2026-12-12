@@ -83,6 +83,8 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(authors('Ana Ruiz, David Lee'), pair)
         self.assertEqual(authors('Ana Ruiz and David Lee'), pair)
         self.assertEqual(authors('Ruiz, Ana; Lee, David'), pair)
+        self.assertEqual(authors('van Dijk, Ada Marie; de la Cruz, María Elena'),
+                         [('Ada Marie', 'van Dijk'), ('María Elena', 'de la Cruz')])
         self.assertEqual(authors('Ana Ruiz, David Lee, and Erin van Dijk'), pair + [('Erin', 'van Dijk')])
 
     def test_snapshot_reads_bibliographic_head_only_and_rejects_ambiguous_identity(self):
