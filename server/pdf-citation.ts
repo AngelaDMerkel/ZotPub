@@ -17,17 +17,18 @@ import { apiPrefix, localLibrary } from './library-scope.ts';
 import { itemWrite, WriteError } from './library-writer.ts';
 import type { LibraryRuntime } from './library-runtime.ts';
 import { currentStamp, fileStamp, hasPendingFileWrites } from './managed-files.ts';
-import { currentIndex } from './web-read.ts';
+import { currentIndex } from './catalog.ts';
 import { schema } from './web-schema.ts';
 import { objectVersion } from './web-versions.ts';
 
 type Data = Record<string, any>;
 import { citationDOI, citationSources, documentFields, evidenceOptions, matchesBibliography, matchesTitle,
   workIdentifiers, type Evidence, type CitationOption } from './citation-evidence.ts';
-type Catalog = Pick<LibraryRuntime,'db'|'dataDir'>;
+type Catalog = {db:DatabaseSync; dataDir:string};
 type Review = { key: string; parent: string; parentVersion: number; childVersion: number; stamp?: string; options: Record<string,CitationOption[]> };
 export type PreparedFieldReview = Readonly<Review & {catalog:string}>;
-const reviews = new WeakMap<DatabaseSync, Map<string, Review>>();
+type OpenReview = Review & {validate?:()=>void};
+const reviews = new WeakMap<DatabaseSync, Map<string, OpenReview>>();
 const script = fileURLToPath(new URL('../scripts/pdf_citation.py', import.meta.url));
 
 export function reviewCatalog(db: DatabaseSync) {
@@ -84,7 +85,7 @@ function state(library: Catalog, key: string, referenceReview: boolean) {
   return {child,parent};
 }
 
-function openCitationFile(library: Pick<LibraryRuntime,'db'|'dataDir'>, key: string) {
+function openCitationFile(library: Catalog, key: string) {
   try { return openPrimary(library,key); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -96,26 +97,41 @@ function openCitationFile(library: Pick<LibraryRuntime,'db'|'dataDir'>, key: str
 
 function changed(): never { throw new RequestError(409,'The reference or citation source changed. Open a new citation review.'); }
 
-export async function translatedRecord(value: string | undefined, operation: 'search' | 'web', signal: AbortSignal) {
-  if (!value) return;
+export type LookupOutcome =
+  | {kind:'match'; record:Record<string,unknown>}
+  | {kind:'no-match'|'ambiguous'|'transient'};
+
+export async function translationOutcome(value:string, operation:'search'|'web', signal:AbortSignal):Promise<LookupOutcome> {
   try {
     const results = await translateCitationText(value, signal, operation);
     // Zotero returns an API record for each child note or attachment too.
     const works = results.filter(isSource);
-    if (works.length !== 1 || !results.every(r=>r === works[0] || ['note','attachment','annotation'].includes(String(r.itemType)))) return;
+    if (!works.length) return {kind:'no-match'};
+    if (works.length !== 1 || !results.every(r=>r === works[0] || ['note','attachment','annotation'].includes(String(r.itemType))))
+      return {kind:'ambiguous'};
     const work = works[0];
     if (operation === 'web' && work.itemType === 'webpage') {
       const title = String(work.title || '').trim().toLowerCase();
-      if (!title || title === new URL(value).hostname.toLowerCase() || /^(?:redirecting|just a moment|checking your browser)[. …]*$/.test(title)) return;
+      if (!title || title === new URL(value).hostname.toLowerCase() || /^(?:redirecting|just a moment|checking your browser)[. …]*$/.test(title))
+        return {kind:'no-match'};
     }
-    return work;
+    return {kind:'match',record:work};
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof CitationTranslationError)) throw error;
+    if (error.code === 'NO_CITATIONS_FOUND') return {kind:'no-match'};
+    if (error.code === 'MULTIPLE_PAGE_ITEMS') return {kind:'ambiguous'};
+    return {kind:'transient'};
   }
 }
 
-export async function readCitationDocument(library: Pick<LibraryRuntime,'db'|'dataDir'>, key: string, source: Data, signal: AbortSignal) {
+export async function translatedRecord(value:string | undefined, operation:'search'|'web', signal:AbortSignal) {
+  if (!value) return;
+  const result = await translationOutcome(value,operation,signal);
+  return result.kind === 'match' ? result.record : undefined;
+}
+
+export async function readCitationDocument(library: Catalog, key: string, source: Data, signal: AbortSignal) {
   const title = String(sourceTitle(source) || '');
   const {fd,stored,path,item} = openCitationFile(library,key);
   const snapshot = isStoredSnapshot(item.data) && !isStoredPDF(item.data);
@@ -144,7 +160,8 @@ export async function readCitationDocument(library: Pick<LibraryRuntime,'db'|'da
 
 export async function pdfEvidence(library: Catalog, key: string, source: Data, signal: AbortSignal, corrections = false,
   options: LookupOptions = {manual:true}) {
-  const {evidence,pages,stamp,readError,path,item} = await readCitationDocument(library,key,source,signal);
+  const read = options.read ?? readCitationDocument;
+  const {evidence,pages,stamp,readError,path,item} = await read(library,key,source,signal);
   const records = await lookupCitationRecords(source,evidence,pages,signal,item.data.title,corrections,false,
     {...options, attachment:item.data});
   if (currentStamp(path) !== stamp) changed();
@@ -166,7 +183,7 @@ function matchesArxiv(lookup: string, record: Data) {
     (!/v\d+$/.test(expected) || returned.includes(expected) && returned.every(id=>id === expected || id === base(expected)));
 }
 
-type LookupOptions = { manual?:boolean; attachment?:Data; translate?:typeof translatedRecord };
+type LookupOptions = { manual?:boolean; attachment?:Data; translate?:typeof translatedRecord; read?:typeof readCitationDocument };
 
 export function lookupDOIs(source:Data, evidence:Evidence, pages:string[], attachment?:Data) {
   const printed = evidence.doiCandidates ?? [evidence.fields.DOI];
@@ -328,10 +345,10 @@ function equivalentField(field:string, saved:unknown, proposed:unknown) {
 }
 
 export async function prepareFieldReview(library:Catalog, key:string, signal:AbortSignal,
-  translate:typeof translatedRecord): Promise<PreparedFieldReview | undefined> {
+  translate:typeof translatedRecord, read?:typeof readCitationDocument): Promise<PreparedFieldReview | undefined> {
   signal.throwIfAborted();
   if (hasPendingFileWrites(library.db,[key])) changed();
-  const {review, data} = await fieldProposal(library,key,signal,true,{manual:false,translate});
+  const {review, data} = await fieldProposal(library,key,signal,true,{manual:false,translate,read});
   signal.throwIfAborted();
   if (review.stamp && hasPendingFileWrites(library.db,[key])) changed();
   const options: Review['options'] = {};
@@ -344,7 +361,7 @@ export async function prepareFieldReview(library:Catalog, key:string, signal:Abo
   return immutableProposal({...review,options,catalog:reviewCatalog(library.db)});
 }
 
-export function openFieldReview(library:Catalog, prepared:PreparedFieldReview) {
+export function openFieldReview(library:Catalog, prepared:PreparedFieldReview, validate?:()=>void) {
   if (prepared.catalog !== reviewCatalog(library.db)) changed();
   const {parent,child} = state(library,prepared.key,true);
   if (parent.key !== prepared.parent || parent.version !== prepared.parentVersion || child.version !== prepared.childVersion) changed();
@@ -354,7 +371,7 @@ export function openFieldReview(library:Catalog, prepared:PreparedFieldReview) {
     try { if (fileStamp(fstatSync(fd,{bigint:true})) !== prepared.stamp) changed(); }
     finally { closeSync(fd); }
   }
-  return issueFieldReview(library,immutableProposal(prepared),parent.data);
+  return issueFieldReview(library,{...immutableProposal(prepared),validate},parent.data);
 }
 
 export async function previewPDFCitation(library: LibraryRuntime, key: string, signal: AbortSignal, corrections = false) {
@@ -362,10 +379,10 @@ export async function previewPDFCitation(library: LibraryRuntime, key: string, s
   return issueFieldReview(library,review,data);
 }
 
-function issueFieldReview(library:Catalog, review:Review, data:Data) {
+function issueFieldReview(library:Catalog, review:OpenReview, data:Data) {
   const {key,parent,options} = review, title = String(sourceTitle(data) || '');
   const fields = Object.fromEntries(Object.entries(options).filter(([,values])=>values.length===1).map(([field,values])=>[field,values[0].value]));
-  const token = randomUUID(), cache = reviews.get(library.db) || new Map<string,Review>();
+  const token = randomUUID(), cache = reviews.get(library.db) || new Map<string,OpenReview>();
   if (cache.size >= 96) cache.delete(cache.keys().next().value!);
   cache.set(token,review);
   reviews.set(library.db,cache);
@@ -381,6 +398,7 @@ export function applyPDFCitation(library: LibraryRuntime, key: string, token: un
   if (!choices || typeof choices !== 'object' || Array.isArray(choices) || !Array.isArray(selected) || !selected.length || !selected.every(f => typeof f === 'string' && Object.hasOwn(review.options,f)))
     throw new RequestError(400,'Choose fields from the citation review.');
   const version = libraryTransaction(db, () => {
+    review.validate?.();
     const {parent,child} = state(library,key,corrections);
     if (parent.key !== review.parent || parent.version !== review.parentVersion || child.version !== review.childVersion) changed();
     if (review.stamp && hasPendingFileWrites(db,[key])) {
