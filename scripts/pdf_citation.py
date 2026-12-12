@@ -4,9 +4,16 @@ import json
 import re
 import sys
 import unicodedata
+from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 DOI = re.compile(r'\b10\.\d{4,9}/[-\w.;()/:+%]+', re.I)
+DOI_LABEL = re.compile(r'\b(?:doi\b|digital object identifier\b)\s*[:=]?\s*|(?:https?://)?(?:dx\.)?doi\.org/', re.I)
+DOI_GLYPHS = str.maketrans({'\u00ad': '', '\u200b': '', '\u2060': '', '\ufeff': '', '‐': '-', '−': '-', '∕': '/'})
+REFERENCES = re.compile(r'^(?:(?:\d+|[IVX]+)[.)]?\s+)?(?:references(?: cited| and notes)?|bibliography|'
+                        r'literature cited|works cited|notes and references)(?:\s*\(\d+\))?\s*[:.]?$', re.I)
+INCIDENTAL = re.compile(r'\b(?:see|related|cited|citing|dataset|supplement\w*|correction|erratum|errata|'
+                        r'previous\w*|another|adapted|reprint\w*|derived|references?|data availability|et al)\b', re.I)
 YEAR = r'(?:18|19|20)\d{2}'
 RANGE = r'[A-Za-z]?\d+\s*[-–—]\s*[A-Za-z]?\d+'
 NUMBER = r'(?:no\.?|n\s*\.\s*[o°º]|n\s*[°º]|issue|number|núm\.?)'
@@ -33,7 +40,34 @@ def identifier(value):
     return text
 
 
-def xmp_fields(xml):
+def doi_text(text):
+    text = clean(text[:2048]).lower().translate(DOI_GLYPHS)
+    text = re.sub(r'(https?://[^\s?#]+)[?#]\S*', r'\1', text)
+    text = re.sub(r'\b10\s*\.\s*(\d{4,9})\s*(?:/|%2f)\s*', r'10.\1/', text)
+    return re.sub(r'([;,])(?=(?:doi:|https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/)', ' ', text)
+
+
+def doi_values(text):
+    """Collect lookup keys without granting any of them structured identifier status."""
+    result = []
+    for m in re.finditer(r'\b10\.\d{4,9}/[-\w.;()/:+%<>&]+', text):
+        if len(m[0]) > 768:
+            continue
+        value = unquote(m[0]).lower().rstrip('.,;:')
+        while value.endswith((')', '>')):
+            opening = '(' if value[-1] == ')' else '<'
+            if value.count(opening) >= value.count(value[-1]):
+                break
+            value = value[:-1].rstrip('.,;:')
+        if (len(value) <= 256 and re.fullmatch(r'10\.\d{4,9}/[-\w.;()/:+%<>&]+', value)
+                and re.search(r'\w', value.partition('/')[2]) and value not in result):
+            result.append(value)
+        if len(result) == 8:
+            break
+    return result
+
+
+def xmp_fields(xml, lookup=None):
     fields = {}
     if not xml or len(xml) > 2_000_000 or '<!DOCTYPE' in xml.upper():
         return fields
@@ -43,13 +77,24 @@ def xmp_fields(xml):
         return fields
     prism = {'publicationname': 'publicationTitle', 'publicationdate': 'date', 'volume': 'volume',
              'number': 'issue', 'issn': 'ISSN', 'startingpage': 'first', 'endingpage': 'last', 'pagerange': 'pages'}
-    def take(tag, values):
+    identifiers = set()
+    def take(tag, values, resources=()):
         ns, _, local = tag.rpartition('}')
         ns = ns.lstrip('{')
+        local = local.lower()
+        is_prism = ns.startswith(('http://prismstandard.org/namespaces/basic/', 'https://prismstandard.org/namespaces/basic/'))
+        if (local in ('doi', 'citation_doi') or is_prism and local in ('identifier', 'url')
+                or local == 'identifier' and ns in (DC, 'http://purl.org/dc/terms/', 'http://ns.adobe.com/xap/1.0/')):
+            for value in [*values[:32], *resources[:32]]:
+                if not value or len(value) > 2048:
+                    continue
+                for doi in doi_values(doi_text(value)):
+                    identifiers.add(doi)
+                    if lookup is not None and len(lookup) < 32:
+                        lookup.setdefault(doi, 95 if local == 'doi' else 88)
         values = [clean(v) for v in values if v and clean(v) and len(v) <= 2048]
         if not values:
             return
-        local = local.lower()
         if ns == DC:
             if local in ('title', 'publisher'):
                 fields.setdefault(local, values[0])
@@ -57,7 +102,7 @@ def xmp_fields(xml):
                 fields.setdefault('authors', values[:64])
             elif local == 'identifier' and identifier(values[0]):
                 fields.setdefault('DOI', identifier(values[0]))
-        elif ns.startswith(('http://prismstandard.org/namespaces/basic/', 'https://prismstandard.org/namespaces/basic/')) and local in prism:
+        elif is_prism and local in prism:
             fields.setdefault(prism[local], values[0])
         elif local == 'doi' and identifier(values[0]):
             fields.setdefault('DOI', identifier(values[0]))
@@ -66,12 +111,133 @@ def xmp_fields(xml):
             take(tag, [value])
         for node in description:
             values = [li.text for li in node.iter(RDF + 'li')] or [node.text]
-            take(node.tag, values)
+            resources = [n.get(RDF + 'resource') or n.text for n in node.iter()
+                         if n.get(RDF + 'resource') or n.tag == RDF + 'value']
+            take(node.tag, values, resources)
+    if fields.get('DOI', '').lower() not in identifiers or len(identifiers) != 1:
+        fields.pop('DOI', None)
     if 'first' in fields and 'last' in fields:
         fields.setdefault('pages', fields['first'] + '-' + fields['last'])
     fields.pop('first', None)
     fields.pop('last', None)
     return fields
+
+
+def metadata_dois(doc):
+    for key, value in (doc.metadata or {}).items():
+        kind = key.lower()
+        if kind not in ('doi', 'identifier', 'citation_doi', 'subject', 'title', 'keywords') or not isinstance(value, str):
+            continue
+        text = doi_text(value)
+        if not INCIDENTAL.search(text.partition('10.')[0]):
+            for doi in doi_values(text):
+                yield doi, 90 if kind in ('doi', 'identifier', 'citation_doi') else 65
+    # MuPDF's standard metadata dictionary omits custom PDF Info entries.
+    if hasattr(doc, 'xref_get_key'):
+        try:
+            kind, ref = doc.xref_get_key(-1, 'Info')
+            if kind == 'xref':
+                for name in ('DOI', 'doi', 'Doi', 'citation_doi'):
+                    kind, value = doc.xref_get_key(int(ref.split()[0]), name)
+                    if kind == 'string':
+                        for doi in doi_values(doi_text(value)):
+                            yield doi, 90
+        except (RuntimeError, ValueError, IndexError):
+            pass
+
+
+def join_doi_line(text, following):
+    """Join only an incomplete prefix or a visibly wrapped identifier token."""
+    if not following or not re.search(r'(?:\bdoi\b|doi\.org/|\b10\.)', text):
+        return text
+    rest = following.split(' ', 1)[0]
+    if re.search(r'10\.\d{0,3}$', text) and re.match(r'\d{1,9}/', rest):
+        return doi_text(text + following)
+    if re.search(r'(?:doi\s*[:=]?|doi\.org/|10\.\d{4,9})$', text) and re.match(r'(?:10\.|/)', rest):
+        return doi_text(text + (' ' if text.endswith('doi') else '') + following)
+    if re.search(r'\b10\.\d{4,9}/\S*\d$', text) and re.fullmatch(r'\d{5,32}', following):
+        return text + following
+    if (re.search(r'\b10\.\d{4,9}/(?:[-\w.;()/:+%]*[-_/.])?$', text)
+            and re.fullmatch(r'[-\w.;()/:+%]{1,180}', rest) and not rest.startswith('10.')
+            and (text.endswith(('/', '-', '_')) or re.search(r'\d', rest))
+            and rest.strip(':.') not in ('abstract', 'introduction', 'keywords', 'references')):
+        return text + rest
+    return text
+
+
+def opening_dois(doc, selected, opening):
+    """Bound lookup to front matter, citation imprints and DOI resolver links."""
+    for number in range(min(5, len(doc))):
+        try:
+            page = doc[number]
+            lines = opening[number] if number in opening else read_page(page)
+            height = page.rect.height
+        except (RuntimeError, ValueError, IndexError):
+            continue
+        rows = [(y, doi_text(text)) for _, y, _, text in lines[:240]]
+        cutoff = next((i for i, (_, t) in enumerate(rows) if REFERENCES.fullmatch(t)), len(rows))
+        references = cutoff < len(rows)
+        limit = rows[cutoff][0] if references else height
+        rows = rows[:cutoff]
+        body = next((y for y, t in rows if re.match(r'^(?:(?:1|i)\.?\s+)?(?:abstract|introduction)\b', t)), height)
+        for i, (y, text) in enumerate(rows):
+            if '10' not in text and 'doi' not in text:
+                continue
+            if i+1 < len(rows) and 0 <= rows[i+1][0] - y <= 28:
+                text = join_doi_line(text, rows[i+1][1])
+            first = re.search(r'\b10\.\d{4,9}/', text)
+            if not first:
+                continue
+            prefix = text[:first.start()].strip(' ([{')
+            citation = re.match(r'^(?:(?:how |to )?cite this (?:article|paper|work)|citation:)', prefix)
+            if (not citation and INCIDENTAL.search(prefix)) or re.match(r'^(?:\d+\]|\d+\.\s)', prefix):
+                continue
+            label = DOI_LABEL.search(prefix)
+            imprint = citation or not prefix or label and (not label.start() or re.match(
+                r'^(?:article|publication|source:|published|https?://)', prefix)
+                or re.search(r'[|•©]|\b(?:vol\.?|issue|journal)\b', prefix))
+            if not imprint or (y >= body and y < height * .80 and not citation
+                               and not prefix.startswith('digital object identifier')):
+                continue
+            if not (label or citation) and (y > height * .40 or number != selected or len(text.split()) > 3):
+                continue
+            for doi in doi_values(text):
+                yield doi, (100 if label or citation else 70) + (10 if number == selected else 0)
+        if hasattr(page, 'get_links'):
+            try:
+                links = page.get_links()[:64]
+            except (RuntimeError, ValueError):
+                links = []
+            for link in links:
+                uri = link.get('uri') or ''
+                if not re.match(r'^https?://(?:dx\.)?doi\.org/10\.', uri, re.I):
+                    continue
+                area = link.get('from')
+                y = area[1] if area is not None else 0
+                if y >= limit or (body <= y < height * .80) or (references and area is None):
+                    continue
+                near = [t for top, t in rows if abs(top - y) < 10]
+                if any(INCIDENTAL.search(t) or len(t.split()) > 15 for t in near):
+                    continue
+                if not near and y > height * .30 and y < height * .80:
+                    continue
+                for doi in doi_values(doi_text(uri)):
+                    yield doi, 90 + (10 if number == selected else 0)
+        if references:
+            break
+
+
+def ranked_dois(doc, selected, opening, xmp):
+    # Prefer a labelled DOI on the selected title page. Corroboration by
+    # another source helps. Repeated links or running headers count once.
+    scores = {}
+    for entries in (xmp.items(), metadata_dois(doc), opening_dois(doc, selected, opening)):
+        seen = set()
+        for doi, score in entries:
+            best, sources = scores.get(doi, (0, 0))
+            scores[doi] = max(best, score), sources + (doi not in seen)
+            seen.add(doi)
+    return sorted(scores, key=lambda d: -(scores[d][0] + 15 * scores[d][1]))[:8]
 
 
 def read_page(page, display_titles=None):
@@ -422,15 +588,19 @@ def jstor_chapter(lines, embedded):
 def extract(doc, hint=''):
     if doc.needs_pass or not doc.is_pdf or not len(doc):
         raise ValueError('A readable, unlocked PDF is required.')
-    fields = xmp_fields(doc.get_xml_metadata())
+    xmp = {}
+    fields = xmp_fields(doc.get_xml_metadata(), xmp)
     # A repository or publisher may prepend a cover. Prefer the first page that
     # contains the reference title; do not pool DOIs across unrelated pages.
     hint_words = words(hint)
     page = doc[0]
     display_titles = []
     lines = read_page(page, display_titles)
+    opening = {0: lines}
     chapter = jstor_chapter(lines, fields)
     if chapter:
+        doi = chapter['fields'].get('DOI')
+        chapter['doiCandidates'] = [doi.lower()] if doi else []
         return chapter
     text = '\n'.join(row[3] for row in lines)
     page_number = 0
@@ -448,6 +618,7 @@ def extract(doc, hint=''):
         candidate = doc[number]
         next_headings = []
         next_lines = read_page(candidate,next_headings)
+        opening[number] = next_lines
         next_text = '\n'.join(row[3] for row in next_lines)
         next_title = printed_title(next_lines, candidate.rect.height, '', authors) if sparse_cover else ''
         if (hint_words and hint_words in words(next_text)) or (not visible and words(next_text)) or next_title:
@@ -455,7 +626,7 @@ def extract(doc, hint=''):
             page_number = number
             display_titles = next_headings
     # Stop before a bibliography so reference-list DOIs cannot identify this PDF.
-    front = re.split(r'^\s*(?:references|bibliography|literature cited)\s*$', text, maxsplit=1, flags=re.I | re.M)[0]
+    front = re.split(REFERENCES.pattern, text, maxsplit=1, flags=re.I | re.M)[0]
     visible = words(front)
     # Repository wrappers may credit their institution as dc:publisher.
     # Require the document to corroborate this generic packaging field.
@@ -473,7 +644,9 @@ def extract(doc, hint=''):
         short = heading or clean((doc.metadata or {}).get('title'))
         if len(doc) > 1 and page_number == 0 and len(words(short).split()) >= 2:
             following = doc[1]
-            extended = printed_title(read_page(following), following.rect.height, '', [cover_author[1]])
+            if 1 not in opening:
+                opening[1] = read_page(following)
+            extended = printed_title(opening[1], following.rect.height, '', [cover_author[1]])
             if ':' in extended and words(extended.split(':',1)[0]) == words(short):
                 heading = extended
 
@@ -546,11 +719,13 @@ def extract(doc, hint=''):
                  len(set(words(embedded).split()) & set(words(heading).split())) >= 4)):
         titles.append({'source': 'Embedded metadata', 'value': embedded})
     embedded_doi = fields.get('DOI', '')
+    candidates = ranked_dois(doc, page_number, opening, xmp)
     ids = {identifier(m[0]).lower() for m in DOI.finditer(front)}
-    if not embedded_doi and len(ids) == 1:
+    if not embedded_doi and len(ids) == 1 and ids == set(candidates):
         fields['DOI'] = next(iter(ids))
     # The PDF can contain stale production metadata from another article.
-    if embedded_doi and ids and embedded_doi.lower() not in ids:
+    if embedded_doi and ((ids and embedded_doi.lower() not in ids)
+                         or (candidates and candidates[0] != embedded_doi.lower())):
         fields.pop('DOI', None)
     apa = re.search(r'^APA(?:\s+\d+\w*\s+ed\.?)?\s*\n(.{1,1200}?)(?=\n(?:Chicago|MLA|Bluebook|McGill|OSCOLA)\b|\Z)',
                     front, re.I | re.M | re.S)
@@ -623,6 +798,7 @@ def extract(doc, hint=''):
     if len(ssrn) == 1:
         fields.setdefault('url', 'https://ssrn.com/abstract=' + ssrn.pop())
     return {'fields': fields, 'titles': titles, 'headings': display_titles[:24], 'identifiers': identifiers, 'text': visible[:24000],
+            'doiCandidates': candidates,
             'confirmedByline': confirmed_byline,
             'structuredDOI': bool(embedded_doi and fields.get('DOI'))}
 

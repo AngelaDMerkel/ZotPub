@@ -27,6 +27,100 @@ class Document(list):
 
 
 class CitationTests(unittest.TestCase):
+    @staticmethod
+    def doi_document(*pages):
+        return Document([Page([(20, 40 + i*16, 10, text) for i, text in enumerate(lines)]) for lines in pages])
+
+    def test_doi_discovery_ranks_article_imprint_above_stale_and_ambiguous_metadata(self):
+        doc = self.doi_document(['DOI: https://doi.org/10.5555/Actual.2024', 'Abstract'])
+        doc.metadata = {'subject': 'Publisher | DOI: 10.5555/Other', 'keywords': 'doi:10.5555/actual.2024'}
+        doc.get_xml_metadata = lambda: """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:p="http://prismstandard.org/namespaces/basic/2.0/">
+            <rdf:Description p:doi="10.5555/Stale"><dc:identifier><rdf:Bag>
+            <rdf:li>ISSN 0000-0000</rdf:li><rdf:li>doi:10.5555/Actual.2024</rdf:li>
+            </rdf:Bag></dc:identifier><dc:relation>10.5555/irrelevant</dc:relation></rdf:Description></rdf:RDF>"""
+        result = extract(doc)
+        self.assertEqual(result['doiCandidates'], ['10.5555/actual.2024', '10.5555/stale', '10.5555/other'])
+        self.assertNotIn('DOI', result['fields'])
+        self.assertFalse(result['structuredDOI'])
+
+    def test_identifier_resource_and_custom_pdf_info_are_lookup_only(self):
+        doc = self.doi_document(['Repository cover'])
+        doc.get_xml_metadata = lambda: """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:dc="http://purl.org/dc/terms/">
+            <rdf:Description><dc:identifier rdf:resource="https://doi.org/10.1234%2FCoast%2E2"/>
+            </rdf:Description></rdf:RDF>"""
+        doc.xref_get_key = lambda index, key: {(-1, 'Info'): ('xref', '3 0 R'),
+            (3, 'DOI'): ('string', 'doi:10.1234/Coast.2')}.get((index, key), ('null', 'null'))
+        doc.metadata = {'keywords':'10.1111/Keywords', 'author':'10.1111/Username', 'subject':'Related work: 10.1111/other'}
+        result = extract(doc)
+        self.assertEqual(result['doiCandidates'], ['10.1234/coast.2', '10.1111/keywords'])
+        self.assertFalse(result['structuredDOI'])
+        self.assertNotIn('DOI', result['fields'])
+
+    def test_compatible_xmp_remains_structured_but_a_conflicting_imprint_does_not(self):
+        doc = self.doi_document(['DOI: 10.5555/','Coastal.3'])
+        for name in ('Coastal.3', 'Stale'):
+            doc.get_xml_metadata = lambda: f"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                xmlns:p="http://prismstandard.org/namespaces/basic/2.0/">
+                <rdf:Description p:doi="10.5555/{name}"/></rdf:RDF>"""
+            result = extract(doc)
+            self.assertEqual(result['doiCandidates'][0], '10.5555/coastal.3')
+            self.assertEqual(result['structuredDOI'], name == 'Coastal.3')
+            self.assertEqual(result['fields'].get('DOI'), '10.5555/Coastal.3' if name == 'Coastal.3' else None)
+
+    def test_split_resolver_links_and_wrapped_suffixes_do_not_assert_fragments(self):
+        for lines, doi in [
+            (['doi:10.5555/Library-', 'Methods.22'], '10.5555/library-methods.22'),
+            (['Digital Object Identifier: 10.1234 /', 'Study.2(3).'], '10.1234/study.2(3)'),
+            (['DOI: 10.1000', '/AB-02'], '10.1000/ab-02'),
+            (['DOI: 10.123', '45/AB-02'], '10.12345/ab-02'),
+            (['https://doi.org/10.1080/01234567.2024.20', '123456'], '10.1080/01234567.2024.20123456'),
+            (['https://dx.doi.org/', '10.1234/SHARED\u00adLIBRARY'], '10.1234/sharedlibrary'),
+            (['https://doi.org/10.5555%2FStudy%2E2026?track=1'], '10.5555/study.2026'),
+            (['To cite this article: Smith et al. (2020), DOI: 10.1234/Study.'], '10.1234/study'),
+            (['(DOI: 10.9999/Section(2)).'], '10.9999/section(2)'),
+        ]:
+            with self.subTest(lines=lines):
+                result = extract(self.doi_document(lines))
+                self.assertEqual(result['doiCandidates'], [doi])
+                self.assertFalse(result['structuredDOI'])
+                if 'DOI' in result['fields']:
+                    self.assertEqual(result['fields']['DOI'], doi)
+
+    def test_doi_discovery_is_bounded_and_stops_at_reference_headings(self):
+        doc = self.doi_document(['Repository cover'], ['Copyright notices'], ['Conditions of use'],
+                                ['DOI: 10.1234/Article'], ['4. References:', 'DOI: 10.1234/Cited'],
+                                ['DOI: 10.1234/Outside'])
+        self.assertEqual(extract(doc)['doiCandidates'], ['10.1234/article'])
+        doc[4].lines.clear()
+        self.assertEqual(extract(doc)['doiCandidates'], ['10.1234/article'])
+        doc[0].lines = [(50, 45, 12, 'DOI: ' + ';'.join('10.1000/Study'+str(n) for n in range(40)))]
+        result = extract(doc)
+        self.assertEqual(result['doiCandidates'], ['10.1000/study'+str(n) for n in range(8)])
+        self.assertNotIn('DOI', result['fields'])
+
+    def test_doi_links_above_bibliography_are_lookup_only(self):
+        doc = self.doi_document(['Article DOI', 'Abstract', 'Bibliography'])
+        doc[0].get_links = lambda: [
+            {'from': (20, 40, 80, 50), 'uri': 'https://doi.org/10.1234/Article?source=pdf'},
+            {'from': (20, 120, 80, 130), 'uri': 'https://doi.org/10.1234/cited'},
+            {'from': (20, 40, 80, 50), 'uri': 'https://example.org/10.1234/other'}]
+        result = extract(doc)
+        self.assertEqual(result['doiCandidates'], ['10.1234/article'])
+        self.assertFalse(result['structuredDOI'])
+        self.assertNotIn('DOI', result['fields'])
+
+    def test_prose_and_citation_lists_are_not_lookup_candidates(self):
+        doc = self.doi_document(['Our findings build on another paper at doi:10.1234/prior',
+                                 'Supplementary data DOI: 10.1234/appendix',
+                                 'Abstract', 'The earlier analysis appears at https://doi.org/10.1234/other',
+                                 'Works cited', 'https://doi.org/10.1234/reference'], ['DOI: 10.1234/third'])
+        doc[0].get_links = lambda: [{'uri': 'https://doi.org/10.1234/prior', 'from': (20, 40, 60, 50)}]
+        result = extract(doc)
+        self.assertEqual(result['doiCandidates'], [])
+        self.assertNotIn('DOI', result['fields'])
+
     def test_multiline_title_with_parallel_names_and_affiliation_before_abstract(self):
         lines = [(75, 100, 14.35, 'A comparison of techniques for coastal'),
                  (245, 118, 14.35, 'mapping'),
