@@ -43,6 +43,37 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(result['doiCandidates'], ['10.5555/actual.2024', '10.5555/stale', '10.5555/other'])
         self.assertNotIn('DOI', result['fields'])
         self.assertFalse(result['structuredDOI'])
+        self.assertNotIn('labelledDOI', result)
+
+    def test_sole_explicit_title_page_imprint_marks_a_doi_for_manual_review(self):
+        for lines in [['DOI: 10.5555/COAST.'], ['Digital Object Identifier 10.5555/Coast'],
+                      ['Article DOI: https://doi.org/10.5555/Coast'], ['DOI: 10.5555/', 'Coast'],
+                      ['https://dx.doi.org/10.5555/COAST?source=pdf']]:
+            with self.subTest(lines=lines):
+                result = extract(self.doi_document([*lines, 'Abstract']))
+                self.assertEqual(result['labelledDOI'], '10.5555/coast')
+                self.assertEqual(result['doiCandidates'], ['10.5555/coast'])
+                self.assertFalse(result['structuredDOI'])
+                self.assertNotIn('title', result['fields'])
+
+    def test_lookup_hints_and_embedded_dois_are_not_title_page_labels(self):
+        for lines in [['10.5555/coast'], ['DOI: 10.5555/coast was cited here.'],
+                      ['See related work:', 'https://doi.org/10.5555/coast'],
+                      ['Abstract', 'Digital Object Identifier 10.5555/coast'],
+                      ['Citation: previous edition DOI: 10.5555/coast']]:
+            with self.subTest(lines=lines):
+                result = extract(self.doi_document(lines))
+                self.assertEqual(result['doiCandidates'], ['10.5555/coast'])
+                self.assertNotIn('labelledDOI', result)
+        doc = self.doi_document(['Repository cover'])
+        doc.metadata = {'title':'DOI: 10.5555/coast', 'keywords':'https://doi.org/10.5555/coast'}
+        self.assertNotIn('labelledDOI', extract(doc))
+        doc[0].get_links = lambda: [{'uri': 'https://doi.org/10.5555/coast'}]
+        self.assertNotIn('labelledDOI', extract(doc))
+        doc.append(Page([(20, 50, 10, 'DOI: 10.5555/coast')]))
+        self.assertNotIn('labelledDOI', extract(doc))
+        doc = self.doi_document(['DOI: 10.5555/coast'], ['DOI: 10.5555/other'])
+        self.assertNotIn('labelledDOI', extract(doc))
 
     def test_identifier_resource_and_custom_pdf_info_are_lookup_only(self):
         doc = self.doi_document(['Repository cover'])

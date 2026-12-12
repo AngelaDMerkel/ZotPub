@@ -9,6 +9,9 @@ from xml.etree import ElementTree as ET
 
 DOI = re.compile(r'\b10\.\d{4,9}/[-\w.;()/:+%]+', re.I)
 DOI_LABEL = re.compile(r'\b(?:doi\b|digital object identifier\b)\s*[:=]?\s*|(?:https?://)?(?:dx\.)?doi\.org/', re.I)
+DOI_IMPRINT = re.compile(
+    r'\(?(?:(?:article )?(?:doi|digital object identifier)(?:\s*[:=]\s*|\s+)(?:https?://(?:dx\.)?doi\.org/)?'
+    r'|https?://(?:dx\.)?doi\.org/)10\.\d{4,9}/[-\w.;()/:+%<>&]+')
 DOI_GLYPHS = str.maketrans({'\u00ad': '', '\u200b': '', '\u2060': '', '\ufeff': '', '‐': '-', '−': '-', '∕': '/'})
 REFERENCES = re.compile(r'^(?:(?:\d+|[IVX]+)[.)]?\s+)?(?:references(?: cited| and notes)?|bibliography|'
                         r'literature cited|works cited|notes and references)(?:\s*\(\d+\))?\s*[:.]?$', re.I)
@@ -165,7 +168,7 @@ def join_doi_line(text, following):
     return text
 
 
-def opening_dois(doc, selected, opening):
+def opening_dois(doc, selected, opening, labelled):
     """Bound lookup to front matter, citation imprints and DOI resolver links."""
     for number in range(min(5, len(doc))):
         try:
@@ -202,6 +205,12 @@ def opening_dois(doc, selected, opening):
             if not (label or citation) and (y > height * .40 or number != selected or len(text.split()) > 3):
                 continue
             for doi in doi_values(text):
+                # Reserve title-free manual review for a complete, standalone
+                # imprint before the article body. A link alone is insufficient.
+                if (number == selected and y < min(body, height * .5) and DOI_IMPRINT.fullmatch(text)
+                        and (not i or y - rows[i-1][0] > 28 or not INCIDENTAL.search(rows[i-1][1]))
+                        and (text == rows[i][1] or len(rows[i+1][1].split()) == 1)):
+                    labelled.add(doi)
                 yield doi, (100 if label or citation else 70) + (10 if number == selected else 0)
         if hasattr(page, 'get_links'):
             try:
@@ -230,14 +239,15 @@ def opening_dois(doc, selected, opening):
 def ranked_dois(doc, selected, opening, xmp):
     # Prefer a labelled DOI on the selected title page. Corroboration by
     # another source helps. Repeated links or running headers count once.
-    scores = {}
-    for entries in (xmp.items(), metadata_dois(doc), opening_dois(doc, selected, opening)):
+    scores, labelled = {}, set()
+    for entries in (xmp.items(), metadata_dois(doc), opening_dois(doc, selected, opening, labelled)):
         seen = set()
         for doi, score in entries:
             best, sources = scores.get(doi, (0, 0))
             scores[doi] = max(best, score), sources + (doi not in seen)
             seen.add(doi)
-    return sorted(scores, key=lambda d: -(scores[d][0] + 15 * scores[d][1]))[:8]
+    ranked = sorted(scores, key=lambda d: -(scores[d][0] + 15 * scores[d][1]))[:8]
+    return ranked, ranked[0] if len(ranked) == 1 and ranked[0] in labelled else None
 
 
 def read_page(page, display_titles=None):
@@ -719,7 +729,7 @@ def extract(doc, hint=''):
                  len(set(words(embedded).split()) & set(words(heading).split())) >= 4)):
         titles.append({'source': 'Embedded metadata', 'value': embedded})
     embedded_doi = fields.get('DOI', '')
-    candidates = ranked_dois(doc, page_number, opening, xmp)
+    candidates, labelled = ranked_dois(doc, page_number, opening, xmp)
     ids = {identifier(m[0]).lower() for m in DOI.finditer(front)}
     if not embedded_doi and len(ids) == 1 and ids == set(candidates):
         fields['DOI'] = next(iter(ids))
@@ -799,6 +809,7 @@ def extract(doc, hint=''):
         fields.setdefault('url', 'https://ssrn.com/abstract=' + ssrn.pop())
     return {'fields': fields, 'titles': titles, 'headings': display_titles[:24], 'identifiers': identifiers, 'text': visible[:24000],
             'doiCandidates': candidates,
+            **({'labelledDOI': labelled} if labelled and ids.issubset(candidates) else {}),
             'confirmedByline': confirmed_byline,
             'structuredDOI': bool(embedded_doi and fields.get('DOI'))}
 
