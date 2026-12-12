@@ -70,9 +70,7 @@ type FileSync = (
 /** A metadata-only library can still report an unavailable file on a requested check. */
 async function missingFileNotice(db: DatabaseSync, root: string, signal: AbortSignal) {
   const items = currentIndex(db).items;
-  const paths = db.prepare(`SELECT id,path FROM attachments
-    UNION ALL SELECT id,path FROM zotero_pdf_members
-    UNION ALL SELECT id,path FROM zotero_pdf_bundles`).all();
+  const paths = db.prepare('SELECT id,path FROM managed_file_paths').all();
   for (const [index, row] of paths.entries()) {
     if (index && index % 128 === 0) await yieldToRequests(undefined, { signal });
     if (!activeAttachment(items, String(row.id))) continue;

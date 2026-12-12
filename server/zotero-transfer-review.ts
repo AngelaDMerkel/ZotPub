@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { existingManagedFile, fileStamp } from './managed-files.ts';
-import { hasVerifiedFileReceipts } from './zotero-files.ts';
+import { activeAttachment, hasVerifiedFileReceipts } from './zotero-files.ts';
 import { currentIndex } from './catalog.ts';
 import type { Data, SyncKeys } from './zotero-data.ts';
-import type { RemoteLibrary } from './zotero-client.ts';
+import type { Fields, RemoteLibrary } from './zotero-client.ts';
 import type { WebKind } from './web-versions.ts';
 
 type Change = {
@@ -24,13 +24,14 @@ export function estimateTransfers(
   remote: RemoteLibrary,
   entries: Change[],
 ) {
-  const index = currentIndex(db), metadata = new Map([...remote.items].map(([key, row]) => [key, row.data]));
+  const index = currentIndex(db);
+  const projected = new Map<string, {data: Fields}>(remote.items);
   const blocked = new Set<string>();
   for (const e of entries) {
     if (e.kind !== 'items') continue;
     if (e.conflict) blocked.add(e.key);
-    if (e.next) metadata.set(e.key, { ...e.next, ...e.remoteStorage });
-    else metadata.delete(e.key);
+    if (e.next) projected.set(e.key, {data: { ...e.next, ...e.remoteStorage }});
+    else projected.delete(e.key);
   }
   let downloads = 0, uploads = 0, bytes = 0;
   const signature = createHash('sha256');
@@ -52,19 +53,8 @@ export function estimateTransfers(
   const forks = new Map(db.prepare('SELECT source,sibling FROM zotero_sync_attachment_forks').all().map(row =>
     [keys.cloud('items', String(row.sibling)), String(row.source)]));
   const proofKey = (key: string) => forks.has(key) ? 'copy/' + forks.get(key) : key;
-  for (const key of [...metadata.keys()].sort((a,b) => proofKey(a).localeCompare(proofKey(b)))) {
-    const item = metadata.get(key)!;
-    if (
-      item.itemType !== 'attachment' ||
-      !['imported_url', 'imported_file', 'embedded_image'].includes(item.linkMode)
-    ) continue;
-    let ancestor = key;
-    const seen = new Set<string>();
-    while (ancestor && !seen.has(ancestor) && !blocked.has(ancestor) && !metadata.get(ancestor)?.deleted) {
-      seen.add(ancestor);
-      ancestor = metadata.get(ancestor)?.parentItem;
-    }
-    if (ancestor) continue;
+  const eligible = [...projected.keys()].filter(key => activeAttachment(projected, key, blocked));
+  for (const key of eligible.sort((a,b) => proofKey(a).localeCompare(proofKey(b)))) {
     const id = forks.get(key) ?? keys.local('items', key), file = index.files.get(id), r = remote.items.get(key)?.data;
     if (!file && !r?.md5) continue;
     let stat;

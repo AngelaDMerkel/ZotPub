@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { recoverSyncParts } from './zotero-files.ts';
-import { fingerprint, project } from './zotero-data.ts';
+import { fingerprint, project, SyncKeys } from './zotero-data.ts';
+import { estimateTransfers } from './zotero-transfer-review.ts';
 import { NoteLinks } from './note-links.ts';
 import { fixture, python, savedFile } from './test-support/zotero.ts';
 import { webEntity } from './web-read.ts';
@@ -485,6 +486,39 @@ test('first sync previews the upload that preserves a conflicting NAS edit witho
   assert.equal(f.cloud.writes.length, review.uploads);
   assert.equal(f.cloud.items.get(f.cloud.writes[0])!.data.title, 'NAS edition');
   assert.equal(state(f,a).title, 'Online edition');
+});
+
+test('first-sync file estimates require an active parent in the projected catalog', async t => {
+  const f = fixture(t, true);
+  const parent = {itemType:'book', title:'The source'};
+  const bytes = Buffer.from('%PDF-source');
+  const child = {itemType:'attachment', parentItem:a, linkMode:'imported_file', filename:'doc.pdf',
+    contentType:'application/pdf', md5:createHash('md5').update(bytes).digest('hex'), mtime:1234567890000};
+  const remote = {items:new Map([[b, {key:b, version:1, data:child}]]), collections:new Map()};
+  const keys = new SyncKeys(f.db, 42, remote);
+  const count = (entries:Parameters<typeof estimateTransfers>[4]) =>
+    estimateTransfers(f.db, f.dir, keys, remote, entries).downloads;
+  const added = {kind:'items' as const, key:a, next:parent};
+  assert.equal(count([]), 0);
+  assert.equal(count([added]), 1);
+  assert.equal(count([{...added, conflict:'Held'}]), 0);
+  assert.equal(count([{...added, next:{...parent, deleted:1}}]), 0);
+  assert.equal(count([{...added, next:{...parent, parentItem:b}}]), 0);
+  assert.equal(remote.items.has(a), false);
+
+  f.cloud.save(b, child);
+  f.cloud.files.set(b, bytes);
+  f.svc.enable(true);
+  await f.svc.settle();
+  assert.equal(f.svc.status.comparison!.files!.downloads, 0);
+  await f.run();
+  assert.equal(f.cloud.storageCalls, 0);
+  f.cloud.save(a, parent);
+  const result = await f.run();
+  assert.equal(result.phase, 'Up to date', result.detail);
+  assert.equal(state(f,b).parentItem, a);
+  const file = f.db.prepare('SELECT path FROM attachments WHERE id=?').get(b)!;
+  assert.deepEqual(readFileSync(join(f.dir,String(file.path))), bytes);
 });
 
 test('first-sync attachment copies estimate both outgoing files and confirm despite provisional keys', async t => {
