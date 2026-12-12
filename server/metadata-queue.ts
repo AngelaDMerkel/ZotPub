@@ -166,22 +166,22 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
 
   // Never run a title search or fetch a landing page in the background.
   async function prepare(job:Target) {
-    let unavailable = false;
-    const lookup = evidence.translator(()=>{ unavailable = true; });
+    const failed = new Set<string>();
+    const lookup = (key:string)=>evidence.translator(()=>{ failed.add(key); });
     let result:Proposal|undefined;
     if (job.standalone) {
-      const parent = await prepareParentReview(library,job.key,signal,lookup,evidence.readDocument);
-      if (parent) result = {parent};
+      const parent = await prepareParentReview(library,job.key,signal,lookup(job.key),evidence.readDocument);
+      if (parent && !failed.size) result = {parent};
     } else {
       const fields:PreparedFieldReview[] = [];
       for (const key of job.sources) {
         if (!active()) return;
-        const review = await prepareFieldReview(library,key,signal,lookup,evidence.readDocument);
-        if (review) fields.push(review);
+        const review = await prepareFieldReview(library,key,signal,lookup(key),evidence.readDocument);
+        if (review && !failed.has(key)) fields.push(review);
       }
       if (fields.length) result = {fields};
     }
-    return {job, result, unavailable};
+    return {job, result, failed};
   }
 
   async function plan(version:number) {
@@ -268,7 +268,7 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
     const notify = reviewTransaction(db,()=>{
       const index = currentIndex(db);
       let notify = false;
-      for (const {job,result,unavailable} of batch) {
+      for (const {job,result,failed} of batch) {
         const prior = saved.get(job.key);
         if (job.signature !== target(index,job.key)?.signature || busy(job)) {
           next = 0;
@@ -277,11 +277,28 @@ export function metadataQueue(db:DatabaseSync, dataDir:string, changed:()=>void,
           continue;
         }
         const now = Date.now(), same = prior?.signature === job.signature;
-        const failures = unavailable ? (same ? Number(prior.failures) : 0) + 1 : 0;
-        const retry = now + (unavailable ? retryDelay(failures) : refreshAfter);
-        const retain = same && prior.proposal && Number(prior.expires) > now;
-        const payload = unavailable ? (retain ? String(prior.proposal) : null) : result ? JSON.stringify(result) : null;
-        const until = !payload ? 0 : unavailable ? Number(prior!.expires) : now + maxAge;
+        const failures = failed.size ? (same ? Number(prior.failures) : 0) + 1 : 0;
+        const retry = now + (failed.size ? retryDelay(failures) : refreshAfter);
+        let proposal = result, until = now + maxAge;
+        if (failed.size && same && prior.proposal && Number(prior.expires) > now) {
+          // An outage on one source cannot resurrect another source's
+          // withdrawn suggestion or hide a newly verified sibling.
+          const previous = JSON.parse(String(prior.proposal)) as Proposal;
+          if ('parent' in previous) {
+            proposal = previous;
+            until = Number(prior.expires);
+          } else {
+            const retained = previous.fields.filter(field=>failed.has(field.key));
+            if (retained.length) {
+              const fields = result && 'fields' in result ? result.fields : [];
+              const byKey = new Map([...fields,...retained].map(field=>[field.key,field]));
+              proposal = {fields:job.sources.flatMap(key=>byKey.get(key) ?? [])};
+              until = Number(prior.expires);
+            }
+          }
+        }
+        const payload = proposal ? JSON.stringify(proposal) : null;
+        if (!payload) until = 0;
         save.run(job.key,job.signature,retry,payload,until,failures);
         next = Math.min(next,retry);
         if (until) expiry = Math.min(expiry,until);

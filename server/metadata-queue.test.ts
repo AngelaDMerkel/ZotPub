@@ -206,6 +206,38 @@ test('only actionable sources can be opened and a changed child invalidates its 
   assert.equal(reviews.ready().size,0);
 });
 
+test('a temporary failure on one source does not hide a current sibling or retain a withdrawn one',needsParser,async t=>{
+  const {db,dir,write}=fixture(t);
+  await write({key,itemType:'journalArticle',title});
+  for (const id of ['FIRST222','OTHER222']) {
+    const url = 'https://doi.org/10.5555/'+id;
+    await write({key:id,parentItem:key,itemType:'attachment',linkMode:'imported_url',url,filename:id+'.html',contentType:'text/html'});
+    writeFileSync(join(dir,'files',id),snapshot(''));
+    db.prepare("INSERT INTO attachments VALUES(?,?,?,'text/html',?)").run(id,key,id+'.html','files/'+id);
+  }
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  let pass=1;
+  t.mock.method(globalThis,'fetch',async (_url:URL,init:RequestInit)=>{
+    const DOI = String(init.body), first = DOI.endsWith('first222');
+    if (first && pass!==2) return new Response('offline',{status:503});
+    return Response.json(!first && pass===3 ? [] : [{...article, DOI, volume:'3'}]);
+  });
+  const queue=metadataQueue(db,dir,()=>{},{interval:period});
+  t.after(()=>queue.close());
+  const keys=()=>queue.openFields(key).sources.map(row=>row.key).sort();
+  await queue.run();
+  assert.deepEqual(keys(),['OTHER222']);
+  pass++;
+  t.mock.timers.setTime(Date.now()+60000);
+  await queue.run();
+  assert.deepEqual(keys(),['FIRST222','OTHER222']);
+  pass++;
+  t.mock.timers.setTime(Date.now()+day);
+  await queue.run();
+  assert.deepEqual(keys(),['FIRST222']);
+  assert.equal(queue.status().retrying,1);
+});
+
 test('an overlay-only standalone attachment can be reviewed beside a reference',needsParser,async t=>{
   const {db,dir,write}=fixture(t);
   await write({key,...article});
