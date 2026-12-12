@@ -39,7 +39,7 @@ function LibrarySwitch({ setting, label, defaultValue }) {
   return <>
     <div className="form-group">
       <label className="col-form-label" style={compact ? {
-        display:'flex', alignItems:'center', minWidth:0, minHeight:42, lineHeight:1.3, whiteSpace:'normal',
+        display:'flex', alignItems:'center', flexShrink:1, minWidth:0, minHeight:42, lineHeight:1.3, whiteSpace:'normal',
       } : undefined} htmlFor={id}>{label}</label>
       <div className="switcher-container">
         {entry && !entry.isFetching
