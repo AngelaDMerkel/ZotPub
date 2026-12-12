@@ -122,8 +122,8 @@ async function review(page,origin,request,article,touch) {
     await waitFor(()=>pending,'Expected a cancellable citation preview');
     const aborted = page.waitForEvent('requestfailed',r=>r===pending.request());
     await press(dialog.getByRole('button',{name:'Cancel'}));
-    await pending.fulfill({status:200,json:{error:'stale response'}});
     await aborted;
+    await pending.fulfill({status:200,json:{error:'stale response'}});
     await dialog.waitFor({state:'hidden'});
     await page.route(previewURL,route=>route.fulfill({status:409,json:{error:'Retry this preview.'}}),{times:1});
     await press(open);
