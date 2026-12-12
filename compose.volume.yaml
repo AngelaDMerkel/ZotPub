@@ -1,0 +1,17 @@
+# Optional override for Docker Desktop hosts that fail the SQLite lock check.
+# Use an existing, verified volume. Never create an empty catalog on upgrade.
+services:
+  library:
+    environment:
+      APP_DATA: /data/library
+    volumes: !override
+      - type: volume
+        source: library-storage
+        target: /data
+        volume:
+          nocopy: true
+
+volumes:
+  library-storage:
+    external: true
+    name: "${LIBRARY_VOLUME:?Set LIBRARY_VOLUME to the prepared Docker volume name}"

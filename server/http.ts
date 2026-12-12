@@ -1,9 +1,10 @@
 import { openBoundLibrary } from './bind-library.ts';
+import { verifySQLiteStorage } from './sqlite-storage.ts';
 import { linkedPDFLimit } from './linked-pdfs.ts';
 import { attachmentDownloads, downloadGrant } from './attachment-download.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -49,7 +50,13 @@ if (username.includes(':')) throw new Error('LIBRARY_USERNAME cannot contain a c
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest();
 const tokenDigest = digest(token);
 const browserLoginDigest = digest(username + ':' + (process.env.LIBRARY_PASSWORD || token));
-const catalog = process.argv.includes('--require-library-directory') ? openBoundLibrary(personalDir) : openLibrary(personalDir);
+function openServerLibrary() {
+  if (process.argv.includes('--require-library-directory')) return openBoundLibrary(personalDir);
+  mkdirSync(personalDir,{recursive:true});
+  verifySQLiteStorage(personalDir);
+  return openLibrary(personalDir);
+}
+const catalog = openServerLibrary();
 initializeConnector(catalog);
 const configuredOrigin = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : undefined;
 const config = syncConfig(), groups = groupLibraries(catalog,personalDir,config);

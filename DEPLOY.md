@@ -75,6 +75,30 @@ TRANSLATION_IMAGE=zotpub-translation:local
 | `ZOTERO_SYNC_ATTACHMENT_FILES` | Automatic | File transfers follow the key’s permissions. An explicit `false` keeps metadata-only sync. |
 | `DIRECTORY_IMPORT_MAX_GIB`, `DIRECTORY_IMPORT_MAX_ENTRIES` | `32`, `100000` | Set the size in GiB and file count allowed per Desktop import. |
 
+## Check SQLite locking before deployment
+
+The server tests the intended directory using a temporary database before opening a catalog or consuming the new-library marker. A Python worker must see committed rows, respect the Node writer lock, and leave the open journal intact. Both processes must see each other’s writes after commit and reopen. You can test a directory independently with `docker compose run --rm --no-deps library node server/sqlite-storage.ts`. The check never opens the catalog. Exit 78 means the filesystem failed the locking or readback check.
+
+If the check fails, keep writes stopped. Back up the whole library, including any SQLite sidecars. Verify the backup before moving it. Do not discard journal files to make the check pass. On a NAS, choose a local Linux path that passes. A host share on Docker Desktop may fail even when the underlying host disk works normally.
+
+### Docker Desktop volume option
+
+The optional `compose.volume.yaml` override keeps the complete library together inside a Docker-managed Linux volume. The normal NAS configuration still uses a bind mount. With the override, the original host directory is a rollback copy. New files are accessible through the Web Library, export and the Docker volume. They no longer appear in the original host directory.
+
+For an existing **stopped** library, set `LIBRARY_DATA` to its absolute path and `ZOTPUB_RELEASE_IMAGE` to the matching library image in your shell. Choose a new volume name, keep the original intact, and use the same numeric UID and GID for migration and service startup. This example uses the image default of 1000:1000.
+
+```sh
+docker volume create zotpub-verified
+docker run --rm --network none --user 1000:1000 \
+  --mount type=bind,source="$LIBRARY_DATA",target=/previous,readonly \
+  --mount type=volume,source=zotpub-verified,target=/data \
+  "$ZOTPUB_RELEASE_IMAGE" python3 scripts/migrate_library_data.py /previous /data/library
+```
+
+The migration verifies inventory, file hashes, catalog integrity and counts before publishing the copy. For a new empty installation only, initialize a fresh volume instead with `docker run --rm -v zotpub-verified:/data "$ZOTPUB_RELEASE_IMAGE" sh -ec 'mkdir /data/library && touch /data/library/.zotpub-new-library'`.
+
+Place both Compose files together. Keep `LIBRARY_DATA` set for base configuration parsing. Set `LIBRARY_VOLUME=zotpub-verified` and `LIBRARY_USER=1000:1000` in `.env`. Set `COMPOSE_FILE=compose.yaml:compose.volume.yaml` in the same file on macOS. Use a Compose version supporting `!override`. Check `docker compose config --volumes` and run `docker compose run --rm --no-deps library node server/sqlite-storage.ts` before starting. Verify attachments, notes and groups on the copy. Back up the volume’s entire `library/` directory from now on. Keep the override in place on upgrade.
+
 ## Back up a bind-mounted library
 
 Stop the library and pause edits through the NAS file manager before copying. With a Compose file and library image from this release, run the read-only preflight against the same data directory.
