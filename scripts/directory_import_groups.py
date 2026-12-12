@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import import_duplicates
 import import_scratch
 
 import pdf_naming
@@ -112,10 +113,28 @@ def publish_group(data, target, stage, group, name, account):
             (group,name,json.dumps({'id':group,'name':name}),account))
 
 
-def scoped_manifest(manifest, group):
+def group_policy(stage, prior):
+    # Keep each reviewed pair of switches stable through transfer and retries.
+    if prior and all(type(prior.get(k)) is bool for k in ('deduplicateImports', 'renameSourceFiles')):
+        return dict(deduplicateImports=prior['deduplicateImports'], renameSourceFiles=prior['renameSourceFiles'])
+    with contextlib.closing(sqlite3.connect((stage / 'library.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        _, deduplicate = import_duplicates.policy(db)
+        if pdf_naming.has_table(db, 'pdf_naming_settings'):
+            rename = db.execute('SELECT enabled FROM pdf_naming_settings WHERE id=1').fetchone()[0]
+        else:
+            # Match the naming worker's default for a new or pre-naming catalog.
+            rename = not db.execute("SELECT 1 FROM attachments WHERE lower(mime)='application/pdf' LIMIT 1").fetchone()
+        return dict(deduplicateImports=deduplicate, renameSourceFiles=bool(rename))
+
+
+def scoped_manifest(manifest, group, policy=None):
     result = dict(manifest)
     if group:
         result.pop('libraryMount', None)
+        # Derive the mode from this catalog's switch in import_duplicates.policy.
+        result.pop('duplicateMode', None)
+        result.update(policy)
     prefix = f'g{group}.' if group else ''
     for field in ('resolutions', 'duplicateReview'):
         if field in result and isinstance(result[field], dict):
@@ -139,7 +158,6 @@ def combine(total, result, group, name):
 
 def run(command, source, data, manifest, single, group_access, reviewed, scratch=None):
     from directory_import import manifest_input, open_source
-    import import_duplicates
     source, data = source.resolve(strict=True), data.resolve(strict=True)
     expected = import_scratch.service_mount(manifest)
     import_scratch.check_mount(data, expected)
@@ -166,7 +184,8 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
                 raise GroupUnavailable('The Desktop database has no unique Zotero group ID for this library.')
             account, verified_name = full_access(access, group)
             name = verified_name or original_name
-            if reviewed is not None and not any(x.get('id') == group and x.get('account') == account for x in reviewed):
+            prior = next((x for x in reviewed or [] if x.get('id') == group and x.get('account') == account), None)
+            if reviewed is not None and prior is None:
                 raise GroupUnavailable('This group and account were outside the reviewed import scope.')
             target = checked_group(data, group, account)
             def verify():
@@ -182,8 +201,9 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
                     tmp = stack.enter_context(import_scratch.workspace(base, '.group-import-', scratch))
                     stage = Path(tmp) / str(group)
                     initialize_group(stage, group, name, account)
+                policy = group_policy(stage, prior)
                 with import_duplicates.group_scope(group):
-                    group_result = single(command, source, stage, scoped_manifest(manifest, group), local, group=group,
+                    group_result = single(command, source, stage, scoped_manifest(manifest, group, policy), local, group=group,
                                           contested=contested, before_commit=verify if stage == target else None,
                                           scratch=tmp if stage != target else scratch, private_group=stage != target)
                 if command == 'import':
@@ -191,7 +211,7 @@ def run(command, source, data, manifest, single, group_access, reviewed, scratch
                         verify()
                     import_scratch.check_mount(data, expected)
                     publish_group(data, target, stage, group, name, account)
-                result['groupReview'].append(dict(id=group,account=account,counts=group_result['counts']))
+                result['groupReview'].append(dict(id=group, account=account, counts=group_result['counts'], **policy))
                 result['libraries'].append(section(group_result, name, group))
                 combine(result, group_result, group, name)
         except GroupUnavailable as exc:

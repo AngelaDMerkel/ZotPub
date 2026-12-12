@@ -71,7 +71,9 @@ type Inventory = {
 type DuplicateMode = 'skip' | 'fill-missing';
 type StartOptions = { reviewToken?: string; allowMissing?: boolean; renameSourceFiles?: boolean; duplicateMode?: DuplicateMode };
 type GroupAccess = { account: number; groups: { id:number; name:string; importRestriction?:string; read:boolean; write:boolean; filesRead:boolean; filesWrite:boolean }[] };
-type ReviewedGroup = { id:number; account:number; counts:Record<string, number> };
+type ReviewedGroup = {
+  id:number; account:number; counts:Record<string, number>; deduplicateImports:boolean; renameSourceFiles:boolean;
+};
 type Job = {
   review_context: string | null;
   approval: string | null;
@@ -335,11 +337,15 @@ export function createDirectoryImports(
       db.exec('ALTER TABLE jobs ADD COLUMN ' + column + ' TEXT');
     }
   }
-  // Restore a failed review only if its library breakdown can still be shown.
+  // Reviews created before group-specific policies need a fresh scan. Never
+  // publish a group under the personal catalog's switches after an upgrade.
   // Retrying an interrupted scan preserves staged bytes, including located files.
   const oldCollectionConflict = `phase='error' AND fault->>'$.code'='verification'
     AND fault->>'$.message' GLOB 'A NAS collection already uses source key ${'[A-Z0-9]'.repeat(8)}.'`;
   const completeReview = `json_type(reviewed_groups)='array' AND json_type(review_libraries)='array'
+    AND NOT EXISTS (SELECT 1 FROM json_each(reviewed_groups)
+      WHERE coalesce(json_type(value,'$.deduplicateImports'),'') NOT IN ('true','false')
+        OR coalesce(json_type(value,'$.renameSourceFiles'),'') NOT IN ('true','false'))
     AND EXISTS (SELECT 1 FROM json_each(review_libraries)
       WHERE value->>'$.groupID' IS NULL AND json_type(value,'$.counts')='object')
     AND NOT EXISTS (SELECT value->>'$.id' FROM json_each(reviewed_groups)
@@ -349,7 +355,8 @@ export function createDirectoryImports(
     UPDATE jobs SET phase='error',inventory=NULL,
       fault='{"code":"interrupted","message":"Rescan the folder to review each library."}'
       WHERE (${oldCollectionConflict}) OR
-        (phase='review' AND json_array_length(reviewed_groups)>0 AND (${completeReview}) IS NOT TRUE)
+        (phase IN ('review','error') AND inventory IS NOT NULL AND json_array_length(reviewed_groups)>0
+          AND (${completeReview}) IS NOT TRUE)
         OR (phase='error' AND fault->>'$.message'='Rescan the folder to review each library.');`);
   const countDuplicates = db.prepare('SELECT count(*) n FROM job_duplicates WHERE job=?');
   const script = options.script ??

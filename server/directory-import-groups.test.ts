@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createDirectoryImports } from './directory-import.ts';
 import { openLibrary } from './library.ts';
@@ -95,4 +96,33 @@ finally:
   const result = await publish(await review());
   assert.ok(result.records.some((r: { groupID?: number; key: string }) => r.groupID === 8001 && r.key === 'DATA8888'));
   assert.deepEqual(db.prepare('SELECT id FROM zotpub_groups').all().map(r => r.id), [8001]);
+
+  // My Library has both switches on. The group's scan must use its own
+  // policy even when those switches change while the upload is in progress.
+  const group = new DatabaseSync(join(root, 'groups/8001/library.sqlite'));
+  t.after(() => group.close());
+  group.exec(`INSERT INTO web_settings VALUES('nasDeduplicateImports','false',1);
+    UPDATE pdf_naming_settings SET enabled=0 WHERE id=1;
+    UPDATE items SET data=json_set(data,'$.DOI','10.5555/field') WHERE id='PAPER001'`);
+  const input = new DatabaseSync(join(source, 'zotero.sqlite'));
+  try {
+    input.exec(`INSERT INTO fields(fieldID,fieldName) VALUES(4,'DOI');
+      INSERT INTO itemDataValues(valueID,value) VALUES(192,'10.5555/field');
+      INSERT INTO items(itemID,itemTypeID,libraryID,key,dateAdded,dateModified)
+        VALUES(32,1,2,'PAPER002','2025-01-01','2025-01-02'),
+              (33,2,2,'DATA9999','2025-01-01','2025-01-02');
+      INSERT INTO itemData(itemID,fieldID,valueID) VALUES(8,4,192),(32,4,192),(32,1,191);
+      INSERT INTO itemAttachments(itemID,parentItemID,path,linkMode,contentType)
+        VALUES(33,32,'storage:source.pdf',0,'application/pdf')`);
+  } finally { input.close(); }
+  mkdirSync(join(source,'storage/DATA9999'));
+  writeFileSync(join(source,'storage/DATA9999/source.pdf'), 'independent group document');
+  const id = await review();
+  group.exec(`UPDATE web_settings SET data='true' WHERE key='nasDeduplicateImports';
+    UPDATE pdf_naming_settings SET enabled=1 WHERE id=1`);
+  await publish(id);
+  const stored = group.prepare("SELECT item_id,name,path FROM attachments WHERE id='DATA9999'").get()!;
+  assert.deepEqual([stored.item_id, stored.name], ['PAPER002','source.pdf']);
+  assert.equal(readFileSync(join(root,'groups/8001',String(stored.path)),'utf8'), 'independent group document');
+  assert.equal(db.prepare("SELECT id FROM items WHERE id='PAPER002'").get(), undefined);
 });

@@ -285,7 +285,7 @@ test('reopen a staged import blocked by an older collection-key check', async t 
   assert.equal((await f.wait(id, 'done')).report.checks.missing, 1);
 });
 
-test('a recovered job without per-library counts must rescan before publication', async t => {
+test('a recovered job missing library counts or group policies must rescan before publication', async t => {
   const f = await fixture();
   t.after(() => f.finish());
   const { id } = await (await f.create()).json();
@@ -301,9 +301,10 @@ test('a recovered job without per-library counts must rescan before publication'
   try {
     const failed = catalog.prepare("UPDATE jobs SET phase='error',inventory=?,fault=?,review_libraries=?,reviewed_groups=? WHERE id=?");
     const job = await (await f.req('GET', path)).json();
-    for (const breakdown of [null, JSON.stringify(job.libraries)]) {
+    const withGroup = [...job.libraries, {groupID:8001, name:'Group', counts:job.inventory}];
+    for (const breakdown of [null, JSON.stringify(job.libraries), JSON.stringify(withGroup)]) {
       failed.run(JSON.stringify(job.inventory), JSON.stringify({code:'verification',message:'A NAS collection already uses source key COLLECT1.'}),
-        breakdown, JSON.stringify([{id:8001}]), id);
+        breakdown, JSON.stringify([{id:8001, account:7, counts:job.inventory}]), id);
       f.restart();
       const interrupted = await (await f.req('GET', path)).json();
       assert.equal(interrupted.error.code, 'interrupted');
